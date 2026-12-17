@@ -107,8 +107,10 @@ type State struct {
 	windowControls *WindowControls
 
 	// mygo widget state
-	chatList ui.ListState
-	md       markdown.Options
+	chatList       ui.ListState
+	md             markdown.Options
+	deepView       *deepViewStore
+	deepViewMsgKey string
 
 	// clock allows deterministic tests for relative reminder parsing & date dividers
 	nowFn func() time.Time
@@ -127,6 +129,7 @@ func NewState(bridge CoreBridge) *State {
 		dismissedReminders: make(map[string]bool),
 		addressInput:       model.DefaultAddress,
 		reminderWhenInput:  "+30m",
+		deepView:           newDeepViewStore(),
 		md: markdown.Options{
 			WrapCode: true,
 			Reveal: &markdown.Reveal{

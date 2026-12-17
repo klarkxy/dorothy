@@ -20,9 +20,10 @@ import (
 // deepViewStore holds per-card reactive input state, active tabs, and parsed
 // document caches across frames for every rendered Deep View card.
 type deepViewStore struct {
-	cards  map[string]*deepViewCardState
-	images map[string]*ui.Bitmap
-	onCopy func(string) // optional hook used by tests alongside c.WriteClipboard
+	cards        map[string]*deepViewCardState
+	images       map[string]*ui.Bitmap
+	workspaceDir string
+	onCopy       func(string) // optional hook used by tests alongside c.WriteClipboard
 }
 
 type deepViewCardState struct {
@@ -123,7 +124,15 @@ func (s *deepViewStore) loadLocalBitmap(src string) *ui.Bitmap {
 	if bmp, cached := s.images[src]; cached {
 		return bmp
 	}
-	data, err := os.ReadFile(src)
+	path := src
+	if !filepath.IsAbs(path) && s.workspaceDir != "" {
+		base := filepath.Clean(s.workspaceDir)
+		candidate := filepath.Clean(filepath.Join(base, path))
+		if rel, err := filepath.Rel(base, candidate); err == nil && !strings.HasPrefix(rel, "..") {
+			path = candidate
+		}
+	}
+	data, err := os.ReadFile(path)
 	if err != nil {
 		s.images[src] = nil
 		return nil

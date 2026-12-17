@@ -39,6 +39,22 @@ func (s *State) Render(c *ui.Context) {
 	fontSize := float32(model.ClampFontSize(s.config.FontSize))
 	fontStack := resolveChatFontStack(s.config.FontFamily)
 	s.md.Theme = buildMarkdownTheme(colors, fontSize, fontStack)
+	if s.config.EnableDeepUI {
+		if s.deepView == nil {
+			s.deepView = newDeepViewStore()
+		}
+		s.deepView.workspaceDir = s.config.WorkspaceDir
+		s.md.Code = map[string]func(*ui.Context, *markdown.CodeBlockView){
+			"deepui": func(mc *ui.Context, b *markdown.CodeBlockView) {
+				cardKey := fmt.Sprintf("%s#dv-%d", s.deepViewMsgKey, b.Index)
+				renderDeepUICard(mc, s.deepView, cardKey, b.Code(), b.Open, colors, func(draft string) {
+					s.chatInput = draft
+				})
+			},
+		}
+	} else {
+		s.md.Code = nil
+	}
 
 	var pending []model.Command
 	enqueue := func(cmd model.Command) {
@@ -489,6 +505,7 @@ func (s *State) renderHistoryMessage(c *ui.Context, msg model.HistoryMessage, se
 				s.renderThinkingBlock(c, msgKey, msg.Thought, msg.ThoughtSeconds, false, colors)
 			}
 			if strings.TrimSpace(msg.Text) != "" {
+				s.deepViewMsgKey = msgKey
 				markdown.View(c, msg.Text, mdOpts)
 			}
 			if len(msg.Tools) > 0 || strings.TrimSpace(msg.ResultSummary) != "" {
@@ -530,6 +547,7 @@ func (s *State) renderStreamingReply(c *ui.Context, colors palette, mdOpts *mark
 		}
 
 		if s.StreamingText != "" {
+			s.deepViewMsgKey = streamDisclosureKey
 			markdown.Stream(c, s.StreamingText, mdOpts)
 		}
 	})

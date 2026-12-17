@@ -15,7 +15,7 @@ import (
 
 func renderDeepTestFrame(c *ui.Context, dark bool, body func(colors palette)) {
 	colors := paletteFor(dark)
-	ui.Themed(c, buildDorothyTheme(dark)).Fill().Background(colors.Canvas).Children(func() {
+	ui.Themed(c, buildDorothyTheme(dark, 14, "")).Fill().Background(colors.Canvas).Children(func() {
 		ui.Column(c).Fill().Padding(16, 18).Gap(12).Children(func() {
 			body(colors)
 		})
@@ -315,7 +315,7 @@ func TestDeepViewRenderEvidencePNGs(t *testing.T) {
 		t.Helper()
 		img := ui.Render(func(c *ui.Context) {
 			colors := lightPalette
-			ui.Themed(c, buildDorothyTheme(false)).Fill().Background(colors.Canvas).Children(func() {
+			ui.Themed(c, buildDorothyTheme(false, 14, "")).Fill().Background(colors.Canvas).Children(func() {
 				ui.Column(c).Fill().Padding(20, 18).Gap(16).Children(func() {
 					// User bubble matching views.go SpeakerMaster styling.
 					ui.Row(c).FillWidth().Justify(ui.End).Children(func() {
