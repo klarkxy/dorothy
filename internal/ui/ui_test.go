@@ -343,11 +343,8 @@ func TestEmptyStateQuickAgentSwitch(t *testing.T) {
 	if !tt.HasText("有什么需要我办的？") {
 		t.Fatalf("expected calm empty state greeting; texts=%v", tt.Texts())
 	}
-	if err := tt.Click("明天 9 点提醒我开周会"); err != nil {
-		t.Fatalf("click empty state suggestion: %v", err)
-	}
-	if st.chatInput != "明天 9 点提醒我开周会" {
-		t.Fatalf("expected suggestion to fill composer draft, got %q", st.chatInput)
+	if tt.HasText("明天 9 点提醒我开周会") {
+		t.Fatalf("empty state must not show abstract canned suggestions; texts=%v", tt.Texts())
 	}
 	if err := tt.Click("OpenCode"); err != nil {
 		t.Fatalf("click detected installed OpenCode pill in empty state: %v", err)
@@ -408,13 +405,27 @@ func TestAgentPickerLazyProbeSwitchAndCustomAgent(t *testing.T) {
 	if !tt.HasText("DS Flash") {
 		t.Fatalf("expected dynamically probed DS Flash model; texts=%v", tt.Texts())
 	}
+	// Effort slider must NOT appear before a concrete model is selected on this agent.
+	if tt.HasText("思考强度") {
+		t.Fatalf("expected effort slider hidden before concrete model selected; texts=%v", tt.Texts())
+	}
 
-	// Clicking a model dispatches CmdSwitchHarness and closes the popover.
+	// Clicking a concrete model with CLI efforts dispatches CmdSwitchHarness and
+	// keeps the popover open so the effort slider appears right away.
 	if err := tt.Click("DS Flash"); err != nil {
 		t.Fatalf("click DS Flash model: %v", err)
 	}
+	if st.ActiveOverlay() != OverlayAgentPicker {
+		t.Fatalf("expected picker to stay open to show effort slider, got %q", st.ActiveOverlay())
+	}
+	if !tt.HasText("思考强度") {
+		t.Fatalf("expected effort slider after concrete model selected; texts=%v", tt.Texts())
+	}
+	if err := tt.Click("完成"); err != nil {
+		t.Fatalf("click 完成 to close picker: %v", err)
+	}
 	if st.ActiveOverlay() != OverlayNone {
-		t.Fatalf("expected overlay closed after model selection, got %q", st.ActiveOverlay())
+		t.Fatalf("expected overlay closed after clicking 完成, got %q", st.ActiveOverlay())
 	}
 	cmds = bridge.Commands()
 	if len(cmds) != 2 || cmds[1].Kind != model.CmdSwitchHarness || cmds[1].Harness == nil || cmds[1].Harness.Kind != model.HarnessOpenCode || cmds[1].Harness.Model != "ds-flash" {
@@ -1640,5 +1651,172 @@ func TestDeepViewMarkdownIntegration(t *testing.T) {
 	}
 	if !tt.HasText("root = Stack") {
 		t.Fatalf("expected raw deepui source code block when EnableDeepUI=false; texts=%v", tt.Texts())
+	}
+}
+
+func TestModelFormattingSearchAndEffortSlider(t *testing.T) {
+	// 1. Verify raw encoded model IDs are decoded into intuitive titles, providers, and badges.
+	m1 := formatModelOption(model.ModelOption{ID: "m:minimax:MiniMax-M4:v:", Name: "M4"}, "MiniMax Code")
+	if m1.Title != "M4" || m1.Subtitle != "MiniMax 官方" || len(m1.Badges) != 0 {
+		t.Fatalf("unexpected M4 formatting: %+v", m1)
+	}
+	m2 := formatModelOption(model.ModelOption{ID: "m:minimax:MiniMax-M4:v:thinking", Name: "M4 · thinking"}, "MiniMax Code")
+	if m2.Title != "M4" || m2.Subtitle != "MiniMax 官方" || len(m2.Badges) != 1 || m2.Badges[0] != "深度思考" {
+		t.Fatalf("unexpected M4 thinking formatting: %+v", m2)
+	}
+	m3 := formatModelOption(model.ModelOption{ID: "m:custom_provider%3Amy-proxy:DeepSeek-V4:v:thinking"}, "MiniMax Code")
+	if m3.Title != "DeepSeek-V4" || m3.Subtitle != "自定义 · my-proxy" || len(m3.Badges) != 1 || m3.Badges[0] != "深度思考" {
+		t.Fatalf("unexpected custom_provider formatting: %+v", m3)
+	}
+	if got := compactModelName("m:custom_provider%3Amy-proxy:DeepSeek-V4:v:thinking"); strings.Contains(got, "m:") || strings.Contains(got, "%3A") || !strings.Contains(got, "DeepSeek-V4") {
+		t.Fatalf("compactModelName leaked raw encoded slug: %q", got)
+	}
+
+	// 2. Verify search filtering + effort slider appearing only after concrete model selection.
+	snap := sampleSnapshot()
+	snap.Config.Theme = "dark"
+	snap.Config.Harness = model.HarnessConfig{Kind: model.HarnessMiniMax}
+	snap.Agents = []model.DiscoveredAgent{
+		{ID: "claude", Name: "Claude Code", Installed: true, Probed: true},
+		{
+			ID:        "minimax",
+			Name:      "MiniMax Code",
+			Installed: true,
+			Probed:    true,
+			Efforts:   []string{"low", "medium", "high", "xhigh", "max", "ultra"},
+			Models: []model.ModelOption{
+				{ID: "m:minimax:MiniMax-M4:v:", Name: "M4"},
+				{ID: "m:minimax:MiniMax-M4:v:thinking", Name: "M4 · thinking"},
+				{ID: "m:minimax:DeepSeek-Flash-1214:v:", Name: "DeepSeek-Flash-1214"},
+				{ID: "m:custom_provider%3Amagpie:Claude-Opus-4-5:v:thinking", Name: "Claude-Opus-4-5 · thinking"},
+			},
+		},
+	}
+
+	bridge := newFakeBridge(snap)
+	st := NewState(bridge)
+	st.SetOverlay(OverlayAgentPicker)
+	tt := ui.NewTester(st.Render, defaultWidth, defaultHeight)
+	defer tt.Frame()
+	tt.Frame()
+
+	// CLI 默认 active -> effort slider must NOT show yet, raw "m:minimax:" must NOT show.
+	if tt.HasText("思考强度") {
+		t.Fatalf("expected effort slider hidden on CLI 默认; texts=%v", tt.Texts())
+	}
+	for _, txt := range tt.Texts() {
+		if strings.Contains(txt, "m:minimax:") || strings.Contains(txt, "%3A") {
+			t.Fatalf("raw encoded model slug leaked into UI: %q", txt)
+		}
+	}
+
+	// Search filters models separator-agnostically ("opus45" matches "Claude-Opus-4-5").
+	st.mu.Lock()
+	st.pickerModelQuery = "opus45"
+	st.mu.Unlock()
+	tt.Frame()
+	if !tt.HasText("Claude-Opus-4-5") || tt.HasText("DeepSeek-Flash-1214") {
+		t.Fatalf("expected search filter to show only Claude-Opus-4-5; texts=%v", tt.Texts())
+	}
+
+	// Clear search and select a concrete model -> effort slider appears with all 6 CLI efforts.
+	st.mu.Lock()
+	st.pickerModelQuery = ""
+	st.mu.Unlock()
+	tt.Frame()
+	if err := tt.Click("DeepSeek-Flash-1214"); err != nil {
+		t.Fatalf("click DeepSeek-Flash-1214: %v", err)
+	}
+	if !tt.HasText("思考强度") || !tt.HasText("ultra") {
+		t.Fatalf("expected effort slider with CLI levels including ultra; texts=%v", tt.Texts())
+	}
+
+	if outDir := os.Getenv("DOROTHY_RENDER_EVIDENCE_DIR"); outDir != "" {
+		img := ui.Render(st.Render, defaultWidth, defaultHeight, 1)
+		var buf bytes.Buffer
+		if err := png.Encode(&buf, img); err == nil {
+			_ = os.WriteFile(filepath.Join(outDir, "agents-minimax-dark.png"), buf.Bytes(), 0o644)
+		}
+	}
+
+	// Click a CLI effort step label ("ultra") -> emits CmdSwitchHarness with Effort="ultra".
+	if err := tt.Click("思考强度 ultra"); err != nil {
+		t.Fatalf("click ultra effort step: %v", err)
+	}
+	cmds := bridge.Commands()
+	last := cmds[len(cmds)-1]
+	if last.Kind != model.CmdSwitchHarness || last.Harness == nil || last.Harness.Effort != "ultra" || last.Harness.Model != "m:minimax:DeepSeek-Flash-1214:v:" {
+		t.Fatalf("expected CmdSwitchHarness(DeepSeek-Flash-1214, ultra), got %+v", last)
+	}
+}
+
+func TestComposerPathAttachmentsAndMinimalEmpty(t *testing.T) {
+	snap := sampleSnapshot()
+	snap.Config.Theme = "dark"
+	snap.Messages = nil
+	bridge := newFakeBridge(snap)
+	st := NewState(bridge)
+	st.SetWindowControls(&WindowControls{
+		PickImages: func(onPick func([]string)) {
+			onPick([]string{`H:\Temp\shot.png`})
+		},
+		PickFolder: func(onPick func([]string)) {
+			onPick([]string{`H:\Code\dorothy`})
+		},
+	})
+
+	tt := ui.NewTester(st.Render, defaultWidth, defaultHeight)
+	defer tt.Frame()
+	tt.Frame()
+
+	if outDir := os.Getenv("DOROTHY_RENDER_EVIDENCE_DIR"); outDir != "" {
+		img := ui.Render(st.Render, defaultWidth, defaultHeight, 1)
+		var buf bytes.Buffer
+		if err := png.Encode(&buf, img); err == nil {
+			_ = os.WriteFile(filepath.Join(outDir, "empty-minimal-dark.png"), buf.Bytes(), 0o644)
+		}
+	}
+
+	if err := tt.Click("添加图片路径"); err != nil {
+		t.Fatalf("click 添加图片路径: %v", err)
+	}
+	if err := tt.Click("添加文件夹路径"); err != nil {
+		t.Fatalf("click 添加文件夹路径: %v", err)
+	}
+	tt.Frame()
+
+	if !tt.HasText("shot.png") || !tt.HasText("dorothy/") {
+		t.Fatalf("expected attachment chips for image and folder; texts=%v", tt.Texts())
+	}
+
+	if outDir := os.Getenv("DOROTHY_RENDER_EVIDENCE_DIR"); outDir != "" {
+		st.mu.Lock()
+		st.chatInput = "帮我看看这张图和这个目录"
+		st.mu.Unlock()
+		tt.Frame()
+		img := ui.Render(st.Render, defaultWidth, defaultHeight, 1)
+		var buf bytes.Buffer
+		if err := png.Encode(&buf, img); err == nil {
+			_ = os.WriteFile(filepath.Join(outDir, "chat-attachments-dark.png"), buf.Bytes(), 0o644)
+		}
+		st.mu.Lock()
+		st.chatInput = ""
+		st.mu.Unlock()
+		tt.Frame()
+	}
+
+	// Send with attachments even when text is empty.
+	if err := tt.Click("发送"); err != nil {
+		t.Fatalf("click 发送 with path attachments: %v", err)
+	}
+	cmds := bridge.Commands()
+	if len(cmds) != 1 || cmds[0].Kind != model.CmdSendMessage {
+		t.Fatalf("expected CmdSendMessage, got %+v", cmds)
+	}
+	if !strings.Contains(cmds[0].Text, `图片: H:\Temp\shot.png`) || !strings.Contains(cmds[0].Text, `文件夹: H:\Code\dorothy`) {
+		t.Fatalf("expected outgoing message to carry paths for model tools, got %q", cmds[0].Text)
+	}
+	if tt.HasText("shot.png") || tt.HasText("dorothy/") {
+		t.Fatalf("expected attachments cleared after send; texts=%v", tt.Texts())
 	}
 }
