@@ -1,0 +1,1022 @@
+// Package storage implements Dorothy's Phase 1 persistence layer: an embedded
+// bbolt key-value Store for structured state/queues and a daily append-only
+// Markdown HistoryLog for conversational history.
+package storage
+
+import (
+	"encoding/binary"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"sort"
+	"strconv"
+	"strings"
+	"time"
+
+	"dorothy/internal/model"
+	"go.etcd.io/bbolt"
+)
+
+var (
+	// ErrNotFound is returned when a requested entity ID does not exist in Store.
+	ErrNotFound = errors.New("storage: not found")
+
+	// ErrVersionConflict is returned by ApplyDreamOps when CognitionStoreVersion
+	// changed between reading the snapshot and committing dream operations (D37).
+	ErrVersionConflict = errors.New("storage: cognition store version conflict")
+)
+
+var (
+	bucketAgreements = []byte("agreements")
+	bucketCognitions = []byte("cognitions")
+	bucketReminders  = []byte("reminders")
+	bucketQueue      = []byte("queue")
+	bucketSegment    = []byte("segment")
+	bucketDream      = []byte("dream")
+	bucketMeta       = []byte("meta")
+
+	keySeqAgreement = []byte("seq:agreement")
+	keySeqCognition = []byte("seq:cognition")
+	keySeqReminder  = []byte("seq:reminder")
+	keySeqQueue     = []byte("seq:queue")
+	keySeqSegment   = []byte("seq:segment")
+
+	keySegmentCurrent = []byte("current")
+	keyDreamState     = []byte("state")
+)
+
+var allBuckets = [][]byte{
+	bucketAgreements,
+	bucketCognitions,
+	bucketReminders,
+	bucketQueue,
+	bucketSegment,
+	bucketDream,
+	bucketMeta,
+}
+
+// Store wraps a single-file bbolt database for Dorothy's structured state,
+// versioned cognitions, reminders, and persistent main queue.
+type Store struct {
+	db *bbolt.DB
+}
+
+// Open creates parent directories if needed, opens the bbolt database at dbPath,
+// and ensures all required buckets exist.
+func Open(dbPath string) (*Store, error) {
+	if strings.TrimSpace(dbPath) == "" {
+		return nil, errors.New("storage: dbPath is required")
+	}
+	dir := filepath.Dir(dbPath)
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return nil, fmt.Errorf("storage: create db dir %q: %w", dir, err)
+	}
+
+	db, err := bbolt.Open(dbPath, 0o600, &bbolt.Options{Timeout: 5 * time.Second})
+	if err != nil {
+		return nil, fmt.Errorf("storage: open bbolt %q: %w", dbPath, err)
+	}
+
+	if err := db.Update(func(tx *bbolt.Tx) error {
+		for _, name := range allBuckets {
+			if _, err := tx.CreateBucketIfNotExists(name); err != nil {
+				return fmt.Errorf("create bucket %q: %w", string(name), err)
+			}
+		}
+		return nil
+	}); err != nil {
+		_ = db.Close()
+		return nil, fmt.Errorf("storage: init buckets: %w", err)
+	}
+
+	return &Store{db: db}, nil
+}
+
+// Close closes the underlying bbolt database.
+func (s *Store) Close() error {
+	if s == nil || s.db == nil {
+		return nil
+	}
+	return s.db.Close()
+}
+
+func nextCounter(tx *bbolt.Tx, key []byte) (uint64, error) {
+	meta := tx.Bucket(bucketMeta)
+	if meta == nil {
+		return 0, errors.New("storage: meta bucket missing")
+	}
+	var current uint64
+	if raw := meta.Get(key); len(raw) == 8 {
+		current = binary.BigEndian.Uint64(raw)
+	} else if len(raw) != 0 {
+		return 0, fmt.Errorf("storage: corrupt counter %q length %d", string(key), len(raw))
+	}
+	next := current + 1
+	var buf [8]byte
+	binary.BigEndian.PutUint64(buf[:], next)
+	if err := meta.Put(key, buf[:]); err != nil {
+		return 0, fmt.Errorf("storage: persist counter %q: %w", string(key), err)
+	}
+	return next, nil
+}
+
+func putJSON(b *bbolt.Bucket, key []byte, v any) error {
+	data, err := json.Marshal(v)
+	if err != nil {
+		return fmt.Errorf("storage: marshal %s: %w", string(key), err)
+	}
+	if err := b.Put(key, data); err != nil {
+		return fmt.Errorf("storage: put %s: %w", string(key), err)
+	}
+	return nil
+}
+
+func getJSON[T any](b *bbolt.Bucket, key []byte) (T, bool, error) {
+	var zero T
+	raw := b.Get(key)
+	if raw == nil {
+		return zero, false, nil
+	}
+	var out T
+	if err := json.Unmarshal(raw, &out); err != nil {
+		return zero, false, fmt.Errorf("storage: unmarshal %s: %w", string(key), err)
+	}
+	return out, true, nil
+}
+
+func loadDreamStateTx(tx *bbolt.Tx) (model.DreamState, error) {
+	b := tx.Bucket(bucketDream)
+	if b == nil {
+		return model.DreamState{}, errors.New("storage: dream bucket missing")
+	}
+	st, ok, err := getJSON[model.DreamState](b, keyDreamState)
+	if err != nil {
+		return model.DreamState{}, err
+	}
+	if !ok {
+		return model.DreamState{}, nil
+	}
+	return st, nil
+}
+
+func saveDreamStateTx(tx *bbolt.Tx, st model.DreamState) error {
+	b := tx.Bucket(bucketDream)
+	if b == nil {
+		return errors.New("storage: dream bucket missing")
+	}
+	return putJSON(b, keyDreamState, st)
+}
+
+func bumpCognitionStoreVersionTx(tx *bbolt.Tx) error {
+	st, err := loadDreamStateTx(tx)
+	if err != nil {
+		return err
+	}
+	st.CognitionStoreVersion++
+	return saveDreamStateTx(tx, st)
+}
+
+func parsePrefixedSeq(id, prefix string) (uint64, bool) {
+	if !strings.HasPrefix(id, prefix) {
+		return 0, false
+	}
+	n, err := strconv.ParseUint(strings.TrimPrefix(id, prefix), 10, 64)
+	return n, err == nil
+}
+
+func comparePrefixedID(a, b, prefix string) int {
+	na, okA := parsePrefixedSeq(a, prefix)
+	nb, okB := parsePrefixedSeq(b, prefix)
+	if okA && okB {
+		if na < nb {
+			return -1
+		}
+		if na > nb {
+			return 1
+		}
+		return 0
+	}
+	return strings.Compare(a, b)
+}
+
+// --- Agreements CRUD ---
+
+// AddAgreement persists a new active Agreement linked to sourceMsgID.
+func (s *Store) AddAgreement(text, sourceMsgID, sourceQuote string) (model.Agreement, error) {
+	if strings.TrimSpace(text) == "" {
+		return model.Agreement{}, errors.New("storage: agreement text must not be empty")
+	}
+	var out model.Agreement
+	err := s.db.Update(func(tx *bbolt.Tx) error {
+		seq, err := nextCounter(tx, keySeqAgreement)
+		if err != nil {
+			return err
+		}
+		now := time.Now().UTC()
+		out = model.Agreement{
+			ID:          fmt.Sprintf("a%d", seq),
+			Text:        text,
+			SourceMsgID: sourceMsgID,
+			SourceQuote: sourceQuote,
+			CreatedAt:   now,
+			UpdatedAt:   now,
+			Active:      true,
+		}
+		return putJSON(tx.Bucket(bucketAgreements), []byte(out.ID), out)
+	})
+	return out, err
+}
+
+// ListAgreements returns stored agreements ordered by creation ID.
+// When includeInactive is false, soft-deleted agreements are omitted.
+func (s *Store) ListAgreements(includeInactive bool) ([]model.Agreement, error) {
+	var out []model.Agreement
+	err := s.db.View(func(tx *bbolt.Tx) error {
+		b := tx.Bucket(bucketAgreements)
+		return b.ForEach(func(_, v []byte) error {
+			var a model.Agreement
+			if err := json.Unmarshal(v, &a); err != nil {
+				return fmt.Errorf("storage: unmarshal agreement: %w", err)
+			}
+			if !includeInactive && !a.Active {
+				return nil
+			}
+			out = append(out, a)
+			return nil
+		})
+	})
+	if err != nil {
+		return nil, err
+	}
+	sort.Slice(out, func(i, j int) bool {
+		return comparePrefixedID(out[i].ID, out[j].ID, "a") < 0
+	})
+	return out, nil
+}
+
+// UpdateAgreement updates the text of an existing Agreement.
+func (s *Store) UpdateAgreement(id, text string) (model.Agreement, error) {
+	if strings.TrimSpace(text) == "" {
+		return model.Agreement{}, errors.New("storage: agreement text must not be empty")
+	}
+	var out model.Agreement
+	err := s.db.Update(func(tx *bbolt.Tx) error {
+		b := tx.Bucket(bucketAgreements)
+		a, ok, err := getJSON[model.Agreement](b, []byte(id))
+		if err != nil {
+			return err
+		}
+		if !ok {
+			return ErrNotFound
+		}
+		a.Text = text
+		a.UpdatedAt = time.Now().UTC()
+		if err := putJSON(b, []byte(id), a); err != nil {
+			return err
+		}
+		out = a
+		return nil
+	})
+	return out, err
+}
+
+// RemoveAgreement soft-deletes an Agreement by setting Active=false.
+func (s *Store) RemoveAgreement(id string) (model.Agreement, error) {
+	var out model.Agreement
+	err := s.db.Update(func(tx *bbolt.Tx) error {
+		b := tx.Bucket(bucketAgreements)
+		a, ok, err := getJSON[model.Agreement](b, []byte(id))
+		if err != nil {
+			return err
+		}
+		if !ok {
+			return ErrNotFound
+		}
+		if a.Active {
+			a.Active = false
+			a.UpdatedAt = time.Now().UTC()
+			if err := putJSON(b, []byte(id), a); err != nil {
+				return err
+			}
+		}
+		out = a
+		return nil
+	})
+	return out, err
+}
+
+// --- Cognitions CRUD + Versioning ---
+
+// AddCognition creates a new Cognition at version 1, records its initial history
+// entry, and increments DreamState.CognitionStoreVersion.
+func (s *Store) AddCognition(text, reason, source string, pinned bool) (model.Cognition, error) {
+	if strings.TrimSpace(text) == "" {
+		return model.Cognition{}, errors.New("storage: cognition text must not be empty")
+	}
+	var out model.Cognition
+	err := s.db.Update(func(tx *bbolt.Tx) error {
+		seq, err := nextCounter(tx, keySeqCognition)
+		if err != nil {
+			return err
+		}
+		now := time.Now().UTC()
+		out = model.Cognition{
+			ID:          fmt.Sprintf("c%d", seq),
+			Text:        text,
+			Version:     1,
+			Pinned:      pinned,
+			Active:      true,
+			CreatedAt:   now,
+			ConfirmedAt: now,
+			UpdatedAt:   now,
+			History: []model.CognitionVersion{
+				{
+					Version:   1,
+					Text:      text,
+					Reason:    reason,
+					UpdatedAt: now,
+					Source:    source,
+				},
+			},
+		}
+		if err := putJSON(tx.Bucket(bucketCognitions), []byte(out.ID), out); err != nil {
+			return err
+		}
+		return bumpCognitionStoreVersionTx(tx)
+	})
+	return out, err
+}
+
+// UpdateCognition updates text and/or pinned state of an existing Cognition,
+// increments its Version, appends a CognitionVersion history record, and
+// increments DreamState.CognitionStoreVersion.
+func (s *Store) UpdateCognition(id, text, reason, source string, pinned *bool) (model.Cognition, error) {
+	if strings.TrimSpace(text) == "" && pinned == nil {
+		return model.Cognition{}, errors.New("storage: cognition update requires text or pinned")
+	}
+	var out model.Cognition
+	err := s.db.Update(func(tx *bbolt.Tx) error {
+		b := tx.Bucket(bucketCognitions)
+		c, ok, err := getJSON[model.Cognition](b, []byte(id))
+		if err != nil {
+			return err
+		}
+		if !ok {
+			return ErrNotFound
+		}
+		if strings.TrimSpace(text) != "" {
+			c.Text = text
+		}
+		if pinned != nil {
+			c.Pinned = *pinned
+		}
+		now := time.Now().UTC()
+		c.Version++
+		c.ConfirmedAt = now
+		c.UpdatedAt = now
+		c.History = append(c.History, model.CognitionVersion{
+			Version:   c.Version,
+			Text:      c.Text,
+			Reason:    reason,
+			UpdatedAt: now,
+			Source:    source,
+		})
+		if err := putJSON(b, []byte(id), c); err != nil {
+			return err
+		}
+		if err := bumpCognitionStoreVersionTx(tx); err != nil {
+			return err
+		}
+		out = c
+		return nil
+	})
+	return out, err
+}
+
+// RemoveCognition soft-deletes a Cognition (Active=false) and increments
+// DreamState.CognitionStoreVersion when an active entry is deactivated.
+func (s *Store) RemoveCognition(id string) (model.Cognition, error) {
+	var out model.Cognition
+	err := s.db.Update(func(tx *bbolt.Tx) error {
+		b := tx.Bucket(bucketCognitions)
+		c, ok, err := getJSON[model.Cognition](b, []byte(id))
+		if err != nil {
+			return err
+		}
+		if !ok {
+			return ErrNotFound
+		}
+		if c.Active {
+			c.Active = false
+			c.UpdatedAt = time.Now().UTC()
+			if err := putJSON(b, []byte(id), c); err != nil {
+				return err
+			}
+			if err := bumpCognitionStoreVersionTx(tx); err != nil {
+				return err
+			}
+		}
+		out = c
+		return nil
+	})
+	return out, err
+}
+
+// GetCognition returns a single Cognition by ID.
+func (s *Store) GetCognition(id string) (model.Cognition, bool, error) {
+	var out model.Cognition
+	var found bool
+	err := s.db.View(func(tx *bbolt.Tx) error {
+		c, ok, err := getJSON[model.Cognition](tx.Bucket(bucketCognitions), []byte(id))
+		if err != nil {
+			return err
+		}
+		out = c
+		found = ok
+		return nil
+	})
+	return out, found, err
+}
+
+// ListCognitions returns cognitions ordered by creation ID.
+func (s *Store) ListCognitions(includeInactive bool) ([]model.Cognition, error) {
+	var out []model.Cognition
+	err := s.db.View(func(tx *bbolt.Tx) error {
+		b := tx.Bucket(bucketCognitions)
+		return b.ForEach(func(_, v []byte) error {
+			var c model.Cognition
+			if err := json.Unmarshal(v, &c); err != nil {
+				return fmt.Errorf("storage: unmarshal cognition: %w", err)
+			}
+			if !includeInactive && !c.Active {
+				return nil
+			}
+			out = append(out, c)
+			return nil
+		})
+	})
+	if err != nil {
+		return nil, err
+	}
+	sort.Slice(out, func(i, j int) bool {
+		return comparePrefixedID(out[i].ID, out[j].ID, "c") < 0
+	})
+	return out, nil
+}
+
+// TopCognitions returns up to limit active cognitions ordered with pinned entries
+// first and then by ConfirmedAt descending.
+func (s *Store) TopCognitions(limit int) ([]model.Cognition, error) {
+	if limit <= 0 {
+		return []model.Cognition{}, nil
+	}
+	active, err := s.ListCognitions(false)
+	if err != nil {
+		return nil, err
+	}
+	sort.Slice(active, func(i, j int) bool {
+		a, b := active[i], active[j]
+		if a.Pinned != b.Pinned {
+			return a.Pinned
+		}
+		if !a.ConfirmedAt.Equal(b.ConfirmedAt) {
+			return a.ConfirmedAt.After(b.ConfirmedAt)
+		}
+		if !a.UpdatedAt.Equal(b.UpdatedAt) {
+			return a.UpdatedAt.After(b.UpdatedAt)
+		}
+		return comparePrefixedID(a.ID, b.ID, "c") < 0
+	})
+	if len(active) > limit {
+		active = active[:limit]
+	}
+	return active, nil
+}
+
+// --- Dream State & Optimistic Dream Apply ---
+
+// GetDreamState returns the persisted DreamState (or a zero value before the first dream).
+func (s *Store) GetDreamState() (model.DreamState, error) {
+	var out model.DreamState
+	err := s.db.View(func(tx *bbolt.Tx) error {
+		st, err := loadDreamStateTx(tx)
+		if err != nil {
+			return err
+		}
+		out = st
+		return nil
+	})
+	return out, err
+}
+
+// SaveDreamState persists the given DreamState.
+func (s *Store) SaveDreamState(state model.DreamState) error {
+	return s.db.Update(func(tx *bbolt.Tx) error {
+		return saveDreamStateTx(tx, state)
+	})
+}
+
+// ApplyDreamOps atomically verifies baseVersion against CognitionStoreVersion,
+// applies dream operations (protecting Pinned cognitions from update/remove),
+// updates DreamState metadata, and increments CognitionStoreVersion if any
+// cognition changed.
+func (s *Store) ApplyDreamOps(baseVersion int64, res model.DreamResult, lastHistoryMsgID string, now time.Time) (bool, model.DreamState, error) {
+	var changed bool
+	var outState model.DreamState
+
+	nowUTC := now.UTC()
+	if now.IsZero() {
+		nowUTC = time.Now().UTC()
+	}
+
+	err := s.db.Update(func(tx *bbolt.Tx) error {
+		state, err := loadDreamStateTx(tx)
+		if err != nil {
+			return err
+		}
+		if state.CognitionStoreVersion != baseVersion {
+			outState = state
+			return ErrVersionConflict
+		}
+
+		cogBucket := tx.Bucket(bucketCognitions)
+		for _, op := range res.Ops {
+			kind := strings.ToLower(strings.TrimSpace(op.Op))
+			switch kind {
+			case "confirm":
+				c, ok, err := getJSON[model.Cognition](cogBucket, []byte(op.ID))
+				if err != nil {
+					return err
+				}
+				if !ok || !c.Active {
+					continue
+				}
+				c.ConfirmedAt = nowUTC
+				if err := putJSON(cogBucket, []byte(c.ID), c); err != nil {
+					return err
+				}
+				changed = true
+
+			case "update":
+				if strings.TrimSpace(op.Text) == "" {
+					continue
+				}
+				c, ok, err := getJSON[model.Cognition](cogBucket, []byte(op.ID))
+				if err != nil {
+					return err
+				}
+				if !ok || !c.Active || c.Pinned {
+					continue
+				}
+				c.Version++
+				c.Text = op.Text
+				c.ConfirmedAt = nowUTC
+				c.UpdatedAt = nowUTC
+				c.History = append(c.History, model.CognitionVersion{
+					Version:   c.Version,
+					Text:      op.Text,
+					Reason:    op.Reason,
+					UpdatedAt: nowUTC,
+					Source:    "dream",
+				})
+				if err := putJSON(cogBucket, []byte(c.ID), c); err != nil {
+					return err
+				}
+				changed = true
+
+			case "add":
+				if strings.TrimSpace(op.Text) == "" {
+					continue
+				}
+				seq, err := nextCounter(tx, keySeqCognition)
+				if err != nil {
+					return err
+				}
+				c := model.Cognition{
+					ID:          fmt.Sprintf("c%d", seq),
+					Text:        op.Text,
+					Version:     1,
+					Pinned:      false,
+					Active:      true,
+					CreatedAt:   nowUTC,
+					ConfirmedAt: nowUTC,
+					UpdatedAt:   nowUTC,
+					History: []model.CognitionVersion{
+						{
+							Version:   1,
+							Text:      op.Text,
+							Reason:    op.Reason,
+							UpdatedAt: nowUTC,
+							Source:    "dream",
+						},
+					},
+				}
+				if err := putJSON(cogBucket, []byte(c.ID), c); err != nil {
+					return err
+				}
+				changed = true
+
+			case "remove":
+				c, ok, err := getJSON[model.Cognition](cogBucket, []byte(op.ID))
+				if err != nil {
+					return err
+				}
+				if !ok || !c.Active || c.Pinned {
+					continue
+				}
+				c.Active = false
+				c.UpdatedAt = nowUTC
+				if err := putJSON(cogBucket, []byte(c.ID), c); err != nil {
+					return err
+				}
+				changed = true
+			}
+		}
+
+		state.LastDreamAt = nowUTC
+		if lastHistoryMsgID != "" {
+			state.LastDreamHistoryMsgID = lastHistoryMsgID
+		}
+		state.PendingAgreementNotes = strings.TrimSpace(res.AgreementNotes)
+		if changed {
+			state.CognitionStoreVersion++
+		}
+		if err := saveDreamStateTx(tx, state); err != nil {
+			return err
+		}
+		outState = state
+		return nil
+	})
+	return changed, outState, err
+}
+
+// --- Reminders CRUD ---
+
+// AddReminder creates a new active Reminder.
+func (s *Store) AddReminder(text string, fireAt time.Time, cronExpr string) (model.Reminder, error) {
+	if strings.TrimSpace(text) == "" {
+		return model.Reminder{}, errors.New("storage: reminder text must not be empty")
+	}
+	var out model.Reminder
+	err := s.db.Update(func(tx *bbolt.Tx) error {
+		seq, err := nextCounter(tx, keySeqReminder)
+		if err != nil {
+			return err
+		}
+		now := time.Now().UTC()
+		var normalizedFireAt time.Time
+		if !fireAt.IsZero() {
+			normalizedFireAt = fireAt.UTC()
+		}
+		out = model.Reminder{
+			ID:        fmt.Sprintf("r%d", seq),
+			Text:      text,
+			FireAt:    normalizedFireAt,
+			CronExpr:  strings.TrimSpace(cronExpr),
+			Status:    model.ReminderActive,
+			CreatedAt: now,
+			UpdatedAt: now,
+		}
+		return putJSON(tx.Bucket(bucketReminders), []byte(out.ID), out)
+	})
+	return out, err
+}
+
+// ListReminders lists reminders ordered by creation ID.
+// By default (includeAll=false), only active and paused reminders are returned.
+func (s *Store) ListReminders(includeAll bool) ([]model.Reminder, error) {
+	var out []model.Reminder
+	err := s.db.View(func(tx *bbolt.Tx) error {
+		b := tx.Bucket(bucketReminders)
+		return b.ForEach(func(_, v []byte) error {
+			var r model.Reminder
+			if err := json.Unmarshal(v, &r); err != nil {
+				return fmt.Errorf("storage: unmarshal reminder: %w", err)
+			}
+			if !includeAll && r.Status != model.ReminderActive && r.Status != model.ReminderPaused {
+				return nil
+			}
+			out = append(out, r)
+			return nil
+		})
+	})
+	if err != nil {
+		return nil, err
+	}
+	sort.Slice(out, func(i, j int) bool {
+		return comparePrefixedID(out[i].ID, out[j].ID, "r") < 0
+	})
+	return out, nil
+}
+
+// GetReminder retrieves a single Reminder by ID.
+func (s *Store) GetReminder(id string) (model.Reminder, bool, error) {
+	var out model.Reminder
+	var found bool
+	err := s.db.View(func(tx *bbolt.Tx) error {
+		r, ok, err := getJSON[model.Reminder](tx.Bucket(bucketReminders), []byte(id))
+		if err != nil {
+			return err
+		}
+		out = r
+		found = ok
+		return nil
+	})
+	return out, found, err
+}
+
+// UpdateReminder persists updated fields for an existing Reminder.
+func (s *Store) UpdateReminder(r model.Reminder) error {
+	if strings.TrimSpace(r.ID) == "" {
+		return errors.New("storage: reminder ID must not be empty")
+	}
+	return s.db.Update(func(tx *bbolt.Tx) error {
+		b := tx.Bucket(bucketReminders)
+		if b.Get([]byte(r.ID)) == nil {
+			return ErrNotFound
+		}
+		if !r.FireAt.IsZero() {
+			r.FireAt = r.FireAt.UTC()
+		}
+		if !r.LastFiredAt.IsZero() {
+			r.LastFiredAt = r.LastFiredAt.UTC()
+		}
+		r.UpdatedAt = time.Now().UTC()
+		return putJSON(b, []byte(r.ID), r)
+	})
+}
+
+// SetReminderStatus transitions a Reminder's status.
+func (s *Store) SetReminderStatus(id string, st model.ReminderStatus) (model.Reminder, error) {
+	switch st {
+	case model.ReminderActive, model.ReminderPaused, model.ReminderFired, model.ReminderCancelled:
+	default:
+		return model.Reminder{}, fmt.Errorf("storage: invalid reminder status %q", st)
+	}
+	var out model.Reminder
+	err := s.db.Update(func(tx *bbolt.Tx) error {
+		b := tx.Bucket(bucketReminders)
+		r, ok, err := getJSON[model.Reminder](b, []byte(id))
+		if err != nil {
+			return err
+		}
+		if !ok {
+			return ErrNotFound
+		}
+		r.Status = st
+		r.UpdatedAt = time.Now().UTC()
+		if err := putJSON(b, []byte(id), r); err != nil {
+			return err
+		}
+		out = r
+		return nil
+	})
+	return out, err
+}
+
+// DueReminders returns all active reminders whose FireAt is at or before now,
+// sorted earliest FireAt first.
+func (s *Store) DueReminders(now time.Time) ([]model.Reminder, error) {
+	var out []model.Reminder
+	err := s.db.View(func(tx *bbolt.Tx) error {
+		b := tx.Bucket(bucketReminders)
+		return b.ForEach(func(_, v []byte) error {
+			var r model.Reminder
+			if err := json.Unmarshal(v, &r); err != nil {
+				return fmt.Errorf("storage: unmarshal reminder: %w", err)
+			}
+			if r.Status != model.ReminderActive || r.FireAt.IsZero() || r.FireAt.After(now) {
+				return nil
+			}
+			out = append(out, r)
+			return nil
+		})
+	})
+	if err != nil {
+		return nil, err
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if !out[i].FireAt.Equal(out[j].FireAt) {
+			return out[i].FireAt.Before(out[j].FireAt)
+		}
+		return comparePrefixedID(out[i].ID, out[j].ID, "r") < 0
+	})
+	return out, nil
+}
+
+// --- Persistent Main Queue (D20) ---
+
+func queueKey(seq uint64) []byte {
+	return []byte(fmt.Sprintf("%020d", seq))
+}
+
+// ParseQueueSeq extracts the numeric sequence from a QueueItem.ID.
+func ParseQueueSeq(id string) (uint64, error) {
+	seq, err := strconv.ParseUint(strings.TrimSpace(id), 10, 64)
+	if err != nil {
+		return 0, fmt.Errorf("storage: invalid queue item id %q: %w", id, err)
+	}
+	return seq, nil
+}
+
+func encodeQueuePayload(payload any) (string, error) {
+	if payload == nil {
+		return "", nil
+	}
+	switch v := payload.(type) {
+	case string:
+		return v, nil
+	case []byte:
+		return string(v), nil
+	default:
+		b, err := json.Marshal(v)
+		if err != nil {
+			return "", fmt.Errorf("storage: marshal queue payload: %w", err)
+		}
+		return string(b), nil
+	}
+}
+
+// Enqueue appends a new QueuePending work item to the persistent FIFO queue.
+func (s *Store) Enqueue(kind model.QueueItemKind, payload any) (model.QueueItem, error) {
+	payloadStr, err := encodeQueuePayload(payload)
+	if err != nil {
+		return model.QueueItem{}, err
+	}
+	var out model.QueueItem
+	err = s.db.Update(func(tx *bbolt.Tx) error {
+		seq, err := nextCounter(tx, keySeqQueue)
+		if err != nil {
+			return err
+		}
+		key := queueKey(seq)
+		now := time.Now().UTC()
+		out = model.QueueItem{
+			ID:        string(key),
+			Kind:      kind,
+			Status:    model.QueuePending,
+			Payload:   payloadStr,
+			CreatedAt: now,
+			UpdatedAt: now,
+		}
+		return putJSON(tx.Bucket(bucketQueue), key, out)
+	})
+	return out, err
+}
+
+// RecoverProcessing resets any QueueProcessing items back to QueuePending after
+// an unclean shutdown so they can be re-claimed on restart.
+func (s *Store) RecoverProcessing() (int, error) {
+	var recovered int
+	err := s.db.Update(func(tx *bbolt.Tx) error {
+		b := tx.Bucket(bucketQueue)
+		c := b.Cursor()
+		now := time.Now().UTC()
+		for k, v := c.First(); k != nil; k, v = c.Next() {
+			var item model.QueueItem
+			if err := json.Unmarshal(v, &item); err != nil {
+				return fmt.Errorf("storage: unmarshal queue item %q: %w", string(k), err)
+			}
+			if item.Status != model.QueueProcessing {
+				continue
+			}
+			item.Status = model.QueuePending
+			item.UpdatedAt = now
+			if err := putJSON(b, k, item); err != nil {
+				return err
+			}
+			recovered++
+		}
+		return nil
+	})
+	return recovered, err
+}
+
+// ClaimNext atomically claims the oldest QueuePending item in FIFO order,
+// transitioning it to QueueProcessing and incrementing Attempts.
+func (s *Store) ClaimNext() (model.QueueItem, bool, error) {
+	var out model.QueueItem
+	var claimed bool
+	err := s.db.Update(func(tx *bbolt.Tx) error {
+		b := tx.Bucket(bucketQueue)
+		c := b.Cursor()
+		for k, v := c.First(); k != nil; k, v = c.Next() {
+			var item model.QueueItem
+			if err := json.Unmarshal(v, &item); err != nil {
+				return fmt.Errorf("storage: unmarshal queue item %q: %w", string(k), err)
+			}
+			if item.Status != model.QueuePending {
+				continue
+			}
+			item.Status = model.QueueProcessing
+			item.Attempts++
+			item.UpdatedAt = time.Now().UTC()
+			if err := putJSON(b, k, item); err != nil {
+				return err
+			}
+			out = item
+			claimed = true
+			return nil
+		}
+		return nil
+	})
+	return out, claimed, err
+}
+
+// MarkQueueDone marks a queue item as QueueDone.
+func (s *Store) MarkQueueDone(seq uint64) error {
+	key := queueKey(seq)
+	return s.db.Update(func(tx *bbolt.Tx) error {
+		b := tx.Bucket(bucketQueue)
+		item, ok, err := getJSON[model.QueueItem](b, key)
+		if err != nil {
+			return err
+		}
+		if !ok {
+			return ErrNotFound
+		}
+		item.Status = model.QueueDone
+		item.LastError = ""
+		item.UpdatedAt = time.Now().UTC()
+		return putJSON(b, key, item)
+	})
+}
+
+// MarkQueueFailed marks a queue item as QueueFailed with errMsg recorded.
+func (s *Store) MarkQueueFailed(seq uint64, errMsg string) error {
+	key := queueKey(seq)
+	return s.db.Update(func(tx *bbolt.Tx) error {
+		b := tx.Bucket(bucketQueue)
+		item, ok, err := getJSON[model.QueueItem](b, key)
+		if err != nil {
+			return err
+		}
+		if !ok {
+			return ErrNotFound
+		}
+		item.Status = model.QueueFailed
+		item.LastError = errMsg
+		item.UpdatedAt = time.Now().UTC()
+		return putJSON(b, key, item)
+	})
+}
+
+// PendingQueueCount returns the number of items currently in QueuePending state.
+func (s *Store) PendingQueueCount() (int, error) {
+	var count int
+	err := s.db.View(func(tx *bbolt.Tx) error {
+		b := tx.Bucket(bucketQueue)
+		return b.ForEach(func(_, v []byte) error {
+			var item model.QueueItem
+			if err := json.Unmarshal(v, &item); err != nil {
+				return fmt.Errorf("storage: unmarshal queue item: %w", err)
+			}
+			if item.Status == model.QueuePending {
+				count++
+			}
+			return nil
+		})
+	})
+	return count, err
+}
+
+// --- Segment State ---
+
+// GetSegmentState returns the persisted SegmentState (or zero value if unset).
+func (s *Store) GetSegmentState() (model.SegmentState, error) {
+	var out model.SegmentState
+	err := s.db.View(func(tx *bbolt.Tx) error {
+		st, ok, err := getJSON[model.SegmentState](tx.Bucket(bucketSegment), keySegmentCurrent)
+		if err != nil {
+			return err
+		}
+		if ok {
+			out = st
+		}
+		return nil
+	})
+	return out, err
+}
+
+// SaveSegmentState persists the active SegmentState.
+func (s *Store) SaveSegmentState(state model.SegmentState) error {
+	return s.db.Update(func(tx *bbolt.Tx) error {
+		return putJSON(tx.Bucket(bucketSegment), keySegmentCurrent, state)
+	})
+}
+
+// NextSegmentID allocates and returns the next monotonic segment ID (seg-001, seg-002, ...).
+func (s *Store) NextSegmentID() (string, error) {
+	var id string
+	err := s.db.Update(func(tx *bbolt.Tx) error {
+		seq, err := nextCounter(tx, keySeqSegment)
+		if err != nil {
+			return err
+		}
+		id = fmt.Sprintf("seg-%03d", seq)
+		return nil
+	})
+	return id, err
+}
