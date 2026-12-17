@@ -238,7 +238,7 @@ func (s *State) renderThinkingBlock(c *ui.Context, key, thought string, seconds 
 		chev = iconChevronDown
 	}
 
-	ui.Column(c.Key("thought-wrap-"+key)).FillWidth().AlignItems(ui.Start).Gap(0).Children(func() {
+	ui.Column(c.Key("thought-wrap-" + key)).FillWidth().AlignItems(ui.Start).Gap(0).Children(func() {
 		btn := ui.ButtonBase(c.Key("thought-toggle-"+key)).
 			AlignItems(ui.Center).
 			Justify(ui.Start).
@@ -256,6 +256,7 @@ func (s *State) renderThinkingBlock(c *ui.Context, key, thought string, seconds 
 			ui.Text(c, label).FontSize(12).TextColor(fg).FontFeatures("tnum").NoWrap()
 		})
 		if btn.Clicked() {
+			s.chatList.HoldPlace()
 			if s.expandedThoughts == nil {
 				s.expandedThoughts = make(map[string]bool)
 			}
@@ -481,6 +482,7 @@ func (s *State) renderToolActivityCard(c *ui.Context, key string, tools []model.
 				ui.Icon(c, chev).FontSize(14).TextColor(colors.Text3).Shrink(0)
 			})
 			if head.Clicked() {
+				s.chatList.HoldPlace()
 				if s.expandedToolLists == nil {
 					s.expandedToolLists = make(map[string]bool)
 				}
@@ -613,6 +615,7 @@ func (s *State) renderToolActivityRow(c *ui.Context, rowKey string, step model.T
 		}
 		rowBtn.Children(renderRowContent)
 		if rowBtn.Clicked() {
+			s.chatList.HoldPlace()
 			if s.expandedToolRows == nil {
 				s.expandedToolRows = make(map[string]bool)
 			}
@@ -668,7 +671,7 @@ func (s *State) renderSegmentDivider(c *ui.Context, msg model.HistoryMessage, se
 		chev = iconChevronUp
 	}
 
-	ui.Column(c.Key("seg-div-"+segKey)).FillWidth().Gap(6).Children(func() {
+	ui.Column(c.Key("seg-div-" + segKey)).FillWidth().Gap(6).Children(func() {
 		ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(10).Children(func() {
 			ui.Box(c).Grow(1).Height(1).BorderWidth(1, 0, 0, 0).BorderStyle(ui.BorderDashed).BorderColor(colors.LineStrong)
 			btn := ui.ButtonBase(c.Key("seg-btn-"+segKey)).
@@ -689,6 +692,7 @@ func (s *State) renderSegmentDivider(c *ui.Context, msg model.HistoryMessage, se
 				ui.Icon(c, chev).FontSize(12).TextColor(colors.Text3).Shrink(0)
 			})
 			if btn.Clicked() {
+				s.chatList.HoldPlace()
 				if s.expandedSegments == nil {
 					s.expandedSegments = make(map[string]bool)
 				}
@@ -835,7 +839,7 @@ func (s *State) renderErrorStreamRow(c *ui.Context, msg model.HistoryMessage, co
 		metaParts = append(metaParts, trimSingleLine(rawDetail, 56))
 	}
 
-	ui.Row(c.Key("stream-err-"+errKey)).
+	ui.Row(c.Key("stream-err-" + errKey)).
 		FillWidth().
 		AlignItems(ui.Start).
 		Gap(8).
