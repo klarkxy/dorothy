@@ -1,0 +1,222 @@
+package model
+
+import "time"
+
+// --- UI <-> Core serializable boundary (D32) ---
+
+// CommandKind identifies a command sent from a UI client to Dorothy Core.
+type CommandKind string
+
+const (
+	CmdSendMessage     CommandKind = "send_message"
+	CmdCancelTurn      CommandKind = "cancel_turn"
+	CmdRequestSnapshot CommandKind = "request_snapshot"
+	CmdUpdateConfig    CommandKind = "update_config"
+	CmdSwitchHarness   CommandKind = "switch_harness"
+	CmdRotateSegment   CommandKind = "rotate_segment"
+	CmdTriggerDream    CommandKind = "trigger_dream"
+
+	CmdRemoveAgreement CommandKind = "remove_agreement"
+	CmdUpdateAgreement CommandKind = "update_agreement"
+
+	CmdAddCognition    CommandKind = "add_cognition"
+	CmdUpdateCognition CommandKind = "update_cognition"
+	CmdRemoveCognition CommandKind = "remove_cognition"
+	CmdPinCognition    CommandKind = "pin_cognition"
+
+	CmdAddReminder    CommandKind = "add_reminder"
+	CmdPauseReminder  CommandKind = "pause_reminder"
+	CmdResumeReminder CommandKind = "resume_reminder"
+	CmdDeleteReminder CommandKind = "delete_reminder"
+)
+
+// Command is a serializable message sent from the thin UI layer into Dorothy Core.
+type Command struct {
+	ID       string         `json:"id,omitempty"`
+	Kind     CommandKind    `json:"kind"`
+	Text     string         `json:"text,omitempty"`
+	TargetID string         `json:"target_id,omitempty"`
+	Reason   string         `json:"reason,omitempty"`
+	Pinned   *bool          `json:"pinned,omitempty"`
+	FireAt   *time.Time     `json:"fire_at,omitempty"`
+	CronExpr string         `json:"cron_expr,omitempty"`
+	Harness  *HarnessConfig `json:"harness,omitempty"`
+	Config   *AppConfig     `json:"config,omitempty"`
+}
+
+// EventKind identifies a state or streaming event emitted by Dorothy Core to subscribers.
+type EventKind string
+
+const (
+	EventSnapshot             EventKind = "snapshot"
+	EventMessageAdded         EventKind = "message_added"
+	EventTurnDelta            EventKind = "turn_delta"
+	EventTurnTool             EventKind = "turn_tool"
+	EventTurnDone             EventKind = "turn_done"
+	EventStatusChanged        EventKind = "status_changed"
+	EventMemoryChanged        EventKind = "memory_changed"
+	EventReminderChanged      EventKind = "reminder_changed"
+	EventReminderNotification EventKind = "reminder_notification"
+	EventConfigChanged        EventKind = "config_changed"
+	EventError                EventKind = "error"
+)
+
+// Event is a serializable event pushed from Dorothy Core to the UI layer.
+type Event struct {
+	Kind      EventKind       `json:"kind"`
+	Timestamp time.Time       `json:"timestamp"`
+	Message   *HistoryMessage `json:"message,omitempty"`
+	Turn      *TurnEvent      `json:"turn,omitempty"`
+	Snapshot  *StateSnapshot  `json:"snapshot,omitempty"`
+	Status    *RuntimeStatus  `json:"status,omitempty"`
+	Reminder  *Reminder       `json:"reminder,omitempty"`
+	Config    *AppConfig      `json:"config,omitempty"`
+	Error     string          `json:"error,omitempty"`
+}
+
+// RuntimeStatus summarizes the live operational state of Dorothy Core.
+type RuntimeStatus struct {
+	Busy             bool        `json:"busy"`
+	AgentConnected   bool        `json:"agent_connected"`
+	AgentStarting    bool        `json:"agent_starting"`
+	BrowserConnected bool        `json:"browser_connected"`
+	Harness          HarnessKind `json:"harness"`
+	Model            string      `json:"model,omitempty"`
+	SegmentID        string      `json:"segment_id,omitempty"`
+	ACPSessionID     string      `json:"acp_session_id,omitempty"`
+	TurnCount        int         `json:"turn_count"`
+	EstimatedTokens  int         `json:"estimated_tokens"`
+	PendingQueue     int         `json:"pending_queue"`
+	IPCAddr          string      `json:"ipc_addr,omitempty"`
+	LastError        string      `json:"last_error,omitempty"`
+}
+
+// StateSnapshot is the full serializable view sent to UI clients on initial subscribe or refresh.
+type StateSnapshot struct {
+	Status     RuntimeStatus    `json:"status"`
+	Config     AppConfig        `json:"config"`
+	Messages   []HistoryMessage `json:"messages"`
+	Agreements []Agreement      `json:"agreements"`
+	Cognitions []Cognition      `json:"cognitions"`
+	Reminders  []Reminder       `json:"reminders"`
+	Dream      DreamState       `json:"dream"`
+	Segment    SegmentState     `json:"segment"`
+}
+
+// TurnEventType enumerates the streaming event types emitted by internal/acpclient and forwarded by internal/core.
+const (
+	TurnEventTextDelta             = "text_delta"
+	TurnEventThoughtDelta          = "thought_delta"
+	TurnEventToolStart             = "tool_start"
+	TurnEventToolUpdate            = "tool_update"
+	TurnEventPermissionAutoAllowed = "permission_auto_allowed"
+	TurnEventTurnDone              = "turn_done"
+	TurnEventError                 = "error"
+)
+
+// TurnEvent is a streaming progress update produced during a single ACP prompt turn.
+type TurnEvent struct {
+	Type       string `json:"type"`
+	Text       string `json:"text,omitempty"`
+	ToolCallID string `json:"tool_call_id,omitempty"`
+	ToolTitle  string `json:"tool_title,omitempty"`
+	ToolKind   string `json:"tool_kind,omitempty"`
+	ToolStatus string `json:"tool_status,omitempty"`
+	StopReason string `json:"stop_reason,omitempty"`
+}
+
+// --- doro CLI <-> Core HTTP IPC DTOs (D15, D41, D42, D43) ---
+
+// IPCInfo is written to <data-dir>/ipc.json by Core so the doro CLI can discover and authenticate against it.
+type IPCInfo struct {
+	Addr      string    `json:"addr"`
+	Token     string    `json:"token"`
+	PID       int       `json:"pid"`
+	StartedAt time.Time `json:"started_at"`
+}
+
+// IPCError is the structured error envelope returned by the Core HTTP IPC server on non-2xx responses.
+type IPCError struct {
+	Code  string `json:"code"`
+	Error string `json:"error"`
+}
+
+// AgreementAddRequest is the HTTP body for POST /v1/agreements.
+type AgreementAddRequest struct {
+	Text        string `json:"text"`
+	SourceMsgID string `json:"source_msg_id"`
+	SourceQuote string `json:"source_quote,omitempty"`
+}
+
+// CognitionAddRequest is the HTTP body for POST /v1/cognitions.
+type CognitionAddRequest struct {
+	Text   string `json:"text"`
+	Reason string `json:"reason,omitempty"`
+	Pinned bool   `json:"pinned,omitempty"`
+	Source string `json:"source,omitempty"`
+}
+
+// CognitionUpdateRequest is the HTTP body for POST /v1/cognitions/{id}.
+type CognitionUpdateRequest struct {
+	Text   string `json:"text"`
+	Reason string `json:"reason,omitempty"`
+	Pinned *bool  `json:"pinned,omitempty"`
+	Source string `json:"source,omitempty"`
+}
+
+// ReminderAddRequest is the HTTP body for POST /v1/reminders.
+type ReminderAddRequest struct {
+	Text     string     `json:"text"`
+	When     string     `json:"when,omitempty"`
+	FireAt   *time.Time `json:"fire_at,omitempty"`
+	CronExpr string     `json:"cron_expr,omitempty"`
+}
+
+// BrowserActionRequest is the HTTP body for POST /v1/browser/action.
+type BrowserActionRequest struct {
+	Action   string `json:"action"`
+	URL      string `json:"url,omitempty"`
+	Target   string `json:"target,omitempty"`
+	Text     string `json:"text,omitempty"`
+	Key      string `json:"key,omitempty"`
+	Submit   bool   `json:"submit,omitempty"`
+	OutPath  string `json:"out_path,omitempty"`
+	FullPage bool   `json:"full_page,omitempty"`
+	Scale    string `json:"scale,omitempty"`
+	Script   string `json:"script,omitempty"`
+}
+
+// BrowserActionResponse is returned by POST /v1/browser/action.
+type BrowserActionResponse struct {
+	OK             bool   `json:"ok"`
+	Action         string `json:"action"`
+	URL            string `json:"url,omitempty"`
+	Title          string `json:"title,omitempty"`
+	Content        string `json:"content,omitempty"`
+	ScreenshotPath string `json:"screenshot_path,omitempty"`
+	Wrapped        bool   `json:"wrapped,omitempty"`
+}
+
+// StatusResponse is returned by GET /v1/status.
+type StatusResponse struct {
+	Status           RuntimeStatus `json:"status"`
+	Segment          SegmentState  `json:"segment"`
+	Dream            DreamState    `json:"dream"`
+	ActiveAgreements int           `json:"active_agreements"`
+	ActiveCognitions int           `json:"active_cognitions"`
+	ActiveReminders  int           `json:"active_reminders"`
+}
+
+// RotateRequest is the HTTP body for POST /v1/segment/rotate.
+type RotateRequest struct {
+	Reason string `json:"reason,omitempty"`
+	Force  bool   `json:"force,omitempty"`
+}
+
+// DreamTriggerResponse is returned by POST /v1/dream/trigger.
+type DreamTriggerResponse struct {
+	Triggered     bool         `json:"triggered"`
+	SkippedReason string       `json:"skipped_reason,omitempty"`
+	Result        *DreamResult `json:"result,omitempty"`
+	State         DreamState   `json:"state"`
+}

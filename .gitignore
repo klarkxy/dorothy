@@ -1,0 +1,11 @@
+# Build outputs & binaries
+bin/
+*.exe
+*.dll
+
+# Local runtime databases & logs
+*.db
+*.log
+
+# Scratch / temporary runtime directories
+.dorothy-tmp/
