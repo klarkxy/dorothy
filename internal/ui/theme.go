@@ -65,8 +65,8 @@ func nextChatFontFamily(pref string) string {
 	return chatFontOptions[0].id
 }
 
-// palette mirrors the "纸与黄铜" tokens.css: warm paper neutrals, a brass
-// accent, and hairlines drawn as translucent text color.
+// palette mirrors ds-dot's "玫瑰与信笺" (light) and "夜樱与梅紫" (dark) tokens:
+// warm ivory & rose-plum neutrals paired with rose-berry accents.
 type palette struct {
 	Dark        bool
 	Canvas      ui.Color
@@ -92,48 +92,48 @@ type palette struct {
 }
 
 var lightPalette = palette{
-	Canvas:      ui.Hex("#f6f4ef"),
-	Surface:     ui.Hex("#ffffff"),
-	Surface2:    ui.Hex("#eeebe4"),
-	Bubble:      ui.Hex("#ebe7de"),
-	Hover:       ui.Hex("#1f1b16").Alpha(0.05),
-	Line:        ui.Hex("#1f1b16").Alpha(0.09),
-	LineStrong:  ui.Hex("#1f1b16").Alpha(0.16),
-	Text:        ui.Hex("#1f1b16"),
-	Text2:       ui.Hex("#5f584d"),
-	Text3:       ui.Hex("#8a8275"),
-	Accent:      ui.Hex("#8a5a22"),
-	AccentHover: ui.Hex("#744a18"),
-	AccentSoft:  ui.Hex("#8a5a22").Alpha(0.09),
-	OnAccent:    ui.Hex("#ffffff"),
-	Success:     ui.Hex("#2f7d4f"),
-	Danger:      ui.Hex("#b42318"),
-	DangerSoft:  ui.Hex("#b42318").Alpha(0.08),
-	Scrim:       ui.Hex("#1f1b16").Alpha(0.18),
-	ShadowPop:   ui.Hex("#1f1b16").Alpha(0.14),
-	ShadowSoft:  ui.Hex("#1f1b16").Alpha(0.05),
+	Canvas:      ui.Hex("#FAF7F4"),
+	Surface:     ui.Hex("#FFFFFF"),
+	Surface2:    ui.Hex("#F3ECE7"),
+	Bubble:      ui.Hex("#F3ECE7"),
+	Hover:       ui.Hex("#2B2127").Alpha(0.05),
+	Line:        ui.Hex("#E6DCE0"),
+	LineStrong:  ui.Hex("#D4C4CB"),
+	Text:        ui.Hex("#2B2127"),
+	Text2:       ui.Hex("#5D4E57"),
+	Text3:       ui.Hex("#867680"),
+	Accent:      ui.Hex("#A83862"),
+	AccentHover: ui.Hex("#8C2B4F"),
+	AccentSoft:  ui.Hex("#F7EAEF"),
+	OnAccent:    ui.Hex("#FFFFFF"),
+	Success:     ui.Hex("#2F7D4F"),
+	Danger:      ui.Hex("#B42318"),
+	DangerSoft:  ui.Hex("#B42318").Alpha(0.08),
+	Scrim:       ui.Hex("#1C1419").Alpha(0.24),
+	ShadowPop:   ui.Hex("#2B2127").Alpha(0.14),
+	ShadowSoft:  ui.Hex("#2B2127").Alpha(0.05),
 }
 
 var darkPalette = palette{
 	Dark:        true,
-	Canvas:      ui.Hex("#171614"),
-	Surface:     ui.Hex("#201e1b"),
-	Surface2:    ui.Hex("#2a2824"),
-	Bubble:      ui.Hex("#2c2925"),
-	Hover:       ui.Hex("#fff8eb").Alpha(0.05),
-	Line:        ui.Hex("#fff8eb").Alpha(0.08),
-	LineStrong:  ui.Hex("#fff8eb").Alpha(0.14),
-	Text:        ui.Hex("#eeeae3"),
-	Text2:       ui.Hex("#b0a899"),
-	Text3:       ui.Hex("#80796e"),
-	Accent:      ui.Hex("#d39d5b"),
-	AccentHover: ui.Hex("#e0ad6d"),
-	AccentSoft:  ui.Hex("#d39d5b").Alpha(0.12),
-	OnAccent:    ui.Hex("#1a140c"),
-	Success:     ui.Hex("#5cb883"),
-	Danger:      ui.Hex("#e5776b"),
-	DangerSoft:  ui.Hex("#e5776b").Alpha(0.12),
-	Scrim:       ui.Hex("#000000").Alpha(0.4),
+	Canvas:      ui.Hex("#161317"),
+	Surface:     ui.Hex("#1F1A20"),
+	Surface2:    ui.Hex("#282129"),
+	Bubble:      ui.Hex("#282129"),
+	Hover:       ui.Hex("#F1E9ED").Alpha(0.06),
+	Line:        ui.Hex("#312832"),
+	LineStrong:  ui.Hex("#443846"),
+	Text:        ui.Hex("#F1E9ED"),
+	Text2:       ui.Hex("#C2B3BC"),
+	Text3:       ui.Hex("#8F7F89"),
+	Accent:      ui.Hex("#E58AAA"),
+	AccentHover: ui.Hex("#F0A3BE"),
+	AccentSoft:  ui.Hex("#2D1F28"),
+	OnAccent:    ui.Hex("#1D1218"),
+	Success:     ui.Hex("#5CB883"),
+	Danger:      ui.Hex("#E5776B"),
+	DangerSoft:  ui.Hex("#E5776B").Alpha(0.12),
+	Scrim:       ui.Hex("#0A080C").Alpha(0.46),
 	ShadowPop:   ui.Hex("#000000").Alpha(0.45),
 	ShadowSoft:  ui.Transparent,
 }
@@ -482,7 +482,12 @@ func uiSectionLabel(c *ui.Context, label, meta string, colors palette) {
 	})
 }
 
-// uiSeal is the round brass monogram.
+// uiDotAvatar renders Dorothy's (桃乐丝) multi-color pink-whale avatar SVG.
+func uiDotAvatar(c *ui.Context, size float32) ui.Element {
+	return ui.Image(c, iconDotAvatar).Size(size, size).Shrink(0)
+}
+
+// uiSeal is the round monogram badge used for secondary agent entries.
 func uiSeal(c *ui.Context, text string, size, fontSize float32, bg, fg ui.Color, serif bool) {
 	ui.Box(c).Size(size, size).Radius(size / 2).Background(bg).Center().Shrink(0).Children(func() {
 		t := ui.Text(c, text).FontSize(fontSize).FontWeight(600).TextColor(fg).LineHeight(1).NoWrap()

@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"image"
 	"image/color"
+	"image/draw"
 	"image/png"
 	"log"
 	"math"
@@ -75,7 +76,7 @@ func Run(bridge CoreBridge, opts RunOptions) error {
 			MinHeight:         minHeight,
 			TitleBarStyle:     mygo.TitleBarHidden,
 			HideWindowButtons: true,
-			BackgroundColor:   "light-dark(#F6F4EF, #171614)",
+			BackgroundColor:   "light-dark(#FAF7F4, #161317)",
 			Content:           ui.View(st.Render),
 		})
 		_ = win.SetIcon(iconPNG)
@@ -127,7 +128,7 @@ func Run(bridge CoreBridge, opts RunOptions) error {
 
 		trayMenu := mygo.NewMenu([]*mygo.MenuItem{
 			{
-				Label: "打开 Dorothy",
+				Label: "打开桃乐丝",
 				Click: func(*mygo.MenuItem, *mygo.Window) {
 					win.Show()
 					win.Focus()
@@ -135,7 +136,7 @@ func Run(bridge CoreBridge, opts RunOptions) error {
 			},
 			mygo.Separator(),
 			{
-				Label: "退出 Dorothy",
+				Label: "退出桃乐丝",
 				Click: func(*mygo.MenuItem, *mygo.Window) {
 					quitting.Store(true)
 					app.Quit()
@@ -229,7 +230,7 @@ func showReminderNotification(appTitle string, rem *model.Reminder, win *mygo.Wi
 	if rem == nil {
 		return
 	}
-	title := "Dorothy · 提醒"
+	title := "桃乐丝 · 提醒"
 	if appTitle != "" && appTitle != defaultTitle {
 		title = appTitle + " · 提醒"
 	}
@@ -281,30 +282,22 @@ func RenderViewPNG(snap model.StateSnapshot, view OverlayKind, width, height int
 	return nil
 }
 
-// generateTrayIconPNG creates a crisp 32x32 PNG tray icon in memory: a calm
-// charcoal circle accented with subtle warm terracotta-amber and a centered "D".
+// generateTrayIconPNG creates a crisp 64x64 PNG tray & window icon featuring
+// Dorothy's (桃乐丝) pink whale avatar over a warm ivory badge so it stays
+// legible on both dark and light taskbars.
 func generateTrayIconPNG() []byte {
-	const size = 32
+	const size = 64
 	img := image.NewNRGBA(image.Rect(0, 0, size, size))
 
-	bgFill := color.NRGBA{R: 27, G: 30, B: 36, A: 255}
-	accent := color.NRGBA{R: 201, G: 138, B: 75, A: 255}
-	cx, cy := 15.5, 15.5
-	outerR := 14.5
-	innerR := 12.6
+	bgFill := color.NRGBA{R: 250, G: 247, B: 244, A: 255} // #FAF7F4
+	cx, cy := float64(size-1)/2.0, float64(size-1)/2.0
+	outerR := float64(size)/2.0 - 0.5
 
 	for y := 0; y < size; y++ {
 		for x := 0; x < size; x++ {
-			dx := float64(x) - cx
-			dy := float64(y) - cy
-			dist := math.Hypot(dx, dy)
+			dist := math.Hypot(float64(x)-cx, float64(y)-cy)
 			if dist <= outerR+0.5 {
-				var c color.NRGBA
-				if dist >= innerR {
-					c = accent
-				} else {
-					c = bgFill
-				}
+				c := bgFill
 				if dist > outerR-0.5 {
 					alpha := math.Max(0, math.Min(1, outerR+0.5-dist))
 					c.A = uint8(math.Round(alpha * 255))
@@ -314,21 +307,8 @@ func generateTrayIconPNG() []byte {
 		}
 	}
 
-	for y := 9; y <= 22; y++ {
-		for x := 11; x <= 21; x++ {
-			inStem := x >= 11 && x <= 13
-			inTopBar := y >= 9 && y <= 11 && x <= 17
-			inBotBar := y >= 20 && y <= 22 && x <= 17
-
-			bdx := float64(x) - 16.0
-			bdy := float64(y) - 15.5
-			bdist := math.Hypot(bdx, bdy)
-			inBow := x >= 16 && bdist >= 4.0 && bdist <= 6.5
-
-			if inStem || inTopBar || inBotBar || inBow {
-				img.SetNRGBA(x, y, accent)
-			}
-		}
+	if whale := iconDotAvatar.Image(size, size, nil); whale != nil {
+		draw.Draw(img, img.Bounds(), whale, image.Point{}, draw.Over)
 	}
 
 	var buf bytes.Buffer

@@ -245,6 +245,7 @@ func (e *Engine) Start(ctx context.Context) error {
 
 	if err := persona.SyncWorkspaceFilesWithOptions(cfg.WorkspaceDir, persona.WorkspaceOptions{
 		Address:      cfg.Address,
+		Persona:      cfg.Persona,
 		EnableDeepUI: cfg.EnableDeepUI,
 	}); err != nil {
 		_ = store.Close()
@@ -666,9 +667,10 @@ func (e *Engine) applyConfigUpdate(next model.AppConfig, reason string) error {
 		return fmt.Errorf("core: save config: %w", err)
 	}
 
-	if next.WorkspaceDir != oldCfg.WorkspaceDir || next.Address != oldCfg.Address || next.EnableDeepUI != oldCfg.EnableDeepUI {
+	if next.WorkspaceDir != oldCfg.WorkspaceDir || next.Address != oldCfg.Address || next.Persona != oldCfg.Persona || next.EnableDeepUI != oldCfg.EnableDeepUI {
 		if err := persona.SyncWorkspaceFilesWithOptions(next.WorkspaceDir, persona.WorkspaceOptions{
 			Address:      next.Address,
+			Persona:      next.Persona,
 			EnableDeepUI: next.EnableDeepUI,
 		}); err != nil {
 			return fmt.Errorf("core: sync workspace files: %w", err)

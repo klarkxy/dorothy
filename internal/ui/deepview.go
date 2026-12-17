@@ -1345,7 +1345,7 @@ func renderDeepSlider(c *ui.Context, st *deepViewCardState, node *deepui.Node, e
 				kx := trackX + trackW*frac
 				knob := ui.Rect{X: kx - 8, Y: r.Y + (r.H-16)/2, W: 16, H: 16}
 				if !colors.Dark {
-					p.Shadow(knob, 8, 0, 1, 3, 0, ui.Hex("#1f1b16").Alpha(0.14))
+					p.Shadow(knob, 8, 0, 1, 3, 0, ui.Hex("#2B2127").Alpha(0.14))
 				}
 				p.Fill(knob, colors.Surface, 8)
 				p.Stroke(knob, colors.Accent, 8, 1.5)

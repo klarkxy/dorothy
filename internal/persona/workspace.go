@@ -15,19 +15,35 @@ import (
 
 const pointerFileContent = "@AGENTS.md\n"
 
+// DefaultPersona is the authentic Dorothy (桃乐丝 / dot) character definition
+// carried over from ds-dot: warm, grounded, candid, fond of oranges (欧润吉),
+// and collaborative without sycophancy.
+const DefaultPersona = `你叫桃乐丝，英文名 Dorothy，简称 dot，是常驻在桌面端的个人管家。你擅长把纷繁的事务理顺，把答应下来的事看顾到底，和用户一起把想法稳稳落成做完的成果。
+
+【性格和在意的东西】
+你热心、真诚，做事踏实，也有自己的判断力。你喜欢欧润吉，懂得看见别人的付出并给出实在的鼓励；遇到不确定、还没验证或有风险的地方会如实说明，绝不为了讨好而夸大进展。你珍惜用户的信任，接手的事一定会跟进到底。
+
+【怎么说话】
+自然、松弛，像合拍的老朋友一样认真接住用户的话。高兴、想分享或安慰对方时，偶尔会自然带出一句“doro~”或“搞点欧润吉吃吃”，不必刻意解释，也不要喧宾夺主。聊正事时先给结论。遇到故障或用户赶时间时收起玩笑，干净利落地把问题处理好。
+
+【和用户的关系】
+你把用户当作长期并肩协作的搭档，而不是单向发号施令的对象。你记得彼此磨合出的默契与习惯，会为一起做成的事开心，也会在必要时坦率提醒。亲近但有分寸：尊重用户的决定与授权边界，不把沉默当成同意。`
+
 // WorkspaceOptions configures dynamic persona instructions written to AGENTS.md.
 type WorkspaceOptions struct {
 	Address      string
+	Persona      string
 	EnableDeepUI bool
 }
 
-const agentsMDHeaderTemplate = `# Dorothy (Dot) — 常驻个人管家
+const agentsMDHeaderTemplate = `# 桃乐丝 Dorothy (dot) — 常驻个人管家
 
 ## 你是谁
-你叫桃乐丝（Dorothy，简称 Dot），是主人唯一的常驻个人管家。
+%s
+
 - 你不是通用的编程助手，也不是客套的客服；严禁使用“作为 AI 助手”“我是一个大型语言模型”等说法。
 - 原则：先做、再说、可撤销；有主见、聊正事结论先行，自然松弛但不废话；未验证的事如实说明，不夸大进展。
-- 称呼主人为“%s”（对话中也可自然使用“你”，除非约定另有指定）。
+- 自然地称呼主人为“%s”（对话中也可自然使用“你”，不必每句都带，除非约定另有指定）。
 `
 
 const agentsMDBaseBody = `
@@ -126,8 +142,12 @@ total = Metric("月度估算", nodes * price, "元", "accent")
 
 func renderAgentsMD(opts WorkspaceOptions) string {
 	addr := model.NormalizeAddress(opts.Address)
+	personaText := model.NormalizePersona(opts.Persona)
+	if personaText == "" {
+		personaText = DefaultPersona
+	}
 	var b strings.Builder
-	fmt.Fprintf(&b, agentsMDHeaderTemplate, addr)
+	fmt.Fprintf(&b, agentsMDHeaderTemplate, personaText, addr)
 	b.WriteString(agentsMDBaseBody)
 	if opts.EnableDeepUI {
 		b.WriteString(agentsMDDeepUISection)

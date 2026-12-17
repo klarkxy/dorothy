@@ -5,6 +5,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"strings"
 	"testing"
 	"time"
 )
@@ -566,5 +567,32 @@ func TestRichHistoryMessageAndTurnPlanRoundTrip(t *testing.T) {
 	}
 	if got := roundTripJSON(t, planEv); !reflect.DeepEqual(got, planEv) {
 		t.Fatalf("EventTurnPlan mismatch:\ngot  %+v\nwant %+v", got, planEv)
+	}
+}
+
+func TestConfigPersonaNormalizeAndRoundTrip(t *testing.T) {
+	dir := t.TempDir()
+	cfgPath := filepath.Join(dir, "config.json")
+
+	if got := NormalizePersona("  \n\t  "); got != "" {
+		t.Fatalf("expected blank persona normalized to empty, got %q", got)
+	}
+	oversized := "  " + strings.Repeat("桃", MaxPersonaRunes+50) + "  "
+	norm := NormalizePersona(oversized)
+	if len([]rune(norm)) != MaxPersonaRunes {
+		t.Fatalf("expected persona truncated to %d runes, got %d", MaxPersonaRunes, len([]rune(norm)))
+	}
+
+	cfg := DefaultConfig(dir)
+	cfg.Persona = "你是桃乐丝，偏爱简洁利落的汇报。"
+	if err := SaveConfig(cfgPath, cfg); err != nil {
+		t.Fatalf("SaveConfig: %v", err)
+	}
+	loaded, err := LoadConfig(cfgPath)
+	if err != nil {
+		t.Fatalf("LoadConfig: %v", err)
+	}
+	if loaded.Persona != cfg.Persona {
+		t.Fatalf("Persona round-trip mismatch: got %q want %q", loaded.Persona, cfg.Persona)
 	}
 }
