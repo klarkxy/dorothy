@@ -21,18 +21,18 @@ var (
 	relDaysRe        = regexp.MustCompile(`^\+?(\d+)d$`)
 	slugSanitizeRe   = regexp.MustCompile(`[^a-z0-9_-]+`)
 	effortOrderIndex = map[string]int{
-		"none":    0,
-		"off":     0,
-		"minimal": 1,
-		"min":     1,
-		"low":     2,
-		"medium":  3,
-		"med":     3,
-		"normal":  3,
-		"high":    4,
-		"xhigh":   5,
+		"none":      0,
+		"off":       0,
+		"minimal":   1,
+		"min":       1,
+		"low":       2,
+		"medium":    3,
+		"med":       3,
+		"normal":    3,
+		"high":      4,
+		"xhigh":     5,
 		"very_high": 5,
-		"max":     6,
+		"max":       6,
 	}
 )
 
@@ -57,6 +57,7 @@ type State struct {
 	StreamingText    string
 	StreamingThought string
 	ActiveToolTitle  string
+	activeToolSteps  []string
 	streamingActive  bool
 
 	// Overlays, sheets, and banners
@@ -66,6 +67,7 @@ type State struct {
 	settingsAdvanced    bool
 	errorBanner         string
 	reminderBanner      string
+	reminderBannerAt    time.Time
 
 	// Agent & model picker sheet state
 	pickerAgentID         string
@@ -79,12 +81,13 @@ type State struct {
 	probedOnOpen          map[string]bool
 
 	// Composer & form drafts
-	chatInput         string
-	reminderWhenInput string
-	reminderTextInput string
-	reminderFormError string
-	magpieURLInput    string
-	settingsSaved     string
+	chatInput              string
+	reminderWhenInput      string
+	reminderTextInput      string
+	reminderCustomTimeOpen bool
+	reminderFormError      string
+	magpieURLInput         string
+	settingsSaved          string
 
 	// Window controls for frameless header
 	windowControls *WindowControls
@@ -100,9 +103,10 @@ type State struct {
 // NewState creates a UI projection state hydrated from bridge.Snapshot().
 func NewState(bridge CoreBridge) *State {
 	st := &State{
-		bridge:        bridge,
-		activeOverlay: OverlayNone,
-		probedOnOpen:  make(map[string]bool),
+		bridge:            bridge,
+		activeOverlay:     OverlayNone,
+		probedOnOpen:      make(map[string]bool),
+		reminderWhenInput: "+30m",
 		md: markdown.Options{
 			WrapCode: true,
 			Reveal: &markdown.Reveal{
@@ -236,6 +240,7 @@ func (s *State) ApplyEvent(ev model.Event) bool {
 				s.StreamingText = ""
 				s.StreamingThought = ""
 				s.ActiveToolTitle = ""
+				s.activeToolSteps = nil
 				s.streamingActive = false
 			}
 		}
@@ -267,7 +272,11 @@ func (s *State) ApplyEvent(ev model.Event) bool {
 			if status == "completed" || status == "done" || status == "failed" || status == "cancelled" {
 				s.ActiveToolTitle = ""
 			} else {
-				s.ActiveToolTitle = humanizeToolActivity(ev.Turn.ToolTitle, ev.Turn.ToolKind)
+				step := humanizeToolActivity(ev.Turn.ToolTitle, ev.Turn.ToolKind)
+				s.ActiveToolTitle = step
+				if step != "" && (len(s.activeToolSteps) == 0 || s.activeToolSteps[len(s.activeToolSteps)-1] != step) {
+					s.activeToolSteps = append(s.activeToolSteps, step)
+				}
 				s.streamingActive = true
 			}
 		}
@@ -276,6 +285,7 @@ func (s *State) ApplyEvent(ev model.Event) bool {
 		s.StreamingText = ""
 		s.StreamingThought = ""
 		s.ActiveToolTitle = ""
+		s.activeToolSteps = nil
 		s.streamingActive = false
 
 	case model.EventStatusChanged:
@@ -314,7 +324,12 @@ func (s *State) ApplyEvent(ev model.Event) bool {
 	case model.EventReminderNotification:
 		if ev.Reminder != nil {
 			s.upsertReminderLocked(*ev.Reminder)
-			s.reminderBanner = fmt.Sprintf("提醒：%s", ev.Reminder.Text)
+			s.reminderBanner = ev.Reminder.Text
+			if !ev.Timestamp.IsZero() {
+				s.reminderBannerAt = ev.Timestamp
+			} else {
+				s.reminderBannerAt = s.now()
+			}
 		}
 
 	case model.EventConfigChanged:
@@ -529,17 +544,59 @@ func (s *State) activeAgentDisplayNameLocked() string {
 	return shortAgentFallbackName(id)
 }
 
-func (s *State) currentAgentChipLabelLocked() string {
-	agentName := compactAgentName(s.activeAgentDisplayNameLocked())
-	modelName := strings.TrimSpace(s.config.Harness.Model)
-	if modelName == "" {
-		modelName = strings.TrimSpace(s.status.Model)
+func (s *State) currentAgentChipPartsLocked() (agentName, modelName string) {
+	agentName = compactAgentName(s.activeAgentDisplayNameLocked())
+	rawModel := strings.TrimSpace(s.config.Harness.Model)
+	if rawModel == "" {
+		rawModel = strings.TrimSpace(s.status.Model)
 	}
-	if modelName == "" || strings.EqualFold(modelName, defaultModelID) {
-		return agentName
+	if rawModel != "" && !strings.EqualFold(rawModel, defaultModelID) {
+		modelName = compactModelName(rawModel)
 	}
-	shortModel := compactModelName(modelName)
-	return agentName + " · " + shortModel
+	return agentName, modelName
+}
+
+func agentMonogram(name, id string) string {
+	switch strings.ToLower(strings.TrimSpace(id)) {
+	case "opencode":
+		return "OC"
+	case "claude":
+		return "CC"
+	case "codex":
+		return "CX"
+	case "gemini":
+		return "GM"
+	case "kimi":
+		return "KM"
+	case "agy":
+		return "AG"
+	case "cursor":
+		return "CR"
+	case "copilot":
+		return "CP"
+	case "minimax":
+		return "MM"
+	}
+	words := strings.Fields(strings.TrimSpace(name))
+	if len(words) >= 2 {
+		r1 := []rune(words[0])
+		r2 := []rune(words[1])
+		if len(r1) > 0 && len(r2) > 0 {
+			return strings.ToUpper(string([]rune{r1[0], r2[0]}))
+		}
+	}
+	src := strings.TrimSpace(name)
+	if src == "" {
+		src = strings.TrimSpace(id)
+	}
+	runes := []rune(src)
+	if len(runes) == 0 {
+		return "AI"
+	}
+	if len(runes) == 1 || runes[0] > 127 {
+		return strings.ToUpper(string(runes[:1]))
+	}
+	return strings.ToUpper(string(runes[:2]))
 }
 
 func shortAgentFallbackName(id string) string {
@@ -754,6 +811,27 @@ func containsCJK(s string) bool {
 	return false
 }
 
+func weekdayZH(w time.Weekday) string {
+	switch w {
+	case time.Sunday:
+		return "周日"
+	case time.Monday:
+		return "周一"
+	case time.Tuesday:
+		return "周二"
+	case time.Wednesday:
+		return "周三"
+	case time.Thursday:
+		return "周四"
+	case time.Friday:
+		return "周五"
+	case time.Saturday:
+		return "周六"
+	default:
+		return ""
+	}
+}
+
 func formatDateDivider(ts, now time.Time) string {
 	if ts.IsZero() {
 		return ""
@@ -762,16 +840,17 @@ func formatDateDivider(ts, now time.Time) string {
 	cur := now.Local()
 	ly, lm, ld := local.Date()
 	cy, cm, cd := cur.Date()
+	mdw := fmt.Sprintf("%d月%d日 %s", int(lm), ld, weekdayZH(local.Weekday()))
 	if ly == cy && lm == cm && ld == cd {
-		return "今天"
+		return "今天 · " + mdw
 	}
 	yest := cur.AddDate(0, 0, -1)
 	yy, ym, yd := yest.Date()
 	if ly == yy && lm == ym && ld == yd {
-		return "昨天"
+		return "昨天 · " + mdw
 	}
 	if ly == cy {
-		return fmt.Sprintf("%d月%d日", int(lm), ld)
+		return mdw
 	}
 	return fmt.Sprintf("%d年%d月%d日", ly, int(lm), ld)
 }
@@ -888,20 +967,66 @@ func formatLocalTime(t time.Time) string {
 	return t.Local().Format("01-02 15:04")
 }
 
-func formatHumanTime(t, now time.Time) string {
+func formatMonthDayTime(t time.Time) string {
 	if t.IsZero() {
 		return "—"
 	}
 	local := t.Local()
+	return fmt.Sprintf("%d月%d日 %s", int(local.Month()), local.Day(), local.Format("15:04"))
+}
+
+func formatReminderTimeParts(rem model.Reminder, now time.Time) (hh, dd string) {
+	if rem.CronExpr != "" {
+		return "周期", rem.CronExpr
+	}
+	if rem.FireAt.IsZero() {
+		return "—", ""
+	}
+	local := rem.FireAt.Local()
 	cur := now.Local()
-	if sameLocalDay(local, cur) {
-		return "今天 " + local.Format("15:04")
+	hh = local.Format("15:04")
+	switch {
+	case sameLocalDay(local, cur):
+		dd = "今天"
+	case sameLocalDay(local, cur.AddDate(0, 0, 1)):
+		dd = "明天"
+	case local.Year() == cur.Year():
+		dd = fmt.Sprintf("%d月%d日 %s", int(local.Month()), local.Day(), weekdayZH(local.Weekday()))
+	default:
+		dd = local.Format("2006-01-02")
 	}
-	if sameLocalDay(local, cur.AddDate(0, 0, 1)) {
-		return "明天 " + local.Format("15:04")
+	return hh, dd
+}
+
+func formatReminderStatusLine(rem model.Reminder, now time.Time) string {
+	switch rem.Status {
+	case model.ReminderActive:
+		if rem.CronExpr != "" {
+			return "周期提醒"
+		}
+		if rem.FireAt.IsZero() {
+			return "进行中"
+		}
+		d := rem.FireAt.Sub(now)
+		switch {
+		case d <= 0:
+			return "即将提醒"
+		case d < time.Minute:
+			return "1 分钟内"
+		case d < time.Hour:
+			return fmt.Sprintf("%d 分钟后", int(d.Minutes()))
+		case d < 24*time.Hour:
+			return fmt.Sprintf("%d 小时后", int(d.Hours()))
+		default:
+			return fmt.Sprintf("%d 天后", int(d.Hours()/24))
+		}
+	case model.ReminderPaused:
+		return "已暂停"
+	case model.ReminderFired:
+		return "已提醒"
+	case model.ReminderCancelled:
+		return "已取消"
+	default:
+		return rem.Status.NaturalZH()
 	}
-	if local.Year() == cur.Year() {
-		return fmt.Sprintf("%d月%d日 %s", int(local.Month()), local.Day(), local.Format("15:04"))
-	}
-	return local.Format("2006-01-02 15:04")
 }

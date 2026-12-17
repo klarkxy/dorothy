@@ -343,6 +343,12 @@ func TestEmptyStateQuickAgentSwitch(t *testing.T) {
 	if !tt.HasText("有什么需要我办的？") {
 		t.Fatalf("expected calm empty state greeting; texts=%v", tt.Texts())
 	}
+	if err := tt.Click("明天 9 点提醒我开周会"); err != nil {
+		t.Fatalf("click empty state suggestion: %v", err)
+	}
+	if st.chatInput != "明天 9 点提醒我开周会" {
+		t.Fatalf("expected suggestion to fill composer draft, got %q", st.chatInput)
+	}
 	if err := tt.Click("OpenCode"); err != nil {
 		t.Fatalf("click detected installed OpenCode pill in empty state: %v", err)
 	}
@@ -359,7 +365,7 @@ func TestAgentPickerLazyProbeSwitchAndCustomAgent(t *testing.T) {
 	defer tt.Frame()
 
 	// Open Agent & Model picker from the bottom composer chip.
-	if err := tt.Click("Claude · sonnet-4-5 ▾"); err != nil {
+	if err := tt.Click("Claude"); err != nil {
 		t.Fatalf("click composer agent chip: %v", err)
 	}
 	if st.ActiveOverlay() != OverlayAgentPicker {
@@ -370,7 +376,7 @@ func TestAgentPickerLazyProbeSwitchAndCustomAgent(t *testing.T) {
 	if tt.HasText("Gemini CLI") {
 		t.Fatalf("expected uninstalled Gemini CLI collapsed initially; texts=%v", tt.Texts())
 	}
-	if err := tt.Click("更多未安装的 ACP (1)"); err != nil {
+	if err := tt.Click("未安装 1 个"); err != nil {
 		t.Fatalf("expand uninstalled section: %v", err)
 	}
 	if !tt.HasText("Gemini CLI") {
@@ -403,7 +409,7 @@ func TestAgentPickerLazyProbeSwitchAndCustomAgent(t *testing.T) {
 		t.Fatalf("expected dynamically probed DS Flash model; texts=%v", tt.Texts())
 	}
 
-	// Clicking a model dispatches CmdSwitchHarness and closes the sheet.
+	// Clicking a model dispatches CmdSwitchHarness and closes the popover.
 	if err := tt.Click("DS Flash"); err != nil {
 		t.Fatalf("click DS Flash model: %v", err)
 	}
@@ -421,8 +427,8 @@ func TestAgentPickerLazyProbeSwitchAndCustomAgent(t *testing.T) {
 	if err := tt.Click("移除"); err != nil {
 		t.Fatalf("click 移除 on custom agent: %v", err)
 	}
-	if err := tt.Click("+ 自定义"); err != nil {
-		t.Fatalf("click + 自定义: %v", err)
+	if err := tt.Click("自定义"); err != nil {
+		t.Fatalf("click 自定义: %v", err)
 	}
 	st.mu.Lock()
 	st.customNameInput = "Local Bot"
@@ -468,7 +474,7 @@ func TestMemoryOverlayAgreementsCognitionsAndDream(t *testing.T) {
 	}
 
 	// Switch to 认知 sub-tab.
-	if err := tt.Click("认知 1"); err != nil {
+	if err := tt.Click("认知"); err != nil {
 		t.Fatalf("click 认知 sub-tab: %v", err)
 	}
 	if !tt.HasText("v2") {
@@ -484,11 +490,19 @@ func TestMemoryOverlayAgreementsCognitionsAndDream(t *testing.T) {
 	}
 
 	// Trigger dream pass & pin cognition.
-	if err := tt.Click("整理记忆"); err != nil {
-		t.Fatalf("click 整理记忆: %v", err)
+	if err := tt.Click("整理"); err != nil {
+		t.Fatalf("click 整理: %v", err)
 	}
 	if err := tt.Click("置顶"); err != nil {
 		t.Fatalf("click 置顶: %v", err)
+	}
+
+	// Back button returns from pushed page to chat.
+	if err := tt.Click("返回对话"); err != nil {
+		t.Fatalf("click 返回对话: %v", err)
+	}
+	if st.ActiveOverlay() != OverlayNone {
+		t.Fatalf("expected OverlayNone after back, got %q", st.ActiveOverlay())
 	}
 
 	cmds := bridge.Commands()
@@ -523,11 +537,11 @@ func TestRemindersOverlayStatusAndQuickAdd(t *testing.T) {
 		t.Fatalf("expected OverlayReminders, got %q", st.ActiveOverlay())
 	}
 
-	if !tt.HasText("进行中") || !tt.HasText("已暂停") {
-		t.Fatalf("expected natural Chinese reminder statuses; texts=%v", tt.Texts())
+	if !tt.HasText("待提醒") || !tt.HasText("1 小时后") || !tt.HasText("已暂停") {
+		t.Fatalf("expected grouped reminder list and statuses; texts=%v", tt.Texts())
 	}
-	if !tt.HasText("检查 PR 回归测试结果") {
-		t.Fatalf("expected reminder text; texts=%v", tt.Texts())
+	if !tt.HasText("11:30") || !tt.HasText("检查 PR 回归测试结果") {
+		t.Fatalf("expected tabular time and reminder text; texts=%v", tt.Texts())
 	}
 
 	if err := tt.Click("暂停"); err != nil {
@@ -590,7 +604,7 @@ func TestBannersAndDismissal(t *testing.T) {
 	})
 	tt.Frame()
 
-	if !tt.HasText("连接 ACP 引擎超时") || !tt.HasText("提醒：下午三点开会") {
+	if !tt.HasText("连接 ACP 引擎超时") || !tt.HasText("下午三点开会") || !tt.HasText("提醒 · ") {
 		t.Fatalf("expected error and reminder banners; texts=%v", tt.Texts())
 	}
 
@@ -600,7 +614,7 @@ func TestBannersAndDismissal(t *testing.T) {
 	if err := tt.Click("知道了"); err != nil {
 		t.Fatalf("click 知道了 on reminder banner: %v", err)
 	}
-	if tt.HasText("连接 ACP 引擎超时") || tt.HasText("提醒：下午三点开会") {
+	if tt.HasText("连接 ACP 引擎超时") || tt.HasText("下午三点开会") {
 		t.Fatalf("expected banners dismissed; texts=%v", tt.Texts())
 	}
 }
@@ -719,5 +733,277 @@ func TestParseReminderSchedule(t *testing.T) {
 
 	if _, _, err := parseReminderSchedule("not-a-time", now); err == nil {
 		t.Fatalf("expected error for invalid schedule")
+	}
+}
+
+func TestAllIconButtonsHaveAccessibleNames(t *testing.T) {
+	snap := sampleSnapshot()
+	for _, view := range []OverlayKind{TabChat, TabMemory, TabReminders, TabSettings, TabAgents} {
+		st := NewStateFromSnapshot(snap, view)
+		if view == TabMemory {
+			st.SetExpandedCognition("c1")
+		}
+		tt := ui.NewTester(st.Render, defaultWidth, defaultHeight)
+		for _, node := range tt.AccessAll() {
+			if node.Role == ui.RoleButton && strings.TrimSpace(node.Name) == "" {
+				t.Errorf("view %q has button without accessible name at %+v", view, node.Bounds)
+			}
+		}
+		tt.Frame()
+	}
+}
+
+func TestRenderEvidenceV2(t *testing.T) {
+	outDir := strings.TrimSpace(os.Getenv("DOROTHY_RENDER_EVIDENCE_DIR"))
+	if outDir == "" {
+		t.Skip("set DOROTHY_RENDER_EVIDENCE_DIR to generate UI v2 evidence PNGs")
+	}
+	if err := os.MkdirAll(outDir, 0o755); err != nil {
+		t.Fatalf("mkdir %q: %v", outDir, err)
+	}
+
+	now := time.Date(2026, 12, 17, 17, 50, 0, 0, time.Local)
+	snap := evidenceSnapshot(now)
+
+	writePNG := func(name string, st *State, advance time.Duration) {
+		t.Helper()
+		st.nowFn = func() time.Time { return now }
+		var imgBytes bytes.Buffer
+		if advance > 0 {
+			tt := ui.NewTester(st.Render, defaultWidth, defaultHeight)
+			tt.Advance(advance)
+			if err := png.Encode(&imgBytes, tt.Image()); err != nil {
+				t.Fatalf("encode %s: %v", name, err)
+			}
+		} else {
+			img := ui.Render(st.Render, defaultWidth, defaultHeight, 1)
+			if err := png.Encode(&imgBytes, img); err != nil {
+				t.Fatalf("encode %s: %v", name, err)
+			}
+		}
+		path := filepath.Join(outDir, name)
+		if err := os.WriteFile(path, imgBytes.Bytes(), 0o644); err != nil {
+			t.Fatalf("write %s: %v", path, err)
+		}
+	}
+
+	// 1. chat.png (light)
+	chatSt := NewStateFromSnapshot(snap, TabChat)
+	chatSt.ApplyEvent(model.Event{
+		Kind:      model.EventReminderNotification,
+		Timestamp: time.Date(2026, 12, 17, 17, 48, 0, 0, time.Local),
+		Reminder: &model.Reminder{
+			ID:     "r-done",
+			Text:   "主人，时间到了，记得去看看阳台窗户关没关。",
+			Status: model.ReminderFired,
+		},
+	})
+	writePNG("chat.png", chatSt, 0)
+
+	// 2. empty.png (light)
+	emptySnap := snap
+	emptySnap.Messages = nil
+	writePNG("empty.png", NewStateFromSnapshot(emptySnap, TabChat), 0)
+
+	// 3. agents.png (light)
+	writePNG("agents.png", NewStateFromSnapshot(snap, TabAgents), 0)
+
+	// 4. memory.png (light, 认知 tab with v2->v1 history expanded)
+	memSt := NewStateFromSnapshot(snap, TabMemory)
+	memSt.SetExpandedCognition("c1")
+	writePNG("memory.png", memSt, 0)
+
+	// 5. reminders.png (light, 待提醒 + 已提醒)
+	remSt := NewStateFromSnapshot(snap, TabReminders)
+	remSt.reminderTextInput = "给妈妈打电话"
+	writePNG("reminders.png", remSt, 0)
+
+	// 6. settings.png (light)
+	writePNG("settings.png", NewStateFromSnapshot(snap, TabSettings), 0)
+
+	// 7. busy-dark.png (dark + active streaming steps + stop button)
+	darkSnap := snap
+	darkSnap.Config.Theme = "dark"
+	busySt := NewStateFromSnapshot(darkSnap, TabChat)
+	busySt.ApplyEvent(model.Event{
+		Kind: model.EventStatusChanged,
+		Status: &model.RuntimeStatus{
+			Busy:    true,
+			Harness: model.HarnessOpenCode,
+			Model:   "deepseek-v4.1-flash",
+		},
+	})
+	busySt.ApplyEvent(model.Event{
+		Kind: model.EventTurnTool,
+		Turn: &model.TurnEvent{
+			Type:      model.TurnEventToolStart,
+			ToolTitle: "doro_agreement_list",
+		},
+	})
+	busySt.ApplyEvent(model.Event{
+		Kind: model.EventTurnTool,
+		Turn: &model.TurnEvent{
+			Type:      model.TurnEventToolStart,
+			ToolTitle: "doro_reminder_list",
+		},
+	})
+	busySt.ApplyEvent(model.Event{
+		Kind: model.EventTurnDelta,
+		Turn: &model.TurnEvent{
+			Type: model.TurnEventTextDelta,
+			Text: "结论：我们目前只有一条长期规矩，下周三（12月23日）上海出差提醒已排好。",
+		},
+	})
+	writePNG("busy-dark.png", busySt, 400*time.Millisecond)
+}
+
+func evidenceSnapshot(now time.Time) model.StateSnapshot {
+	cfg := model.DefaultConfig("")
+	cfg.Theme = "light"
+	cfg.DataDir = `H:\Temp\dorothy-dev-home`
+	cfg.Harness.Kind = model.HarnessOpenCode
+	cfg.Harness.Model = "remote-magpie/deepseek-v4.1-flash"
+	cfg.Harness.Effort = "low"
+	cfg.Harness.MagpieURL = "http://127.0.0.1:3425"
+
+	return model.StateSnapshot{
+		Status: model.RuntimeStatus{
+			Busy:             false,
+			AgentConnected:   true,
+			BrowserConnected: true,
+			Harness:          model.HarnessOpenCode,
+			Model:            "remote-magpie/deepseek-v4.1-flash",
+			SegmentID:        "seg-20261217-01",
+			ACPSessionID:     "acp-sess-8831",
+			TurnCount:        6,
+			EstimatedTokens:  4200,
+			IPCAddr:          "http://127.0.0.1:43210",
+		},
+		Config: cfg,
+		Agents: []model.DiscoveredAgent{
+			{ID: "claude", Name: "Claude Code", Command: "claude-agent-acp", Installed: true},
+			{
+				ID:        "opencode",
+				Name:      "OpenCode",
+				Command:   "opencode",
+				Args:      []string{"acp"},
+				Installed: true,
+				Probed:    true,
+				Models: []model.ModelOption{
+					{ID: "remote-magpie/deepseek-v4.1-flash", Name: "deepseek-v4.1-flash", Efforts: []string{"low", "medium", "high"}},
+					{ID: "remote-magpie/claude-sonnet-4-5", Name: "claude-sonnet-4-5", Efforts: []string{"low", "medium", "high"}},
+				},
+				Efforts:       []string{"low", "medium", "high"},
+				CurrentModel:  "remote-magpie/deepseek-v4.1-flash",
+				CurrentEffort: "low",
+			},
+			{ID: "gemini", Name: "Gemini CLI", Command: "gemini", Args: []string{"--acp"}, Installed: true},
+			{ID: "kimi", Name: "Kimi CLI", Command: "kimi", Installed: true},
+			{ID: "agy", Name: "Antigravity", Command: "agy", Installed: true},
+			{ID: "cursor", Name: "Cursor CLI", Command: "cursor-agent", Installed: true},
+			{ID: "codex", Name: "Codex CLI", Command: "codex", Installed: false},
+			{ID: "copilot", Name: "GitHub Copilot", Command: "gh", Installed: false},
+			{ID: "devin", Name: "Devin CLI", Command: "devin", Installed: false},
+		},
+		Messages: []model.HistoryMessage{
+			{
+				ID:        "2026-12-17#001",
+				Timestamp: now.Add(-15 * time.Minute),
+				Speaker:   model.SpeakerMaster,
+				Text:      "帮我用 doro browser 打开 http://127.0.0.1:1658/task，在输入框里填入 Dorothy-Phase1-OK，点“提交确认”按钮，截一张图，然后告诉我页面显示的结果是什么。",
+			},
+			{
+				ID:        "2026-12-17#002",
+				Timestamp: now.Add(-14 * time.Minute),
+				Speaker:   model.SpeakerDot,
+				Text:      "办好了。页面状态显示 **Submitted: Dorothy-Phase1-OK**。\n\n- 截图在 `H:\\Temp\\dorothy-dev-home\\acceptance\\workspace\\task-screenshot.png`\n- 页面标题是「Dorothy Phase 1 网页验收任务」，输入框里还留着刚填的验证码",
+			},
+			{
+				ID:        "2026-12-17#003",
+				Timestamp: now.Add(-5 * time.Minute),
+				Speaker:   model.SpeakerMaster,
+				Text:      "帮我用 doro agreement list 查一下我们定过的长期规矩，并结合你记得的我下周三出差安排，按规矩简洁回复我。",
+			},
+			{
+				ID:        "2026-12-17#004",
+				Timestamp: now.Add(-4 * time.Minute),
+				Speaker:   model.SpeakerDot,
+				Text:      "结论：目前只有一条长期规矩，出差安排照旧。\n\n- 规矩 a1：汇报先给结论，下面用短列表，不超过三条\n- 出差：下周三（12月23日）晚上去上海，住静安寺附近的酒店，提醒已排好",
+			},
+		},
+		Agreements: []model.Agreement{
+			{
+				ID:          "a1",
+				Text:        "汇报先给结论，下面用短列表，不超过三条",
+				SourceMsgID: "2026-12-17#000",
+				SourceQuote: "以后汇报进展都先给一句话结论，再列最多三条要点。",
+				CreatedAt:   now.Add(-2 * time.Hour),
+				UpdatedAt:   now.Add(-2 * time.Hour),
+				Active:      true,
+			},
+		},
+		Cognitions: []model.Cognition{
+			{
+				ID:        "c1",
+				Text:      "主人喝咖啡只喝美式，不加奶，也不喝拿铁；冬天喝热美式，夏天喝冰美式。",
+				Version:   2,
+				Pinned:    true,
+				Active:    true,
+				CreatedAt: now.Add(-24 * time.Hour),
+				UpdatedAt: now.Add(-3 * time.Minute),
+				History: []model.CognitionVersion{
+					{
+						Version:   1,
+						Text:      "主人喝咖啡只喝美式，不加奶，也不喝拿铁。",
+						Reason:    "主人自述日常习惯",
+						UpdatedAt: now.Add(-3 * time.Minute),
+						Source:    "dot",
+					},
+					{
+						Version:   2,
+						Text:      "主人喝咖啡只喝美式，不加奶，也不喝拿铁；冬天喝热美式，夏天喝冰美式。",
+						Reason:    "主人补充更新习惯",
+						UpdatedAt: now.Add(-3 * time.Minute),
+						Source:    "dream",
+					},
+				},
+			},
+			{
+				ID:        "c2",
+				Text:      "主人习惯上午专注做深度开发，下午处理会议和沟通。",
+				Version:   1,
+				Active:    true,
+				UpdatedAt: now.Add(-3 * time.Minute),
+			},
+			{
+				ID:        "c3",
+				Text:      "主人出差订酒店偏爱安静、离地铁口近，还希望房间有宽敞办公桌和稳定高速网络。",
+				Version:   2,
+				Active:    true,
+				UpdatedAt: now.Add(-3 * time.Minute),
+			},
+		},
+		Reminders: []model.Reminder{
+			{
+				ID:        "r1",
+				Text:      "今天晚上去上海出差，住静安寺附近的酒店",
+				FireAt:    time.Date(2026, 12, 23, 15, 0, 0, 0, time.Local),
+				Status:    model.ReminderActive,
+				CreatedAt: now.Add(-1 * time.Hour),
+				UpdatedAt: now.Add(-1 * time.Hour),
+			},
+			{
+				ID:        "r2",
+				Text:      "检查阳台窗户有没有关",
+				FireAt:    time.Date(2026, 12, 17, 17, 48, 0, 0, time.Local),
+				Status:    model.ReminderFired,
+				CreatedAt: now.Add(-2 * time.Hour),
+				UpdatedAt: now.Add(-2 * time.Minute),
+			},
+		},
+		Dream: model.DreamState{
+			LastDreamAt:           now.Add(-3 * time.Minute),
+			CognitionStoreVersion: 3,
+		},
 	}
 }
