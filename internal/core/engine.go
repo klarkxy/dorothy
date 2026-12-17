@@ -48,6 +48,8 @@ type EngineOptions struct {
 	Browser           browser.BrowserController
 	SchedulerInterval time.Duration
 	Now               func() time.Time
+	DiscoverAgents    func([]model.CustomAgentConfig) []model.DiscoveredAgent
+	ProbeAgent        func(context.Context, acpclient.StartOptions) (acpclient.ProbeResult, error)
 }
 
 // Engine is the central orchestration runtime for Dorothy Phase 1.
@@ -58,10 +60,16 @@ type Engine struct {
 	browser           browser.BrowserController
 	schedulerInterval time.Duration
 	nowFn             func() time.Time
+	discoverAgents    func([]model.CustomAgentConfig) []model.DiscoveredAgent
+	probeAgent        func(context.Context, acpclient.StartOptions) (acpclient.ProbeResult, error)
 
 	cfgMu      sync.RWMutex
 	cfg        model.AppConfig
 	configPath string
+
+	agentsMu sync.RWMutex
+	agents   []model.DiscoveredAgent
+	probing  map[string]bool
 
 	lifeMu      sync.Mutex
 	started     bool
@@ -138,6 +146,9 @@ func NewEngine(opts EngineOptions) (*Engine, error) {
 	if cfg.Harness.Kind == "" {
 		cfg.Harness.Kind = model.HarnessClaude
 	}
+	if strings.TrimSpace(cfg.Theme) == "" {
+		cfg.Theme = "system"
+	}
 
 	if cfgPath == "" {
 		cfgPath = filepath.Join(cfg.DataDir, "config.json")
@@ -171,14 +182,26 @@ func NewEngine(opts EngineOptions) (*Engine, error) {
 		nowFn = time.Now
 	}
 
+	discoverFn := opts.DiscoverAgents
+	if discoverFn == nil {
+		discoverFn = acpclient.DiscoverAgents
+	}
+	probeFn := opts.ProbeAgent
+	if probeFn == nil {
+		probeFn = acpclient.ProbeAgent
+	}
+
 	return &Engine{
 		doroBinDir:        strings.TrimSpace(opts.DoroBinDir),
 		newACPClient:      newClient,
 		browser:           br,
 		schedulerInterval: schedInterval,
 		nowFn:             nowFn,
-		cfg:               cfg,
+		discoverAgents:    discoverFn,
+		probeAgent:        probeFn,
+		cfg:               cloneAppConfig(cfg),
 		configPath:        cfgPath,
+		probing:           make(map[string]bool),
 		wakeQueue:         make(chan struct{}, 1),
 		subscribers:       make(map[uint64]chan model.Event),
 	}, nil
@@ -260,6 +283,10 @@ func (e *Engine) Start(ctx context.Context) error {
 	}()
 
 	e.lifeMu.Unlock()
+
+	// Discover locally installed ACP CLIs and custom agents on startup.
+	agents := e.refreshAgents()
+	e.emitAgentsUpdated(agents)
 
 	// Wake the queue worker immediately so recovered/pending items are processed.
 	e.signalQueue()
@@ -371,6 +398,7 @@ func (e *Engine) Snapshot() model.StateSnapshot {
 	snap := model.StateSnapshot{
 		Status:     e.runtimeStatus(),
 		Config:     e.getConfig(),
+		Agents:     e.listAgents(),
 		Messages:   []model.HistoryMessage{},
 		Agreements: []model.Agreement{},
 		Cognitions: []model.Cognition{},
@@ -588,6 +616,18 @@ func (e *Engine) Send(cmd model.Command) error {
 		e.emitReminderChanged(&rem)
 		return nil
 
+	case model.CmdProbeAgent:
+		return e.probeAgentAsync(cmd.TargetID)
+
+	case model.CmdAddCustomAgent:
+		if cmd.CustomAgent == nil {
+			return errors.New("core: custom_agent is required")
+		}
+		return e.addCustomAgent(*cmd.CustomAgent)
+
+	case model.CmdRemoveCustomAgent:
+		return e.removeCustomAgent(cmd.TargetID)
+
 	default:
 		return fmt.Errorf("core: unsupported command kind %q", cmd.Kind)
 	}
@@ -604,6 +644,13 @@ func (e *Engine) applyConfigUpdate(next model.AppConfig, reason string) error {
 	}
 	if next.Harness.Kind == "" {
 		next.Harness.Kind = model.HarnessClaude
+	}
+	if strings.TrimSpace(next.Theme) == "" {
+		if oldCfg.Theme != "" {
+			next.Theme = oldCfg.Theme
+		} else {
+			next.Theme = "system"
+		}
 	}
 
 	if err := model.SaveConfig(e.configPath, next); err != nil {
@@ -649,6 +696,10 @@ func (e *Engine) applyConfigUpdate(next model.AppConfig, reason string) error {
 		Timestamp: e.now().UTC(),
 		Config:    &cfgCopy,
 	})
+	if !reflect.DeepEqual(oldCfg.CustomAgents, next.CustomAgents) {
+		agents := e.refreshAgents()
+		e.emitAgentsUpdated(agents)
+	}
 	e.emitStatusChanged()
 	return nil
 }
@@ -825,6 +876,7 @@ func (e *Engine) emitError(errMsg string) {
 func cloneAppConfig(in model.AppConfig) model.AppConfig {
 	out := in
 	out.Harness = cloneHarnessConfig(in.Harness)
+	out.CustomAgents = cloneCustomAgents(in.CustomAgents)
 	return out
 }
 

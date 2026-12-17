@@ -364,3 +364,92 @@ func TestConfigDefaultLoadSave(t *testing.T) {
 		t.Fatalf("SaveConfig/LoadConfig mismatch:\ngot  %+v\nwant %+v", reloaded, loaded)
 	}
 }
+
+func TestCustomAgentAndDiscoveredAgentRoundTrip(t *testing.T) {
+	now := time.Date(2026, 12, 17, 12, 0, 0, 0, time.UTC)
+
+	dir := t.TempDir()
+	cfgPath := filepath.Join(dir, "config.json")
+
+	def := DefaultConfig(dir)
+	if def.Theme != "system" {
+		t.Fatalf("DefaultConfig Theme = %q, want system", def.Theme)
+	}
+
+	def.Theme = "dark"
+	def.Harness.Kind = HarnessGemini
+	def.CustomAgents = []CustomAgentConfig{
+		{
+			ID:      "my-acp",
+			Name:    "My Custom ACP",
+			Command: "/usr/local/bin/my-acp",
+			Args:    []string{"--acp", "--stdio"},
+			Env:     map[string]string{"MY_FLAG": "1"},
+		},
+	}
+	if err := SaveConfig(cfgPath, def); err != nil {
+		t.Fatalf("SaveConfig: %v", err)
+	}
+	loaded, err := LoadConfig(cfgPath)
+	if err != nil {
+		t.Fatalf("LoadConfig: %v", err)
+	}
+	if !reflect.DeepEqual(loaded, def) {
+		t.Fatalf("CustomAgents/Theme config round-trip mismatch:\ngot  %+v\nwant %+v", loaded, def)
+	}
+
+	agent := DiscoveredAgent{
+		ID:            "opencode",
+		Name:          "OpenCode",
+		Command:       "opencode",
+		Args:          []string{"acp"},
+		Installed:     true,
+		BinaryPath:    "/usr/local/bin/opencode",
+		Custom:        false,
+		Models:        []ModelOption{{ID: "default", Name: "CLI 默认"}, {ID: "gpt-5", Name: "GPT-5", Description: "Flagship", Efforts: []string{"low", "high"}}},
+		Efforts:       []string{"low", "medium", "high"},
+		CurrentModel:  "gpt-5",
+		CurrentEffort: "medium",
+		Modes:         []string{"default", "auto"},
+		Probed:        true,
+		Probing:       false,
+		ProbeError:    "",
+	}
+	if got := roundTripJSON(t, agent); !reflect.DeepEqual(got, agent) {
+		t.Fatalf("DiscoveredAgent mismatch:\ngot  %+v\nwant %+v", got, agent)
+	}
+
+	cmdAdd := Command{
+		ID:          "cmd-add-agent",
+		Kind:        CmdAddCustomAgent,
+		CustomAgent: &def.CustomAgents[0],
+	}
+	if got := roundTripJSON(t, cmdAdd); !reflect.DeepEqual(got, cmdAdd) {
+		t.Fatalf("CmdAddCustomAgent mismatch:\ngot  %+v\nwant %+v", got, cmdAdd)
+	}
+
+	cmdProbe := Command{
+		Kind:     CmdProbeAgent,
+		TargetID: "opencode",
+	}
+	if got := roundTripJSON(t, cmdProbe); !reflect.DeepEqual(got, cmdProbe) {
+		t.Fatalf("CmdProbeAgent mismatch:\ngot  %+v\nwant %+v", got, cmdProbe)
+	}
+
+	cmdRemove := Command{
+		Kind:     CmdRemoveCustomAgent,
+		TargetID: "my-acp",
+	}
+	if got := roundTripJSON(t, cmdRemove); !reflect.DeepEqual(got, cmdRemove) {
+		t.Fatalf("CmdRemoveCustomAgent mismatch:\ngot  %+v\nwant %+v", got, cmdRemove)
+	}
+
+	ev := Event{
+		Kind:      EventAgentsUpdated,
+		Timestamp: now,
+		Agents:    []DiscoveredAgent{agent},
+	}
+	if got := roundTripJSON(t, ev); !reflect.DeepEqual(got, ev) {
+		t.Fatalf("EventAgentsUpdated mismatch:\ngot  %+v\nwant %+v", got, ev)
+	}
+}

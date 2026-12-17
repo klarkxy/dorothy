@@ -179,3 +179,31 @@ type SegmentState struct {
 	NeedsRotation    bool        `json:"needs_rotation"`
 	RotationReason   string      `json:"rotation_reason,omitempty"`
 }
+
+// ModelOption represents a selectable model advertised by an ACP agent.
+type ModelOption struct {
+	ID          string   `json:"id"`
+	Name        string   `json:"name"`
+	Description string   `json:"description,omitempty"`
+	Efforts     []string `json:"efforts,omitempty"`
+}
+
+// DiscoveredAgent describes a built-in or user-defined ACP CLI agent along with
+// local installation status and cached ACP probe results.
+type DiscoveredAgent struct {
+	ID            string        `json:"id"`
+	Name          string        `json:"name"`
+	Command       string        `json:"command"`
+	Args          []string      `json:"args,omitempty"`
+	Installed     bool          `json:"installed"`
+	BinaryPath    string        `json:"binary_path,omitempty"`
+	Custom        bool          `json:"custom,omitempty"`
+	Models        []ModelOption `json:"models,omitempty"`
+	Efforts       []string      `json:"efforts,omitempty"`
+	CurrentModel  string        `json:"current_model,omitempty"`
+	CurrentEffort string        `json:"current_effort,omitempty"`
+	Modes         []string      `json:"modes,omitempty"`
+	Probed        bool          `json:"probed,omitempty"`
+	Probing       bool          `json:"probing,omitempty"`
+	ProbeError    string        `json:"probe_error,omitempty"`
+}

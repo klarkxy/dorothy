@@ -16,7 +16,37 @@ const (
 	HarnessCodex    HarnessKind = "codex"
 	HarnessOpenCode HarnessKind = "opencode"
 	HarnessCustom   HarnessKind = "custom"
+
+	HarnessGemini    HarnessKind = "gemini"
+	HarnessKimi      HarnessKind = "kimi"
+	HarnessAgy       HarnessKind = "agy"
+	HarnessCursor    HarnessKind = "cursor"
+	HarnessCopilot   HarnessKind = "copilot"
+	HarnessDevin     HarnessKind = "devin"
+	HarnessQwen      HarnessKind = "qwen"
+	HarnessCline     HarnessKind = "cline"
+	HarnessKilo      HarnessKind = "kilo"
+	HarnessGoose     HarnessKind = "goose"
+	HarnessGrok      HarnessKind = "grok"
+	HarnessMiniMax   HarnessKind = "minimax"
+	HarnessGLM       HarnessKind = "glm"
+	HarnessKiro      HarnessKind = "kiro"
+	HarnessAuggie    HarnessKind = "auggie"
+	HarnessVibe      HarnessKind = "vibe"
+	HarnessJunie     HarnessKind = "junie"
+	HarnessIFlow     HarnessKind = "iflow"
+	HarnessCodeBuddy HarnessKind = "codebuddy"
+	HarnessQoder     HarnessKind = "qoder"
 )
+
+// CustomAgentConfig defines a user-registered custom stdio ACP CLI agent.
+type CustomAgentConfig struct {
+	ID      string            `json:"id"`
+	Name    string            `json:"name"`
+	Command string            `json:"command"`
+	Args    []string          `json:"args,omitempty"`
+	Env     map[string]string `json:"env,omitempty"`
+}
 
 // HarnessConfig configures the active ACP agent runtime and optional Magpie gateway routing.
 type HarnessConfig struct {
@@ -55,13 +85,15 @@ type DreamConfig struct {
 
 // AppConfig is the top-level persisted configuration for a Dorothy instance.
 type AppConfig struct {
-	DataDir         string         `json:"data_dir"`
-	WorkspaceDir    string         `json:"workspace_dir"`
-	Harness         HarnessConfig  `json:"harness"`
-	Browser         BrowserConfig  `json:"browser"`
-	Rotation        RotationConfig `json:"rotation"`
-	Dream           DreamConfig    `json:"dream"`
-	IdleReapMinutes int            `json:"idle_reap_minutes"`
+	DataDir         string              `json:"data_dir"`
+	WorkspaceDir    string              `json:"workspace_dir"`
+	Harness         HarnessConfig       `json:"harness"`
+	CustomAgents    []CustomAgentConfig `json:"custom_agents,omitempty"`
+	Theme           string              `json:"theme,omitempty"`
+	Browser         BrowserConfig       `json:"browser"`
+	Rotation        RotationConfig      `json:"rotation"`
+	Dream           DreamConfig         `json:"dream"`
+	IdleReapMinutes int                 `json:"idle_reap_minutes"`
 }
 
 // DefaultConfig returns a complete AppConfig populated with Phase 1 defaults for dataDir.
@@ -80,6 +112,7 @@ func DefaultConfig(dataDir string) AppConfig {
 			Kind:   HarnessClaude,
 			Effort: "low",
 		},
+		Theme: "system",
 		Browser: BrowserConfig{
 			PreferChrome: true,
 			Headless:     false,
@@ -138,6 +171,9 @@ func LoadConfig(path string) (AppConfig, error) {
 
 	if cfg.Harness.Kind == "" {
 		cfg.Harness.Kind = HarnessClaude
+	}
+	if cfg.Theme == "" {
+		cfg.Theme = "system"
 	}
 
 	return cfg, nil

@@ -28,20 +28,25 @@ const (
 	CmdPauseReminder  CommandKind = "pause_reminder"
 	CmdResumeReminder CommandKind = "resume_reminder"
 	CmdDeleteReminder CommandKind = "delete_reminder"
+
+	CmdProbeAgent        CommandKind = "probe_agent"
+	CmdAddCustomAgent    CommandKind = "add_custom_agent"
+	CmdRemoveCustomAgent CommandKind = "remove_custom_agent"
 )
 
 // Command is a serializable message sent from the thin UI layer into Dorothy Core.
 type Command struct {
-	ID       string         `json:"id,omitempty"`
-	Kind     CommandKind    `json:"kind"`
-	Text     string         `json:"text,omitempty"`
-	TargetID string         `json:"target_id,omitempty"`
-	Reason   string         `json:"reason,omitempty"`
-	Pinned   *bool          `json:"pinned,omitempty"`
-	FireAt   *time.Time     `json:"fire_at,omitempty"`
-	CronExpr string         `json:"cron_expr,omitempty"`
-	Harness  *HarnessConfig `json:"harness,omitempty"`
-	Config   *AppConfig     `json:"config,omitempty"`
+	ID          string             `json:"id,omitempty"`
+	Kind        CommandKind        `json:"kind"`
+	Text        string             `json:"text,omitempty"`
+	TargetID    string             `json:"target_id,omitempty"`
+	Reason      string             `json:"reason,omitempty"`
+	Pinned      *bool              `json:"pinned,omitempty"`
+	FireAt      *time.Time         `json:"fire_at,omitempty"`
+	CronExpr    string             `json:"cron_expr,omitempty"`
+	Harness     *HarnessConfig     `json:"harness,omitempty"`
+	Config      *AppConfig         `json:"config,omitempty"`
+	CustomAgent *CustomAgentConfig `json:"custom_agent,omitempty"`
 }
 
 // EventKind identifies a state or streaming event emitted by Dorothy Core to subscribers.
@@ -58,20 +63,22 @@ const (
 	EventReminderChanged      EventKind = "reminder_changed"
 	EventReminderNotification EventKind = "reminder_notification"
 	EventConfigChanged        EventKind = "config_changed"
+	EventAgentsUpdated        EventKind = "agents_updated"
 	EventError                EventKind = "error"
 )
 
 // Event is a serializable event pushed from Dorothy Core to the UI layer.
 type Event struct {
-	Kind      EventKind       `json:"kind"`
-	Timestamp time.Time       `json:"timestamp"`
-	Message   *HistoryMessage `json:"message,omitempty"`
-	Turn      *TurnEvent      `json:"turn,omitempty"`
-	Snapshot  *StateSnapshot  `json:"snapshot,omitempty"`
-	Status    *RuntimeStatus  `json:"status,omitempty"`
-	Reminder  *Reminder       `json:"reminder,omitempty"`
-	Config    *AppConfig      `json:"config,omitempty"`
-	Error     string          `json:"error,omitempty"`
+	Kind      EventKind         `json:"kind"`
+	Timestamp time.Time         `json:"timestamp"`
+	Message   *HistoryMessage   `json:"message,omitempty"`
+	Turn      *TurnEvent        `json:"turn,omitempty"`
+	Snapshot  *StateSnapshot    `json:"snapshot,omitempty"`
+	Status    *RuntimeStatus    `json:"status,omitempty"`
+	Reminder  *Reminder         `json:"reminder,omitempty"`
+	Config    *AppConfig        `json:"config,omitempty"`
+	Agents    []DiscoveredAgent `json:"agents,omitempty"`
+	Error     string            `json:"error,omitempty"`
 }
 
 // RuntimeStatus summarizes the live operational state of Dorothy Core.
@@ -93,14 +100,15 @@ type RuntimeStatus struct {
 
 // StateSnapshot is the full serializable view sent to UI clients on initial subscribe or refresh.
 type StateSnapshot struct {
-	Status     RuntimeStatus    `json:"status"`
-	Config     AppConfig        `json:"config"`
-	Messages   []HistoryMessage `json:"messages"`
-	Agreements []Agreement      `json:"agreements"`
-	Cognitions []Cognition      `json:"cognitions"`
-	Reminders  []Reminder       `json:"reminders"`
-	Dream      DreamState       `json:"dream"`
-	Segment    SegmentState     `json:"segment"`
+	Status     RuntimeStatus     `json:"status"`
+	Config     AppConfig         `json:"config"`
+	Agents     []DiscoveredAgent `json:"agents,omitempty"`
+	Messages   []HistoryMessage  `json:"messages"`
+	Agreements []Agreement       `json:"agreements"`
+	Cognitions []Cognition       `json:"cognitions"`
+	Reminders  []Reminder        `json:"reminders"`
+	Dream      DreamState        `json:"dream"`
+	Segment    SegmentState      `json:"segment"`
 }
 
 // TurnEventType enumerates the streaming event types emitted by internal/acpclient and forwarded by internal/core.

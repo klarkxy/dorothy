@@ -87,6 +87,7 @@ func (e *Engine) registerIPCRoutes(mux *http.ServeMux, token string) {
 	}
 
 	mux.HandleFunc("GET /v1/status", auth(e.handleIPCStatus))
+	mux.HandleFunc("GET /v1/agents", auth(e.handleIPCAgentsList))
 
 	mux.HandleFunc("GET /v1/agreements", auth(e.handleIPCAgreementsList))
 	mux.HandleFunc("POST /v1/agreements", auth(e.handleIPCAgreementsAdd))
@@ -142,6 +143,14 @@ func (e *Engine) handleIPCStatus(w http.ResponseWriter, r *http.Request) {
 		ActiveCognitions: len(cogs),
 		ActiveReminders:  activeReminders,
 	})
+}
+
+func (e *Engine) handleIPCAgentsList(w http.ResponseWriter, r *http.Request) {
+	items := e.listAgents()
+	if items == nil {
+		items = []model.DiscoveredAgent{}
+	}
+	writeIPCJSON(w, http.StatusOK, items)
 }
 
 func (e *Engine) handleIPCAgreementsList(w http.ResponseWriter, r *http.Request) {
