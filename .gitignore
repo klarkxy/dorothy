@@ -9,3 +9,4 @@ bin/
 
 # Scratch / temporary runtime directories
 .dorothy-tmp/
+.artideck/
