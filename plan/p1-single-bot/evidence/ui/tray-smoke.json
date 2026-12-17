@@ -1,11 +1,12 @@
 {
   "data_dir": "H:\\Temp\\dorothy-dev-home\\acceptance",
-  "output_dir": "H:\\Code\\dorothy\\plan\\p1-single-bot\\evidence\\ui",
+  "output_dir": "H:\\Temp\\dorothy-dev-home\\ui-redesign-preview",
   "rendered_tabs": [
     "chat.png",
     "memory.png",
     "reminders.png",
-    "settings.png"
+    "settings.png",
+    "agents.png"
   ],
   "tray_active": true,
   "after_close": {
@@ -17,5 +18,5 @@
     "destroyed": false
   },
   "passed": true,
-  "timestamp": "2026-12-17T09:49:49.9420782Z"
+  "timestamp": "2026-12-17T11:51:45.7680932Z"
 }

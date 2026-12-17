@@ -68,6 +68,7 @@ func (f *fakeBridge) Commands() []model.Command {
 func sampleSnapshot() model.StateSnapshot {
 	base := time.Date(2026, 12, 17, 9, 30, 0, 0, time.Local)
 	cfg := model.DefaultConfig("")
+	cfg.Theme = "light"
 	cfg.Harness.Kind = model.HarnessClaude
 	cfg.Harness.Model = "claude-sonnet-4-5"
 	cfg.Harness.Effort = "low"
@@ -87,6 +88,45 @@ func sampleSnapshot() model.StateSnapshot {
 			IPCAddr:          "http://127.0.0.1:43210",
 		},
 		Config: cfg,
+		Agents: []model.DiscoveredAgent{
+			{
+				ID:        "claude",
+				Name:      "Claude Code",
+				Command:   "claude-agent-acp",
+				Installed: true,
+				Probed:    true,
+				Models: []model.ModelOption{
+					{ID: "default", Name: "CLI 默认"},
+					{ID: "claude-sonnet-4-5", Name: "Claude Sonnet 4.5", Efforts: []string{"high", "low", "medium"}},
+					{ID: "claude-opus-4-6", Name: "Claude Opus 4.6", Efforts: []string{"low", "medium", "high", "max"}},
+				},
+				Efforts:       []string{"low", "medium", "high"},
+				CurrentModel:  "claude-sonnet-4-5",
+				CurrentEffort: "low",
+			},
+			{
+				ID:        "opencode",
+				Name:      "OpenCode",
+				Command:   "opencode",
+				Args:      []string{"acp"},
+				Installed: true,
+				Probed:    false,
+			},
+			{
+				ID:        "my-local",
+				Name:      "My Local ACP",
+				Command:   "my-local-acp",
+				Installed: true,
+				Custom:    true,
+			},
+			{
+				ID:        "gemini",
+				Name:      "Gemini CLI",
+				Command:   "gemini",
+				Args:      []string{"--acp"},
+				Installed: false,
+			},
+		},
 		Segment: model.SegmentState{
 			SegmentID:    "seg-secret-99",
 			ACPSessionID: "acp-secret-42",
@@ -105,7 +145,7 @@ func sampleSnapshot() model.StateSnapshot {
 				ID:        "2026-12-17#002",
 				Timestamp: base.Add(6 * time.Second),
 				Speaker:   model.SpeakerDot,
-				Text:      "规矩已经记下，主人。以后汇报都会**先给结论**，再列最多三条要点。",
+				Text:      "规矩已经记下，以后汇报都会**先给结论**，再列最多三条要点。",
 				SegmentID: "seg-secret-99",
 			},
 		},
@@ -123,7 +163,7 @@ func sampleSnapshot() model.StateSnapshot {
 		Cognitions: []model.Cognition{
 			{
 				ID:          "c1",
-				Text:        "主人偏好早间安静高效同步，午后处理深度工程任务",
+				Text:        "偏好早间安静高效同步，午后处理深度工程任务",
 				Version:     2,
 				Pinned:      false,
 				Active:      true,
@@ -133,15 +173,15 @@ func sampleSnapshot() model.StateSnapshot {
 				History: []model.CognitionVersion{
 					{
 						Version:   1,
-						Text:      "主人喜欢早上简洁汇报",
+						Text:      "喜欢早上简洁汇报",
 						Reason:    "初次对话观察",
 						UpdatedAt: base.Add(-24 * time.Hour),
 						Source:    "dot",
 					},
 					{
 						Version:   2,
-						Text:      "主人偏好早间安静高效同步，午后处理深度工程任务",
-						Reason:    "夜间做梦合并近期作息线索",
+						Text:      "偏好早间安静高效同步，午后处理深度工程任务",
+						Reason:    "夜间整理合并近期作息线索",
 						UpdatedAt: base,
 						Source:    "dream",
 					},
@@ -173,21 +213,27 @@ func sampleSnapshot() model.StateSnapshot {
 	}
 }
 
-func TestChatViewSendAndStreaming(t *testing.T) {
+func TestChatViewCleanVerticalAndStreaming(t *testing.T) {
 	bridge := newFakeBridge(sampleSnapshot())
 	st := NewState(bridge)
-	tt := ui.NewTester(st.Render, 1120, 760)
+	st.nowFn = func() time.Time { return time.Date(2026, 12, 17, 11, 0, 0, 0, time.Local) }
+	tt := ui.NewTester(st.Render, defaultWidth, defaultHeight)
 	defer tt.Frame()
 
-	// Chinese conversation renders without exposing internal SegmentID / ACPSessionID (D8).
+	// Conversation renders cleanly with date divider and zero chrome clutter.
 	if !tt.HasText("以后汇报进展都先给一句话结论") {
 		t.Fatalf("expected master Chinese message in chat view; texts=%v", tt.Texts())
 	}
 	if !tt.HasText("规矩已经记下") {
 		t.Fatalf("expected Dot Chinese reply in chat view; texts=%v", tt.Texts())
 	}
-	if tt.HasText("seg-secret-99") || tt.HasText("acp-secret-42") {
-		t.Fatalf("D8 violation: Chat view must never expose SegmentID or ACPSessionID; texts=%v", tt.Texts())
+	if !tt.HasText("今天") {
+		t.Fatalf("expected quiet date divider 今天; texts=%v", tt.Texts())
+	}
+	for _, forbidden := range []string{"seg-secret-99", "acp-secret-42", "在线候命", "桌面管家", "常驻托盘守护中", "主人"} {
+		if tt.HasText(forbidden) {
+			t.Fatalf("chat view must hide noisy/internal label %q; texts=%v", forbidden, tt.Texts())
+		}
 	}
 
 	// Verify IME preedit does not prematurely submit or mutate chatInput.
@@ -197,7 +243,7 @@ func TestChatViewSendAndStreaming(t *testing.T) {
 	}
 	tt.Compose("", 0)
 
-	// Type Chinese text, verify Shift+Enter inserts a newline instead of sending.
+	// Shift+Enter inserts a newline instead of sending.
 	tt.Type("第一行内容")
 	tt.Key(ui.Shift, ui.KeyEnter)
 	tt.Type("第二行内容")
@@ -223,7 +269,7 @@ func TestChatViewSendAndStreaming(t *testing.T) {
 		t.Fatalf("expected chatInput cleared after Enter send, got %q", st.chatInput)
 	}
 
-	// Streaming tool + text delta update renders smoothly.
+	// Streaming tool + text delta update renders humanized status (never raw tool IDs).
 	st.ApplyEvent(model.Event{
 		Kind: model.EventStatusChanged,
 		Status: &model.RuntimeStatus{
@@ -235,14 +281,14 @@ func TestChatViewSendAndStreaming(t *testing.T) {
 		Kind: model.EventTurnTool,
 		Turn: &model.TurnEvent{
 			Type:      model.TurnEventToolStart,
-			ToolTitle: "查询明日提醒",
+			ToolTitle: "doro_reminder_list",
 		},
 	})
 	st.ApplyEvent(model.Event{
 		Kind: model.EventTurnDelta,
 		Turn: &model.TurnEvent{
 			Type: model.TurnEventTextDelta,
-			Text: "正在为您核对",
+			Text: "正在核对",
 		},
 	})
 	st.ApplyEvent(model.Event{
@@ -255,10 +301,13 @@ func TestChatViewSendAndStreaming(t *testing.T) {
 	tt.Frame()
 	tt.Advance(500 * time.Millisecond)
 
-	if !tt.HasText("正在执行：查询明日提醒") {
-		t.Fatalf("expected active tool indicator in streaming bubble; texts=%v", tt.Texts())
+	if !tt.HasText("正在核对提醒…") {
+		t.Fatalf("expected humanized tool activity line; texts=%v", tt.Texts())
 	}
-	if !tt.HasText("正在为您核对明天的日程安排。") {
+	if tt.HasText("doro_reminder_list") {
+		t.Fatalf("must not expose raw tool ID in chat stream; texts=%v", tt.Texts())
+	}
+	if !tt.HasText("正在核对明天的日程安排。") {
 		t.Fatalf("expected streamed reply text in chat view; texts=%v", tt.Texts())
 	}
 
@@ -282,43 +331,162 @@ func TestChatViewSendAndStreaming(t *testing.T) {
 	}
 }
 
-func TestMemoryViewAgreementsCognitionsAndDream(t *testing.T) {
+func TestEmptyStateQuickAgentSwitch(t *testing.T) {
+	snap := sampleSnapshot()
+	snap.Messages = nil
+	snap.Config.Harness.Kind = model.HarnessGemini // not installed
+	bridge := newFakeBridge(snap)
+	st := NewState(bridge)
+	tt := ui.NewTester(st.Render, defaultWidth, defaultHeight)
+	defer tt.Frame()
+
+	if !tt.HasText("有什么需要我办的？") {
+		t.Fatalf("expected calm empty state greeting; texts=%v", tt.Texts())
+	}
+	if err := tt.Click("OpenCode"); err != nil {
+		t.Fatalf("click detected installed OpenCode pill in empty state: %v", err)
+	}
+	cmds := bridge.Commands()
+	if len(cmds) != 1 || cmds[0].Kind != model.CmdSwitchHarness || cmds[0].Harness == nil || cmds[0].Harness.Kind != model.HarnessOpenCode {
+		t.Fatalf("expected CmdSwitchHarness(opencode), got %+v", cmds)
+	}
+}
+
+func TestAgentPickerLazyProbeSwitchAndCustomAgent(t *testing.T) {
 	bridge := newFakeBridge(sampleSnapshot())
 	st := NewState(bridge)
-	tt := ui.NewTester(st.Render, 1120, 760)
+	tt := ui.NewTester(st.Render, defaultWidth, defaultHeight)
+	defer tt.Frame()
+
+	// Open Agent & Model picker from the bottom composer chip.
+	if err := tt.Click("Claude · sonnet-4-5 ▾"); err != nil {
+		t.Fatalf("click composer agent chip: %v", err)
+	}
+	if st.ActiveOverlay() != OverlayAgentPicker {
+		t.Fatalf("expected OverlayAgentPicker, got %q", st.ActiveOverlay())
+	}
+
+	// Uninstalled agents are collapsed by default.
+	if tt.HasText("Gemini CLI") {
+		t.Fatalf("expected uninstalled Gemini CLI collapsed initially; texts=%v", tt.Texts())
+	}
+	if err := tt.Click("更多未安装的 ACP (1)"); err != nil {
+		t.Fatalf("expand uninstalled section: %v", err)
+	}
+	if !tt.HasText("Gemini CLI") {
+		t.Fatalf("expected Gemini CLI after expanding uninstalled section; texts=%v", tt.Texts())
+	}
+
+	// Clicking unprobed installed agent OpenCode lazily fires CmdProbeAgent.
+	if err := tt.Click("OpenCode"); err != nil {
+		t.Fatalf("click OpenCode agent row: %v", err)
+	}
+	cmds := bridge.Commands()
+	if len(cmds) != 1 || cmds[0].Kind != model.CmdProbeAgent || cmds[0].TargetID != "opencode" {
+		t.Fatalf("expected lazy CmdProbeAgent(opencode), got %+v", cmds)
+	}
+
+	// Simulate EventAgentsUpdated arriving with probed OpenCode models + efforts.
+	updatedAgents := append([]model.DiscoveredAgent(nil), sampleSnapshot().Agents...)
+	updatedAgents[1].Probed = true
+	updatedAgents[1].Probing = false
+	updatedAgents[1].Models = []model.ModelOption{
+		{ID: "ds-flash", Name: "DS Flash", Efforts: []string{"high", "low", "medium"}},
+	}
+	st.ApplyEvent(model.Event{
+		Kind:   model.EventAgentsUpdated,
+		Agents: updatedAgents,
+	})
+	tt.Frame()
+
+	if !tt.HasText("DS Flash") {
+		t.Fatalf("expected dynamically probed DS Flash model; texts=%v", tt.Texts())
+	}
+
+	// Clicking a model dispatches CmdSwitchHarness and closes the sheet.
+	if err := tt.Click("DS Flash"); err != nil {
+		t.Fatalf("click DS Flash model: %v", err)
+	}
+	if st.ActiveOverlay() != OverlayNone {
+		t.Fatalf("expected overlay closed after model selection, got %q", st.ActiveOverlay())
+	}
+	cmds = bridge.Commands()
+	if len(cmds) != 2 || cmds[1].Kind != model.CmdSwitchHarness || cmds[1].Harness == nil || cmds[1].Harness.Kind != model.HarnessOpenCode || cmds[1].Harness.Model != "ds-flash" {
+		t.Fatalf("expected CmdSwitchHarness(opencode, ds-flash), got %+v", cmds)
+	}
+
+	// Re-open picker and test adding + removing a custom ACP agent.
+	st.SetOverlay(OverlayAgentPicker)
+	tt.Frame()
+	if err := tt.Click("移除"); err != nil {
+		t.Fatalf("click 移除 on custom agent: %v", err)
+	}
+	if err := tt.Click("+ 自定义"); err != nil {
+		t.Fatalf("click + 自定义: %v", err)
+	}
+	st.mu.Lock()
+	st.customNameInput = "Local Bot"
+	st.customCmdInput = "local-bot"
+	st.customArgsInput = "acp --stdio"
+	st.mu.Unlock()
+	tt.Frame()
+	if err := tt.Click("添加"); err != nil {
+		t.Fatalf("click 添加 custom agent: %v", err)
+	}
+
+	cmds = bridge.Commands()
+	if len(cmds) != 4 {
+		t.Fatalf("expected 4 total commands, got %+v", cmds)
+	}
+	if cmds[2].Kind != model.CmdRemoveCustomAgent || cmds[2].TargetID != "my-local" {
+		t.Fatalf("expected CmdRemoveCustomAgent(my-local), got %+v", cmds[2])
+	}
+	if cmds[3].Kind != model.CmdAddCustomAgent || cmds[3].CustomAgent == nil || cmds[3].CustomAgent.Command != "local-bot" {
+		t.Fatalf("expected CmdAddCustomAgent(local-bot), got %+v", cmds[3])
+	}
+}
+
+func TestMemoryOverlayAgreementsCognitionsAndDream(t *testing.T) {
+	bridge := newFakeBridge(sampleSnapshot())
+	st := NewState(bridge)
+	tt := ui.NewTester(st.Render, defaultWidth, defaultHeight)
 	defer tt.Frame()
 
 	if err := tt.Click("记忆"); err != nil {
-		t.Fatalf("click 记忆 tab: %v", err)
+		t.Fatalf("click 记忆 trigger: %v", err)
 	}
-	if st.SelectedTab() != TabMemory {
-		t.Fatalf("expected TabMemory, got %q", st.SelectedTab())
+	if st.ActiveOverlay() != OverlayMemory {
+		t.Fatalf("expected OverlayMemory, got %q", st.ActiveOverlay())
 	}
 
-	if !tt.HasText("出处: 2026-12-17#001") {
-		t.Fatalf("expected agreement source message badge; texts=%v", tt.Texts())
+	// Agreements sub-tab shows clean human-readable quote without noisy ID badge.
+	if !tt.HasText("原话：“以后汇报进展都先给一句话结论，再列最多三条要点。”") {
+		t.Fatalf("expected agreement human quote; texts=%v", tt.Texts())
 	}
-	if !tt.HasText("以后汇报进展都先给一句话结论，再列最多三条要点。") {
-		t.Fatalf("expected agreement source quote; texts=%v", tt.Texts())
+	if tt.HasText("出处: 2026-12-17#001") {
+		t.Fatalf("expected ugly SourceMsgID badge hidden; texts=%v", tt.Texts())
+	}
+
+	// Switch to 认知 sub-tab.
+	if err := tt.Click("认知 1"); err != nil {
+		t.Fatalf("click 认知 sub-tab: %v", err)
 	}
 	if !tt.HasText("v2") {
-		t.Fatalf("expected cognition version badge v2; texts=%v", tt.Texts())
+		t.Fatalf("expected cognition version pill v2; texts=%v", tt.Texts())
 	}
 
-	// Expand cognition version history (AC-4).
-	if err := tt.Click("展开版本历史"); err != nil {
-		t.Fatalf("click 展开版本历史: %v", err)
+	// Expand cognition version history (v1 -> v2).
+	if err := tt.Click("历史"); err != nil {
+		t.Fatalf("click 历史: %v", err)
 	}
-	if !tt.HasText("v1") || !tt.HasText("主人喜欢早上简洁汇报") || !tt.HasText("夜间做梦合并近期作息线索") {
+	if !tt.HasText("v1") || !tt.HasText("喜欢早上简洁汇报") || !tt.HasText("夜间整理合并近期作息线索") {
 		t.Fatalf("expected full v1 -> v2 cognition history when expanded; texts=%v", tt.Texts())
 	}
 
-	// Trigger dream pass.
-	if err := tt.Click("立即做梦"); err != nil {
-		t.Fatalf("click 立即做梦: %v", err)
+	// Trigger dream pass & pin cognition.
+	if err := tt.Click("整理记忆"); err != nil {
+		t.Fatalf("click 整理记忆: %v", err)
 	}
-
-	// Pin cognition.
 	if err := tt.Click("置顶"); err != nil {
 		t.Fatalf("click 置顶: %v", err)
 	}
@@ -341,17 +509,18 @@ func TestMemoryViewAgreementsCognitionsAndDream(t *testing.T) {
 	}
 }
 
-func TestRemindersViewStatusAndActions(t *testing.T) {
+func TestRemindersOverlayStatusAndQuickAdd(t *testing.T) {
 	bridge := newFakeBridge(sampleSnapshot())
 	st := NewState(bridge)
-	tt := ui.NewTester(st.Render, 1120, 760)
+	st.nowFn = func() time.Time { return time.Date(2026, 12, 17, 10, 0, 0, 0, time.Local) }
+	tt := ui.NewTester(st.Render, defaultWidth, defaultHeight)
 	defer tt.Frame()
 
 	if err := tt.Click("提醒"); err != nil {
-		t.Fatalf("click 提醒 tab: %v", err)
+		t.Fatalf("click 提醒 trigger: %v", err)
 	}
-	if st.SelectedTab() != TabReminders {
-		t.Fatalf("expected TabReminders, got %q", st.SelectedTab())
+	if st.ActiveOverlay() != OverlayReminders {
+		t.Fatalf("expected OverlayReminders, got %q", st.ActiveOverlay())
 	}
 
 	if !tt.HasText("进行中") || !tt.HasText("已暂停") {
@@ -371,9 +540,21 @@ func TestRemindersViewStatusAndActions(t *testing.T) {
 		t.Fatalf("click 删除: %v", err)
 	}
 
+	// Quick-add via preset + content.
+	if err := tt.Click("明天 09:00"); err != nil {
+		t.Fatalf("click 明天 09:00 preset: %v", err)
+	}
+	st.mu.Lock()
+	st.reminderTextInput = "同步发布清单"
+	st.mu.Unlock()
+	tt.Frame()
+	if err := tt.Click("添加"); err != nil {
+		t.Fatalf("click 添加: %v", err)
+	}
+
 	cmds := bridge.Commands()
-	if len(cmds) != 3 {
-		t.Fatalf("expected 3 reminder commands, got %+v", cmds)
+	if len(cmds) != 4 {
+		t.Fatalf("expected 4 reminder commands, got %+v", cmds)
 	}
 	if cmds[0].Kind != model.CmdPauseReminder || cmds[0].TargetID != "r1" {
 		t.Fatalf("unexpected first command: %+v", cmds[0])
@@ -384,26 +565,15 @@ func TestRemindersViewStatusAndActions(t *testing.T) {
 	if cmds[2].Kind != model.CmdDeleteReminder || cmds[2].TargetID != "r1" {
 		t.Fatalf("unexpected third command: %+v", cmds[2])
 	}
-
-	// Quick-add a reminder via the form inputs and clicking 添加.
-	st.mu.Lock()
-	st.reminderWhenInput = "+30s"
-	st.reminderTextInput = "给主人泡茶"
-	st.mu.Unlock()
-	tt.Frame()
-	if err := tt.Click("添加"); err != nil {
-		t.Fatalf("click 添加: %v", err)
-	}
-	cmds = bridge.Commands()
-	if len(cmds) != 4 || cmds[3].Kind != model.CmdAddReminder || cmds[3].Text != "给主人泡茶" || cmds[3].FireAt == nil {
-		t.Fatalf("expected CmdAddReminder with parsed FireAt, got %+v", cmds)
+	if cmds[3].Kind != model.CmdAddReminder || cmds[3].Text != "同步发布清单" || cmds[3].FireAt == nil || cmds[3].FireAt.Hour() != 9 {
+		t.Fatalf("expected CmdAddReminder for tomorrow 09:00, got %+v", cmds[3])
 	}
 }
 
 func TestBannersAndDismissal(t *testing.T) {
 	bridge := newFakeBridge(sampleSnapshot())
 	st := NewState(bridge)
-	tt := ui.NewTester(st.Render, 1120, 760)
+	tt := ui.NewTester(st.Render, defaultWidth, defaultHeight)
 	defer tt.Frame()
 
 	st.ApplyEvent(model.Event{
@@ -420,7 +590,7 @@ func TestBannersAndDismissal(t *testing.T) {
 	})
 	tt.Frame()
 
-	if !tt.HasText("连接 ACP 引擎超时") || !tt.HasText("到点提醒：下午三点开会") {
+	if !tt.HasText("连接 ACP 引擎超时") || !tt.HasText("提醒：下午三点开会") {
 		t.Fatalf("expected error and reminder banners; texts=%v", tt.Texts())
 	}
 
@@ -430,48 +600,51 @@ func TestBannersAndDismissal(t *testing.T) {
 	if err := tt.Click("知道了"); err != nil {
 		t.Fatalf("click 知道了 on reminder banner: %v", err)
 	}
-	if tt.HasText("连接 ACP 引擎超时") || tt.HasText("到点提醒：下午三点开会") {
+	if tt.HasText("连接 ACP 引擎超时") || tt.HasText("提醒：下午三点开会") {
 		t.Fatalf("expected banners dismissed; texts=%v", tt.Texts())
 	}
 }
 
-func TestSettingsViewSwitchHarnessAndDiagnostics(t *testing.T) {
+func TestSettingsOverlayThemeAndCollapsedAdvanced(t *testing.T) {
 	bridge := newFakeBridge(sampleSnapshot())
 	st := NewState(bridge)
-	tt := ui.NewTester(st.Render, 1120, 760)
+	tt := ui.NewTester(st.Render, defaultWidth, defaultHeight)
 	defer tt.Frame()
 
 	if err := tt.Click("设置"); err != nil {
-		t.Fatalf("click 设置 tab: %v", err)
+		t.Fatalf("click 设置 trigger: %v", err)
 	}
-	if st.SelectedTab() != TabSettings {
-		t.Fatalf("expected TabSettings, got %q", st.SelectedTab())
+	if st.ActiveOverlay() != OverlaySettings {
+		t.Fatalf("expected OverlaySettings, got %q", st.ActiveOverlay())
 	}
 
-	// Diagnostics appear in Settings (not Chat).
+	// Diagnostics MUST be hidden by default inside the collapsed 高级 disclosure.
+	if tt.HasText("seg-secret-99") || tt.HasText("acp-secret-42") || tt.HasText("http://127.0.0.1:43210") {
+		t.Fatalf("expected technical diagnostics collapsed by default in Settings; texts=%v", tt.Texts())
+	}
+
+	// Switching theme dispatches CmdUpdateConfig immediately.
+	if err := tt.Click("深色"); err != nil {
+		t.Fatalf("click 深色 theme segment: %v", err)
+	}
+
+	// Expanding 高级 reveals diagnostics and 手动换段.
+	if err := tt.Click("高级"); err != nil {
+		t.Fatalf("click 高级 disclosure: %v", err)
+	}
 	if !tt.HasText("seg-secret-99") || !tt.HasText("acp-secret-42") || !tt.HasText("http://127.0.0.1:43210") {
-		t.Fatalf("expected runtime diagnostics in Settings view; texts=%v", tt.Texts())
+		t.Fatalf("expected runtime diagnostics after expanding 高级; texts=%v", tt.Texts())
 	}
-
-	// Switch harness to codex and save.
-	if err := tt.Click("codex"); err != nil {
-		t.Fatalf("click codex harness segment: %v", err)
-	}
-	if err := tt.Click("保存并切换 Agent"); err != nil {
-		t.Fatalf("click 保存并切换 Agent: %v", err)
-	}
-
-	// Also test manual segment rotation button.
 	if err := tt.Click("手动换段"); err != nil {
 		t.Fatalf("click 手动换段: %v", err)
 	}
 
 	cmds := bridge.Commands()
 	if len(cmds) != 2 {
-		t.Fatalf("expected 2 commands (CmdSwitchHarness + CmdRotateSegment), got %+v", cmds)
+		t.Fatalf("expected 2 commands (CmdUpdateConfig + CmdRotateSegment), got %+v", cmds)
 	}
-	if cmds[0].Kind != model.CmdSwitchHarness || cmds[0].Harness == nil || cmds[0].Harness.Kind != model.HarnessCodex {
-		t.Fatalf("expected CmdSwitchHarness with codex, got %+v", cmds[0])
+	if cmds[0].Kind != model.CmdUpdateConfig || cmds[0].Config == nil || cmds[0].Config.Theme != "dark" {
+		t.Fatalf("expected CmdUpdateConfig with theme=dark, got %+v", cmds[0])
 	}
 	if cmds[1].Kind != model.CmdRotateSegment {
 		t.Fatalf("expected CmdRotateSegment, got %+v", cmds[1])
@@ -482,25 +655,33 @@ func TestRenderViewPNGAndTrayIcon(t *testing.T) {
 	snap := sampleSnapshot()
 	tmpDir := t.TempDir()
 
-	for _, tab := range []Tab{TabChat, TabMemory, TabReminders, TabSettings} {
-		outPath := filepath.Join(tmpDir, string(tab)+".png")
-		if err := RenderViewPNG(snap, tab, 1120, 760, outPath); err != nil {
-			t.Fatalf("RenderViewPNG(%s): %v", tab, err)
+	for _, view := range []OverlayKind{TabChat, TabMemory, TabReminders, TabSettings, TabAgents} {
+		outPath := filepath.Join(tmpDir, string(view)+".png")
+		if err := RenderViewPNG(snap, view, defaultWidth, defaultHeight, outPath); err != nil {
+			t.Fatalf("RenderViewPNG(%s): %v", view, err)
 		}
 		raw, err := os.ReadFile(outPath)
 		if err != nil {
 			t.Fatalf("read PNG %s: %v", outPath, err)
 		}
 		if len(raw) == 0 {
-			t.Fatalf("empty PNG for tab %s", tab)
+			t.Fatalf("empty PNG for view %s", view)
 		}
 		cfg, err := png.DecodeConfig(bytes.NewReader(raw))
 		if err != nil {
 			t.Fatalf("decode PNG %s: %v", outPath, err)
 		}
-		if cfg.Width != 1120 || cfg.Height != 760 {
-			t.Fatalf("unexpected PNG dimensions for %s: %dx%d", tab, cfg.Width, cfg.Height)
+		if cfg.Width != defaultWidth || cfg.Height != defaultHeight {
+			t.Fatalf("unexpected PNG dimensions for %s: %dx%d", view, cfg.Width, cfg.Height)
 		}
+	}
+
+	// Verify dark theme renders cleanly too.
+	darkSnap := sampleSnapshot()
+	darkSnap.Config.Theme = "dark"
+	darkPath := filepath.Join(tmpDir, "chat-dark.png")
+	if err := RenderViewPNG(darkSnap, TabChat, defaultWidth, defaultHeight, darkPath); err != nil {
+		t.Fatalf("RenderViewPNG(dark): %v", err)
 	}
 
 	iconBytes := generateTrayIconPNG()
@@ -516,9 +697,14 @@ func TestRenderViewPNGAndTrayIcon(t *testing.T) {
 func TestParseReminderSchedule(t *testing.T) {
 	now := time.Date(2026, 12, 17, 10, 0, 0, 0, time.Local)
 
-	fireAt, cronExpr, err := parseReminderSchedule("+30s", now)
-	if err != nil || cronExpr != "" || fireAt == nil || !fireAt.Equal(now.Add(30*time.Second)) {
-		t.Fatalf("unexpected +30s parse: fireAt=%v cron=%q err=%v", fireAt, cronExpr, err)
+	fireAt, cronExpr, err := parseReminderSchedule("+30m", now)
+	if err != nil || cronExpr != "" || fireAt == nil || !fireAt.Equal(now.Add(30*time.Minute)) {
+		t.Fatalf("unexpected +30m parse: fireAt=%v cron=%q err=%v", fireAt, cronExpr, err)
+	}
+
+	fireAt, cronExpr, err = parseReminderSchedule("明天 09:00", now)
+	if err != nil || cronExpr != "" || fireAt == nil || fireAt.Day() != 18 || fireAt.Hour() != 9 || fireAt.Minute() != 0 {
+		t.Fatalf("unexpected 明天 09:00 parse: fireAt=%v cron=%q err=%v", fireAt, cronExpr, err)
 	}
 
 	fireAt, cronExpr, err = parseReminderSchedule("2026-12-17 18:00", now)

@@ -31,7 +31,7 @@ import (
 
 const (
 	appTitle       = "Dorothy"
-	renderWidth    = 1180
+	renderWidth    = 460
 	renderHeight   = 780
 	smokePollStep  = 25 * time.Millisecond
 	smokePollLimit = 2 * time.Second
@@ -164,13 +164,13 @@ func parseFlags(args []string, stderr io.Writer) (cliOptions, bool, error) {
 
 	fs.StringVar(&opts.dataDir, "data-dir", "", "Dorothy data directory (overrides DOROTHY_HOME and ~/.dorothy)")
 	fs.StringVar(&opts.doroBinDir, "doro-bin-dir", "", "Directory containing doro binary for ACP child PATH (defaults to executable dir)")
-	fs.StringVar(&opts.harness, "harness", "", "Startup harness override (claude|codex|opencode|custom)")
+	fs.StringVar(&opts.harness, "harness", "", "Startup harness override (e.g. claude|codex|opencode|gemini|kimi|agy|custom)")
 	fs.StringVar(&opts.modelSlug, "model", "", "Startup model slug override")
 	fs.StringVar(&opts.effort, "effort", "", "Startup reasoning effort override")
 	fs.StringVar(&opts.magpieURL, "magpie-url", "", "Startup Magpie gateway URL override")
 	fs.BoolVar(&opts.headless, "headless", false, "Run Core engine without GUI window (JSON-lines commands on stdin, events on stdout)")
-	fs.StringVar(&opts.smokeTrayDir, "smoke-tray", "", "Run live GUI + tray persistence smoke check and render 4 tab PNGs into directory")
-	fs.StringVar(&opts.renderDir, "render-tabs", "", "Render all 4 tab PNGs from data-dir snapshot into directory and exit")
+	fs.StringVar(&opts.smokeTrayDir, "smoke-tray", "", "Run live GUI + tray persistence smoke check and render view PNGs into directory")
+	fs.StringVar(&opts.renderDir, "render-tabs", "", "Render view PNGs (chat, memory, reminders, settings, agents) from data-dir snapshot into directory and exit")
 
 	if err := fs.Parse(args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
@@ -207,9 +207,32 @@ func validateOptions(opts cliOptions) error {
 
 	if opts.setFlags["harness"] {
 		switch model.HarnessKind(strings.TrimSpace(opts.harness)) {
-		case model.HarnessClaude, model.HarnessCodex, model.HarnessOpenCode, model.HarnessCustom:
+		case model.HarnessClaude,
+			model.HarnessCodex,
+			model.HarnessOpenCode,
+			model.HarnessCustom,
+			model.HarnessGemini,
+			model.HarnessKimi,
+			model.HarnessAgy,
+			model.HarnessCursor,
+			model.HarnessCopilot,
+			model.HarnessDevin,
+			model.HarnessQwen,
+			model.HarnessCline,
+			model.HarnessKilo,
+			model.HarnessGoose,
+			model.HarnessGrok,
+			model.HarnessMiniMax,
+			model.HarnessGLM,
+			model.HarnessKiro,
+			model.HarnessAuggie,
+			model.HarnessVibe,
+			model.HarnessJunie,
+			model.HarnessIFlow,
+			model.HarnessCodeBuddy,
+			model.HarnessQoder:
 		default:
-			return fmt.Errorf("invalid --harness %q (expected claude, codex, opencode, or custom)", opts.harness)
+			return fmt.Errorf("invalid --harness %q", opts.harness)
 		}
 	}
 	return nil
@@ -456,6 +479,7 @@ func executeSmokeTray(engine *core.Engine, dataDir, outDir string, win *mygo.Win
 		string(ui.TabMemory) + ".png",
 		string(ui.TabReminders) + ".png",
 		string(ui.TabSettings) + ".png",
+		string(ui.TabAgents) + ".png",
 	}
 
 	// Trigger a native close event; with an active system tray, ui.Run intercepts
@@ -541,7 +565,7 @@ func renderAllTabs(snap model.StateSnapshot, outDir string, width, height int) e
 		return fmt.Errorf("create render dir %q: %w", cleanOut, err)
 	}
 
-	for _, tab := range []ui.Tab{ui.TabChat, ui.TabReminders, ui.TabSettings} {
+	for _, tab := range []ui.Tab{ui.TabChat, ui.TabReminders, ui.TabSettings, ui.TabAgents} {
 		outPath := filepath.Join(cleanOut, string(tab)+".png")
 		if err := ui.RenderViewPNG(snap, tab, width, height, outPath); err != nil {
 			return fmt.Errorf("render %s: %w", tab, err)
