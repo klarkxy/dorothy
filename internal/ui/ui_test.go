@@ -1568,3 +1568,77 @@ func evidenceSnapshot(now time.Time) model.StateSnapshot {
 		},
 	}
 }
+
+func TestDeepViewMarkdownIntegration(t *testing.T) {
+	now := time.Date(2026, 12, 17, 21, 10, 0, 0, time.Local)
+	snap := sampleSnapshot()
+	snap.Config.EnableDeepUI = true
+	snap.Messages = []model.HistoryMessage{
+		{
+			ID:        "2026-12-17#010",
+			Timestamp: now.Add(-2 * time.Minute),
+			Speaker:   model.SpeakerMaster,
+			Text:      "下周三去上海，帮我在静安寺附近挑个酒店，按我平时的习惯来。",
+		},
+		{
+			ID:        "2026-12-17#011",
+			Timestamp: now.Add(-1 * time.Minute),
+			Speaker:   model.SpeakerDot,
+			Text: "按你的习惯筛了三家：安静、离地铁近、有像样的书桌。第一家最合适。\n\n```deepui\n" +
+				"title = \"静安寺附近 · 12月23日一晚\"\n" +
+				"root = Stack([tbl, tip, picks])\n" +
+				"tbl = Table([Col(\"name\", \"酒店\"), Col(\"metro\", \"到地铁\"), Col(\"quiet\", \"安静\"), Col(\"price\", \"每晚\", \"currency\", \"CNY\")], [[\"静安瑞吉\", \"3 分钟\", Badge(\"高层静区\", \"good\"), 1280], [\"璞丽\", \"6 分钟\", Badge(\"园景\", \"good\"), 1650], [\"静安香格里拉\", \"1 分钟\", Badge(\"临街\", \"warn\"), 1150]], {highlightRows: [0]})\n" +
+				"tip = Callout(\"香格里拉最近也最便宜，但你说过怕吵，临街房我不推荐。\", \"info\")\n" +
+				"picks = Options([\"就订静安瑞吉\", \"换成璞丽\", \"再找找便宜点的\"])\n" +
+				"```",
+		},
+	}
+
+	bridge := newFakeBridge(snap)
+	st := NewState(bridge)
+	st.nowFn = func() time.Time { return now }
+
+	tt := ui.NewTester(st.Render, defaultWidth, defaultHeight)
+	defer tt.Frame()
+	tt.Frame()
+
+	if !tt.HasText("静安寺附近 · 12月23日一晚") || !tt.HasText("静安瑞吉") {
+		t.Fatalf("expected Deep View card rendered inside markdown reply; texts=%v", tt.Texts())
+	}
+
+	if outDir := os.Getenv("DOROTHY_RENDER_EVIDENCE_DIR"); outDir != "" {
+		img := ui.Render(st.Render, defaultWidth, defaultHeight, 1)
+		var buf bytes.Buffer
+		if err := png.Encode(&buf, img); err != nil {
+			t.Fatalf("encode chat-deepview.png: %v", err)
+		}
+		if err := os.WriteFile(filepath.Join(outDir, "chat-deepview.png"), buf.Bytes(), 0o644); err != nil {
+			t.Fatalf("write chat-deepview.png: %v", err)
+		}
+	}
+
+	if err := tt.Click("就订静安瑞吉"); err != nil {
+		t.Fatalf("click Deep View option button: %v", err)
+	}
+	st.mu.Lock()
+	draft := st.chatInput
+	st.mu.Unlock()
+	if draft != "就订静安瑞吉" {
+		t.Fatalf("expected composer draft filled with option text, got %q", draft)
+	}
+	if cmds := bridge.Commands(); len(cmds) != 0 {
+		t.Fatalf("clicking Deep View option must not auto-send, got %+v", cmds)
+	}
+
+	// Disabling EnableDeepUI restores default markdown code block rendering.
+	st.mu.Lock()
+	st.config.EnableDeepUI = false
+	st.mu.Unlock()
+	tt.Frame()
+	if tt.Click("就订静安瑞吉") == nil {
+		t.Fatalf("expected interactive Deep View option button absent when EnableDeepUI=false")
+	}
+	if !tt.HasText("root = Stack") {
+		t.Fatalf("expected raw deepui source code block when EnableDeepUI=false; texts=%v", tt.Texts())
+	}
+}
