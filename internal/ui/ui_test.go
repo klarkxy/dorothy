@@ -340,8 +340,8 @@ func TestEmptyStateQuickAgentSwitch(t *testing.T) {
 	tt := ui.NewTester(st.Render, defaultWidth, defaultHeight)
 	defer tt.Frame()
 
-	if !tt.HasText("我是桃乐丝。") || !tt.HasText("直接把要推进的事交给我吧。") {
-		t.Fatalf("expected authentic ds-dot empty state greeting; texts=%v", tt.Texts())
+	if !tt.HasText("我是桃乐丝。") || !tt.HasText("当前 Agent 不可用") {
+		t.Fatalf("expected greeting and a recovery action for missing agent; texts=%v", tt.Texts())
 	}
 	if tt.HasText("明天 9 点提醒我开周会") {
 		t.Fatalf("empty state must not show abstract canned suggestions; texts=%v", tt.Texts())
@@ -362,7 +362,7 @@ func TestAgentPickerLazyProbeSwitchAndCustomAgent(t *testing.T) {
 	defer tt.Frame()
 
 	// Open Agent & Model picker from the bottom composer chip.
-	if err := tt.Click("Claude"); err != nil {
+	if err := tt.Click("切换 Agent 与模型"); err != nil {
 		t.Fatalf("click composer agent chip: %v", err)
 	}
 	if st.ActiveOverlay() != OverlayAgentPicker {
@@ -911,11 +911,11 @@ func TestStreamEventCardsSegmentReminderErrorAndWelcomeBack(t *testing.T) {
 	snap := sampleSnapshot()
 	snap.Messages = []model.HistoryMessage{
 		{
-			ID:        "m-dot",
-			Timestamp: base,
-			Speaker:   model.SpeakerDot,
-			Text:      "好，出差前一天提醒你带充电器。",
-			Thought:   "需要添加一个一次性提醒。",
+			ID:             "m-dot",
+			Timestamp:      base,
+			Speaker:        model.SpeakerDot,
+			Text:           "好，出差前一天提醒你带充电器。",
+			Thought:        "需要添加一个一次性提醒。",
 			ThoughtSeconds: 2,
 			Tools: []model.ToolStep{
 				{
@@ -1071,12 +1071,15 @@ func TestSettingsV2ControlsAndMemoryDreamToggle(t *testing.T) {
 		t.Fatalf("click 减小字号: %v", err)
 	}
 
-	// 3. Font family cycle
+	// 3. Preview before committing a font change
 	if err := tt.Click("对话字体"); err != nil {
 		t.Fatalf("click 对话字体: %v", err)
 	}
-	if !tt.HasText("微软雅黑") {
-		t.Fatalf("expected font family label 微软雅黑 after cycling; texts=%v", tt.Texts())
+	if !tt.HasText("微软雅黑") || !tt.HasText("楷体") || len(bridge.Commands()) != 3 {
+		t.Fatalf("preview should not apply a font; texts=%v", tt.Texts())
+	}
+	if err := tt.Click("选择字体 微软雅黑"); err != nil {
+		t.Fatal(err)
 	}
 
 	// 4. Switches: ShowThought, SystemNotifications, EnableDeepUI
