@@ -1,0 +1,844 @@
+// Package core implements Dorothy's orchestration engine: the persistent serial
+// main queue, hidden continuous ACP session and D40 rotation state machine,
+// proactive reminder scheduler, isolated background dream runner, idle process
+// reaper, local 127.0.0.1 HTTP IPC server for doro, and UI Command/Event bus.
+package core
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"net"
+	"net/http"
+	"os"
+	"path/filepath"
+	"reflect"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"dorothy/internal/acpclient"
+	"dorothy/internal/browser"
+	"dorothy/internal/model"
+	"dorothy/internal/persona"
+	"dorothy/internal/storage"
+)
+
+const (
+	defaultSchedulerInterval = time.Second
+	defaultSnapshotMessages  = 200
+	defaultSubscriberBuffer  = 64
+	defaultRecentTurns       = 4
+)
+
+var (
+	// ErrEngineNotStarted is returned when operations require a running Engine.
+	ErrEngineNotStarted = errors.New("core: engine is not started")
+	// ErrEngineClosed is returned when operations are invoked after Close.
+	ErrEngineClosed = errors.New("core: engine is closed")
+)
+
+// EngineOptions configures a Dorothy Core Engine instance.
+type EngineOptions struct {
+	Config            model.AppConfig
+	ConfigPath        string
+	DoroBinDir        string
+	NewACPClient      func() acpclient.SessionRunner
+	Browser           browser.BrowserController
+	SchedulerInterval time.Duration
+	Now               func() time.Time
+}
+
+// Engine is the central orchestration runtime for Dorothy Phase 1.
+// It satisfies the UI layer's CoreBridge boundary (Send, Subscribe, Snapshot).
+type Engine struct {
+	doroBinDir        string
+	newACPClient      func() acpclient.SessionRunner
+	browser           browser.BrowserController
+	schedulerInterval time.Duration
+	nowFn             func() time.Time
+
+	cfgMu      sync.RWMutex
+	cfg        model.AppConfig
+	configPath string
+
+	lifeMu      sync.Mutex
+	started     bool
+	closed      bool
+	runCtx      context.Context
+	runCancel   context.CancelFunc
+	wg          sync.WaitGroup
+	store       *storage.Store
+	history     *storage.HistoryLog
+	ipcServer   *http.Server
+	ipcListener net.Listener
+	ipcPath     string
+
+	ipcInfoMu sync.RWMutex
+	ipcInfo   model.IPCInfo
+
+	// segMu serializes read-modify-write updates to SegmentState so concurrent
+	// NeedsRotation flags from UI edits or dream passes are never clobbered.
+	segMu sync.Mutex
+
+	// acpMu serializes main-session ACP lifecycle and prompt execution.
+	acpMu     sync.Mutex
+	acpClient acpclient.SessionRunner
+
+	// turnMu stores fast-read status and cancellation hooks for the active turn
+	// without contending with long-running ACP prompts held under acpMu.
+	turnMu          sync.RWMutex
+	busy            bool
+	agentStarting   bool
+	activeClient    acpclient.SessionRunner
+	activeSessionID string
+	turnCancel      context.CancelFunc
+	lastError       string
+
+	// dreamMu serializes background dream passes; dreamQueued deduplicates
+	// periodic scheduler enqueues.
+	dreamMu     sync.Mutex
+	dreamQueued atomic.Bool
+
+	wakeQueue chan struct{}
+
+	subMu       sync.RWMutex
+	subsClosed  bool
+	nextSubID   uint64
+	subscribers map[uint64]chan model.Event
+}
+
+// NewEngine constructs an unstarted Engine with validated options and defaults.
+func NewEngine(opts EngineOptions) (*Engine, error) {
+	cfg := opts.Config
+	cfgPath := strings.TrimSpace(opts.ConfigPath)
+
+	if strings.TrimSpace(cfg.DataDir) == "" {
+		if cfgPath != "" {
+			cfg.DataDir = filepath.Dir(cfgPath)
+		} else {
+			return nil, errors.New("core: Config.DataDir is required")
+		}
+	}
+	cfg.DataDir = filepath.Clean(cfg.DataDir)
+	if abs, err := filepath.Abs(cfg.DataDir); err == nil {
+		cfg.DataDir = abs
+	}
+
+	if strings.TrimSpace(cfg.WorkspaceDir) == "" {
+		cfg.WorkspaceDir = filepath.Join(cfg.DataDir, "workspace")
+	} else {
+		cfg.WorkspaceDir = filepath.Clean(cfg.WorkspaceDir)
+		if abs, err := filepath.Abs(cfg.WorkspaceDir); err == nil {
+			cfg.WorkspaceDir = abs
+		}
+	}
+
+	if cfg.Harness.Kind == "" {
+		cfg.Harness.Kind = model.HarnessClaude
+	}
+
+	if cfgPath == "" {
+		cfgPath = filepath.Join(cfg.DataDir, "config.json")
+	} else {
+		cfgPath = filepath.Clean(cfgPath)
+	}
+
+	newClient := opts.NewACPClient
+	if newClient == nil {
+		newClient = func() acpclient.SessionRunner {
+			return acpclient.NewClient()
+		}
+	}
+
+	br := opts.Browser
+	if br == nil {
+		br = browser.NewManager(browser.ManagerOptions{
+			DataDir:      cfg.DataDir,
+			Config:       cfg.Browser,
+			WrapExternal: persona.WrapExternalContent,
+		})
+	}
+
+	schedInterval := opts.SchedulerInterval
+	if schedInterval <= 0 {
+		schedInterval = defaultSchedulerInterval
+	}
+
+	nowFn := opts.Now
+	if nowFn == nil {
+		nowFn = time.Now
+	}
+
+	return &Engine{
+		doroBinDir:        strings.TrimSpace(opts.DoroBinDir),
+		newACPClient:      newClient,
+		browser:           br,
+		schedulerInterval: schedInterval,
+		nowFn:             nowFn,
+		cfg:               cfg,
+		configPath:        cfgPath,
+		wakeQueue:         make(chan struct{}, 1),
+		subscribers:       make(map[uint64]chan model.Event),
+	}, nil
+}
+
+// Start opens persistence, syncs workspace persona files, recovers stranded
+// queue work, starts the local HTTP IPC server, and launches background loops.
+func (e *Engine) Start(ctx context.Context) error {
+	e.lifeMu.Lock()
+
+	if e.closed {
+		e.lifeMu.Unlock()
+		return ErrEngineClosed
+	}
+	if e.started {
+		e.lifeMu.Unlock()
+		return nil
+	}
+
+	cfg := e.getConfig()
+	if err := os.MkdirAll(cfg.DataDir, 0o755); err != nil {
+		e.lifeMu.Unlock()
+		return fmt.Errorf("core: create data dir %q: %w", cfg.DataDir, err)
+	}
+
+	store, err := storage.Open(filepath.Join(cfg.DataDir, "dorothy.db"))
+	if err != nil {
+		e.lifeMu.Unlock()
+		return fmt.Errorf("core: open store: %w", err)
+	}
+
+	history, err := storage.NewHistoryLog(filepath.Join(cfg.DataDir, "history"))
+	if err != nil {
+		_ = store.Close()
+		e.lifeMu.Unlock()
+		return fmt.Errorf("core: open history log: %w", err)
+	}
+
+	if err := persona.SyncWorkspaceFiles(cfg.WorkspaceDir); err != nil {
+		_ = store.Close()
+		e.lifeMu.Unlock()
+		return fmt.Errorf("core: sync workspace files: %w", err)
+	}
+
+	if _, err := store.RecoverProcessing(); err != nil {
+		_ = store.Close()
+		e.lifeMu.Unlock()
+		return fmt.Errorf("core: recover processing queue items: %w", err)
+	}
+
+	e.store = store
+	e.history = history
+
+	if err := e.startIPCLocked(cfg.DataDir); err != nil {
+		_ = store.Close()
+		e.store = nil
+		e.history = nil
+		e.lifeMu.Unlock()
+		return err
+	}
+
+	baseCtx := ctx
+	if baseCtx == nil {
+		baseCtx = context.Background()
+	}
+	runCtx, runCancel := context.WithCancel(baseCtx)
+	e.runCtx = runCtx
+	e.runCancel = runCancel
+	e.started = true
+
+	e.wg.Add(2)
+	go func() {
+		defer e.wg.Done()
+		e.queueLoop(runCtx)
+	}()
+	go func() {
+		defer e.wg.Done()
+		e.schedulerLoop(runCtx)
+	}()
+
+	e.lifeMu.Unlock()
+
+	// Wake the queue worker immediately so recovered/pending items are processed.
+	e.signalQueue()
+	e.emitStatusChanged()
+	return nil
+}
+
+// Close gracefully cancels background loops, shuts down the HTTP IPC server,
+// removes ipc.json, closes the ACP runner and managed browser, and closes bbolt.
+func (e *Engine) Close() error {
+	e.lifeMu.Lock()
+	if e.closed {
+		e.lifeMu.Unlock()
+		return nil
+	}
+	e.closed = true
+	wasStarted := e.started
+	runCancel := e.runCancel
+	ipcServer := e.ipcServer
+	ipcPath := e.ipcPath
+	store := e.store
+	e.lifeMu.Unlock()
+
+	var firstErr error
+	recordErr := func(err error) {
+		if err != nil && firstErr == nil {
+			firstErr = err
+		}
+	}
+
+	if runCancel != nil {
+		runCancel()
+	}
+	e.cancelCurrentTurn()
+
+	if ipcServer != nil {
+		shutdownCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		err := ipcServer.Shutdown(shutdownCtx)
+		cancel()
+		if err != nil && !errors.Is(err, http.ErrServerClosed) {
+			_ = ipcServer.Close()
+			recordErr(err)
+		}
+	}
+	if ipcPath != "" {
+		if err := os.Remove(ipcPath); err != nil && !errors.Is(err, os.ErrNotExist) {
+			recordErr(err)
+		}
+	}
+
+	if wasStarted {
+		e.wg.Wait()
+	}
+
+	e.acpMu.Lock()
+	recordErr(e.closeACPClientLocked())
+	e.acpMu.Unlock()
+
+	if e.browser != nil {
+		recordErr(e.browser.Close())
+	}
+
+	if store != nil {
+		recordErr(store.Close())
+	}
+
+	e.closeSubscribers()
+	return firstErr
+}
+
+// IPCInfo returns the active HTTP IPC connection info (address, bearer token, PID).
+func (e *Engine) IPCInfo() model.IPCInfo {
+	e.ipcInfoMu.RLock()
+	defer e.ipcInfoMu.RUnlock()
+	return e.ipcInfo
+}
+
+// Subscribe registers a non-blocking buffered event listener for UI updates.
+func (e *Engine) Subscribe() (<-chan model.Event, func()) {
+	ch := make(chan model.Event, defaultSubscriberBuffer)
+
+	e.subMu.Lock()
+	if e.subsClosed {
+		e.subMu.Unlock()
+		close(ch)
+		return ch, func() {}
+	}
+	e.nextSubID++
+	id := e.nextSubID
+	e.subscribers[id] = ch
+	e.subMu.Unlock()
+
+	var once sync.Once
+	unsubscribe := func() {
+		once.Do(func() {
+			e.subMu.Lock()
+			if sub, ok := e.subscribers[id]; ok {
+				delete(e.subscribers, id)
+				close(sub)
+			}
+			e.subMu.Unlock()
+		})
+	}
+	return ch, unsubscribe
+}
+
+// Snapshot builds a full serializable view of Dorothy's state for UI hydration.
+func (e *Engine) Snapshot() model.StateSnapshot {
+	snap := model.StateSnapshot{
+		Status:     e.runtimeStatus(),
+		Config:     e.getConfig(),
+		Messages:   []model.HistoryMessage{},
+		Agreements: []model.Agreement{},
+		Cognitions: []model.Cognition{},
+		Reminders:  []model.Reminder{},
+	}
+
+	if e.history != nil {
+		if msgs, err := e.history.Recent(defaultSnapshotMessages); err == nil && msgs != nil {
+			snap.Messages = msgs
+		}
+	}
+	if e.store != nil {
+		if ags, err := e.store.ListAgreements(false); err == nil && ags != nil {
+			snap.Agreements = ags
+		}
+		if cogs, err := e.store.ListCognitions(false); err == nil && cogs != nil {
+			snap.Cognitions = cogs
+		}
+		if rems, err := e.store.ListReminders(true); err == nil && rems != nil {
+			snap.Reminders = rems
+		}
+		if dream, err := e.store.GetDreamState(); err == nil {
+			snap.Dream = dream
+		}
+		if seg, err := e.store.GetSegmentState(); err == nil {
+			snap.Segment = seg
+		}
+	}
+	return snap
+}
+
+// Send handles a UI -> Core serializable Command (architecture.md §9.1).
+func (e *Engine) Send(cmd model.Command) error {
+	if err := e.ensureRunning(); err != nil {
+		return err
+	}
+
+	switch cmd.Kind {
+	case model.CmdSendMessage:
+		text := strings.TrimSpace(cmd.Text)
+		if text == "" {
+			return errors.New("core: message text must not be empty")
+		}
+		seg, _ := e.store.GetSegmentState()
+		msg, err := e.history.Append(model.SpeakerMaster, cmd.Text, seg.SegmentID, "")
+		if err != nil {
+			return fmt.Errorf("core: append master message: %w", err)
+		}
+		e.broadcast(model.Event{
+			Kind:      model.EventMessageAdded,
+			Timestamp: e.now().UTC(),
+			Message:   &msg,
+		})
+		if err := e.enqueueMasterMessage(msg.ID, msg.Text); err != nil {
+			return fmt.Errorf("core: enqueue master message: %w", err)
+		}
+		e.emitStatusChanged()
+		return nil
+
+	case model.CmdCancelTurn:
+		e.cancelCurrentTurn()
+		return nil
+
+	case model.CmdRequestSnapshot:
+		snap := e.Snapshot()
+		e.broadcast(model.Event{
+			Kind:      model.EventSnapshot,
+			Timestamp: e.now().UTC(),
+			Snapshot:  &snap,
+		})
+		return nil
+
+	case model.CmdUpdateConfig:
+		if cmd.Config == nil {
+			return errors.New("core: config is required")
+		}
+		return e.applyConfigUpdate(*cmd.Config, "config_updated")
+
+	case model.CmdSwitchHarness:
+		if cmd.Harness == nil {
+			return errors.New("core: harness config is required")
+		}
+		updated := e.getConfig()
+		updated.Harness = cloneHarnessConfig(*cmd.Harness)
+		return e.applyConfigUpdate(updated, "harness_switched")
+
+	case model.CmdRotateSegment:
+		reason := strings.TrimSpace(cmd.Reason)
+		if reason == "" {
+			reason = "manual_rotate"
+		}
+		if _, err := e.markNeedsRotation(reason); err != nil {
+			return err
+		}
+		if err := e.enqueueRotateSegment(reason, true); err != nil {
+			return err
+		}
+		e.emitStatusChanged()
+		return nil
+
+	case model.CmdTriggerDream:
+		if err := e.enqueueDreamTick(true); err != nil {
+			return err
+		}
+		e.emitStatusChanged()
+		return nil
+
+	case model.CmdRemoveAgreement:
+		if _, err := e.store.RemoveAgreement(cmd.TargetID); err != nil {
+			return err
+		}
+		if _, err := e.markNeedsRotation("memory_updated"); err != nil {
+			return err
+		}
+		e.emitMemoryChanged()
+		return nil
+
+	case model.CmdUpdateAgreement:
+		if _, err := e.store.UpdateAgreement(cmd.TargetID, cmd.Text); err != nil {
+			return err
+		}
+		if _, err := e.markNeedsRotation("memory_updated"); err != nil {
+			return err
+		}
+		e.emitMemoryChanged()
+		return nil
+
+	case model.CmdAddCognition:
+		pinned := cmd.Pinned != nil && *cmd.Pinned
+		if _, err := e.store.AddCognition(cmd.Text, cmd.Reason, "ui", pinned); err != nil {
+			return err
+		}
+		if _, err := e.markNeedsRotation("memory_updated"); err != nil {
+			return err
+		}
+		e.emitMemoryChanged()
+		return nil
+
+	case model.CmdUpdateCognition:
+		if _, err := e.store.UpdateCognition(cmd.TargetID, cmd.Text, cmd.Reason, "ui", cmd.Pinned); err != nil {
+			return err
+		}
+		if _, err := e.markNeedsRotation("memory_updated"); err != nil {
+			return err
+		}
+		e.emitMemoryChanged()
+		return nil
+
+	case model.CmdRemoveCognition:
+		if _, err := e.store.RemoveCognition(cmd.TargetID); err != nil {
+			return err
+		}
+		if _, err := e.markNeedsRotation("memory_updated"); err != nil {
+			return err
+		}
+		e.emitMemoryChanged()
+		return nil
+
+	case model.CmdPinCognition:
+		var targetPinned bool
+		if cmd.Pinned != nil {
+			targetPinned = *cmd.Pinned
+		} else {
+			existing, found, err := e.store.GetCognition(cmd.TargetID)
+			if err != nil {
+				return err
+			}
+			if !found {
+				return storage.ErrNotFound
+			}
+			targetPinned = !existing.Pinned
+		}
+		if _, err := e.store.UpdateCognition(cmd.TargetID, "", cmd.Reason, "ui", &targetPinned); err != nil {
+			return err
+		}
+		if _, err := e.markNeedsRotation("memory_updated"); err != nil {
+			return err
+		}
+		e.emitMemoryChanged()
+		return nil
+
+	case model.CmdAddReminder:
+		fireAt, err := e.resolveReminderSchedule(cmd.FireAt, "", cmd.CronExpr)
+		if err != nil {
+			return err
+		}
+		rem, err := e.store.AddReminder(cmd.Text, fireAt, cmd.CronExpr)
+		if err != nil {
+			return err
+		}
+		e.emitReminderChanged(&rem)
+		return nil
+
+	case model.CmdPauseReminder:
+		rem, err := e.store.SetReminderStatus(cmd.TargetID, model.ReminderPaused)
+		if err != nil {
+			return err
+		}
+		e.emitReminderChanged(&rem)
+		return nil
+
+	case model.CmdResumeReminder:
+		rem, err := e.resumeReminder(cmd.TargetID)
+		if err != nil {
+			return err
+		}
+		e.emitReminderChanged(&rem)
+		return nil
+
+	case model.CmdDeleteReminder:
+		rem, err := e.store.SetReminderStatus(cmd.TargetID, model.ReminderCancelled)
+		if err != nil {
+			return err
+		}
+		e.emitReminderChanged(&rem)
+		return nil
+
+	default:
+		return fmt.Errorf("core: unsupported command kind %q", cmd.Kind)
+	}
+}
+
+func (e *Engine) applyConfigUpdate(next model.AppConfig, reason string) error {
+	oldCfg := e.getConfig()
+
+	if strings.TrimSpace(next.DataDir) == "" {
+		next.DataDir = oldCfg.DataDir
+	}
+	if strings.TrimSpace(next.WorkspaceDir) == "" {
+		next.WorkspaceDir = oldCfg.WorkspaceDir
+	}
+	if next.Harness.Kind == "" {
+		next.Harness.Kind = model.HarnessClaude
+	}
+
+	if err := model.SaveConfig(e.configPath, next); err != nil {
+		return fmt.Errorf("core: save config: %w", err)
+	}
+
+	if next.WorkspaceDir != oldCfg.WorkspaceDir {
+		if err := persona.SyncWorkspaceFiles(next.WorkspaceDir); err != nil {
+			return fmt.Errorf("core: sync workspace files: %w", err)
+		}
+	}
+
+	e.cfgMu.Lock()
+	e.cfg = cloneAppConfig(next)
+	e.cfgMu.Unlock()
+
+	harnessChanged := !reflect.DeepEqual(oldCfg.Harness, next.Harness) || oldCfg.WorkspaceDir != next.WorkspaceDir
+	if harnessChanged {
+		rotReason := reason
+		if oldCfg.Harness.Kind != next.Harness.Kind {
+			rotReason = "harness_switched"
+		}
+		if _, err := e.updateSegmentState(func(st *model.SegmentState) {
+			st.NeedsRotation = true
+			st.RotationReason = rotReason
+		}); err != nil {
+			return err
+		}
+		// If the main session is idle, close the old ACP process immediately;
+		// also enqueue a switch_harness barrier so any in-flight turn cleans up
+		// the old process before the next prompt is delivered.
+		if e.acpMu.TryLock() {
+			_ = e.closeACPClientLocked()
+			e.acpMu.Unlock()
+		} else {
+			_ = e.enqueueSwitchHarness(rotReason)
+		}
+	}
+
+	cfgCopy := e.getConfig()
+	e.broadcast(model.Event{
+		Kind:      model.EventConfigChanged,
+		Timestamp: e.now().UTC(),
+		Config:    &cfgCopy,
+	})
+	e.emitStatusChanged()
+	return nil
+}
+
+func (e *Engine) ensureRunning() error {
+	e.lifeMu.Lock()
+	defer e.lifeMu.Unlock()
+	if e.closed {
+		return ErrEngineClosed
+	}
+	if !e.started {
+		return ErrEngineNotStarted
+	}
+	return nil
+}
+
+func (e *Engine) now() time.Time {
+	return e.nowFn()
+}
+
+func (e *Engine) getConfig() model.AppConfig {
+	e.cfgMu.RLock()
+	defer e.cfgMu.RUnlock()
+	return cloneAppConfig(e.cfg)
+}
+
+func (e *Engine) updateSegmentState(fn func(*model.SegmentState)) (model.SegmentState, error) {
+	e.segMu.Lock()
+	defer e.segMu.Unlock()
+
+	st, err := e.store.GetSegmentState()
+	if err != nil {
+		return model.SegmentState{}, err
+	}
+	fn(&st)
+	if err := e.store.SaveSegmentState(st); err != nil {
+		return model.SegmentState{}, err
+	}
+	return st, nil
+}
+
+func (e *Engine) markNeedsRotation(reason string) (model.SegmentState, error) {
+	return e.updateSegmentState(func(st *model.SegmentState) {
+		st.NeedsRotation = true
+		if strings.TrimSpace(reason) != "" {
+			st.RotationReason = strings.TrimSpace(reason)
+		}
+	})
+}
+
+func (e *Engine) runtimeStatus() model.RuntimeStatus {
+	cfg := e.getConfig()
+
+	e.turnMu.RLock()
+	busy := e.busy
+	agentStarting := e.agentStarting
+	activeClient := e.activeClient
+	lastErr := e.lastError
+	e.turnMu.RUnlock()
+
+	agentConnected := activeClient != nil && activeClient.Alive()
+	browserConnected := e.browser != nil && e.browser.Connected()
+
+	status := model.RuntimeStatus{
+		Busy:             busy,
+		AgentConnected:   agentConnected,
+		AgentStarting:    agentStarting,
+		BrowserConnected: browserConnected,
+		Harness:          cfg.Harness.Kind,
+		Model:            cfg.Harness.Model,
+		IPCAddr:          e.IPCInfo().Addr,
+		LastError:        lastErr,
+	}
+
+	if e.store != nil {
+		if seg, err := e.store.GetSegmentState(); err == nil {
+			status.SegmentID = seg.SegmentID
+			status.ACPSessionID = seg.ACPSessionID
+			status.TurnCount = seg.TurnCount
+			status.EstimatedTokens = seg.EstimatedTokens
+			if seg.Harness != "" && status.Harness == "" {
+				status.Harness = seg.Harness
+			}
+		}
+		if pending, err := e.store.PendingQueueCount(); err == nil {
+			status.PendingQueue = pending
+		}
+	}
+	return status
+}
+
+func (e *Engine) isBusy() bool {
+	e.turnMu.RLock()
+	defer e.turnMu.RUnlock()
+	return e.busy
+}
+
+func (e *Engine) setLastError(msg string) {
+	e.turnMu.Lock()
+	e.lastError = msg
+	e.turnMu.Unlock()
+}
+
+func (e *Engine) broadcast(ev model.Event) {
+	e.subMu.RLock()
+	defer e.subMu.RUnlock()
+	if e.subsClosed {
+		return
+	}
+	for _, ch := range e.subscribers {
+		select {
+		case ch <- ev:
+		default:
+			// Drop for slow subscribers so Core never blocks on UI.
+		}
+	}
+}
+
+func (e *Engine) closeSubscribers() {
+	e.subMu.Lock()
+	defer e.subMu.Unlock()
+	if e.subsClosed {
+		return
+	}
+	e.subsClosed = true
+	for id, ch := range e.subscribers {
+		delete(e.subscribers, id)
+		close(ch)
+	}
+}
+
+func (e *Engine) emitStatusChanged() {
+	st := e.runtimeStatus()
+	e.broadcast(model.Event{
+		Kind:      model.EventStatusChanged,
+		Timestamp: e.now().UTC(),
+		Status:    &st,
+	})
+}
+
+func (e *Engine) emitMemoryChanged() {
+	snap := e.Snapshot()
+	e.broadcast(model.Event{
+		Kind:      model.EventMemoryChanged,
+		Timestamp: e.now().UTC(),
+		Snapshot:  &snap,
+	})
+}
+
+func (e *Engine) emitReminderChanged(rem *model.Reminder) {
+	snap := e.Snapshot()
+	var copyRem *model.Reminder
+	if rem != nil {
+		r := *rem
+		copyRem = &r
+	}
+	e.broadcast(model.Event{
+		Kind:      model.EventReminderChanged,
+		Timestamp: e.now().UTC(),
+		Reminder:  copyRem,
+		Snapshot:  &snap,
+	})
+}
+
+func (e *Engine) emitError(errMsg string) {
+	e.setLastError(errMsg)
+	e.broadcast(model.Event{
+		Kind:      model.EventError,
+		Timestamp: e.now().UTC(),
+		Error:     errMsg,
+	})
+}
+
+func cloneAppConfig(in model.AppConfig) model.AppConfig {
+	out := in
+	out.Harness = cloneHarnessConfig(in.Harness)
+	return out
+}
+
+func cloneHarnessConfig(in model.HarnessConfig) model.HarnessConfig {
+	out := in
+	if len(in.Command) > 0 {
+		out.Command = make([]string, len(in.Command))
+		copy(out.Command, in.Command)
+	}
+	if len(in.ExtraEnv) > 0 {
+		out.ExtraEnv = make(map[string]string, len(in.ExtraEnv))
+		for k, v := range in.ExtraEnv {
+			out.ExtraEnv[k] = v
+		}
+	}
+	return out
+}
