@@ -3,6 +3,7 @@ package acpclient
 import (
 	"bufio"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -56,14 +57,15 @@ type SessionRunner interface {
 
 // StartOptions configures spawning and initializing an ACP subprocess.
 type StartOptions struct {
-	CWD        string
-	Config     model.HarnessConfig
-	DoroAddr   string
-	DoroToken  string
-	DoroHome   string
-	DoroBinDir string
-	ExtraEnv   map[string]string
-	Stderr     io.Writer
+	CWD          string
+	Config       model.HarnessConfig
+	CustomAgents []model.CustomAgentConfig
+	DoroAddr     string
+	DoroToken    string
+	DoroHome     string
+	DoroBinDir   string
+	ExtraEnv     map[string]string
+	Stderr       io.Writer
 }
 
 // Capabilities summarizes the agent capabilities discovered during Initialize.
@@ -77,7 +79,7 @@ type Capabilities struct {
 	CanSystemPrompt bool
 }
 
-// Client manages a single stdio ACP subprocess and its ClientSideConnection.
+// Client manages a single stdio ACP subprocess and its JSON-RPC connection.
 type Client struct {
 	mu       sync.RWMutex
 	promptMu sync.Mutex
@@ -87,11 +89,16 @@ type Client struct {
 	caps     Capabilities
 	cmd      *exec.Cmd
 	stdin    io.WriteCloser
-	conn     *acp.ClientSideConnection
+	conn     *acpConn
 	adapter  *acpClientAdapter
 	procTree *processTree
 	waitDone chan struct{}
 	alive    atomic.Bool
+
+	// metaMu guards dynamically discovered session config options & modes,
+	// updated both on session setup and inside non-blocking SessionUpdate hooks.
+	metaMu      sync.RWMutex
+	sessionMeta ProbeResult
 
 	stderrMu  sync.Mutex
 	stderrBuf strings.Builder
@@ -104,8 +111,9 @@ func NewClient() *Client {
 	return &Client{}
 }
 
-// Start prepares the workspace, launches the ACP subprocess, attaches process-tree
-// cleanup, and performs the ACP Initialize handshake.
+// Start prepares the workspace, launches the ACP subprocess (unwrapping Windows
+// .cmd/.bat Node shims and sanitizing env), attaches process-tree cleanup, and
+// performs the ACP Initialize handshake.
 func (c *Client) Start(ctx context.Context, opts StartOptions) error {
 	if c.Alive() {
 		if err := c.Close(); err != nil {
@@ -131,7 +139,7 @@ func (c *Client) Start(ctx context.Context, opts StartOptions) error {
 		return fmt.Errorf("create workspace dir %q: %w", absCWD, err)
 	}
 
-	profile, err := ResolveProfile(opts.Config)
+	profile, err := ResolveProfileWithCustom(opts.Config, opts.CustomAgents)
 	if err != nil {
 		return err
 	}
@@ -167,10 +175,11 @@ func (c *Client) Start(ctx context.Context, opts StartOptions) error {
 		mergedOverrides["DORO_HOME"] = opts.DoroHome
 	}
 
-	childEnv := buildChildEnv(
+	childEnv := SanitizeChildEnv(
 		osEnv,
 		mergedOverrides,
 		opts.DoroBinDir,
+		searchDirs(),
 		string(os.PathListSeparator),
 		runtime.GOOS == "windows",
 	)
@@ -179,6 +188,7 @@ func (c *Client) Start(ctx context.Context, opts StartOptions) error {
 	if err != nil {
 		return err
 	}
+	exe, args = UnwrapLaunchCommand(exe, args)
 
 	cmd := exec.Command(exe, args...)
 	cmd.Dir = absCWD
@@ -211,9 +221,11 @@ func (c *Client) Start(ctx context.Context, opts StartOptions) error {
 	c.resetStderr()
 	go c.drainStderr(stderr, opts.Stderr)
 
-	adapter := &acpClientAdapter{}
-	conn := acp.NewClientSideConnection(adapter, stdin, stdout)
-	conn.SetLogger(slog.New(slog.NewTextHandler(io.Discard, nil)))
+	adapter := &acpClientAdapter{
+		onConfigUpdate: c.handleConfigOptionUpdate,
+		onModeUpdate:   c.handleCurrentModeUpdate,
+	}
+	conn := newACPConn(adapter, stdin, stdout)
 
 	waitDone := make(chan struct{})
 	c.mu.Lock()
@@ -228,6 +240,8 @@ func (c *Client) Start(ctx context.Context, opts StartOptions) error {
 	c.caps = Capabilities{}
 	c.alive.Store(true)
 	c.mu.Unlock()
+
+	c.setSessionMetadata(ProbeResult{})
 
 	go func() {
 		_ = cmd.Wait()
@@ -279,8 +293,8 @@ func (c *Client) Start(ctx context.Context, opts StartOptions) error {
 	return nil
 }
 
-// NewSession creates a new ACP session and applies the profile's AutoModeID and
-// optional modelID/effort config options.
+// NewSession creates a new ACP session, captures its advertised configOptions/modes/models,
+// and applies the dynamically matched auto-approve mode and optional modelID/effort.
 func (c *Client) NewSession(ctx context.Context, cwd, modelID, effort string) (string, error) {
 	conn, profile, defaultCWD, _, err := c.snapshotConn()
 	if err != nil {
@@ -303,13 +317,17 @@ func (c *Client) NewSession(ctx context.Context, cwd, modelID, effort string) (s
 		return "", fmt.Errorf("acp session/new failed: %w", err)
 	}
 
-	applySessionOptions(callCtx, conn, res.SessionId, profile, modelID, effort)
+	meta := parseSessionMetadata(res.ConfigOptions, res.Modes, res.Models)
+	c.setSessionMetadata(meta)
+
+	c.applySessionOptions(callCtx, conn, res.SessionId, profile, meta, modelID, effort)
 	return string(res.SessionId), nil
 }
 
 // RestoreSession implements D39 session restoration: prefer zero-replay
 // session/resume when advertised, otherwise fall back to session/load with
-// suppressReplay enabled. On success, it re-applies AutoModeID and model/effort.
+// suppressReplay enabled. On success, it captures advertised options and
+// re-applies auto-approve mode and model/effort.
 func (c *Client) RestoreSession(ctx context.Context, sessionID, cwd, modelID, effort string) (string, error) {
 	if strings.TrimSpace(sessionID) == "" {
 		return "", errors.New("sessionID is required")
@@ -335,34 +353,42 @@ func (c *Client) RestoreSession(ctx context.Context, sessionID, cwd, modelID, ef
 	sid := acp.SessionId(sessionID)
 	var methodUsed string
 	var restoreErr error
+	var configOpts []acp.SessionConfigOption
+	var modes *acp.SessionModeState
+	var legacyModels *legacySessionModels
 
 	if caps.CanResume {
-		_, err := conn.ResumeSession(callCtx, acp.ResumeSessionRequest{
+		res, err := conn.ResumeSession(callCtx, acp.ResumeSessionRequest{
 			SessionId:  sid,
 			Cwd:        absCWD,
 			McpServers: []acp.McpServer{},
 		})
 		if err == nil {
 			methodUsed = RestoreMethodResume
+			configOpts = res.ConfigOptions
+			modes = res.Modes
+			legacyModels = res.Models
 		} else {
 			restoreErr = fmt.Errorf("acp session/resume failed: %w", err)
 		}
 	}
 
 	if methodUsed == "" && caps.CanLoad && callCtx.Err() == nil {
-		loadErr := func() error {
+		res, loadErr := func() (sessionSetupPayload, error) {
 			adapter.suppressReplay.Store(true)
 			defer adapter.suppressReplay.Store(false)
-			_, err := conn.LoadSession(callCtx, acp.LoadSessionRequest{
+			return conn.LoadSession(callCtx, acp.LoadSessionRequest{
 				SessionId:  sid,
 				Cwd:        absCWD,
 				McpServers: []acp.McpServer{},
 			})
-			return err
 		}()
 		if loadErr == nil {
 			methodUsed = RestoreMethodLoad
 			restoreErr = nil
+			configOpts = res.ConfigOptions
+			modes = res.Modes
+			legacyModels = res.Models
 		} else if restoreErr != nil {
 			restoreErr = fmt.Errorf("%v; fallback acp session/load failed: %w", restoreErr, loadErr)
 		} else {
@@ -374,7 +400,10 @@ func (c *Client) RestoreSession(ctx context.Context, sessionID, cwd, modelID, ef
 		return "", restoreErr
 	}
 
-	applySessionOptions(callCtx, conn, sid, profile, modelID, effort)
+	meta := parseSessionMetadata(configOpts, modes, legacyModels)
+	c.setSessionMetadata(meta)
+
+	c.applySessionOptions(callCtx, conn, sid, profile, meta, modelID, effort)
 	return methodUsed, nil
 }
 
@@ -420,11 +449,105 @@ func (c *Client) Cancel(ctx context.Context, sessionID string) error {
 	})
 }
 
+func (c *Client) closeSession(ctx context.Context, sessionID string) error {
+	if strings.TrimSpace(sessionID) == "" {
+		return nil
+	}
+	conn, _, _, _, err := c.snapshotConn()
+	if err != nil {
+		return err
+	}
+	_, err = conn.CloseSession(ctx, acp.CloseSessionRequest{
+		SessionId: acp.SessionId(sessionID),
+	})
+	return err
+}
+
 // Capabilities returns the agent capabilities captured during Initialize.
 func (c *Client) Capabilities() Capabilities {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
 	return c.caps
+}
+
+// SessionMetadata returns the latest models, efforts, modes, and config option IDs
+// captured from session setup or live SessionUpdate notifications.
+func (c *Client) SessionMetadata() ProbeResult {
+	c.metaMu.RLock()
+	defer c.metaMu.RUnlock()
+	return cloneProbeResult(c.sessionMeta)
+}
+
+func (c *Client) setSessionMetadata(meta ProbeResult) {
+	c.metaMu.Lock()
+	c.sessionMeta = cloneProbeResult(meta)
+	c.metaMu.Unlock()
+}
+
+func (c *Client) handleConfigOptionUpdate(opts []acp.SessionConfigOption) {
+	if len(opts) == 0 {
+		return
+	}
+	parsed := parseSessionMetadata(opts, nil, nil)
+	c.metaMu.Lock()
+	if parsed.ModelOptionID != "" || len(parsed.Models) > 0 {
+		if parsed.ModelOptionID != "" {
+			c.sessionMeta.ModelOptionID = parsed.ModelOptionID
+		}
+		if len(parsed.Models) > 0 {
+			c.sessionMeta.Models = parsed.Models
+		}
+		if parsed.CurrentModel != "" {
+			c.sessionMeta.CurrentModel = parsed.CurrentModel
+		}
+	}
+	if parsed.EffortOptID != "" || len(parsed.Efforts) > 0 {
+		if parsed.EffortOptID != "" {
+			c.sessionMeta.EffortOptID = parsed.EffortOptID
+		}
+		if len(parsed.Efforts) > 0 {
+			c.sessionMeta.Efforts = parsed.Efforts
+		}
+		if parsed.CurrentEffort != "" {
+			c.sessionMeta.CurrentEffort = parsed.CurrentEffort
+		}
+	}
+	if parsed.ModeOptionID != "" || len(parsed.Modes) > 0 {
+		if parsed.ModeOptionID != "" {
+			c.sessionMeta.ModeOptionID = parsed.ModeOptionID
+		}
+		if len(parsed.Modes) > 0 {
+			c.sessionMeta.Modes = dedupeStrings(append(c.sessionMeta.Modes, parsed.Modes...))
+		}
+		if parsed.CurrentMode != "" {
+			c.sessionMeta.CurrentMode = parsed.CurrentMode
+		}
+	}
+	c.metaMu.Unlock()
+}
+
+func (c *Client) handleCurrentModeUpdate(modeID string) {
+	modeID = strings.TrimSpace(modeID)
+	if modeID == "" {
+		return
+	}
+	c.metaMu.Lock()
+	c.sessionMeta.CurrentMode = modeID
+	c.metaMu.Unlock()
+}
+
+func cloneProbeResult(in ProbeResult) ProbeResult {
+	out := in
+	if len(in.Models) > 0 {
+		out.Models = make([]model.ModelOption, len(in.Models))
+		for i, m := range in.Models {
+			m.Efforts = cloneStrings(m.Efforts)
+			out.Models[i] = m
+		}
+	}
+	out.Efforts = cloneStrings(in.Efforts)
+	out.Modes = cloneStrings(in.Modes)
+	return out
 }
 
 // Alive reports whether the ACP subprocess and connection are currently running.
@@ -507,7 +630,7 @@ func (c *Client) Close() error {
 	return firstErr
 }
 
-func (c *Client) snapshotConn() (*acp.ClientSideConnection, HarnessProfile, string, *acpClientAdapter, error) {
+func (c *Client) snapshotConn() (*acpConn, HarnessProfile, string, *acpClientAdapter, error) {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
 	if c.conn == nil || !c.alive.Load() {
@@ -569,45 +692,202 @@ func withDefaultTimeout(ctx context.Context, d time.Duration) (context.Context, 
 	return context.WithTimeout(ctx, d)
 }
 
-func applySessionOptions(
+func (c *Client) applySessionOptions(
 	ctx context.Context,
-	conn *acp.ClientSideConnection,
+	conn *acpConn,
 	sid acp.SessionId,
 	profile HarnessProfile,
+	meta ProbeResult,
 	modelID, effort string,
 ) {
-	if profile.AutoModeID != "" && ctx.Err() == nil {
-		_, _ = conn.SetSessionMode(ctx, acp.SetSessionModeRequest{
+	// 1. Dynamically match auto-approve mode against advertised modes (or fallbackID if none advertised).
+	if autoMode := SelectAutoApproveMode(meta.Modes, profile.PreferredAutoModes, profile.AutoModeID); autoMode != "" && ctx.Err() == nil {
+		if _, err := conn.SetSessionMode(ctx, acp.SetSessionModeRequest{
 			SessionId: sid,
-			ModeId:    acp.SessionModeId(profile.AutoModeID),
-		})
-	}
-	if m := strings.TrimSpace(modelID); m != "" && ctx.Err() == nil {
-		optID := profile.ModelOptionID
-		if optID == "" {
-			optID = "model"
+			ModeId:    acp.SessionModeId(autoMode),
+		}); err != nil && meta.ModeOptionID != "" && ctx.Err() == nil {
+			if resp, cfgErr := conn.SetSessionConfigOption(ctx, acp.SetSessionConfigOptionRequest{
+				ValueId: &acp.SetSessionConfigOptionValueId{
+					SessionId: sid,
+					ConfigId:  acp.SessionConfigId(meta.ModeOptionID),
+					Value:     acp.SessionConfigValueId(autoMode),
+				},
+			}); cfgErr == nil && len(resp.ConfigOptions) > 0 {
+				c.handleConfigOptionUpdate(resp.ConfigOptions)
+			}
 		}
-		_, _ = conn.SetSessionConfigOption(ctx, acp.SetSessionConfigOptionRequest{
-			ValueId: &acp.SetSessionConfigOptionValueId{
-				SessionId: sid,
-				ConfigId:  acp.SessionConfigId(optID),
-				Value:     acp.SessionConfigValueId(m),
-			},
-		})
 	}
+
+	// 2. Apply model using discovered modelOptionID, with fallback to legacy session/set_model.
+	// Skip when modelID is empty or "default" so the CLI keeps its own default model.
+	if m := strings.TrimSpace(modelID); m != "" && !strings.EqualFold(m, DefaultModelID) && ctx.Err() == nil {
+		hasModelConfig := meta.ModelOptionID != ""
+		legacyOnly := !hasModelConfig && len(meta.Models) > 0
+
+		if legacyOnly {
+			_ = conn.SetSessionModelLegacy(ctx, sid, m)
+		} else {
+			optID := meta.ModelOptionID
+			if optID == "" {
+				optID = profile.ModelOptionID
+			}
+			if optID == "" {
+				optID = "model"
+			}
+			resp, err := conn.SetSessionConfigOption(ctx, acp.SetSessionConfigOptionRequest{
+				ValueId: &acp.SetSessionConfigOptionValueId{
+					SessionId: sid,
+					ConfigId:  acp.SessionConfigId(optID),
+					Value:     acp.SessionConfigValueId(m),
+				},
+			})
+			if err == nil {
+				if len(resp.ConfigOptions) > 0 {
+					c.handleConfigOptionUpdate(resp.ConfigOptions)
+				}
+			} else if ctx.Err() == nil {
+				// Legacy ACP agents from before configOptions take model via session/set_model.
+				_ = conn.SetSessionModelLegacy(ctx, sid, m)
+			}
+		}
+	}
+
+	// 3. Apply reasoning effort using discovered effort option ID (falling back to profile/default).
 	if e := strings.TrimSpace(effort); e != "" && ctx.Err() == nil {
-		optID := profile.EffortOptID
+		optID := meta.EffortOptID
+		if optID == "" {
+			optID = profile.EffortOptID
+		}
 		if optID == "" {
 			optID = "effort"
 		}
-		_, _ = conn.SetSessionConfigOption(ctx, acp.SetSessionConfigOptionRequest{
+		if resp, err := conn.SetSessionConfigOption(ctx, acp.SetSessionConfigOptionRequest{
 			ValueId: &acp.SetSessionConfigOptionValueId{
 				SessionId: sid,
 				ConfigId:  acp.SessionConfigId(optID),
 				Value:     acp.SessionConfigValueId(e),
 			},
-		})
+		}); err == nil && len(resp.ConfigOptions) > 0 {
+			c.handleConfigOptionUpdate(resp.ConfigOptions)
+		}
 	}
+}
+
+// --- Thin JSON-RPC ACP connection wrapper ---
+// Built directly on acp.NewConnection + acp.SendRequest so we preserve full
+// acp-go-sdk protocol fidelity while also decoding legacy `models.availableModels`
+// responses and supporting legacy `session/set_model` fallback.
+
+type sessionSetupPayload struct {
+	SessionId     acp.SessionId             `json:"sessionId,omitempty"`
+	ConfigOptions []acp.SessionConfigOption `json:"configOptions,omitempty"`
+	Modes         *acp.SessionModeState     `json:"modes,omitempty"`
+	Models        *legacySessionModels      `json:"models,omitempty"`
+}
+
+type legacySetModelRequest struct {
+	SessionId acp.SessionId `json:"sessionId"`
+	ModelId   string        `json:"modelId"`
+}
+
+type acpConn struct {
+	raw     *acp.Connection
+	adapter *acpClientAdapter
+}
+
+func newACPConn(adapter *acpClientAdapter, peerInput io.Writer, peerOutput io.Reader) *acpConn {
+	w := &acpConn{adapter: adapter}
+	w.raw = acp.NewConnection(w.handleInbound, peerInput, peerOutput)
+	w.raw.SetLogger(slog.New(slog.NewTextHandler(io.Discard, nil)))
+	return w
+}
+
+func (w *acpConn) Done() <-chan struct{} {
+	return w.raw.Done()
+}
+
+func (w *acpConn) Initialize(ctx context.Context, params acp.InitializeRequest) (acp.InitializeResponse, error) {
+	return acp.SendRequest[acp.InitializeResponse](w.raw, ctx, acp.AgentMethodInitialize, params)
+}
+
+func (w *acpConn) NewSession(ctx context.Context, params acp.NewSessionRequest) (sessionSetupPayload, error) {
+	return acp.SendRequest[sessionSetupPayload](w.raw, ctx, acp.AgentMethodSessionNew, params)
+}
+
+func (w *acpConn) ResumeSession(ctx context.Context, params acp.ResumeSessionRequest) (sessionSetupPayload, error) {
+	return acp.SendRequest[sessionSetupPayload](w.raw, ctx, acp.AgentMethodSessionResume, params)
+}
+
+func (w *acpConn) LoadSession(ctx context.Context, params acp.LoadSessionRequest) (sessionSetupPayload, error) {
+	return acp.SendRequest[sessionSetupPayload](w.raw, ctx, acp.AgentMethodSessionLoad, params)
+}
+
+func (w *acpConn) Prompt(ctx context.Context, params acp.PromptRequest) (acp.PromptResponse, error) {
+	return acp.SendRequest[acp.PromptResponse](w.raw, ctx, acp.AgentMethodSessionPrompt, params)
+}
+
+func (w *acpConn) Cancel(ctx context.Context, params acp.CancelNotification) error {
+	return w.raw.SendNotification(ctx, acp.AgentMethodSessionCancel, params)
+}
+
+func (w *acpConn) CloseSession(ctx context.Context, params acp.CloseSessionRequest) (acp.CloseSessionResponse, error) {
+	return acp.SendRequest[acp.CloseSessionResponse](w.raw, ctx, acp.AgentMethodSessionClose, params)
+}
+
+func (w *acpConn) SetSessionMode(ctx context.Context, params acp.SetSessionModeRequest) (acp.SetSessionModeResponse, error) {
+	return acp.SendRequest[acp.SetSessionModeResponse](w.raw, ctx, acp.AgentMethodSessionSetMode, params)
+}
+
+func (w *acpConn) SetSessionConfigOption(ctx context.Context, params acp.SetSessionConfigOptionRequest) (acp.SetSessionConfigOptionResponse, error) {
+	return acp.SendRequest[acp.SetSessionConfigOptionResponse](w.raw, ctx, acp.AgentMethodSessionSetConfigOption, params)
+}
+
+// SetSessionModelLegacy invokes the pre-configOptions ACP `session/set_model` RPC.
+func (w *acpConn) SetSessionModelLegacy(ctx context.Context, sid acp.SessionId, modelID string) error {
+	_, err := acp.SendRequest[json.RawMessage](w.raw, ctx, "session/set_model", legacySetModelRequest{
+		SessionId: sid,
+		ModelId:   modelID,
+	})
+	return err
+}
+
+func (w *acpConn) handleInbound(ctx context.Context, method string, params json.RawMessage) (any, *acp.RequestError) {
+	switch method {
+	case acp.ClientMethodSessionRequestPermission:
+		var p acp.RequestPermissionRequest
+		if err := json.Unmarshal(params, &p); err != nil {
+			return nil, acp.NewInvalidParams(map[string]any{"error": err.Error()})
+		}
+		resp, err := w.adapter.RequestPermission(ctx, p)
+		if err != nil {
+			return nil, toACPReqErr(err)
+		}
+		return resp, nil
+
+	case acp.ClientMethodSessionUpdate:
+		var p acp.SessionNotification
+		if err := json.Unmarshal(params, &p); err != nil {
+			return nil, acp.NewInvalidParams(map[string]any{"error": err.Error()})
+		}
+		if err := w.adapter.SessionUpdate(ctx, p); err != nil {
+			return nil, toACPReqErr(err)
+		}
+		return nil, nil
+
+	case acp.ClientMethodElicitationComplete:
+		return nil, nil
+
+	default:
+		return nil, acp.NewMethodNotFound(method)
+	}
+}
+
+func toACPReqErr(err error) *acp.RequestError {
+	var re *acp.RequestError
+	if errors.As(err, &re) {
+		return re
+	}
+	return acp.NewInternalError(map[string]any{"error": err.Error()})
 }
 
 // SelectPermissionOption chooses the best auto-approval option by priority:
@@ -650,6 +930,8 @@ type acpClientAdapter struct {
 	suppressReplay    atomic.Bool
 	suppressedReplays atomic.Int64
 	handler           atomic.Pointer[eventHandlerBox]
+	onConfigUpdate    func([]acp.SessionConfigOption)
+	onModeUpdate      func(string)
 }
 
 var _ acp.Client = (*acpClientAdapter)(nil)
@@ -697,15 +979,26 @@ func (a *acpClientAdapter) RequestPermission(ctx context.Context, p acp.RequestP
 	}, nil
 }
 
-// SessionUpdate MUST remain strictly non-blocking so the SDK's 1024-entry
-// notification queue never overflows.
+// SessionUpdate MUST remain strictly non-blocking so the SDK's notification
+// queue never overflows.
 func (a *acpClientAdapter) SessionUpdate(ctx context.Context, n acp.SessionNotification) error {
+	u := n.Update
+
+	// Always capture live config/mode updates even during replay suppression.
+	if u.ConfigOptionUpdate != nil && a.onConfigUpdate != nil {
+		a.onConfigUpdate(u.ConfigOptionUpdate.ConfigOptions)
+		return nil
+	}
+	if u.CurrentModeUpdate != nil && a.onModeUpdate != nil {
+		a.onModeUpdate(string(u.CurrentModeUpdate.CurrentModeId))
+		return nil
+	}
+
 	if a.suppressReplay.Load() {
 		a.suppressedReplays.Add(1)
 		return nil
 	}
 
-	u := n.Update
 	switch {
 	case u.AgentMessageChunk != nil:
 		if u.AgentMessageChunk.Content.Text != nil && u.AgentMessageChunk.Content.Text.Text != "" {

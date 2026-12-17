@@ -423,18 +423,23 @@ func (e *Engine) generateHandoffLocked(ctx context.Context, sessionID string) (s
 }
 
 func (e *Engine) startACPClientLocked(ctx context.Context, cfg model.AppConfig) (acpclient.SessionRunner, error) {
+	if _, err := acpclient.ResolveProfileWithCustom(cfg.Harness, cfg.CustomAgents); err != nil {
+		return nil, err
+	}
+
 	e.setAgentStarting(true)
 	defer e.setAgentStarting(false)
 
 	ipc := e.IPCInfo()
 	client := e.newACPClient()
 	err := client.Start(ctx, acpclient.StartOptions{
-		CWD:        cfg.WorkspaceDir,
-		Config:     cfg.Harness,
-		DoroAddr:   ipc.Addr,
-		DoroToken:  ipc.Token,
-		DoroHome:   cfg.DataDir,
-		DoroBinDir: e.doroBinDir,
+		CWD:          cfg.WorkspaceDir,
+		Config:       cfg.Harness,
+		CustomAgents: cfg.CustomAgents,
+		DoroAddr:     ipc.Addr,
+		DoroToken:    ipc.Token,
+		DoroHome:     cfg.DataDir,
+		DoroBinDir:   e.doroBinDir,
 	})
 	if err != nil {
 		_ = client.Close()

@@ -5,7 +5,6 @@ import (
 	"errors"
 	"fmt"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"runtime"
 	"sort"
@@ -41,12 +40,13 @@ const (
 // HarnessProfile captures declarative per-harness launch and workspace-isolation
 // behavior while keeping the ACP protocol layer completely agent-agnostic.
 type HarnessProfile struct {
-	Kind          model.HarnessKind
-	Command       []string
-	Fallbacks     [][]string
-	AutoModeID    string
-	ModelOptionID string
-	EffortOptID   string
+	Kind               model.HarnessKind
+	Command            []string
+	Fallbacks          [][]string
+	AutoModeID         string
+	PreferredAutoModes []string
+	ModelOptionID      string
+	EffortOptID        string
 
 	// PrepareWorkspace writes workspace-scoped isolation configuration (never
 	// touching global user configs such as ~/.claude, ~/.codex, or ~/.config/opencode)
@@ -54,83 +54,9 @@ type HarnessProfile struct {
 	PrepareWorkspace func(cwd string, baseEnv map[string]string) (map[string]string, error)
 }
 
-// ResolveProfile builds the declarative HarnessProfile for cfg.
+// ResolveProfile builds the declarative HarnessProfile for cfg using the built-in catalog.
 func ResolveProfile(cfg model.HarnessConfig) (HarnessProfile, error) {
-	kind := cfg.Kind
-	if kind == "" {
-		kind = model.HarnessClaude
-	}
-
-	switch kind {
-	case model.HarnessClaude:
-		cmd := cloneStrings(cfg.Command)
-		var fallbacks [][]string
-		if len(cmd) == 0 {
-			cmd = []string{"claude-agent-acp"}
-			fallbacks = [][]string{{"claude-code-acp"}}
-		}
-		return HarnessProfile{
-			Kind:          model.HarnessClaude,
-			Command:       cmd,
-			Fallbacks:     fallbacks,
-			AutoModeID:    claudeAutoModeID,
-			ModelOptionID: "model",
-			EffortOptID:   "effort",
-			PrepareWorkspace: func(cwd string, baseEnv map[string]string) (map[string]string, error) {
-				return prepareClaudeWorkspace(cwd, baseEnv, cfg)
-			},
-		}, nil
-
-	case model.HarnessCodex:
-		cmd := cloneStrings(cfg.Command)
-		if len(cmd) == 0 {
-			cmd = []string{"codex-acp"}
-		}
-		return HarnessProfile{
-			Kind:          model.HarnessCodex,
-			Command:       cmd,
-			AutoModeID:    codexAutoModeID,
-			ModelOptionID: "model",
-			EffortOptID:   "reasoning_effort",
-			PrepareWorkspace: func(cwd string, baseEnv map[string]string) (map[string]string, error) {
-				return prepareCodexWorkspace(baseEnv, cfg)
-			},
-		}, nil
-
-	case model.HarnessOpenCode:
-		cmd := cloneStrings(cfg.Command)
-		if len(cmd) == 0 {
-			cmd = []string{"opencode", "acp"}
-		}
-		return HarnessProfile{
-			Kind:          model.HarnessOpenCode,
-			Command:       cmd,
-			AutoModeID:    "",
-			ModelOptionID: "model",
-			EffortOptID:   "",
-			PrepareWorkspace: func(cwd string, baseEnv map[string]string) (map[string]string, error) {
-				return prepareOpenCodeWorkspace(cwd, baseEnv, cfg)
-			},
-		}, nil
-
-	case model.HarnessCustom:
-		if len(cfg.Command) == 0 || strings.TrimSpace(cfg.Command[0]) == "" {
-			return HarnessProfile{}, errors.New("custom harness requires non-empty command")
-		}
-		return HarnessProfile{
-			Kind:          model.HarnessCustom,
-			Command:       cloneStrings(cfg.Command),
-			AutoModeID:    "",
-			ModelOptionID: "model",
-			EffortOptID:   "effort",
-			PrepareWorkspace: func(cwd string, baseEnv map[string]string) (map[string]string, error) {
-				return cloneStringMap(cfg.ExtraEnv), nil
-			},
-		}, nil
-
-	default:
-		return HarnessProfile{}, fmt.Errorf("unsupported harness kind %q", kind)
-	}
+	return ResolveProfileWithCustom(cfg, nil)
 }
 
 func prepareClaudeWorkspace(cwd string, baseEnv map[string]string, cfg model.HarnessConfig) (map[string]string, error) {
@@ -209,7 +135,7 @@ func prepareCodexWorkspace(baseEnv map[string]string, cfg model.HarnessConfig) (
 	features["multi_agent"] = false
 	codexCfg["features"] = features
 
-	if m := strings.TrimSpace(cfg.Model); m != "" {
+	if m := strings.TrimSpace(cfg.Model); m != "" && !strings.EqualFold(m, DefaultModelID) {
 		codexCfg["model"] = m
 	}
 	if e := strings.TrimSpace(cfg.Effort); e != "" {
@@ -256,7 +182,7 @@ func prepareOpenCodeWorkspace(cwd string, baseEnv map[string]string, cfg model.H
 		}
 
 		modelKey := strings.TrimSpace(cfg.Model)
-		if modelKey == "" {
+		if modelKey == "" || strings.EqualFold(modelKey, DefaultModelID) {
 			modelKey = defaultOpenCodeModel
 		}
 		modelKey = strings.TrimPrefix(modelKey, "magpie/")
@@ -283,7 +209,7 @@ func prepareOpenCodeWorkspace(cwd string, baseEnv map[string]string, cfg model.H
 			},
 		}
 		doc["model"] = "magpie/" + modelKey
-	} else if m := strings.TrimSpace(cfg.Model); m != "" {
+	} else if m := strings.TrimSpace(cfg.Model); m != "" && !strings.EqualFold(m, DefaultModelID) {
 		doc["model"] = m
 	}
 
@@ -322,70 +248,14 @@ func ResolveCommand(profile HarnessProfile) (string, []string, error) {
 	return "", nil, fmt.Errorf("acp command not found for harness %q (tried %s)", profile.Kind, strings.Join(tried, ", "))
 }
 
-func findExecutable(name string) (string, bool) {
-	if exe, err := exec.LookPath(name); err == nil {
-		return exe, true
-	}
-
-	// If the caller supplied a path with separators, do not search global dirs.
-	if strings.ContainsAny(name, `/\`) {
-		if st, err := os.Stat(name); err == nil && !st.IsDir() {
-			return name, true
-		}
-		return "", false
-	}
-
-	for _, dir := range commonGlobalBinDirs() {
-		if dir == "" {
-			continue
-		}
-		if exe, ok := lookInDir(dir, name); ok {
-			return exe, true
-		}
-	}
-	return "", false
-}
-
-func commonGlobalBinDirs() []string {
-	var dirs []string
-	add := func(d string) {
-		if d == "" {
-			return
-		}
-		dirs = append(dirs, filepath.Clean(d))
-	}
-
-	home, _ := os.UserHomeDir()
-	if runtime.GOOS == "windows" {
-		if appData := os.Getenv("APPDATA"); appData != "" {
-			add(filepath.Join(appData, "npm"))
-		}
-		if localAppData := os.Getenv("LOCALAPPDATA"); localAppData != "" {
-			add(filepath.Join(localAppData, "npm"))
-		}
-		if progFiles := os.Getenv("ProgramFiles"); progFiles != "" {
-			add(filepath.Join(progFiles, "nodejs"))
-		}
-		if home != "" {
-			add(filepath.Join(home, "AppData", "Roaming", "npm"))
-			add(filepath.Join(home, ".npm-global", "bin"))
-		}
-	} else {
-		if home != "" {
-			add(filepath.Join(home, ".npm-global", "bin"))
-			add(filepath.Join(home, ".local", "bin"))
-		}
-		add("/usr/local/bin")
-		add("/opt/homebrew/bin")
-	}
-	return dirs
-}
-
 func lookInDir(dir, name string) (string, bool) {
 	if runtime.GOOS == "windows" {
-		// Prefer .exe / .cmd / .bat; never select .ps1 shims.
-		exts := []string{".exe", ".cmd", ".bat"}
+		// Prefer .exe / .cmd / .bat / .com; never select .ps1 shims.
+		exts := []string{".exe", ".cmd", ".bat", ".com"}
 		if filepath.Ext(name) != "" {
+			if strings.EqualFold(filepath.Ext(name), ".ps1") {
+				return "", false
+			}
 			exts = []string{""}
 		}
 		for _, ext := range exts {
