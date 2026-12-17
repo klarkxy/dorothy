@@ -90,3 +90,75 @@
 
 ### 下一步
 - 启动实机端到端验收（AC-1 至 AC-8），在真实运行的 `dorothy.exe` + `doro.exe` + Magpie `ds-flash` + 多家 ACP Agent + 独立 Chrome Profile 上逐条验证，收集证据到 `plan/p1-single-bot/evidence/` 并撰写 `plan/p1-single-bot/acceptance.md`；如发现真实缺陷立即修复并复测。
+
+## 2026-12-17 17:53 — 完成实机端到端验收（AC-1 ～ AC-8 全通过）与阶段 1 总结
+
+### 做了什么
+- 在真实编译产物 `bin/dorothy.exe` 与 `bin/doro.exe` 上，以完全隔离目录 `H:\Temp\dorothy-dev-home\acceptance` 对接本机 Magpie `ds-flash`、Claude ACP（`@agentclientprotocol/claude-agent-acp`）、OpenCode ACP（`opencode acp`）、核心托管 `@playwright/mcp` 独立 Chrome Profile 与真实原生 `mygo` 窗口/托盘执行全套 AC-1 至 AC-8 验收。
+- 首轮验收期间发现一个真实缺陷：`internal/core/session.go` 的 `formatToolSummary` 按字节切片截断中文工具摘要，导致历史 Markdown 出现损坏 UTF-8 字节。已立即修复为按 rune 截断、补充回归测试 `TestFormatToolSummaryUTF8Safe`（commit `678082f`），重编 `bin/dorothy.exe` 与 `bin/doro.exe` 并重跑完整全量 AC-1 ～ AC-8 复测。
+- 全部 8 项验收标准 **8/8 PASS**，完整报告见 [acceptance.md](acceptance.md)，脱敏证据（JSON 导出、历史摘录、网页截图与 4 张原生 UI 截图、`tray-smoke.json`、14 个全局配置前后 SHA-256 对比）归档于 [evidence/](evidence/)。
+
+---
+
+## 阶段 1 最终总结
+
+### 1. 怎么构建与启动
+
+前置要求：本机安装 Go（推荐开启 `GOTOOLCHAIN=auto`，依赖 `go 1.27.3+`）、Node.js，以及至少一家 ACP Agent（如 `claude-agent-acp`、`codex-acp` 或 `opencode`）；使用浏览器功能需本地可发现 `@playwright/mcp/cli.js`（或设置 `DOROTHY_PLAYWRIGHT_MCP_JS`）。
+
+```powershell
+# 1) 构建双端可执行文件（输出到 gitignored 的 bin/ 目录）
+$env:GOTOOLCHAIN = "auto"
+go build -o bin/dorothy.exe ./cmd/dorothy
+go build -o bin/doro.exe ./cmd/doro
+
+# 2) 使用隔离数据目录启动桌面应用（开发期不污染真实 Home 目录）
+.\bin\dorothy.exe `
+  --data-dir H:\Temp\dorothy-dev-home\run1 `
+  --doro-bin-dir H:\Code\dorothy\bin `
+  --harness claude `
+  --model "remote-magpie/group/deepseek-v4.1-flash[1m]" `
+  --effort low
+
+# 3) 切换为 OpenCode ACP（使用环境变量传入网关密钥，绝不落盘明文）
+.\bin\dorothy.exe `
+  --data-dir H:\Temp\dorothy-dev-home\run1 `
+  --doro-bin-dir H:\Code\dorothy\bin `
+  --harness opencode `
+  --model "remote-magpie/group/deepseek-v4.1-flash" `
+  --magpie-url "http://127.0.0.1:3425"
+
+# 4) 调试/验证辅助模式
+.\bin\dorothy.exe --data-dir H:\Temp\dorothy-dev-home\run1 --headless              # stdio JSON-lines 命令/事件模式
+.\bin\dorothy.exe --data-dir H:\Temp\dorothy-dev-home\run1 --smoke-tray <out-dir>  # 真窗托盘冒烟与 4 视图截图
+.\bin\doro.exe --data-dir H:\Temp\dorothy-dev-home\run1 status                     # 查询运行状态
+```
+
+### 2. 已验证项
+
+- **单元测试与静态检查**：全仓 9 个包 `go test ./...` 与 `go vet ./...` 全部通过（含 mock stdio ACP 子进程、bbolt 崩溃恢复与乐观锁、`ui.Tester` 交互与 IME 渲染、UTF-8 截断回归）。
+- **跨平台构建**：Windows 本机零 cgo（`CGO_ENABLED=0`）交叉编译 `darwin/arm64`、`linux/amd64` 均 exit 0。
+- **实机验收 8/8 PASS**（见 [acceptance.md](acceptance.md)）：
+  - **AC-1 重启续聊**：关闭重启后历史完整回显，无缝续接 `seg-001` 并准确回忆出差事实。
+  - **AC-2 无感换段**：`seg-001` → `seg-002`（全新 ACP `session_id`）准确回忆并经受直接破壁拷问（0 破壁、0 内部 ID 泄露）。
+  - **AC-3 约定出处与防注入**：Dot 写入 `a1` 带可核验 `source_msg_id` 与原文摘录；伪造出处被核心层 `400 invalid_source_msg` 硬拦截；网页提示注入被忽略且 0 越权写入。
+  - **AC-4 认知版本演进**：两轮真实 `doro dream trigger` 产出 `c1`/`c2`/`c3` 及 `v1 → v2` 完整历史版本，原生记忆界面展开可见，且未改动约定。
+  - **AC-5 主动提醒唤醒**：15 秒提醒 `r2` 准时触发 `EventReminderNotification`，持久化主队列唤醒 Dot 主动发出提醒消息。
+  - **AC-6 托管浏览器操作**：独立 `--user-data-dir` Chrome 完成表单填写、点击提交与截图读图，不影响宿主日常 Chrome。
+  - **AC-7 多 ACP Agent 切换**：同数据目录实时从 `claude` 切到 `opencode` 正常续聊与调 `doro`，两家均确认禁用内置 subagent。
+  - **AC-8 原生界面与托盘常驻**：真窗关窗隐藏托盘不退出、托盘恢复正常、4 视图 PNG 视觉核验完整、退出 0 孤儿进程、14 个全局配置 0 改动。
+
+### 3. 已知问题与限制
+
+1. **非 Windows 平台仅完成零 cgo 交叉编译与源码评估**：本机为 Windows 11，macOS 与 Linux 的真机桌面、托盘（`libayatana-appindicator3`）与 Chrome 路径发现尚未在实机运行，属于 `[推断]`。
+2. **Playwright MCP 路径自动发现**：当前优先读配置 `BrowserConfig.PlaywrightMCPJS` / 环境变量 `DOROTHY_PLAYWRIGHT_MCP_JS` 或本机常见 `node_modules/@playwright/mcp/cli.js`；面向外部用户发布前需要提供一键安装引导或内置依赖检查提示。
+3. **`doro browser screenshot --out` 相对路径**：传入相对文件名时由 Playwright MCP 相对 agent 工作区目录解析，传绝对路径或不传 `--out` 时才落盘到 `<data-dir>/screenshots/`；后续可在 `internal/browser` 统一把相对 `--out` 规范化到 `<data-dir>/screenshots/`。
+4. **`mygo` 版本演进**：阶段 1 锁定 immediate-mode 稳定版 `v0.10.0`（上游已推出 retained signal-based `v1.0.0-beta.x`）；因为 `internal/ui` 严格写薄在 `CoreBridge` 上，未来择机升级 `v1.0` 正式版成本可控。
+5. **Codex ACP 实机小细节**：Spike 2 已实测跑通 `codex-acp`（需 `agent-full-access` 避开 Windows 沙箱挂起）；若使用未收录在本地 catalog 的自定义网关模型，Codex 会在回复前附带一行 metadata warning，可在隔离 `CODEX_HOME` 下补 catalog 消除。
+
+### 4. 下一阶段（阶段 2）建议
+
+1. **多任务委派与槽位池（D19/D20）**：在 `internal/core` 引入主会话预留槽位 + 后台任务槽位池与 `wait(ticket)` 挂起机制，支持 Dot 将耗时任务拆给独立无记忆子会话（D29）并由主队列回传结果。
+2. **App 扩展面与通用 MCP → `doro` 桥接（D13/D15）**：定义带版本号的 App 清单格式，将 `internal/browser` 的单一 MCP 托管抽象为通用 MCP App 管理器，按需在 `doro --help` 动态挂载/卸载子命令，并调研 MCP Apps 标准覆盖网页 → Dot 消息入口。
+3. **侧边栏浏览器 CDP Screencast（D22）**：基于当前核心已托管的 Playwright 浏览器，专项实测 CDP screencast 帧率、中文 IME 组字转发、剪贴板、文件对话框与高分屏缩放，再决定是否接入原生侧边栏。
+4. **跨平台真机冒烟与打包**：在 macOS 和 Linux（X11/Wayland）补跑原生 UI、托盘与 ACP 子进程回收实机验证，并补齐 `@playwright/mcp` 环境检测与引导。
