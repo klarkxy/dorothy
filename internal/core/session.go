@@ -551,8 +551,9 @@ func formatToolSummary(tools []string) string {
 	summary := "tools: " + strings.Join(tools, ", ")
 	summary = strings.ReplaceAll(summary, "\r", " ")
 	summary = strings.ReplaceAll(summary, "\n", " ")
-	if len(summary) > maxSummaryLength {
-		summary = summary[:maxSummaryLength-3] + "..."
+	runes := []rune(summary)
+	if len(runes) > maxSummaryLength {
+		summary = string(runes[:maxSummaryLength-3]) + "..."
 	}
 	return summary
 }
