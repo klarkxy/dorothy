@@ -453,3 +453,118 @@ func TestCustomAgentAndDiscoveredAgentRoundTrip(t *testing.T) {
 		t.Fatalf("EventAgentsUpdated mismatch:\ngot  %+v\nwant %+v", got, ev)
 	}
 }
+
+func TestConfigV2SettingsDefaultsAndExplicitFalse(t *testing.T) {
+	dir := t.TempDir()
+	cfgPath := filepath.Join(dir, "config.json")
+
+	// 1. Legacy config JSON without v2 fields inherits true/default values.
+	legacy := `{"theme":"dark","harness":{"kind":"claude"}}`
+	if err := os.WriteFile(cfgPath, []byte(legacy), 0o644); err != nil {
+		t.Fatalf("write legacy config: %v", err)
+	}
+	loaded, err := LoadConfig(cfgPath)
+	if err != nil {
+		t.Fatalf("LoadConfig(legacy): %v", err)
+	}
+	if loaded.Address != DefaultAddress || loaded.FontSize != DefaultFontSize || loaded.FontFamily != "" {
+		t.Fatalf("unexpected v2 defaults from legacy config: %+v", loaded)
+	}
+	if !loaded.ShowThought || !loaded.SystemNotifications || !loaded.EnableDeepUI {
+		t.Fatalf("expected omitted bool settings to default true: %+v", loaded)
+	}
+
+	// 2. Explicit false values, clamping, and rune truncation survive SaveConfig/LoadConfig.
+	longAddr := "  " + "超长称呼测试一二三四五六七八九十超长称呼测试一二三四五六七八九十超长称呼测试一二三四五六七八九十" + "  "
+	explicit := `{
+  "address": "` + longAddr + `",
+  "font_size": 24,
+  "font_family": "  LXGW WenKai  ",
+  "show_thought": false,
+  "system_notifications": false,
+  "enable_deep_ui": false
+}`
+	if err := os.WriteFile(cfgPath, []byte(explicit), 0o644); err != nil {
+		t.Fatalf("write explicit config: %v", err)
+	}
+	cfg, err := LoadConfig(cfgPath)
+	if err != nil {
+		t.Fatalf("LoadConfig(explicit): %v", err)
+	}
+	if len([]rune(cfg.Address)) != maxAddressRunes {
+		t.Fatalf("expected Address truncated to %d runes, got %d (%q)", maxAddressRunes, len([]rune(cfg.Address)), cfg.Address)
+	}
+	if cfg.FontSize != MaxFontSize {
+		t.Fatalf("expected FontSize clamped to %d, got %d", MaxFontSize, cfg.FontSize)
+	}
+	if cfg.FontFamily != "LXGW WenKai" {
+		t.Fatalf("expected trimmed FontFamily, got %q", cfg.FontFamily)
+	}
+	if cfg.ShowThought || cfg.SystemNotifications || cfg.EnableDeepUI {
+		t.Fatalf("expected explicit false settings preserved: %+v", cfg)
+	}
+
+	// Save and reload must keep explicit false (no omitempty clobbering).
+	cfg.FontSize = 9 // below MinFontSize -> clamped to 12 on reload
+	if err := SaveConfig(cfgPath, cfg); err != nil {
+		t.Fatalf("SaveConfig: %v", err)
+	}
+	reloaded, err := LoadConfig(cfgPath)
+	if err != nil {
+		t.Fatalf("LoadConfig(reloaded): %v", err)
+	}
+	if reloaded.FontSize != MinFontSize {
+		t.Fatalf("expected FontSize clamped to %d, got %d", MinFontSize, reloaded.FontSize)
+	}
+	if reloaded.ShowThought || reloaded.SystemNotifications || reloaded.EnableDeepUI {
+		t.Fatalf("explicit false lost after SaveConfig/LoadConfig: %+v", reloaded)
+	}
+}
+
+func TestRichHistoryMessageAndTurnPlanRoundTrip(t *testing.T) {
+	now := time.Date(2026, 12, 17, 15, 0, 0, 0, time.UTC)
+
+	msg := HistoryMessage{
+		ID:             "2026-12-17#010",
+		Timestamp:      now,
+		Speaker:        SpeakerDot,
+		Text:           "完成检查。",
+		ResultSummary:  "tools: doro status",
+		SegmentID:      "seg-002",
+		Kind:           MessageKindChat,
+		Thought:        "先看状态再回答",
+		ThoughtSeconds: 3,
+		Tools: []ToolStep{
+			{
+				ID:         "tc-1",
+				Title:      "doro status",
+				Kind:       "execute",
+				Status:     "completed",
+				Input:      `{"cmd":"doro status"}`,
+				Output:     "ok",
+				StartedAt:  now,
+				FinishedAt: now.Add(2 * time.Second),
+			},
+		},
+	}
+	if got := roundTripJSON(t, msg); !reflect.DeepEqual(got, msg) {
+		t.Fatalf("rich HistoryMessage mismatch:\ngot  %+v\nwant %+v", got, msg)
+	}
+
+	planEv := Event{
+		Kind:      EventTurnPlan,
+		Timestamp: now,
+		Turn: &TurnEvent{
+			Type:       TurnEventPlan,
+			ToolInput:  `{"a":1}`,
+			ToolOutput: "done",
+			Plan: []PlanEntry{
+				{Content: "Read config", Priority: "high", Status: "completed"},
+				{Content: "Run tests", Priority: "medium", Status: "in_progress"},
+			},
+		},
+	}
+	if got := roundTripJSON(t, planEv); !reflect.DeepEqual(got, planEv) {
+		t.Fatalf("EventTurnPlan mismatch:\ngot  %+v\nwant %+v", got, planEv)
+	}
+}

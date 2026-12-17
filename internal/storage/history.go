@@ -1,6 +1,7 @@
 package storage
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -28,7 +29,26 @@ var (
 	dayFileRegex        = regexp.MustCompile(`^(\d{4}-\d{2}-\d{2})\.md$`)
 	segmentCommentRegex = regexp.MustCompile(`^<!-- segment:(.*?) -->$`)
 	summaryCommentRegex = regexp.MustCompile(`^<!-- summary:(.*?) -->$`)
+	metaCommentRegex    = regexp.MustCompile(`^<!-- meta:(.*) -->$`)
 )
+
+type historyMeta struct {
+	Kind           model.MessageKind `json:"kind,omitempty"`
+	Thought        string            `json:"thought,omitempty"`
+	ThoughtSeconds int               `json:"thought_seconds,omitempty"`
+	Tools          []model.ToolStep  `json:"tools,omitempty"`
+	ReminderID     string            `json:"reminder_id,omitempty"`
+	RotationReason string            `json:"rotation_reason,omitempty"`
+}
+
+func (m historyMeta) isEmpty() bool {
+	return m.Kind == "" &&
+		m.Thought == "" &&
+		m.ThoughtSeconds == 0 &&
+		len(m.Tools) == 0 &&
+		m.ReminderID == "" &&
+		m.RotationReason == ""
+}
 
 // HistoryLog manages daily append-only Markdown conversation files under historyDir.
 type HistoryLog struct {
@@ -72,10 +92,22 @@ func NewHistoryLog(historyDir string) (*HistoryLog, error) {
 // Append appends a single message to today's Markdown file, assigning the next
 // monotonic daily ID (YYYY-MM-DD#NNN) without modifying any earlier entries.
 func (h *HistoryLog) Append(speaker model.Speaker, text, segmentID, summary string) (model.HistoryMessage, error) {
-	switch speaker {
+	return h.AppendMessage(model.HistoryMessage{
+		Speaker:       speaker,
+		Text:          text,
+		SegmentID:     segmentID,
+		ResultSummary: summary,
+	})
+}
+
+// AppendMessage appends a rich HistoryMessage (including optional process
+// metadata such as Kind, Thought, Tools, ReminderID, or RotationReason) to
+// today's Markdown file, assigning the next monotonic daily ID.
+func (h *HistoryLog) AppendMessage(msg model.HistoryMessage) (model.HistoryMessage, error) {
+	switch msg.Speaker {
 	case model.SpeakerMaster, model.SpeakerDot, model.SpeakerSystem:
 	default:
-		return model.HistoryMessage{}, fmt.Errorf("storage: invalid speaker %q", speaker)
+		return model.HistoryMessage{}, fmt.Errorf("storage: invalid speaker %q", msg.Speaker)
 	}
 
 	h.mu.Lock()
@@ -95,18 +127,43 @@ func (h *HistoryLog) Append(speaker model.Speaker, text, segmentID, summary stri
 	nextSeq := currentSeq + 1
 	msgID := fmt.Sprintf("%s#%03d", dateStr, nextSeq)
 
-	cleanSeg := sanitizeCommentValue(segmentID)
-	cleanSum := sanitizeCommentValue(summary)
-	normText := normalizeNewlines(text)
+	cleanSeg := sanitizeCommentValue(msg.SegmentID)
+	cleanSum := sanitizeCommentValue(msg.ResultSummary)
+	normText := normalizeNewlines(msg.Text)
 	escapedBody := escapeBodyHeaders(normText)
 
+	var toolsCopy []model.ToolStep
+	if len(msg.Tools) > 0 {
+		toolsCopy = make([]model.ToolStep, len(msg.Tools))
+		copy(toolsCopy, msg.Tools)
+	}
+
+	meta := historyMeta{
+		Kind:           msg.Kind,
+		Thought:        msg.Thought,
+		ThoughtSeconds: msg.ThoughtSeconds,
+		Tools:          toolsCopy,
+		ReminderID:     msg.ReminderID,
+		RotationReason: msg.RotationReason,
+	}
+
 	var b strings.Builder
-	b.WriteString(fmt.Sprintf("## [msg:%s] %s %s\n", msgID, now.Format(time.RFC3339), speaker))
+	b.WriteString(fmt.Sprintf("## [msg:%s] %s %s\n", msgID, now.Format(time.RFC3339), msg.Speaker))
 	if cleanSeg != "" {
 		b.WriteString(fmt.Sprintf("<!-- segment:%s -->\n", cleanSeg))
 	}
 	if cleanSum != "" {
 		b.WriteString(fmt.Sprintf("<!-- summary:%s -->\n", cleanSum))
+	}
+	if !meta.isEmpty() {
+		rawMeta, err := json.Marshal(meta)
+		if err != nil {
+			return model.HistoryMessage{}, fmt.Errorf("storage: marshal history meta: %w", err)
+		}
+		safeMeta := strings.ReplaceAll(string(rawMeta), "-->", `--\u003e`)
+		safeMeta = strings.ReplaceAll(safeMeta, "\r", "")
+		safeMeta = strings.ReplaceAll(safeMeta, "\n", "")
+		b.WriteString(fmt.Sprintf("<!-- meta:%s -->\n", safeMeta))
 	}
 	b.WriteString(escapedBody)
 	b.WriteString("\n\n")
@@ -128,12 +185,18 @@ func (h *HistoryLog) Append(speaker model.Speaker, text, segmentID, summary stri
 	h.seqByDate[dateStr] = nextSeq
 
 	return model.HistoryMessage{
-		ID:            msgID,
-		Timestamp:     now,
-		Speaker:       speaker,
-		Text:          normText,
-		ResultSummary: cleanSum,
-		SegmentID:     cleanSeg,
+		ID:             msgID,
+		Timestamp:      now,
+		Speaker:        msg.Speaker,
+		Text:           normText,
+		ResultSummary:  cleanSum,
+		SegmentID:      cleanSeg,
+		Kind:           meta.Kind,
+		Thought:        meta.Thought,
+		ThoughtSeconds: meta.ThoughtSeconds,
+		Tools:          toolsCopy,
+		ReminderID:     meta.ReminderID,
+		RotationReason: meta.RotationReason,
 	}, nil
 }
 
@@ -417,6 +480,8 @@ func parseHistoryMarkdown(content string) ([]model.HistoryMessage, error) {
 
 		cursor := hdr.lineIdx + 1
 		var segID, summary string
+		var meta historyMeta
+		hasMeta := false
 		for cursor < endIdx {
 			line := lines[cursor]
 			if segID == "" {
@@ -429,6 +494,17 @@ func parseHistoryMarkdown(content string) ([]model.HistoryMessage, error) {
 			if summary == "" {
 				if sm := summaryCommentRegex.FindStringSubmatch(line); sm != nil {
 					summary = sm[1]
+					cursor++
+					continue
+				}
+			}
+			if !hasMeta {
+				if sm := metaCommentRegex.FindStringSubmatch(line); sm != nil {
+					var parsed historyMeta
+					if err := json.Unmarshal([]byte(sm[1]), &parsed); err == nil {
+						meta = parsed
+					}
+					hasMeta = true
 					cursor++
 					continue
 				}
@@ -448,12 +524,18 @@ func parseHistoryMarkdown(content string) ([]model.HistoryMessage, error) {
 		}
 
 		msgs = append(msgs, model.HistoryMessage{
-			ID:            hdr.msgID,
-			Timestamp:     hdr.ts,
-			Speaker:       hdr.speaker,
-			Text:          strings.Join(bodyLines, "\n"),
-			ResultSummary: summary,
-			SegmentID:     segID,
+			ID:             hdr.msgID,
+			Timestamp:      hdr.ts,
+			Speaker:        hdr.speaker,
+			Text:           strings.Join(bodyLines, "\n"),
+			ResultSummary:  summary,
+			SegmentID:      segID,
+			Kind:           meta.Kind,
+			Thought:        meta.Thought,
+			ThoughtSeconds: meta.ThoughtSeconds,
+			Tools:          meta.Tools,
+			ReminderID:     meta.ReminderID,
+			RotationReason: meta.RotationReason,
 		})
 	}
 	return msgs, nil
