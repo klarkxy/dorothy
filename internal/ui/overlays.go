@@ -10,6 +10,7 @@ import (
 	"github.com/egoist/mygo/ui"
 
 	"dorothy/internal/model"
+	"dorothy/internal/persona"
 )
 
 func extractSegmentOrdinal(segID string, fallback int) int {
@@ -192,7 +193,7 @@ func (s *State) renderAgentPickerPopover(c *ui.Context, colors palette, enqueue 
 				Label("Agent 与模型")
 
 			if !colors.Dark {
-				panel.Shadow(0, 2, 6, 0, ui.Hex("#1f1b16").Alpha(0.06))
+				panel.Shadow(0, 2, 6, 0, ui.Hex("#2B2127").Alpha(0.06))
 			}
 			panel.Shadow(0, 18, 40, 0, colors.ShadowPop)
 
@@ -322,7 +323,7 @@ func (s *State) renderEffortSliderFooter(
 					kx := trackX + trackW*frac
 					knob := ui.Rect{X: kx - 7, Y: r.Y + (r.H-14)/2, W: 14, H: 14}
 					if !colors.Dark {
-						p.Shadow(knob, 7, 0, 1, 3, 0, ui.Hex("#1f1b16").Alpha(0.14))
+						p.Shadow(knob, 7, 0, 1, 3, 0, ui.Hex("#2B2127").Alpha(0.14))
 					}
 					p.Fill(knob, colors.Surface, 7)
 					p.Stroke(knob, colors.Accent, 7, 1.5)
@@ -1352,70 +1353,181 @@ func (s *State) renderSettingsPage(c *ui.Context, colors palette, enqueue func(m
 
 		ui.Scroll(c).Grow(1).FillWidth().MinHeight(0).Children(func() {
 			ui.Column(c).FillWidth().Padding(14, 16, 20, 16).Gap(14).Children(func() {
-				// 1. 她怎么称呼你
+				// 1. 桃乐丝（称呼与人设）
 				ui.Column(c).FillWidth().Gap(8).Children(func() {
-					uiSectionLabel(c, "她怎么称呼你", "", colors)
+					uiSectionLabel(c, "桃乐丝", "", colors)
 					addrDirty := model.NormalizeAddress(s.addressInput) != model.NormalizeAddress(s.config.Address)
-					ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(8).Children(func() {
-						box := ui.Row(c.Key("settings-address-box")).
-							Grow(1).
-							MinWidth(0).
-							Height(34).
-							PaddingX(11).
-							AlignItems(ui.Center).
-							Background(colors.Surface).
-							Radius(9).
-							Transition(uiColorTransition)
-						border := colors.LineStrong
-						wasFocused := s.addressFocused
-						nowFocused := false
-						box.Children(func() {
-							in := ui.TextInputBase(c.Key("settings-address"), &s.addressInput).
-								Grow(1).
-								Placeholder(model.DefaultAddress).
-								Label("称呼").
-								FontSize(13).
-								TextColor(colors.Text)
-							nowFocused = in.Focused()
-							if nowFocused {
-								border = colors.Accent
-							}
-							in.OnTextKey(func(k ui.TextKey) bool {
-								if k.Key != ui.KeyEnter || k.Mods != 0 {
-									return false
-								}
-								nextAddr := model.NormalizeAddress(k.Text())
-								k.SetText(nextAddr)
-								var cmd model.Command
-								s.mu.Lock()
-								s.sendConfigPatch(func(cfg *model.AppConfig) {
-									cfg.Address = nextAddr
-								}, func(c model.Command) {
-									cmd = c
+					uiCard(c, "settings-persona-card", colors).Children(func() {
+						// Row 1: 她怎么称呼你
+						ui.Column(c).FillWidth().Padding(10, 14).Gap(6).Children(func() {
+							ui.Text(c, "她怎么称呼你").FontSize(12.5).TextColor(colors.Text2).NoWrap()
+							ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(8).Children(func() {
+								box := ui.Row(c.Key("settings-address-box")).
+									Grow(1).
+									MinWidth(0).
+									Height(34).
+									PaddingX(11).
+									AlignItems(ui.Center).
+									Background(colors.Canvas).
+									Radius(9).
+									Transition(uiColorTransition)
+								border := colors.LineStrong
+								wasFocused := s.addressFocused
+								nowFocused := false
+								box.Children(func() {
+									in := ui.TextInputBase(c.Key("settings-address"), &s.addressInput).
+										Grow(1).
+										Placeholder(model.DefaultAddress).
+										Label("称呼").
+										FontSize(13).
+										TextColor(colors.Text)
+									nowFocused = in.Focused()
+									if nowFocused {
+										border = colors.Accent
+									}
+									in.OnTextKey(func(k ui.TextKey) bool {
+										if k.Key != ui.KeyEnter || k.Mods != 0 {
+											return false
+										}
+										nextAddr := model.NormalizeAddress(k.Text())
+										k.SetText(nextAddr)
+										var cmd model.Command
+										s.mu.Lock()
+										s.sendConfigPatch(func(cfg *model.AppConfig) {
+											cfg.Address = nextAddr
+										}, func(c model.Command) {
+											cmd = c
+										})
+										s.mu.Unlock()
+										if cmd.Kind != "" {
+											s.sendCommands([]model.Command{cmd})
+										}
+										return true
+									})
 								})
-								s.mu.Unlock()
-								if cmd.Kind != "" {
-									s.sendCommands([]model.Command{cmd})
+								box.Border(1, border)
+								s.addressFocused = nowFocused
+								if wasFocused && !nowFocused && addrDirty {
+									nextAddr := model.NormalizeAddress(s.addressInput)
+									s.sendConfigPatch(func(cfg *model.AppConfig) {
+										cfg.Address = nextAddr
+									}, enqueue)
 								}
-								return true
+
+								if addrDirty {
+									if uiButton(c, "settings-save-address", "保存称呼", nil, btnQuiet, colors, false).Clicked() {
+										nextAddr := model.NormalizeAddress(s.addressInput)
+										s.sendConfigPatch(func(cfg *model.AppConfig) {
+											cfg.Address = nextAddr
+										}, enqueue)
+									}
+								}
 							})
 						})
-						box.Border(1, border)
-						s.addressFocused = nowFocused
-						if wasFocused && !nowFocused && addrDirty {
-							nextAddr := model.NormalizeAddress(s.addressInput)
-							s.sendConfigPatch(func(cfg *model.AppConfig) {
-								cfg.Address = nextAddr
-							}, enqueue)
+
+						uiRowDivider(c, colors)
+
+						// Row 2: 可展开人设编辑
+						isCustomPersona := strings.TrimSpace(s.config.Persona) != ""
+						personaStatus := "默认"
+						personaStatusColor := colors.Text3
+						if isCustomPersona {
+							personaStatus = "已自定义"
+							personaStatusColor = colors.Accent
+						}
+						personaChev := iconChevronRight
+						if s.settingsPersonaOpen {
+							personaChev = iconChevronDown
+						}
+						personaToggle := ui.ButtonBase(c.Key("settings-toggle-persona")).
+							FillWidth().
+							MinHeight(46).
+							Padding(10, 14).
+							Gap(10).
+							AlignItems(ui.Center).
+							Label("人设").
+							Cursor(ui.CursorPointer).
+							Transition(uiColorTransition)
+						if personaToggle.Hovered() {
+							personaToggle.Background(colors.Hover)
+						}
+						personaToggle.Children(func() {
+							ui.Text(c, "人设").FontSize(13.5).TextColor(colors.Text).Grow(1).NoWrap()
+							ui.Text(c, personaStatus).FontSize(12).TextColor(personaStatusColor).NoWrap()
+							ui.Icon(c, personaChev).FontSize(16).TextColor(colors.Text3).Shrink(0)
+						})
+						if personaToggle.Clicked() {
+							s.settingsPersonaOpen = !s.settingsPersonaOpen
 						}
 
-						if addrDirty {
-							if uiButton(c, "settings-save-address", "保存称呼", nil, btnQuiet, colors, false).Clicked() {
-								nextAddr := model.NormalizeAddress(s.addressInput)
-								s.sendConfigPatch(func(cfg *model.AppConfig) {
-									cfg.Address = nextAddr
-								}, enqueue)
+						if s.settingsPersonaOpen {
+							uiRowDivider(c, colors)
+							savedEffective := strings.TrimSpace(s.config.Persona)
+							if savedEffective == "" {
+								savedEffective = strings.TrimSpace(persona.DefaultPersona)
 							}
+							draftNorm := model.NormalizePersona(s.personaInput)
+							personaDirty := draftNorm != savedEffective
+							canReset := isCustomPersona || draftNorm != strings.TrimSpace(persona.DefaultPersona)
+							runeCount := len([]rune(s.personaInput))
+
+							ui.Column(c).FillWidth().Padding(10, 14, 12, 14).Gap(8).Children(func() {
+								ui.Text(c, "决定桃乐丝的性格、口吻与和你相处的方式，保存后会同步写入工作区。").
+									FontSize(12).
+									LineHeight(1.45).
+									TextColor(colors.Text3)
+
+								box := ui.Box(c.Key("settings-persona-box")).
+									FillWidth().
+									Padding(8, 10).
+									Background(colors.Canvas).
+									Radius(9).
+									Transition(uiColorTransition)
+								border := colors.LineStrong
+								box.Children(func() {
+									ta := ui.TextAreaBase(c.Key("settings-persona-input"), &s.personaInput).
+										FillWidth().
+										Label("人设内容").
+										Placeholder("写下桃乐丝的性格、说话方式与相处约定…").
+										FontSize(12.5).
+										LineHeight(1.55).
+										TextColor(colors.Text).
+										MinHeight(124).
+										MaxHeight(220)
+									if ta.Focused() {
+										border = colors.Accent
+									}
+								})
+								box.Border(1, border)
+
+								ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(8).Children(func() {
+									countColor := colors.Text3
+									if runeCount > model.MaxPersonaRunes {
+										countColor = colors.Danger
+									}
+									ui.Text(c, fmt.Sprintf("%d / %d", runeCount, model.MaxPersonaRunes)).
+										FontSize(11.5).
+										TextColor(countColor).
+										FontFeatures("tnum").
+										NoWrap()
+									ui.Spacer(c)
+									if uiButton(c, "settings-persona-reset", "恢复默认", nil, btnGhost, colors, !canReset).Clicked() && canReset {
+										s.personaInput = persona.DefaultPersona
+										s.sendConfigPatch(func(cfg *model.AppConfig) {
+											cfg.Persona = ""
+										}, enqueue)
+									}
+									if uiButton(c, "settings-persona-save", "保存人设", nil, btnPrimary, colors, !personaDirty).Clicked() && personaDirty {
+										nextPersona := draftNorm
+										if nextPersona == strings.TrimSpace(persona.DefaultPersona) {
+											nextPersona = ""
+										}
+										s.sendConfigPatch(func(cfg *model.AppConfig) {
+											cfg.Persona = nextPersona
+										}, enqueue)
+									}
+								})
+							})
 						}
 					})
 				})

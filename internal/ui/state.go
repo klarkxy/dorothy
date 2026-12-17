@@ -15,6 +15,7 @@ import (
 	"github.com/egoist/mygo/ui/markdown"
 
 	"dorothy/internal/model"
+	"dorothy/internal/persona"
 )
 
 type attachmentKind string
@@ -94,6 +95,7 @@ type State struct {
 	activeOverlay       OverlayKind
 	memorySubTab        int // 0 = 约定, 1 = 认知
 	expandedCognitionID string
+	settingsPersonaOpen bool
 	settingsAdvanced    bool
 	errorBanner         string
 	reminderBanner      string
@@ -117,6 +119,7 @@ type State struct {
 	attachments            []ComposerAttachment
 	addressInput           string
 	addressFocused         bool
+	personaInput           string
 	reminderWhenInput      string
 	reminderTextInput      string
 	reminderCustomTimeOpen bool
@@ -149,6 +152,7 @@ func NewState(bridge CoreBridge) *State {
 		expandedSegments:   make(map[string]bool),
 		dismissedReminders: make(map[string]bool),
 		addressInput:       model.DefaultAddress,
+		personaInput:       persona.DefaultPersona,
 		reminderWhenInput:  "+30m",
 		deepView:           newDeepViewStore(),
 		md: markdown.Options{
@@ -256,9 +260,15 @@ func cloneDiscoveredAgents(in []model.DiscoveredAgent) []model.DiscoveredAgent {
 
 func (s *State) syncSettingsDraftLocked(cfg model.AppConfig) {
 	s.config.Address = model.NormalizeAddress(cfg.Address)
+	s.config.Persona = model.NormalizePersona(cfg.Persona)
 	s.config.FontSize = model.ClampFontSize(cfg.FontSize)
 	s.config.FontFamily = strings.TrimSpace(cfg.FontFamily)
 	s.addressInput = s.config.Address
+	if s.config.Persona != "" {
+		s.personaInput = s.config.Persona
+	} else {
+		s.personaInput = persona.DefaultPersona
+	}
 	s.magpieURLInput = cfg.Harness.MagpieURL
 	if s.pickerEffortDraft == "" {
 		s.pickerEffortDraft = strings.TrimSpace(cfg.Harness.Effort)
@@ -270,9 +280,15 @@ func (s *State) sendConfigPatch(mut func(*model.AppConfig), enqueue func(model.C
 		mut(&s.config)
 	}
 	s.config.Address = model.NormalizeAddress(s.config.Address)
+	s.config.Persona = model.NormalizePersona(s.config.Persona)
 	s.config.FontSize = model.ClampFontSize(s.config.FontSize)
 	s.config.FontFamily = strings.TrimSpace(s.config.FontFamily)
 	s.addressInput = s.config.Address
+	if s.config.Persona != "" {
+		s.personaInput = s.config.Persona
+	} else {
+		s.personaInput = persona.DefaultPersona
+	}
 	updated := s.config
 	if enqueue != nil {
 		enqueue(model.Command{
@@ -630,6 +646,13 @@ func (s *State) SetExpandedCognition(id string) {
 	if id != "" {
 		s.memorySubTab = 1
 	}
+}
+
+// SetSettingsPersonaOpen controls whether the collapsible Persona editor in Settings is expanded.
+func (s *State) SetSettingsPersonaOpen(open bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.settingsPersonaOpen = open
 }
 
 // SetSettingsAdvancedOpen controls whether the collapsed Advanced section in Settings is expanded.

@@ -490,3 +490,51 @@ func TestSyncWorkspaceFilesWithOptionsAndWakeupAddress(t *testing.T) {
 		}
 	}
 }
+
+func TestDefaultAndCustomPersonaInAgentsMD(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "workspace")
+
+	if err := SyncWorkspaceFiles(dir); err != nil {
+		t.Fatalf("SyncWorkspaceFiles: %v", err)
+	}
+	defRaw, err := os.ReadFile(filepath.Join(dir, "AGENTS.md"))
+	if err != nil {
+		t.Fatalf("read default AGENTS.md: %v", err)
+	}
+	defAgents := string(defRaw)
+	for _, want := range []string{
+		"桃乐丝",
+		"欧润吉",
+		"doro~",
+		"【性格和在意的东西】",
+		"【怎么说话】",
+		"【和用户的关系】",
+	} {
+		if !strings.Contains(defAgents, want) {
+			t.Errorf("default AGENTS.md missing authentic ds-dot persona trait %q", want)
+		}
+	}
+
+	customPersona := "你是桃乐丝（自定义模式）：回复一律短小精悍，不发多余客套。"
+	if err := SyncWorkspaceFilesWithOptions(dir, WorkspaceOptions{
+		Address:      "阿明",
+		Persona:      customPersona,
+		EnableDeepUI: true,
+	}); err != nil {
+		t.Fatalf("SyncWorkspaceFilesWithOptions(custom persona): %v", err)
+	}
+	custRaw, err := os.ReadFile(filepath.Join(dir, "AGENTS.md"))
+	if err != nil {
+		t.Fatalf("read custom AGENTS.md: %v", err)
+	}
+	custAgents := string(custRaw)
+	if !strings.Contains(custAgents, customPersona) {
+		t.Errorf("custom AGENTS.md missing custom persona:\n%s", custAgents)
+	}
+	if strings.Contains(custAgents, "欧润吉") {
+		t.Errorf("custom AGENTS.md should replace default persona body")
+	}
+	if !strings.Contains(custAgents, "称呼主人为“阿明”") || !strings.Contains(custAgents, "严禁使用“作为 AI 助手”") {
+		t.Errorf("custom AGENTS.md lost address or core anti-boilerplate guard")
+	}
+}

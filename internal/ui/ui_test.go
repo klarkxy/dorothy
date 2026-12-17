@@ -340,8 +340,8 @@ func TestEmptyStateQuickAgentSwitch(t *testing.T) {
 	tt := ui.NewTester(st.Render, defaultWidth, defaultHeight)
 	defer tt.Frame()
 
-	if !tt.HasText("有什么需要我办的？") {
-		t.Fatalf("expected calm empty state greeting; texts=%v", tt.Texts())
+	if !tt.HasText("我是桃乐丝。") || !tt.HasText("直接把要推进的事交给我吧。") {
+		t.Fatalf("expected authentic ds-dot empty state greeting; texts=%v", tt.Texts())
 	}
 	if tt.HasText("明天 9 点提醒我开周会") {
 		t.Fatalf("empty state must not show abstract canned suggestions; texts=%v", tt.Texts())
@@ -710,13 +710,29 @@ func TestRenderViewPNGAndTrayIcon(t *testing.T) {
 		t.Fatalf("RenderViewPNG(dark): %v", err)
 	}
 
+	if unsupported := iconDotAvatar.Unsupported(); len(unsupported) != 0 {
+		t.Fatalf("dot-avatar.svg has unsupported SVG features in mygo: %v", unsupported)
+	}
+
 	iconBytes := generateTrayIconPNG()
-	iconCfg, err := png.DecodeConfig(bytes.NewReader(iconBytes))
+	iconImg, err := png.Decode(bytes.NewReader(iconBytes))
 	if err != nil {
 		t.Fatalf("decode tray icon PNG: %v", err)
 	}
-	if iconCfg.Width != 32 || iconCfg.Height != 32 {
-		t.Fatalf("expected 32x32 tray icon, got %dx%d", iconCfg.Width, iconCfg.Height)
+	if iconImg.Bounds().Dx() != 64 || iconImg.Bounds().Dy() != 64 {
+		t.Fatalf("expected 64x64 tray icon, got %dx%d", iconImg.Bounds().Dx(), iconImg.Bounds().Dy())
+	}
+	pinkPixels := 0
+	for y := 0; y < 64; y++ {
+		for x := 0; x < 64; x++ {
+			r, g, b, a := iconImg.At(x, y).RGBA()
+			if a > 0x8000 && r > 0xb000 && g < 0x9000 && b > 0x6000 {
+				pinkPixels++
+			}
+		}
+	}
+	if pinkPixels < 120 {
+		t.Fatalf("expected pink whale pixels in tray icon PNG, got only %d", pinkPixels)
 	}
 }
 
@@ -1818,5 +1834,91 @@ func TestComposerPathAttachmentsAndMinimalEmpty(t *testing.T) {
 	}
 	if tt.HasText("shot.png") || tt.HasText("dorothy/") {
 		t.Fatalf("expected attachments cleared after send; texts=%v", tt.Texts())
+	}
+}
+
+func TestDotAvatarAndSettingsPersonaEditor(t *testing.T) {
+	if unsupported := iconDotAvatar.Unsupported(); len(unsupported) != 0 {
+		t.Fatalf("dot-avatar.svg unsupported features: %v", unsupported)
+	}
+
+	snap := sampleSnapshot()
+	bridge := newFakeBridge(snap)
+	st := NewState(bridge)
+	tt := ui.NewTester(st.Render, defaultWidth, defaultHeight)
+	defer tt.Frame()
+	tt.Frame()
+
+	if !tt.HasText("桃乐丝") {
+		t.Fatalf("expected header title 桃乐丝; texts=%v", tt.Texts())
+	}
+
+	// Open Settings and expand the collapsible 人设 row.
+	st.SetOverlay(OverlaySettings)
+	tt.Frame()
+	if !tt.HasText("桃乐丝") || !tt.HasText("人设") || !tt.HasText("默认") {
+		t.Fatalf("expected 桃乐丝 / 人设 / 默认 in settings; texts=%v", tt.Texts())
+	}
+	if err := tt.Click("人设"); err != nil {
+		t.Fatalf("click 人设 row to expand: %v", err)
+	}
+	if !tt.HasText("保存人设") || !tt.HasText("恢复默认") {
+		t.Fatalf("expected persona editor controls after expanding; texts=%v", tt.Texts())
+	}
+
+	if outDir := os.Getenv("DOROTHY_RENDER_EVIDENCE_DIR"); outDir != "" {
+		img := ui.Render(st.Render, defaultWidth, defaultHeight, 1)
+		var buf bytes.Buffer
+		if err := png.Encode(&buf, img); err == nil {
+			_ = os.WriteFile(filepath.Join(outDir, "settings-persona.png"), buf.Bytes(), 0o644)
+		}
+		st.mu.Lock()
+		st.config.Theme = "dark"
+		st.mu.Unlock()
+		tt.Frame()
+		imgDark := ui.Render(st.Render, defaultWidth, defaultHeight, 1)
+		buf.Reset()
+		if err := png.Encode(&buf, imgDark); err == nil {
+			_ = os.WriteFile(filepath.Join(outDir, "settings-persona-dark.png"), buf.Bytes(), 0o644)
+		}
+		st.mu.Lock()
+		st.config.Theme = "light"
+		st.mu.Unlock()
+		tt.Frame()
+	}
+
+	// Edit persona and save.
+	customPersona := "你是桃乐丝，说话干脆利落，爱吃欧润吉。"
+	st.mu.Lock()
+	st.personaInput = customPersona
+	st.mu.Unlock()
+	tt.Frame()
+
+	if err := tt.Click("保存人设"); err != nil {
+		t.Fatalf("click 保存人设: %v", err)
+	}
+	cmds := bridge.Commands()
+	if len(cmds) == 0 {
+		t.Fatalf("expected CmdUpdateConfig on 保存人设")
+	}
+	last := cmds[len(cmds)-1]
+	if last.Kind != model.CmdUpdateConfig || last.Config == nil || last.Config.Persona != customPersona {
+		t.Fatalf("expected CmdUpdateConfig with custom persona, got %+v", last)
+	}
+	if !tt.HasText("已自定义") {
+		t.Fatalf("expected 已自定义 status after saving custom persona; texts=%v", tt.Texts())
+	}
+
+	// Reset back to default persona.
+	if err := tt.Click("恢复默认"); err != nil {
+		t.Fatalf("click 恢复默认: %v", err)
+	}
+	cmds = bridge.Commands()
+	last = cmds[len(cmds)-1]
+	if last.Kind != model.CmdUpdateConfig || last.Config == nil || last.Config.Persona != "" {
+		t.Fatalf("expected CmdUpdateConfig clearing persona to default, got %+v", last)
+	}
+	if !tt.HasText("默认") {
+		t.Fatalf("expected 默认 status after reset; texts=%v", tt.Texts())
 	}
 }

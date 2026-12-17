@@ -56,4 +56,5 @@ var (
 	iconFolder        = mustIcon("folder")
 	iconFile          = mustIcon("file")
 	iconPaperclip     = mustIcon("paperclip")
+	iconDotAvatar     = mustIcon("dot-avatar")
 )

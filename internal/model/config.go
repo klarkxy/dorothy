@@ -14,6 +14,7 @@ const (
 	// DefaultAddress is the default form of address Dot uses for the user.
 	DefaultAddress   = "主人"
 	maxAddressRunes  = 40
+	MaxPersonaRunes  = 6000
 	DefaultFontSize  = 14
 	MinFontSize      = 12
 	MaxFontSize      = 18
@@ -102,6 +103,7 @@ type AppConfig struct {
 	CustomAgents        []CustomAgentConfig `json:"custom_agents,omitempty"`
 	Theme               string              `json:"theme,omitempty"`
 	Address             string              `json:"address,omitempty"`
+	Persona             string              `json:"persona,omitempty"`
 	FontSize            int                 `json:"font_size,omitempty"`
 	FontFamily          string              `json:"font_family,omitempty"`
 	ShowThought         bool                `json:"show_thought"`
@@ -124,6 +126,19 @@ func NormalizeAddress(addr string) string {
 		return string([]rune(addr)[:maxAddressRunes])
 	}
 	return addr
+}
+
+// NormalizePersona trims persona text and caps it to MaxPersonaRunes. An
+// empty string means "use the built-in default Dorothy persona".
+func NormalizePersona(p string) string {
+	p = strings.TrimSpace(p)
+	if p == "" {
+		return ""
+	}
+	if utf8.RuneCountInString(p) > MaxPersonaRunes {
+		return string([]rune(p)[:MaxPersonaRunes])
+	}
+	return p
 }
 
 // ClampFontSize returns DefaultFontSize when size is unset (<= 0) and clamps
@@ -227,6 +242,7 @@ func LoadConfig(path string) (AppConfig, error) {
 		cfg.Theme = "system"
 	}
 	cfg.Address = NormalizeAddress(cfg.Address)
+	cfg.Persona = NormalizePersona(cfg.Persona)
 	cfg.FontSize = ClampFontSize(cfg.FontSize)
 	cfg.FontFamily = strings.TrimSpace(cfg.FontFamily)
 	if _, ok := topKeys["show_thought"]; !ok {

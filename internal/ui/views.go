@@ -113,7 +113,7 @@ func (s *State) renderHeaderBar(c *ui.Context, colors palette) {
 		case s.status.AgentStarting:
 			presenceText = "正在连接…"
 		default:
-			presenceText = "正在思考…"
+			presenceText = "桃乐丝思考中…"
 		}
 	}
 
@@ -129,11 +129,11 @@ func (s *State) renderHeaderBar(c *ui.Context, colors palette) {
 		AlignItems(ui.Center).
 		Shrink(0).
 		Children(func() {
-			// Left: brass seal + serif "Dorothy" + presence line
+			// Left: pink whale avatar + serif "桃乐丝" + presence line
 			ui.Row(c).Grow(1).MinWidth(0).Gap(10).AlignItems(ui.Center).Children(func() {
-				uiSeal(c, "D", 28, 14, colors.Accent, colors.OnAccent, true)
+				uiDotAvatar(c, 28)
 				ui.Column(c).MinWidth(0).Gap(1).Children(func() {
-					ui.Text(c, "Dorothy").
+					ui.Text(c, "桃乐丝").
 						Font(fontDisplay).
 						FontSize(15).
 						FontWeight(600).
@@ -349,13 +349,13 @@ func (s *State) renderEmptyChatState(c *ui.Context, colors palette, enqueue func
 		Justify(ui.Center).
 		AlignItems(ui.Center).
 		Padding(24, 28, 36, 28).
-		Gap(14).
+		Gap(12).
 		Children(func() {
-			uiSeal(c, "D", 44, 22, colors.Accent, colors.OnAccent, true)
+			uiDotAvatar(c, 64)
 
-			greeting := "有什么需要我办的？"
+			greeting := "我是桃乐丝。"
 			if addr := model.NormalizeAddress(s.config.Address); addr != "" && addr != model.DefaultAddress {
-				greeting = addr + "，有什么需要我办的？"
+				greeting = "你好，" + addr + "，我是桃乐丝。"
 			}
 			ui.Text(c, greeting).
 				Font(fontDisplay).
@@ -363,6 +363,11 @@ func (s *State) renderEmptyChatState(c *ui.Context, colors palette, enqueue func
 				FontWeight(600).
 				LineHeight(1.35).
 				TextColor(colors.Text)
+
+			ui.Text(c, "直接把要推进的事交给我吧。").
+				FontSize(13).
+				LineHeight(1.5).
+				TextColor(colors.Text2)
 
 			if activeMissing && len(installed) > 0 {
 				ui.Column(c).
@@ -493,7 +498,7 @@ func (s *State) renderStreamingReply(c *ui.Context, colors palette, mdOpts *mark
 		} else if s.StreamingText == "" && strings.TrimSpace(s.StreamingThought) == "" && len(s.StreamingPlan) == 0 {
 			activity := strings.TrimSpace(s.ActiveToolTitle)
 			if activity == "" {
-				activity = "正在思考…"
+				activity = "桃乐丝思考中…"
 			}
 			ui.Row(c).
 				FillWidth().
@@ -538,7 +543,7 @@ func (s *State) renderComposer(c *ui.Context, colors palette, enqueue func(model
 
 			if !colors.Dark {
 				card.
-					Shadow(0, 1, 2, 0, ui.Hex("#1f1b16").Alpha(0.04)).
+					Shadow(0, 1, 2, 0, ui.Hex("#2B2127").Alpha(0.04)).
 					Shadow(0, 6, 18, 0, colors.ShadowSoft)
 			}
 
@@ -614,7 +619,7 @@ func (s *State) renderComposer(c *ui.Context, colors palette, enqueue func(model
 
 				area := ui.TextAreaBase(c.Key("chat-composer"), &s.chatInput).
 					Label("给 Dorothy 的消息").
-					Placeholder("吩咐 Dorothy…").
+					Placeholder("向桃乐丝交代需求…").
 					FillWidth().
 					Padding(0, 6, 0, 0).
 					FontSize(13.5).
