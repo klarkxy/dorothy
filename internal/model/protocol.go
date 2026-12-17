@@ -57,6 +57,7 @@ const (
 	EventMessageAdded         EventKind = "message_added"
 	EventTurnDelta            EventKind = "turn_delta"
 	EventTurnTool             EventKind = "turn_tool"
+	EventTurnPlan             EventKind = "turn_plan"
 	EventTurnDone             EventKind = "turn_done"
 	EventStatusChanged        EventKind = "status_changed"
 	EventMemoryChanged        EventKind = "memory_changed"
@@ -117,6 +118,7 @@ const (
 	TurnEventThoughtDelta          = "thought_delta"
 	TurnEventToolStart             = "tool_start"
 	TurnEventToolUpdate            = "tool_update"
+	TurnEventPlan                  = "plan"
 	TurnEventPermissionAutoAllowed = "permission_auto_allowed"
 	TurnEventTurnDone              = "turn_done"
 	TurnEventError                 = "error"
@@ -124,13 +126,16 @@ const (
 
 // TurnEvent is a streaming progress update produced during a single ACP prompt turn.
 type TurnEvent struct {
-	Type       string `json:"type"`
-	Text       string `json:"text,omitempty"`
-	ToolCallID string `json:"tool_call_id,omitempty"`
-	ToolTitle  string `json:"tool_title,omitempty"`
-	ToolKind   string `json:"tool_kind,omitempty"`
-	ToolStatus string `json:"tool_status,omitempty"`
-	StopReason string `json:"stop_reason,omitempty"`
+	Type       string      `json:"type"`
+	Text       string      `json:"text,omitempty"`
+	ToolCallID string      `json:"tool_call_id,omitempty"`
+	ToolTitle  string      `json:"tool_title,omitempty"`
+	ToolKind   string      `json:"tool_kind,omitempty"`
+	ToolStatus string      `json:"tool_status,omitempty"`
+	ToolInput  string      `json:"tool_input,omitempty"`
+	ToolOutput string      `json:"tool_output,omitempty"`
+	Plan       []PlanEntry `json:"plan,omitempty"`
+	StopReason string      `json:"stop_reason,omitempty"`
 }
 
 // --- doro CLI <-> Core HTTP IPC DTOs (D15, D41, D42, D43) ---
