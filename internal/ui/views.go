@@ -1,7 +1,9 @@
 package ui
 
 import (
+	"fmt"
 	"strings"
+	"time"
 
 	"github.com/egoist/mygo/ui"
 	"github.com/egoist/mygo/ui/markdown"
@@ -38,14 +40,25 @@ func (s *State) Render(c *ui.Context) {
 	}
 
 	ui.Themed(c, buildDorothyTheme(dark)).Fill().Background(colors.Canvas).Children(func() {
-		ui.Column(c).Fill().Background(colors.Canvas).Children(func() {
-			s.renderHeaderBar(c, colors)
-			s.renderInlineBanners(c, colors)
-			s.renderChatStream(c, colors, &s.md, enqueue)
-			s.renderComposer(c, colors, enqueue)
-		})
+		switch s.activeOverlay {
+		case OverlayMemory:
+			s.renderMemoryPage(c, colors, enqueue)
+		case OverlayReminders:
+			s.renderRemindersPage(c, colors, enqueue)
+		case OverlaySettings:
+			s.renderSettingsPage(c, colors, enqueue)
+		default:
+			ui.Column(c).Fill().Background(colors.Canvas).Children(func() {
+				s.renderHeaderBar(c, colors)
+				s.renderInlineBanners(c, colors, enqueue)
+				s.renderChatStream(c, colors, &s.md, enqueue)
+				s.renderComposer(c, colors, enqueue)
+			})
 
-		s.renderActiveOverlay(c, colors, enqueue)
+			if s.activeOverlay == OverlayAgentPicker {
+				s.renderAgentPickerPopover(c, colors, enqueue)
+			}
+		}
 	})
 
 	s.mu.Unlock()
@@ -54,97 +67,204 @@ func (s *State) Render(c *ui.Context) {
 
 func (s *State) renderHeaderBar(c *ui.Context, colors palette) {
 	busy := s.status.Busy || s.streamingActive || s.status.AgentStarting
-	hasActiveReminder := s.activeReminderCountLocked() > 0
+	remCount := s.activeReminderCountLocked()
+
+	presenceText := "在 · " + s.activeAgentDisplayNameLocked()
+	presenceDot := colors.Success
+	presenceFg := colors.Text3
+	if busy {
+		presenceDot = colors.Accent
+		presenceFg = colors.Text2
+		switch {
+		case strings.TrimSpace(s.ActiveToolTitle) != "":
+			presenceText = strings.TrimSpace(s.ActiveToolTitle)
+		case s.status.AgentStarting:
+			presenceText = "正在连接…"
+		default:
+			presenceText = "正在思考…"
+		}
+	}
 
 	ui.Row(c).
 		FillWidth().
-		Height(42).
+		Height(52).
 		Background(colors.Canvas).
 		BorderWidth(0, 0, 1, 0).
-		BorderColor(colors.Border.Alpha(0.7)).
+		BorderColor(colors.Line).
 		DragWindow().
-		Padding(0, 10, 0, 16).
-		Gap(6).
+		Padding(0, 8, 0, 16).
+		Gap(4).
 		AlignItems(ui.Center).
 		Shrink(0).
 		Children(func() {
-			// Left: clean "Dot" wordmark + subtle warm pulse dot ONLY while busy
-			ui.Row(c).Gap(6).AlignItems(ui.Center).Shrink(0).Children(func() {
-				ui.Text(c, "Dot").FontSize(14).Bold().TextColor(colors.Text).NoWrap()
-				if busy {
-					uiPulseDot(c, colors.Accent, 6, true)
+			// Left: brass seal + serif "Dorothy" + presence line
+			ui.Row(c).Grow(1).MinWidth(0).Gap(10).AlignItems(ui.Center).Children(func() {
+				uiSeal(c, "D", 28, 14, colors.Accent, colors.OnAccent, true)
+				ui.Column(c).MinWidth(0).Gap(1).Children(func() {
+					ui.Text(c, "Dorothy").
+						Font(fontDisplay).
+						FontSize(15).
+						FontWeight(600).
+						LineHeight(1.25).
+						TextColor(colors.Text).
+						NoWrap()
+					ui.Row(c).Gap(5).AlignItems(ui.Center).Children(func() {
+						uiDot(c, presenceDot, 6)
+						ui.Text(c, presenceText).
+							FontSize(11.5).
+							LineHeight(1.3).
+							TextColor(presenceFg).
+							MaxLines(1).
+							Ellipsis("…")
+					})
+				})
+			})
+
+			// Right: icon buttons (记忆 / 提醒 with count badge / 设置) + vsep + window controls
+			if uiIconButton(c, "hdr-memory", "记忆", iconBookOpen, iconBtnBar, colors, false).Clicked() {
+				s.activeOverlay = OverlayMemory
+			}
+
+			ui.Box(c).Size(32, 32).Shrink(0).Children(func() {
+				if uiIconButton(c, "hdr-reminders", "提醒", iconBell, iconBtnBar, colors, false).Clicked() {
+					s.activeOverlay = OverlayReminders
+				}
+				if remCount > 0 {
+					badgeText := fmt.Sprintf("%d", remCount)
+					if remCount > 99 {
+						badgeText = "99+"
+					}
+					ui.Box(c).
+						Absolute().
+						Top(1).
+						Right(0).
+						MinWidth(15).
+						Height(15).
+						Padding(0, 4).
+						Radius(7.5).
+						Background(colors.Accent).
+						Shadow(0, 0, 0, 2, colors.Canvas).
+						Center().
+						PassThrough().
+						Children(func() {
+							ui.Text(c, badgeText).
+								FontSize(10).
+								FontWeight(600).
+								LineHeight(1).
+								TextColor(colors.OnAccent).
+								FontFeatures("tnum").
+								NoWrap()
+						})
 				}
 			})
 
-			ui.Spacer(c)
+			if uiIconButton(c, "hdr-settings", "设置", iconSettings, iconBtnBar, colors, false).Clicked() {
+				s.activeOverlay = OverlaySettings
+				s.settingsSaved = ""
+			}
 
-			// Right: 3 quiet muted ghost triggers + minimal window controls
-			ui.Row(c).Gap(2).AlignItems(ui.Center).Shrink(0).Children(func() {
-				if uiGhostButton(c, "hdr-memory", "记忆", colors, s.activeOverlay == OverlayMemory, false).Clicked() {
-					if s.activeOverlay == OverlayMemory {
-						s.activeOverlay = OverlayNone
-					} else {
-						s.activeOverlay = OverlayMemory
-					}
-				}
-				if uiGhostButton(c, "hdr-reminders", "提醒", colors, s.activeOverlay == OverlayReminders, hasActiveReminder).Clicked() {
-					if s.activeOverlay == OverlayReminders {
-						s.activeOverlay = OverlayNone
-					} else {
-						s.activeOverlay = OverlayReminders
-					}
-				}
-				if uiGhostButton(c, "hdr-settings", "设置", colors, s.activeOverlay == OverlaySettings, false).Clicked() {
-					if s.activeOverlay == OverlaySettings {
-						s.activeOverlay = OverlayNone
-					} else {
-						s.activeOverlay = OverlaySettings
-						s.settingsSaved = ""
-					}
-				}
-			})
-
-			ui.Box(c).Width(4).Shrink(0)
+			uiVSep(c, colors)
 			uiWindowButtons(c, s.windowControls, colors)
 		})
 }
 
-func (s *State) renderInlineBanners(c *ui.Context, colors palette) {
+func (s *State) renderInlineBanners(c *ui.Context, colors palette, enqueue func(model.Command)) {
 	if s.reminderBanner != "" {
-		ui.Row(c).
-			FillWidth().
-			AlignItems(ui.Center).
-			Justify(ui.SpaceBetween).
-			Gap(10).
-			Padding(8, 16).
-			Background(colors.AccentSoft).
-			BorderWidth(0, 0, 1, 0).
-			BorderColor(colors.Border).
-			Shrink(0).
-			Children(func() {
-				ui.Text(c, s.reminderBanner).FontSize(12.5).TextColor(colors.Text).Grow(1)
-				if uiQuietAction(c, "dismiss-reminder", "知道了", colors, false).Clicked() {
-					s.reminderBanner = ""
-				}
-			})
+		whenLabel := "提醒"
+		if !s.reminderBannerAt.IsZero() {
+			whenLabel = "提醒 · " + s.reminderBannerAt.Local().Format("15:04")
+		}
+		ui.Box(c).FillWidth().Padding(10, 18, 0, 18).Shrink(0).Children(func() {
+			ui.Row(c).
+				FillWidth().
+				AlignItems(ui.Start).
+				Gap(10).
+				Padding(10, 12).
+				Radius(12).
+				Background(colors.AccentSoft).
+				Children(func() {
+					ui.Box(c).Margin(2, 0, 0, 0).Shrink(0).Children(func() {
+						ui.Icon(c, iconBellRing).FontSize(16).TextColor(colors.Accent)
+					})
+					ui.Column(c).Grow(1).MinWidth(0).Gap(4).Children(func() {
+						ui.Text(c, whenLabel).
+							FontSize(11.5).
+							FontWeight(500).
+							TextColor(colors.Accent).
+							FontFeatures("tnum").
+							NoWrap()
+						ui.Text(c, s.reminderBanner).
+							FontSize(13.5).
+							LineHeight(1.5).
+							TextColor(colors.Text)
+						ui.Row(c).Gap(6).Margin(4, 0, 0, 0).AlignItems(ui.Center).Children(func() {
+							ack := ui.ButtonBase(c.Key("dismiss-reminder")).
+								Height(26).
+								PaddingX(10).
+								Radius(7).
+								Center().
+								Cursor(ui.CursorPointer).
+								Background(colors.Surface).
+								Border(1, colors.Line).
+								Transition(uiColorTransition)
+							if ack.Hovered() {
+								ack.Background(colors.Surface2)
+							}
+							ack.Children(func() {
+								ui.Text(c, "知道了").FontSize(12).TextColor(colors.Text).NoWrap()
+							})
+							if ack.Clicked() {
+								s.reminderBanner = ""
+							}
+
+							snooze := ui.ButtonBase(c.Key("snooze-reminder")).
+								Height(26).
+								PaddingX(10).
+								Radius(7).
+								Center().
+								Cursor(ui.CursorPointer).
+								Transition(uiColorTransition)
+							snoozeFg := colors.Text2
+							if snooze.Hovered() {
+								snooze.Background(colors.Hover)
+								snoozeFg = colors.Text
+							}
+							snooze.Children(func() {
+								ui.Text(c, "10 分钟后再提醒").FontSize(12).TextColor(snoozeFg).NoWrap()
+							})
+							if snooze.Clicked() {
+								fireAt := s.now().Add(10 * time.Minute)
+								text := s.reminderBanner
+								s.reminderBanner = ""
+								enqueue(model.Command{
+									Kind:   model.CmdAddReminder,
+									Text:   text,
+									FireAt: &fireAt,
+								})
+							}
+						})
+					})
+				})
+		})
 	}
 	if s.errorBanner != "" {
-		ui.Row(c).
-			FillWidth().
-			AlignItems(ui.Center).
-			Justify(ui.SpaceBetween).
-			Gap(10).
-			Padding(8, 16).
-			Background(colors.DangerSoft).
-			BorderWidth(0, 0, 1, 0).
-			BorderColor(colors.Border).
-			Shrink(0).
-			Children(func() {
-				ui.Text(c, s.errorBanner).FontSize(12.5).TextColor(colors.Danger).Grow(1)
-				if uiQuietAction(c, "dismiss-error", "关闭", colors, true).Clicked() {
-					s.errorBanner = ""
-				}
-			})
+		ui.Box(c).FillWidth().Padding(8, 16, 0, 16).Shrink(0).Children(func() {
+			ui.Row(c).
+				FillWidth().
+				AlignItems(ui.Center).
+				Justify(ui.SpaceBetween).
+				Gap(10).
+				Padding(8, 12).
+				Radius(10).
+				Background(colors.DangerSoft).
+				Border(1, colors.Danger.Alpha(0.18)).
+				Children(func() {
+					ui.Text(c, s.errorBanner).FontSize(12.5).TextColor(colors.Danger).Grow(1)
+					if uiButton(c, "dismiss-error", "关闭", nil, btnGhost, colors, false).Clicked() {
+						s.errorBanner = ""
+					}
+				})
+		})
 	}
 }
 
@@ -156,7 +276,7 @@ func (s *State) renderChatStream(c *ui.Context, colors palette, mdOpts *markdown
 	}
 
 	winW, _ := c.Size()
-	maxBubbleW := winW * 0.82
+	maxBubbleW := winW * 0.84
 	if maxBubbleW < 220 {
 		maxBubbleW = 220
 	}
@@ -182,44 +302,62 @@ func (s *State) renderChatStream(c *ui.Context, colors palette, mdOpts *markdown
 		case chatRowStreaming:
 			s.renderStreamingReply(c, colors, mdOpts)
 		}
-	}).Grow(1).FillWidth().Padding(14, 18, 16, 18).Gap(16)
+	}).Grow(1).FillWidth().Padding(16, 18, 8, 18).Gap(18)
 }
 
 func (s *State) renderEmptyChatState(c *ui.Context, colors palette, enqueue func(model.Command)) {
 	installed := s.installedAgentsLocked()
 	activeMissing := !s.activeAgentInstalledLocked()
 
+	suggestions := []struct {
+		key  string
+		icon *ui.SVG
+		text string
+	}{
+		{"sug-rem", iconBell, "明天 9 点提醒我开周会"},
+		{"sug-mem", iconBookOpen, "记住：我喝咖啡只喝美式"},
+		{"sug-web", iconGlobe, "打开浏览器看看 GitHub 通知"},
+	}
+
 	ui.Column(c).
 		Grow(1).
 		FillWidth().
-		Center().
-		Padding(24, 28).
-		Gap(14).
+		Justify(ui.End).
+		Padding(20, 24, 20, 24).
+		Gap(12).
 		Children(func() {
+			uiSeal(c, "D", 44, 22, colors.Accent, colors.OnAccent, true)
+
 			ui.Text(c, "有什么需要我办的？").
-				FontSize(16).
-				Bold().
-				TextColor(colors.Text)
+				Font(fontDisplay).
+				FontSize(22).
+				FontWeight(600).
+				LineHeight(1.35).
+				TextColor(colors.Text).
+				Margin(4, 0, 0, 0)
+
+			ui.Text(c, "我会记住我们的约定，按时提醒，也能替你操作浏览器和本机文件。").
+				FontSize(13.5).
+				LineHeight(1.6).
+				TextColor(colors.Text2)
 
 			if activeMissing && len(installed) > 0 {
 				ui.Column(c).
 					FillWidth().
-					MaxWidth(340).
-					AlignItems(ui.Center).
-					Gap(10).
-					Margin(6, 0, 0, 0).
+					Gap(8).
+					Margin(2, 0, 0, 0).
 					Children(func() {
 						ui.Text(c, "本机检测到以下可用 Agent，点一下即可切换").
 							FontSize(12).
-							TextColor(colors.TextMuted)
+							TextColor(colors.Text3)
 						ui.Row(c).
+							FillWidth().
 							Wrap().
-							Justify(ui.Center).
 							Gap(6).
 							Children(func() {
 								for _, ag := range installed {
 									agent := ag
-									if uiChoicePill(c, "empty-pick-"+agent.ID, compactAgentName(agent.Name), false, colors).Clicked() {
+									if uiQChip(c, "empty-pick-"+agent.ID, compactAgentName(agent.Name), nil, false, colors).Clicked() {
 										next := s.config.Harness
 										next.Kind = model.HarnessKind(agent.ID)
 										next.Model = ""
@@ -232,36 +370,74 @@ func (s *State) renderEmptyChatState(c *ui.Context, colors palette, enqueue func
 							})
 					})
 			}
+
+			ui.Column(c).
+				FillWidth().
+				Margin(8, 0, 0, 0).
+				BorderWidth(1, 0, 0, 0).
+				BorderColor(colors.Line).
+				Children(func() {
+					for _, sug := range suggestions {
+						item := sug
+						btn := ui.ButtonBase(c.Key(item.key)).
+							FillWidth().
+							Height(44).
+							Gap(10).
+							AlignItems(ui.Center).
+							BorderWidth(0, 0, 1, 0).
+							BorderColor(colors.Line).
+							Cursor(ui.CursorPointer).
+							Transition(uiColorTransition)
+						fg := colors.Text
+						goFg := colors.Text3
+						if btn.Hovered() || btn.Pressed() {
+							fg = colors.Accent
+							goFg = colors.Accent
+						}
+						btn.Children(func() {
+							ui.Icon(c, item.icon).FontSize(16).TextColor(colors.Text3).Shrink(0)
+							ui.Text(c, item.text).FontSize(13.5).TextColor(fg).Grow(1).MaxLines(1).Ellipsis("…")
+							ui.Icon(c, iconArrowUpRight).FontSize(16).TextColor(goFg).Shrink(0)
+						})
+						if btn.Clicked() {
+							s.chatInput = item.text
+						}
+					}
+				})
 		})
 }
 
 func (s *State) renderDateDivider(c *ui.Context, label string, colors palette) {
 	ui.Row(c).
 		FillWidth().
-		Justify(ui.Center).
-		Padding(4, 0, 2, 0).
+		AlignItems(ui.Center).
+		Gap(10).
+		Padding(2, 0).
 		Children(func() {
+			ui.Box(c).Grow(1).Height(1).Background(colors.Line)
 			ui.Text(c, label).
 				FontSize(11.5).
-				TextColor(colors.TextDim).
+				TextColor(colors.Text3).
+				FontFeatures("tnum").
 				NoWrap()
+			ui.Box(c).Grow(1).Height(1).Background(colors.Line)
 		})
 }
 
 func (s *State) renderHistoryMessage(c *ui.Context, msg model.HistoryMessage, maxBubbleW float32, colors palette, mdOpts *markdown.Options) {
 	switch msg.Speaker {
 	case model.SpeakerMaster:
-		// Right-aligned soft neutral rounded bubble — NO border, NO "主人" label, NO loud timestamp
+		// Right-aligned soft warm paper bubble with asymmetric 14/14/4/14 radius.
 		ui.Row(c).FillWidth().Justify(ui.End).Children(func() {
 			ui.Column(c).
 				MaxWidth(maxBubbleW).
-				Padding(10, 14).
-				Radius(14).
-				Background(colors.SurfaceSoft).
+				Padding(9, 13).
+				Radius(14, 14, 4, 14).
+				Background(colors.Bubble).
 				Children(func() {
 					ui.Text(c, msg.Text).
 						FontSize(13.5).
-						LineHeight(1.52).
+						LineHeight(1.6).
 						TextColor(colors.Text).
 						Selectable()
 				})
@@ -271,11 +447,11 @@ func (s *State) renderHistoryMessage(c *ui.Context, msg model.HistoryMessage, ma
 		ui.Row(c).FillWidth().Justify(ui.Center).Padding(2, 12).Children(func() {
 			ui.Text(c, msg.Text).
 				FontSize(12).
-				TextColor(colors.TextDim)
+				TextColor(colors.Text3)
 		})
 
 	default:
-		// Dot reply: BORDERLESS editorial markdown directly on Canvas
+		// Dorothy reply: borderless editorial markdown directly on Canvas.
 		ui.Column(c).FillWidth().Children(func() {
 			markdown.View(c, msg.Text, mdOpts)
 		})
@@ -283,16 +459,63 @@ func (s *State) renderHistoryMessage(c *ui.Context, msg model.HistoryMessage, ma
 }
 
 func (s *State) renderStreamingReply(c *ui.Context, colors palette, mdOpts *markdown.Options) {
-	ui.Column(c).FillWidth().Gap(8).Children(func() {
+	ui.Column(c).FillWidth().Gap(10).Children(func() {
 		activity := strings.TrimSpace(s.ActiveToolTitle)
 		if activity == "" && s.StreamingText == "" {
 			activity = "正在思考…"
 		}
-		if activity != "" {
-			ui.Row(c).AlignItems(ui.Center).Gap(6).Children(func() {
-				uiPulseDot(c, colors.Accent, 5, true)
-				ui.Text(c, activity).FontSize(12).TextColor(colors.TextMuted)
-			})
+		if activity != "" || len(s.activeToolSteps) > 0 {
+			headTitle := activity
+			if len(s.activeToolSteps) > 0 {
+				headTitle = "正在办"
+			}
+			ui.Column(c).
+				FillWidth().
+				Padding(8, 12, 9, 12).
+				Radius(10).
+				Background(colors.AccentSoft).
+				Border(1, colors.Accent.Alpha(0.18)).
+				Gap(6).
+				Children(func() {
+					ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(6).Children(func() {
+						uiPulseDot(c, colors.Accent, 6, true)
+						ui.Text(c, headTitle).FontSize(12).FontWeight(500).TextColor(colors.Text).NoWrap()
+					})
+					if len(s.activeToolSteps) > 0 {
+						ui.Column(c).
+							FillWidth().
+							Padding(6, 0, 0, 0).
+							BorderWidth(1, 0, 0, 0).
+							BorderStyle(ui.BorderDashed).
+							BorderColor(colors.Line).
+							Gap(3).
+							Children(func() {
+								for i, step := range s.activeToolSteps {
+									isCurrent := i == len(s.activeToolSteps)-1 && activity != ""
+									numCol := colors.Text3
+									txtCol := colors.Text2
+									if isCurrent {
+										numCol = colors.Accent
+										txtCol = colors.Accent
+									}
+									ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(8).Children(func() {
+										ui.Text(c, fmt.Sprintf("%d", i+1)).
+											Font(fontMono).
+											FontSize(11).
+											TextColor(numCol).
+											Width(14).
+											Shrink(0)
+										ui.Text(c, step).
+											FontSize(12).
+											TextColor(txtCol).
+											Grow(1).
+											MaxLines(1).
+											Ellipsis("…")
+									})
+								}
+							})
+					}
+				})
 		}
 		if s.StreamingText != "" {
 			markdown.Stream(c, s.StreamingText, mdOpts)
@@ -303,11 +526,12 @@ func (s *State) renderStreamingReply(c *ui.Context, colors palette, mdOpts *mark
 func (s *State) renderComposer(c *ui.Context, colors palette, enqueue func(model.Command)) {
 	busy := s.status.Busy || s.streamingActive
 	trimmed := strings.TrimSpace(s.chatInput)
-	agentChipLabel := s.currentAgentChipLabelLocked()
+	agentName, modelName := s.currentAgentChipPartsLocked()
+	pickerOpen := s.activeOverlay == OverlayAgentPicker
 
 	ui.Column(c).
 		FillWidth().
-		Padding(4, 14, 14, 14).
+		Padding(6, 12, 12, 12).
 		Background(colors.Canvas).
 		Shrink(0).
 		Children(func() {
@@ -315,29 +539,32 @@ func (s *State) renderComposer(c *ui.Context, colors palette, enqueue func(model
 				FillWidth().
 				Background(colors.Surface).
 				Radius(14).
-				Shadow(0, 4, 16, 0, composerShadow(colors.Dark)).
-				Padding(10, 12, 8, 12).
-				Gap(6)
+				Padding(10, 8, 8, 14).
+				Gap(2).
+				Transition(uiColorTransition)
 
-			borderCol := colors.Border
-			if card.Hovered() {
-				borderCol = colors.BorderFocus
+			if !colors.Dark {
+				card.
+					Shadow(0, 1, 2, 0, ui.Hex("#1f1b16").Alpha(0.04)).
+					Shadow(0, 6, 18, 0, colors.ShadowSoft)
 			}
-			card.Border(1, borderCol)
 
+			borderCol := colors.LineStrong
 			card.Children(func() {
-				// Top: borderless auto-growing multi-line TextArea
 				area := ui.TextAreaBase(c.Key("chat-composer"), &s.chatInput).
-					Placeholder("说点什么…").
+					Label("给 Dorothy 的消息").
+					Placeholder("吩咐 Dorothy…").
 					FillWidth().
+					Padding(0, 6, 0, 0).
 					FontSize(13.5).
+					LineHeight(1.5).
 					TextColor(colors.Text).
-					MinHeight(24).
+					MinHeight(34).
 					MaxHeight(132).
 					AutoFocus()
 
 				if area.Focused() {
-					card.Border(1, colors.BorderFocus)
+					borderCol = colors.Accent
 				}
 
 				area.OnTextKey(func(k ui.TextKey) bool {
@@ -359,62 +586,82 @@ func (s *State) renderComposer(c *ui.Context, colors palette, enqueue func(model
 					return true
 				})
 
-				// Bottom subtle utility row inside the same card
+				// Bottom bar: agent chip + Enter hint + round 32px send/stop button
 				ui.Row(c).
 					FillWidth().
-					Height(30).
 					AlignItems(ui.Center).
-					Justify(ui.SpaceBetween).
 					Gap(8).
 					Children(func() {
-						// Left: compact quiet Agent & Model trigger
 						chip := ui.ButtonBase(c.Key("composer-agent-chip")).
-							PaddingX(7).
-							PaddingY(4).
-							Gap(4).
+							Height(28).
+							PaddingX(6).
+							Gap(6).
 							AlignItems(ui.Center).
 							Cursor(ui.CursorPointer).
-							Radius(7).
+							Radius(8).
+							Label("切换 Agent 与模型").
 							Transition(uiColorTransition).
 							Shrink(1).
 							MinWidth(0)
-						chipFg := colors.TextMuted
-						if chip.Hovered() || chip.Pressed() {
-							chip.Background(colors.SurfaceHover)
+						chipFg := colors.Text2
+						if pickerOpen || chip.Hovered() || chip.Pressed() {
+							chip.Background(colors.Hover)
 							chipFg = colors.Text
 						}
+						chevIcon := iconChevronDown
+						if pickerOpen {
+							chevIcon = iconChevronUp
+						}
 						chip.Children(func() {
-							ui.Text(c, agentChipLabel+" ▾").
-								FontSize(12).
-								TextColor(chipFg).
-								MaxLines(1).
-								Ellipsis("…").
-								Shrink(1).
-								MinWidth(0)
+							ui.Icon(c, iconCPU).FontSize(14).TextColor(chipFg).Shrink(0)
+							ui.Text(c, agentName).FontSize(12).TextColor(chipFg).NoWrap()
+							if modelName != "" {
+								ui.Text(c, "·").FontSize(12).TextColor(colors.Text3).NoWrap()
+								ui.Text(c, modelName).
+									Font(fontMono).
+									FontSize(11.5).
+									TextColor(colors.Text3).
+									MaxLines(1).
+									Ellipsis("…").
+									Shrink(1).
+									MinWidth(0)
+							}
+							ui.Icon(c, chevIcon).FontSize(14).TextColor(colors.Text3).Shrink(0)
 						})
 						if chip.Clicked() {
-							s.activeOverlay = OverlayAgentPicker
-							s.pickerAgentID = s.activeAgentIDLocked()
-							s.pickerEffortDraft = strings.TrimSpace(s.config.Harness.Effort)
-							s.triggerLazyProbeLocked(s.pickerAgentID, enqueue)
+							if pickerOpen {
+								s.activeOverlay = OverlayNone
+							} else {
+								s.activeOverlay = OverlayAgentPicker
+								s.pickerAgentID = s.activeAgentIDLocked()
+								s.pickerEffortDraft = strings.TrimSpace(s.config.Harness.Effort)
+								s.pickerShowAddCustom = false
+								s.triggerLazyProbeLocked(s.pickerAgentID, enqueue)
+							}
 						}
 
-						// Right: compact pill Send / Stop button
+						ui.Spacer(c)
+
+						if !busy {
+							ui.Text(c, "Enter 发送").FontSize(11).TextColor(colors.Text3).NoWrap()
+						}
+
 						if busy {
 							stopBtn := ui.ButtonBase(c.Key("chat-cancel")).
-								PaddingX(12).
-								PaddingY(4.5).
-								AlignItems(ui.Center).
+								Size(32, 32).
+								Radius(16).
+								Center().
+								Label("停止").
+								Tooltip("停止").
 								Cursor(ui.CursorPointer).
-								Radius(14).
+								Background(colors.Text).
 								Transition(uiColorTransition).
 								Shrink(0)
-							stopBg := colors.SurfaceSoft
-							if stopBtn.Hovered() || stopBtn.Pressed() {
-								stopBg = colors.SurfaceHover
+							if stopBtn.Hovered() {
+								stopBtn.Opacity(0.88)
 							}
-							stopBtn.Background(stopBg).Border(1, colors.Border).Children(func() {
-								ui.Text(c, "停止").FontSize(12).TextColor(colors.Text).NoWrap()
+							stopBtn.Children(func() {
+								ui.Icon(c, iconSquare).FontSize(12).TextColor(colors.Canvas)
 							})
 							if stopBtn.Clicked() {
 								enqueue(model.Command{Kind: model.CmdCancelTurn})
@@ -422,26 +669,24 @@ func (s *State) renderComposer(c *ui.Context, colors palette, enqueue func(model
 						} else {
 							canSend := trimmed != ""
 							sendBtn := ui.ButtonBase(c.Key("chat-send")).
-								PaddingX(13).
-								PaddingY(4.5).
-								AlignItems(ui.Center).
+								Size(32, 32).
+								Radius(16).
+								Center().
+								Label("发送").
+								Tooltip("发送").
 								Cursor(ui.CursorPointer).
-								Radius(14).
 								Transition(uiColorTransition).
 								Disabled(!canSend).
 								Shrink(0)
-
-							bg := colors.SurfaceSoft
-							fg := colors.TextDim
+							bg, fg := colors.Surface2, colors.Text3
 							if canSend {
-								bg = colors.Accent
-								fg = colors.AccentText
+								bg, fg = colors.Accent, colors.OnAccent
 								if sendBtn.Hovered() || sendBtn.Pressed() {
 									bg = colors.AccentHover
 								}
 							}
 							sendBtn.Background(bg).Children(func() {
-								ui.Text(c, "发送").FontSize(12).TextColor(fg).NoWrap()
+								ui.Icon(c, iconArrowUp).FontSize(16).TextColor(fg)
 							})
 							if sendBtn.Clicked() && canSend {
 								s.chatInput = ""
@@ -453,6 +698,7 @@ func (s *State) renderComposer(c *ui.Context, colors palette, enqueue func(model
 						}
 					})
 			})
+			card.Border(1, borderCol)
 		})
 }
 

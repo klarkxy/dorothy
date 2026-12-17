@@ -53,67 +53,41 @@ func (s *State) buildDisplayRowsLocked() []chatDisplayRow {
 	return rows
 }
 
-func (s *State) renderActiveOverlay(c *ui.Context, colors palette, enqueue func(model.Command)) {
-	if s.activeOverlay == OverlayNone || s.activeOverlay == "" {
-		return
-	}
-
-	open := true
-	winW, winH := c.Size()
-	sheetW := min(float32(432), max(float32(300), winW-28))
-	maxSheetH := max(float32(360), winH-84)
-	sheetH := min(float32(660), maxSheetH)
-
-	ui.DialogBase(c.Key("overlay-sheet"), &open, func(backdrop, panel ui.Element) {
-		applySheetChrome(backdrop, panel, colors)
-		if s.activeOverlay == OverlaySettings {
-			panel.Width(sheetW).MaxHeight(maxSheetH)
-		} else {
-			panel.Width(sheetW).Height(sheetH)
-		}
-
-		switch s.activeOverlay {
-		case OverlayAgentPicker:
-			s.renderAgentPickerSheet(c, colors, enqueue)
-		case OverlayMemory:
-			s.renderMemorySheet(c, colors, enqueue)
-		case OverlayReminders:
-			s.renderRemindersSheet(c, colors, enqueue)
-		case OverlaySettings:
-			s.renderSettingsSheet(c, maxSheetH-46, colors, enqueue)
-		}
-	})
-
-	if !open {
-		s.activeOverlay = OverlayNone
-	}
-}
-
-func (s *State) renderSheetHeader(c *ui.Context, title string, colors palette, rightAction func()) {
+func (s *State) renderPageHeader(c *ui.Context, title string, colors palette, rightAction func()) {
 	ui.Row(c).
 		FillWidth().
-		Height(46).
-		Padding(0, 12, 0, 16).
+		Height(52).
+		Background(colors.Canvas).
 		BorderWidth(0, 0, 1, 0).
-		BorderColor(colors.Border).
+		BorderColor(colors.Line).
+		DragWindow().
+		Padding(0, 8, 0, 8).
+		Gap(2).
 		AlignItems(ui.Center).
-		Gap(8).
 		Shrink(0).
 		Children(func() {
-			ui.Text(c, title).FontSize(14).Bold().TextColor(colors.Text).NoWrap()
-			ui.Spacer(c)
+			if uiIconButton(c, "page-back", "返回对话", iconArrowLeft, iconBtnBar, colors, false).Clicked() {
+				s.activeOverlay = OverlayNone
+			}
+			ui.Text(c, title).
+				Font(fontDisplay).
+				FontSize(16).
+				FontWeight(600).
+				TextColor(colors.Text).
+				Margin(0, 0, 0, 4).
+				Grow(1).
+				NoWrap()
 			if rightAction != nil {
 				rightAction()
 			}
-			if uiCloseIconButton(c, "sheet-close", colors).Clicked() {
-				s.activeOverlay = OverlayNone
-			}
+			uiVSep(c, colors)
+			uiWindowButtons(c, s.windowControls, colors)
 		})
 }
 
-// --- 1. Agent & Model Picker Sheet ---
+// --- 1. Agent & Model Picker Popover ---
 
-func (s *State) renderAgentPickerSheet(c *ui.Context, colors palette, enqueue func(model.Command)) {
+func (s *State) renderAgentPickerPopover(c *ui.Context, colors palette, enqueue func(model.Command)) {
 	installed := s.installedAgentsLocked()
 	uninstalled := s.uninstalledAgentsLocked()
 	activeID := s.activeAgentIDLocked()
@@ -128,377 +102,93 @@ func (s *State) renderAgentPickerSheet(c *ui.Context, colors palette, enqueue fu
 		hasSelected = true
 	}
 
-	ui.Column(c).Fill().Children(func() {
-		s.renderSheetHeader(c, "Agent 与模型", colors, func() {
-			lbl := "+ 自定义"
-			if s.pickerShowAddCustom {
-				lbl = "取消添加"
-			}
-			if uiQuietAction(c, "toggle-add-custom", lbl, colors, false).Clicked() {
-				s.pickerShowAddCustom = !s.pickerShowAddCustom
-				s.customFormError = ""
-			}
-		})
-
-		ui.Scroll(c).Grow(1).FillWidth().MinHeight(0).Children(func() {
-			ui.Column(c).FillWidth().Padding(14, 16, 18, 16).Gap(14).Children(func() {
-				// Inline custom ACP form appears at the top when toggled open
-				if s.pickerShowAddCustom {
-					ui.Column(c).
-						FillWidth().
-						Padding(12, 14).
-						Radius(10).
-						Background(colors.SurfaceSoft).
-						Gap(8).
-						Children(func() {
-							ui.Text(c, "添加自定义 ACP").FontSize(12.5).Bold().TextColor(colors.Text)
-							uiFieldRow(c, "custom-name", "名称", &s.customNameInput, "例如 My Agent", colors)
-							uiFieldRow(c, "custom-cmd", "命令", &s.customCmdInput, "例如 my-agent", colors)
-							uiFieldRow(c, "custom-args", "参数（空格分隔）", &s.customArgsInput, "例如 acp --stdio", colors)
-
-							if s.customFormError != "" {
-								ui.Text(c, s.customFormError).FontSize(11.5).TextColor(colors.Danger)
-							}
-
-							ui.Row(c).FillWidth().Justify(ui.End).Gap(8).Children(func() {
-								if uiCompactButton(c, "submit-custom-agent", "添加", colors, true, false).Clicked() {
-									name := strings.TrimSpace(s.customNameInput)
-									cmdStr := strings.TrimSpace(s.customCmdInput)
-									if cmdStr == "" {
-										s.customFormError = "请填写命令路径或可执行文件名"
-									} else {
-										if name == "" {
-											name = cmdStr
-										}
-										ca := model.CustomAgentConfig{
-											ID:      slugifyAgentID(name, cmdStr),
-											Name:    name,
-											Command: cmdStr,
-											Args:    strings.Fields(strings.TrimSpace(s.customArgsInput)),
-										}
-										s.customNameInput = ""
-										s.customCmdInput = ""
-										s.customArgsInput = ""
-										s.customFormError = ""
-										s.pickerShowAddCustom = false
-										enqueue(model.Command{
-											Kind:        model.CmdAddCustomAgent,
-											CustomAgent: &ca,
-										})
-									}
-								}
-							})
-						})
-				}
-
-				// Section 1: Installed local ACP agents
-				ui.Column(c).FillWidth().Gap(6).Children(func() {
-					ui.Row(c).FillWidth().AlignItems(ui.Center).Justify(ui.SpaceBetween).Children(func() {
-						ui.Text(c, "本机可用").FontSize(12).Bold().TextColor(colors.TextMuted)
-						ui.Text(c, fmt.Sprintf("%d 个", len(installed))).FontSize(11.5).TextColor(colors.TextDim)
-					})
-
-					if len(installed) == 0 {
-						ui.Box(c).
-							FillWidth().
-							Padding(12, 14).
-							Radius(10).
-							Background(colors.SurfaceSoft).
-							Children(func() {
-								ui.Text(c, "未检测到已安装的 ACP CLI，可在下方添加自定义命令。").
-									FontSize(12.5).
-									TextColor(colors.TextMuted)
-							})
-					} else {
-						ui.Column(c).FillWidth().Gap(4).Children(func() {
-							for _, ag := range installed {
-								agent := ag
-								isFocused := strings.EqualFold(s.pickerAgentID, agent.ID)
-								isActive := strings.EqualFold(activeID, agent.ID)
-
-								row := ui.ButtonBase(c.Key("pick-agent-" + agent.ID)).
-									FillWidth().
-									Padding(9, 12).
-									Radius(10).
-									AlignItems(ui.Center).
-									Justify(ui.SpaceBetween).
-									Gap(8).
-									Cursor(ui.CursorPointer).
-									Transition(uiColorTransition)
-
-								rowBg := colors.Canvas
-								rowBorder := colors.Border
-								if isFocused {
-									rowBg = colors.AccentSoft
-									rowBorder = colors.Accent.Alpha(0.55)
-								} else if row.Hovered() {
-									rowBg = colors.SurfaceHover
-								}
-								row.Background(rowBg).Border(1, rowBorder)
-
-								row.Children(func() {
-									ui.Row(c).AlignItems(ui.Center).Gap(8).Grow(1).MinWidth(0).Children(func() {
-										dotCol := colors.BorderFocus
-										if isActive {
-											dotCol = colors.Success
-										} else if isFocused {
-											dotCol = colors.Accent
-										}
-										ui.Box(c).Size(6, 6).Radius(3).Background(dotCol).Shrink(0)
-										nameTxt := ui.Text(c, agent.Name).FontSize(13).TextColor(colors.Text).MaxLines(1).Ellipsis("…")
-										if isFocused || isActive {
-											nameTxt.Bold()
-										}
-										if agent.Custom {
-											ui.Text(c, "自定义").
-												FontSize(10.5).
-												TextColor(colors.TextMuted).
-												Padding(1, 5).
-												Radius(4).
-												Background(colors.SurfaceSoft).
-												NoWrap()
-										}
-									})
-
-									ui.Row(c).AlignItems(ui.Center).Gap(6).Shrink(0).Children(func() {
-										if isActive {
-											ui.Text(c, "当前").FontSize(11.5).TextColor(colors.Accent).NoWrap()
-										}
-										if agent.Custom {
-											if uiQuietAction(c, "rm-custom-"+agent.ID, "移除", colors, true).Clicked() {
-												enqueue(model.Command{
-													Kind:     model.CmdRemoveCustomAgent,
-													TargetID: agent.ID,
-												})
-											}
-										}
-									})
-								})
-
-								if row.Clicked() {
-									s.pickerAgentID = agent.ID
-									if strings.EqualFold(activeID, agent.ID) {
-										s.pickerEffortDraft = strings.TrimSpace(s.config.Harness.Effort)
-									} else {
-										s.pickerEffortDraft = strings.TrimSpace(agent.CurrentEffort)
-									}
-									s.triggerLazyProbeLocked(agent.ID, enqueue)
-								}
-							}
-						})
-					}
-				})
-
-				// Section 2: Models & Effort for selected installed agent
-				if hasSelected && selectedAgent.Installed {
-					s.renderSelectedAgentModels(c, selectedAgent, activeID, colors, enqueue)
-				}
-
-				// Section 3: Collapsible uninstalled ACP agents
-				if len(uninstalled) > 0 {
-					ui.Column(c).FillWidth().Gap(6).Children(func() {
-						disc := ui.ButtonBase(c.Key("toggle-uninstalled")).
-							FillWidth().
-							Padding(6, 6).
-							Gap(6).
-							Justify(ui.Start).
-							AlignItems(ui.Center).
-							Cursor(ui.CursorPointer).
-							Radius(6)
-						if disc.Hovered() {
-							disc.Background(colors.SurfaceHover)
-						}
-						disc.Children(func() {
-							deg := float32(0)
-							if s.pickerShowUninstalled {
-								deg = 90
-							}
-							uiChevron(c, deg, colors.TextDim)
-							ui.Text(c, fmt.Sprintf("更多未安装的 ACP (%d)", len(uninstalled))).
-								FontSize(12).
-								TextColor(colors.TextDim).
-								NoWrap()
-						})
-						if disc.Clicked() {
-							s.pickerShowUninstalled = !s.pickerShowUninstalled
-						}
-
-						if s.pickerShowUninstalled {
-							ui.Column(c).FillWidth().Gap(4).Padding(2, 0, 0, 4).Children(func() {
-								for _, ag := range uninstalled {
-									cmdHint := strings.TrimSpace(ag.Command)
-									if len(ag.Args) > 0 {
-										cmdHint += " " + strings.Join(ag.Args, " ")
-									}
-									ui.Row(c.Key("uninst-" + ag.ID)).
-										FillWidth().
-										Padding(6, 10).
-										Radius(8).
-										Background(colors.Canvas).
-										AlignItems(ui.Center).
-										Justify(ui.SpaceBetween).
-										Gap(8).
-										Children(func() {
-											ui.Text(c, ag.Name).FontSize(12.5).TextColor(colors.TextMuted).NoWrap()
-											ui.Text(c, cmdHint).FontSize(11.5).TextColor(colors.TextDim).MaxLines(1).Ellipsis("…")
-										})
-								}
-							})
-						}
-					})
-				}
-
-			})
-		})
-	})
-}
-
-func (s *State) renderSelectedAgentModels(c *ui.Context, agent model.DiscoveredAgent, activeID string, colors palette, enqueue func(model.Command)) {
-	isCurrentAgent := strings.EqualFold(activeID, agent.ID)
-	currentModel := ""
-	if isCurrentAgent {
+	isCurrentAgent := hasSelected && strings.EqualFold(activeID, selectedAgent.ID)
+	currentModel := defaultModelID
+	if isCurrentAgent && strings.TrimSpace(s.config.Harness.Model) != "" {
 		currentModel = strings.TrimSpace(s.config.Harness.Model)
 	}
-	if currentModel == "" {
-		currentModel = defaultModelID
-	}
 
-	models := normalizedAgentModels(agent)
-	if isCurrentAgent && currentModel != "" && !strings.EqualFold(currentModel, defaultModelID) {
-		found := false
-		for _, opt := range models {
-			if strings.EqualFold(opt.ID, currentModel) {
-				found = true
-				break
-			}
-		}
-		if !found {
-			models = append(models, model.ModelOption{
-				ID:   currentModel,
-				Name: compactModelName(currentModel),
-			})
-		}
+	var efforts []string
+	if hasSelected && selectedAgent.Installed {
+		efforts = effortsForAgentModel(selectedAgent, currentModel)
 	}
-	efforts := effortsForAgentModel(agent, currentModel)
 	currentEffort := strings.TrimSpace(s.pickerEffortDraft)
 	if currentEffort == "" && isCurrentAgent {
 		currentEffort = strings.TrimSpace(s.config.Harness.Effort)
 	}
-	if currentEffort == "" {
-		currentEffort = strings.TrimSpace(agent.CurrentEffort)
+	if currentEffort == "" && hasSelected {
+		currentEffort = strings.TrimSpace(selectedAgent.CurrentEffort)
 	}
 
-	ui.Column(c).
-		FillWidth().
-		Padding(12, 14).
-		Radius(12).
-		Background(colors.SurfaceSoft).
-		Gap(10).
-		Children(func() {
-			// Header row
-			ui.Row(c).FillWidth().AlignItems(ui.Center).Justify(ui.SpaceBetween).Gap(8).Children(func() {
-				ui.Text(c, agent.Name+" · 模型").FontSize(12.5).Bold().TextColor(colors.Text).NoWrap()
-				if agent.Probing {
-					ui.Row(c).AlignItems(ui.Center).Gap(5).Children(func() {
-						uiPulseDot(c, colors.Accent, 5, true)
-						ui.Text(c, "正在获取模型…").FontSize(11.5).TextColor(colors.TextMuted).NoWrap()
-					})
-				} else {
-					actionLabel := "获取模型"
-					if agent.Probed || agent.ProbeError != "" {
-						actionLabel = "刷新"
-					}
-					if uiQuietAction(c, "probe-agent-"+agent.ID, actionLabel, colors, false).Clicked() {
-						if s.probedOnOpen != nil {
-							delete(s.probedOnOpen, strings.ToLower(agent.ID))
-						}
-						enqueue(model.Command{
-							Kind:     model.CmdProbeAgent,
-							TargetID: agent.ID,
-						})
-					}
-				}
-			})
+	_, winH := c.Size()
+	maxPopH := max(float32(240), winH-52-132-16)
+	colsH := min(float32(360), max(float32(180), maxPopH-50))
 
-			if agent.ProbeError != "" {
-				ui.Text(c, "暂未获取到模型列表，可直接用 CLI 默认启动。").
-					FontSize(11.5).
-					TextColor(colors.TextMuted)
+	ui.Overlay(c, func() {
+		scrim := ui.Column(c.Key("picker-scrim")).
+			Absolute().
+			Left(0).
+			Top(52).
+			Right(0).
+			Bottom(0).
+			Background(colors.Scrim).
+			Justify(ui.End).
+			Padding(12, 12, 128, 12).
+			Modal()
+
+		scrim.Children(func() {
+			panel := ui.Column(c.Key("picker-panel")).
+				FillWidth().
+				MaxHeight(maxPopH).
+				Background(colors.Surface).
+				Border(1, colors.Line).
+				Radius(14).
+				Clip().
+				Role(ui.RoleDialog).
+				Label("Agent 与模型").
+				Transition(uiPopTransition)
+
+			if !colors.Dark {
+				panel.Shadow(0, 2, 6, 0, ui.Hex("#1f1b16").Alpha(0.06))
 			}
+			panel.Shadow(0, 18, 40, 0, colors.ShadowPop)
 
-			// Model list
-			ui.Column(c).FillWidth().Gap(4).Children(func() {
-				for _, opt := range models {
-					m := opt
-					selected := isCurrentAgent && (strings.EqualFold(currentModel, m.ID) || (m.ID == defaultModelID && strings.TrimSpace(s.config.Harness.Model) == ""))
-
-					btn := ui.ButtonBase(c.Key("pick-model-" + agent.ID + "-" + m.ID)).
-						FillWidth().
-						Padding(7, 10).
-						Radius(8).
-						AlignItems(ui.Center).
-						Justify(ui.SpaceBetween).
-						Gap(8).
-						Cursor(ui.CursorPointer).
-						Transition(uiColorTransition)
-
-					bg := colors.Surface
-					border := colors.Border
-					if selected {
-						bg = colors.AccentSoft
-						border = colors.Accent
-					} else if btn.Hovered() {
-						bg = colors.SurfaceHover
-					}
-					btn.Background(bg).Border(1, border)
-
-					btn.Children(func() {
-						ui.Column(c).Grow(1).MinWidth(0).Gap(1).Children(func() {
-							lbl := ui.Text(c, m.Name).FontSize(12.5).TextColor(colors.Text).MaxLines(1).Ellipsis("…")
-							if selected {
-								lbl.Bold().TextColor(colors.Accent)
-							}
-							if m.ID != defaultModelID && !strings.EqualFold(m.Name, m.ID) {
-								ui.Text(c, m.ID).FontSize(11).TextColor(colors.TextDim).MaxLines(1).Ellipsis("…")
-							}
-						})
-						if selected {
-							ui.Text(c, "已选").FontSize(11).TextColor(colors.Accent).NoWrap()
-						}
-					})
-
-					if btn.Clicked() {
-						next := s.config.Harness
-						next.Kind = model.HarnessKind(agent.ID)
-						if m.ID == defaultModelID {
-							next.Model = ""
-						} else {
-							next.Model = m.ID
-						}
-						if currentEffort != "" {
-							next.Effort = currentEffort
-						}
-						s.activeOverlay = OverlayNone
-						enqueue(model.Command{
-							Kind:    model.CmdSwitchHarness,
-							Harness: &next,
-						})
-					}
+			panel.Children(func() {
+				if s.pickerShowAddCustom {
+					s.renderAddCustomAgentForm(c, colors, enqueue)
+				} else {
+					s.renderAgentPickerColumns(c, installed, uninstalled, activeID, selectedAgent, hasSelected, currentModel, currentEffort, colsH, colors, enqueue)
 				}
-			})
 
-			// Canonical weak-to-strong reasoning effort pills (only when advertised)
-			if len(efforts) > 0 {
-				ui.Column(c).FillWidth().Gap(6).Padding(4, 0, 0, 0).Children(func() {
-					ui.Text(c, "思考强度").FontSize(11.5).TextColor(colors.TextMuted)
-					ui.Row(c).FillWidth().Wrap().Gap(6).Children(func() {
-						for _, ef := range efforts {
-							eff := ef
-							selected := strings.EqualFold(currentEffort, eff)
-							if uiChoicePill(c, "pick-effort-"+agent.ID+"-"+eff, effortLabelZH(eff), selected, colors).Clicked() {
+				// Footer: reasoning effort segmented control + custom button
+				ui.Row(c).
+					FillWidth().
+					BorderWidth(1, 0, 0, 0).
+					BorderColor(colors.Line).
+					Padding(8, 10).
+					Gap(8).
+					AlignItems(ui.Center).
+					Shrink(0).
+					Children(func() {
+						if !s.pickerShowAddCustom && len(efforts) > 0 {
+							ui.Text(c, "思考强度").FontSize(11.5).TextColor(colors.Text2).NoWrap()
+							effIdx := 0
+							effLabels := make([]string, len(efforts))
+							for i, ef := range efforts {
+								effLabels[i] = effortLabelZH(ef)
+								if strings.EqualFold(currentEffort, ef) {
+									effIdx = i
+								}
+							}
+							nextIdx := effIdx
+							ui.Box(c).Grow(1).MinWidth(0).Children(func() {
+								uiSegmentedControl(c, "picker-efforts-"+selectedAgent.ID, &nextIdx, effLabels, nil, colors)
+							})
+							if nextIdx != effIdx && nextIdx >= 0 && nextIdx < len(efforts) {
+								eff := efforts[nextIdx]
 								s.pickerEffortDraft = eff
 								next := s.config.Harness
-								next.Kind = model.HarnessKind(agent.ID)
+								next.Kind = model.HarnessKind(selectedAgent.ID)
 								if !isCurrentAgent {
 									next.Model = ""
 								}
@@ -508,41 +198,406 @@ func (s *State) renderSelectedAgentModels(c *ui.Context, agent model.DiscoveredA
 									Harness: &next,
 								})
 							}
+						} else {
+							ui.Spacer(c)
+						}
+
+						if s.pickerShowAddCustom {
+							if uiButton(c, "toggle-add-custom", "取消", nil, btnGhost, colors, false).Clicked() {
+								s.pickerShowAddCustom = false
+								s.customFormError = ""
+							}
+						} else {
+							if uiButton(c, "toggle-add-custom", "自定义", iconPlus, btnGhost, colors, false).Clicked() {
+								s.pickerShowAddCustom = true
+								s.customFormError = ""
+							}
 						}
 					})
-				})
+			})
+
+			if panel.PressedOutside() || scrim.OverlayShortcut(0, ui.KeyEscape) {
+				s.activeOverlay = OverlayNone
+				s.pickerShowAddCustom = false
 			}
 		})
+	})
 }
 
-// --- 2. Memory Sheet (约定 | 认知) ---
+func (s *State) renderAddCustomAgentForm(c *ui.Context, colors palette, enqueue func(model.Command)) {
+	ui.Column(c).FillWidth().Padding(14, 14).Gap(10).Children(func() {
+		ui.Text(c, "添加自定义 ACP").FontSize(13).FontWeight(500).TextColor(colors.Text)
+		ui.Column(c).FillWidth().Gap(4).Children(func() {
+			ui.Text(c, "名称").FontSize(11.5).TextColor(colors.Text2)
+			uiField(c, "custom-name", &s.customNameInput, "例如 My Agent", "名称", false, colors)
+		})
+		ui.Column(c).FillWidth().Gap(4).Children(func() {
+			ui.Text(c, "命令").FontSize(11.5).TextColor(colors.Text2)
+			uiField(c, "custom-cmd", &s.customCmdInput, "例如 my-agent", "命令", true, colors)
+		})
+		ui.Column(c).FillWidth().Gap(4).Children(func() {
+			ui.Text(c, "参数（空格分隔）").FontSize(11.5).TextColor(colors.Text2)
+			uiField(c, "custom-args", &s.customArgsInput, "例如 acp --stdio", "参数", true, colors)
+		})
 
-func (s *State) renderMemorySheet(c *ui.Context, colors palette, enqueue func(model.Command)) {
+		if s.customFormError != "" {
+			ui.Text(c, s.customFormError).FontSize(11.5).TextColor(colors.Danger)
+		}
+
+		ui.Row(c).FillWidth().Justify(ui.End).Gap(8).Children(func() {
+			if uiButton(c, "submit-custom-agent", "添加", nil, btnPrimary, colors, false).Clicked() {
+				name := strings.TrimSpace(s.customNameInput)
+				cmdStr := strings.TrimSpace(s.customCmdInput)
+				if cmdStr == "" {
+					s.customFormError = "请填写命令路径或可执行文件名"
+				} else {
+					if name == "" {
+						name = cmdStr
+					}
+					ca := model.CustomAgentConfig{
+						ID:      slugifyAgentID(name, cmdStr),
+						Name:    name,
+						Command: cmdStr,
+						Args:    strings.Fields(strings.TrimSpace(s.customArgsInput)),
+					}
+					s.customNameInput = ""
+					s.customCmdInput = ""
+					s.customArgsInput = ""
+					s.customFormError = ""
+					s.pickerShowAddCustom = false
+					enqueue(model.Command{
+						Kind:        model.CmdAddCustomAgent,
+						CustomAgent: &ca,
+					})
+				}
+			}
+		})
+	})
+}
+
+func (s *State) renderAgentPickerColumns(
+	c *ui.Context,
+	installed, uninstalled []model.DiscoveredAgent,
+	activeID string,
+	selectedAgent model.DiscoveredAgent,
+	hasSelected bool,
+	currentModel, currentEffort string,
+	colsH float32,
+	colors palette,
+	enqueue func(model.Command),
+) {
+	ui.Row(c).FillWidth().MaxHeight(colsH).AlignItems(ui.Stretch).Children(func() {
+		// Left column: installed agents + collapsible uninstalled
+		ui.Column(c).Width(172).MaxHeight(colsH).Shrink(0).Children(func() {
+			ui.Row(c).
+				FillWidth().
+				Padding(10, 14, 6, 14).
+				AlignItems(ui.Center).
+				Justify(ui.SpaceBetween).
+				Shrink(0).
+				Children(func() {
+					ui.Text(c, "本机 Agent").FontSize(11.5).TextColor(colors.Text3).NoWrap()
+					ui.Text(c, fmt.Sprintf("%d", len(installed))).
+						FontSize(11.5).
+						TextColor(colors.Text3).
+						FontFeatures("tnum").
+						NoWrap()
+				})
+
+			ui.Scroll(c).Shrink(1).FillWidth().MinHeight(0).MaxHeight(colsH - 32).Children(func() {
+				ui.Column(c).FillWidth().Padding(0, 6, 6, 6).Gap(1).Children(func() {
+					if len(installed) == 0 {
+						ui.Text(c, "未检测到已安装的 Agent，可点击右下角自定义添加。").
+							FontSize(12).
+							TextColor(colors.Text3).
+							Padding(8, 8)
+					} else {
+						for _, ag := range installed {
+							agent := ag
+							isFocused := strings.EqualFold(s.pickerAgentID, agent.ID)
+							isActive := strings.EqualFold(activeID, agent.ID)
+
+							ui.Row(c.Key("pick-agent-wrap-" + agent.ID)).
+								FillWidth().
+								AlignItems(ui.Center).
+								Gap(2).
+								Children(func() {
+									row := ui.ButtonBase(c.Key("pick-agent-"+agent.ID)).
+										Grow(1).
+										MinWidth(0).
+										MinHeight(32).
+										Padding(4, 8).
+										Radius(7).
+										AlignItems(ui.Center).
+										Gap(6).
+										Cursor(ui.CursorPointer).
+										Transition(uiColorTransition)
+
+									switch {
+									case isFocused:
+										row.Background(colors.Surface2)
+									case row.Hovered():
+										row.Background(colors.Hover)
+									}
+
+									row.Children(func() {
+										nameEl := ui.Text(c, agent.Name).
+											FontSize(13).
+											TextColor(colors.Text).
+											Grow(1).
+											MaxLines(1).
+											Ellipsis("…")
+										if isFocused {
+											nameEl.FontWeight(500)
+										}
+										if isActive {
+											ui.Icon(c, iconCheck).FontSize(14).TextColor(colors.Accent).Shrink(0)
+										}
+									})
+									if row.Clicked() {
+										s.pickerAgentID = agent.ID
+										if strings.EqualFold(activeID, agent.ID) {
+											s.pickerEffortDraft = strings.TrimSpace(s.config.Harness.Effort)
+										} else {
+											s.pickerEffortDraft = strings.TrimSpace(agent.CurrentEffort)
+										}
+										s.triggerLazyProbeLocked(agent.ID, enqueue)
+									}
+
+									if agent.Custom {
+										if uiIconButtonStyled(c, "rm-custom-"+agent.ID, "移除", iconTrash, iconBtnSmall, colors, false, ui.Color{}, true).Clicked() {
+											enqueue(model.Command{
+												Kind:     model.CmdRemoveCustomAgent,
+												TargetID: agent.ID,
+											})
+										}
+									}
+								})
+						}
+					}
+
+					if len(uninstalled) > 0 {
+						toggle := ui.ButtonBase(c.Key("toggle-uninstalled")).
+							FillWidth().
+							MinHeight(32).
+							Padding(4, 8).
+							Radius(7).
+							AlignItems(ui.Center).
+							Gap(6).
+							Cursor(ui.CursorPointer).
+							Transition(uiColorTransition)
+						if toggle.Hovered() {
+							toggle.Background(colors.Hover)
+						}
+						chev := iconChevronRight
+						if s.pickerShowUninstalled {
+							chev = iconChevronDown
+						}
+						toggle.Children(func() {
+							ui.Text(c, fmt.Sprintf("未安装 %d 个", len(uninstalled))).
+								FontSize(12.5).
+								TextColor(colors.Text3).
+								Grow(1).
+								NoWrap()
+							ui.Icon(c, chev).FontSize(14).TextColor(colors.Text3).Shrink(0)
+						})
+						if toggle.Clicked() {
+							s.pickerShowUninstalled = !s.pickerShowUninstalled
+						}
+
+						if s.pickerShowUninstalled {
+							for _, ag := range uninstalled {
+								cmdHint := strings.TrimSpace(ag.Command)
+								if len(ag.Args) > 0 {
+									cmdHint += " " + strings.Join(ag.Args, " ")
+								}
+								ui.Row(c.Key("uninst-"+ag.ID)).
+									FillWidth().
+									Padding(4, 8).
+									Tooltip(cmdHint).
+									Children(func() {
+										ui.Text(c, ag.Name).
+											FontSize(12).
+											TextColor(colors.Text3).
+											MaxLines(1).
+											Ellipsis("…")
+									})
+							}
+						}
+					}
+				})
+			})
+		})
+
+		// Vertical hairline divider between columns
+		ui.Box(c).Width(1).Background(colors.Line).Shrink(0)
+
+		// Right column: selected agent's models
+		ui.Column(c).Grow(1).MinWidth(0).MaxHeight(colsH).Children(func() {
+			if !hasSelected || !selectedAgent.Installed {
+				ui.Box(c).Fill().Center().Padding(16).Children(func() {
+					ui.Text(c, "选择一个已安装的 Agent").FontSize(12.5).TextColor(colors.Text3)
+				})
+				return
+			}
+
+			isCurrentAgent := strings.EqualFold(activeID, selectedAgent.ID)
+			models := normalizedAgentModels(selectedAgent)
+			if isCurrentAgent && currentModel != "" && !strings.EqualFold(currentModel, defaultModelID) {
+				found := false
+				for _, opt := range models {
+					if strings.EqualFold(opt.ID, currentModel) {
+						found = true
+						break
+					}
+				}
+				if !found {
+					models = append(models, model.ModelOption{
+						ID:   currentModel,
+						Name: compactModelName(currentModel),
+					})
+				}
+			}
+
+			// Right column header with refresh icon button
+			ui.Row(c).
+				FillWidth().
+				Padding(6, 8, 4, 14).
+				AlignItems(ui.Center).
+				Justify(ui.SpaceBetween).
+				Gap(6).
+				Shrink(0).
+				Children(func() {
+					ui.Text(c, selectedAgent.Name+" 的模型").
+						FontSize(11.5).
+						TextColor(colors.Text3).
+						Grow(1).
+						MaxLines(1).
+						Ellipsis("…")
+					if selectedAgent.Probing {
+						uiPulseDot(c, colors.Accent, 5, true)
+					} else {
+						if uiIconButton(c, "probe-agent-"+selectedAgent.ID, "重新获取模型", iconRefresh, iconBtnSmall, colors, false).Clicked() {
+							if s.probedOnOpen != nil {
+								delete(s.probedOnOpen, strings.ToLower(selectedAgent.ID))
+							}
+							enqueue(model.Command{
+								Kind:     model.CmdProbeAgent,
+								TargetID: selectedAgent.ID,
+							})
+						}
+					}
+				})
+
+			ui.Scroll(c).Shrink(1).FillWidth().MinHeight(0).MaxHeight(colsH - 36).Children(func() {
+				ui.Column(c).FillWidth().Padding(0, 6, 6, 6).Gap(2).Children(func() {
+					if selectedAgent.Probing {
+						ui.Text(c, "正在获取模型…").FontSize(11.5).TextColor(colors.Text3).Padding(4, 8)
+					}
+					if selectedAgent.ProbeError != "" {
+						ui.Text(c, "暂未获取到模型列表，可直接用 CLI 默认启动。").
+							FontSize(11.5).
+							TextColor(colors.Text3).
+							Padding(4, 8)
+					}
+
+					for _, opt := range models {
+						m := opt
+						selected := isCurrentAgent && (strings.EqualFold(currentModel, m.ID) || (m.ID == defaultModelID && strings.TrimSpace(s.config.Harness.Model) == ""))
+
+						btn := ui.ButtonBase(c.Key("pick-model-"+selectedAgent.ID+"-"+m.ID)).
+							FillWidth().
+							Padding(6, 8).
+							Radius(7).
+							Cursor(ui.CursorPointer).
+							Transition(uiColorTransition)
+
+						switch {
+						case selected:
+							btn.Background(colors.Surface2)
+						case btn.Hovered():
+							btn.Background(colors.Hover)
+						}
+
+						btn.Children(func() {
+							ui.Column(c).FillWidth().Gap(1).Children(func() {
+								ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(6).Children(func() {
+									lbl := ui.Text(c, m.Name).
+										FontSize(13).
+										TextColor(colors.Text).
+										Grow(1).
+										MaxLines(1).
+										Ellipsis("…")
+									if selected {
+										lbl.FontWeight(500)
+									}
+									if selected {
+										ui.Icon(c, iconCheck).FontSize(14).TextColor(colors.Accent).Shrink(0)
+									}
+								})
+								if m.ID == defaultModelID {
+									ui.Text(c, "跟随 "+selectedAgent.Name+" 配置").
+										FontSize(11).
+										TextColor(colors.Text3).
+										MaxLines(1).
+										Ellipsis("…")
+								} else if !strings.EqualFold(m.Name, m.ID) {
+									ui.Text(c, m.ID).
+										Font(fontMono).
+										FontSize(11).
+										TextColor(colors.Text3).
+										MaxLines(1).
+										Ellipsis("…")
+								}
+							})
+						})
+
+						if btn.Clicked() {
+							next := s.config.Harness
+							next.Kind = model.HarnessKind(selectedAgent.ID)
+							if m.ID == defaultModelID {
+								next.Model = ""
+							} else {
+								next.Model = m.ID
+							}
+							if currentEffort != "" {
+								next.Effort = currentEffort
+							}
+							s.activeOverlay = OverlayNone
+							enqueue(model.Command{
+								Kind:    model.CmdSwitchHarness,
+								Harness: &next,
+							})
+						}
+					}
+				})
+			})
+		})
+	})
+}
+
+// --- 2. Memory Page (约定 | 认知) ---
+
+func (s *State) renderMemoryPage(c *ui.Context, colors palette, enqueue func(model.Command)) {
 	agreements := s.activeAgreementsLocked()
 	cognitions := s.activeCognitionsLocked()
 
-	agrLabel := "约定"
-	if len(agreements) > 0 {
-		agrLabel = fmt.Sprintf("约定 %d", len(agreements))
-	}
-	cogLabel := "认知"
-	if len(cognitions) > 0 {
-		cogLabel = fmt.Sprintf("认知 %d", len(cognitions))
+	counts := []string{
+		fmt.Sprintf("%d", len(agreements)),
+		fmt.Sprintf("%d", len(cognitions)),
 	}
 
-	ui.Column(c).Fill().Children(func() {
-		s.renderSheetHeader(c, "记忆", colors, func() {
-			if uiQuietAction(c, "trigger-dream", "整理记忆", colors, false).Clicked() {
+	ui.Column(c).Fill().Background(colors.Canvas).Children(func() {
+		s.renderPageHeader(c, "记忆", colors, func() {
+			if uiButton(c, "trigger-dream", "整理", nil, btnGhost, colors, false).Clicked() {
 				enqueue(model.Command{Kind: model.CmdTriggerDream})
 			}
 		})
 
-		ui.Box(c).FillWidth().Padding(12, 16, 4, 16).Shrink(0).Children(func() {
-			uiSegmentedControl(c, "memory-subtabs", &s.memorySubTab, []string{agrLabel, cogLabel}, colors)
-		})
-
 		ui.Scroll(c).Grow(1).FillWidth().MinHeight(0).Children(func() {
-			ui.Column(c).FillWidth().Padding(12, 16, 18, 16).Gap(10).Children(func() {
+			ui.Column(c).FillWidth().Padding(14, 16, 20, 16).Gap(14).Children(func() {
+				uiSegmentedControl(c, "memory-subtabs", &s.memorySubTab, []string{"约定", "认知"}, counts, colors)
+
 				if s.memorySubTab == 0 {
 					s.renderAgreementsList(c, agreements, colors, enqueue)
 				} else {
@@ -554,368 +609,455 @@ func (s *State) renderMemorySheet(c *ui.Context, colors palette, enqueue func(mo
 }
 
 func (s *State) renderAgreementsList(c *ui.Context, agreements []model.Agreement, colors palette, enqueue func(model.Command)) {
-	if len(agreements) == 0 {
-		ui.Box(c).FillWidth().Padding(28, 12).Center().Children(func() {
-			ui.Text(c, "还没有约定，对话中定下的规矩会记在这里。").FontSize(12.5).TextColor(colors.TextDim)
-		})
-		return
-	}
+	ui.Column(c).FillWidth().Gap(8).Children(func() {
+		uiSectionLabel(c, "长期约定", fmt.Sprintf("%d 条", len(agreements)), colors)
 
-	for _, agr := range agreements {
-		a := agr
-		ui.Column(c.Key("agr-" + a.ID)).
-			FillWidth().
-			Padding(12, 14).
-			Radius(10).
-			Background(colors.Canvas).
-			Border(1, colors.Border).
-			Gap(6).
-			Children(func() {
-				ui.Text(c, a.Text).FontSize(13.5).LineHeight(1.48).TextColor(colors.Text).Selectable()
-
-				quote := strings.TrimSpace(a.SourceQuote)
-				if quote != "" {
-					ui.Text(c, "原话：“"+quote+"”").
-						FontSize(12).
-						LineHeight(1.45).
-						TextColor(colors.TextMuted).
-						Selectable()
-				}
-
-				ui.Row(c).FillWidth().AlignItems(ui.Center).Justify(ui.SpaceBetween).Gap(8).Children(func() {
-					meta := formatLocalTime(a.CreatedAt)
-					if quote == "" && a.SourceMsgID != "" {
-						meta = a.SourceMsgID
-					}
-					metaEl := ui.Text(c, meta).FontSize(11.5).TextColor(colors.TextDim)
-					if a.SourceMsgID != "" {
-						metaEl.Tooltip(a.SourceMsgID)
-					}
-					if uiQuietAction(c, "del-agr-"+a.ID, "删除", colors, true).Clicked() {
-						enqueue(model.Command{
-							Kind:     model.CmdRemoveAgreement,
-							TargetID: a.ID,
-						})
-					}
-				})
+		if len(agreements) == 0 {
+			ui.Box(c).FillWidth().Padding(28, 12).Center().Children(func() {
+				ui.Text(c, "还没有约定，对话中定下的规矩会记在这里。").FontSize(12.5).TextColor(colors.Text3)
 			})
-	}
+			return
+		}
+
+		uiCard(c, "agreements-card", colors).Children(func() {
+			for i, agr := range agreements {
+				if i > 0 {
+					uiRowDivider(c, colors)
+				}
+				a := agr
+				ui.Column(c.Key("agr-"+a.ID)).FillWidth().Padding(12, 14).Gap(6).Children(func() {
+					ui.Text(c, a.Text).FontSize(13.5).LineHeight(1.6).TextColor(colors.Text).Selectable()
+
+					quote := strings.TrimSpace(a.SourceQuote)
+					if quote != "" {
+						ui.Text(c, "原话：“"+quote+"”").
+							FontSize(12).
+							LineHeight(1.45).
+							TextColor(colors.Text2).
+							Selectable()
+					}
+
+					ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(8).Children(func() {
+						meta := formatMonthDayTime(a.CreatedAt)
+						metaEl := ui.Text(c, meta).FontSize(11.5).TextColor(colors.Text3).FontFeatures("tnum")
+						if a.SourceMsgID != "" {
+							metaEl.Tooltip(a.SourceMsgID)
+						}
+						ui.Spacer(c)
+						if uiIconButtonStyled(c, "del-agr-"+a.ID, "删除", iconTrash, iconBtnSmall, colors, false, ui.Color{}, true).Clicked() {
+							enqueue(model.Command{
+								Kind:     model.CmdRemoveAgreement,
+								TargetID: a.ID,
+							})
+						}
+					})
+				})
+			}
+		})
+	})
 }
 
 func (s *State) renderCognitionsList(c *ui.Context, cognitions []model.Cognition, colors palette, enqueue func(model.Command)) {
+	meta := ""
 	if !s.dream.LastDreamAt.IsZero() {
-		ui.Text(c, "上次整理："+formatLocalTime(s.dream.LastDreamAt)).
-			FontSize(11.5).
-			TextColor(colors.TextDim)
+		meta = "上次整理 " + formatMonthDayTime(s.dream.LastDreamAt)
 	}
+	ui.Column(c).FillWidth().Gap(8).Children(func() {
+		uiSectionLabel(c, "Dorothy 对你的了解", meta, colors)
 
-	if strings.TrimSpace(s.dream.PendingAgreementNotes) != "" {
-		ui.Column(c).
-			FillWidth().
-			Padding(10, 12).
-			Radius(10).
-			Background(colors.AccentSoft).
-			Gap(3).
-			Children(func() {
-				ui.Text(c, "整理备注").FontSize(11.5).Bold().TextColor(colors.Accent)
-				ui.Text(c, s.dream.PendingAgreementNotes).FontSize(12.5).TextColor(colors.Text).Selectable()
+		if strings.TrimSpace(s.dream.PendingAgreementNotes) != "" {
+			ui.Column(c).
+				FillWidth().
+				Padding(10, 12).
+				Radius(12).
+				Background(colors.AccentSoft).
+				Gap(3).
+				Children(func() {
+					ui.Text(c, "整理备注").FontSize(11.5).FontWeight(500).TextColor(colors.Accent)
+					ui.Text(c, s.dream.PendingAgreementNotes).FontSize(12.5).LineHeight(1.5).TextColor(colors.Text).Selectable()
+				})
+		}
+
+		if len(cognitions) == 0 {
+			ui.Box(c).FillWidth().Padding(28, 12).Center().Children(func() {
+				ui.Text(c, "还没有长期认知，日常交流中会慢慢沉淀。").FontSize(12.5).TextColor(colors.Text3)
 			})
-	}
+			return
+		}
 
-	if len(cognitions) == 0 {
-		ui.Box(c).FillWidth().Padding(28, 12).Center().Children(func() {
-			ui.Text(c, "还没有长期认知，日常交流中会慢慢沉淀。").FontSize(12.5).TextColor(colors.TextDim)
+		uiCard(c, "cognitions-card", colors).Children(func() {
+			for i, cog := range cognitions {
+				if i > 0 {
+					uiRowDivider(c, colors)
+				}
+				cg := cog
+				expanded := s.expandedCognitionID == cg.ID
+
+				ui.Column(c.Key("cog-"+cg.ID)).FillWidth().Padding(12, 14).Children(func() {
+					bodyBtn := ui.ButtonBase(c.Key("cog-body-" + cg.ID)).
+						FillWidth().
+						Justify(ui.Start).
+						AlignItems(ui.Start).
+						Cursor(ui.CursorPointer).
+						Children(func() {
+							ui.Text(c, cg.Text).FontSize(13.5).LineHeight(1.6).TextColor(colors.Text)
+						})
+					if bodyBtn.Clicked() {
+						if expanded {
+							s.expandedCognitionID = ""
+						} else {
+							s.expandedCognitionID = cg.ID
+						}
+					}
+
+					ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(8).Margin(6, 0, 0, 0).Children(func() {
+						ui.Text(c, fmt.Sprintf("v%d", cg.Version)).
+							Font(fontMono).
+							FontSize(11).
+							TextColor(colors.Text2).
+							Padding(1, 5).
+							Radius(4).
+							Background(colors.Surface2).
+							NoWrap()
+						if !cg.UpdatedAt.IsZero() {
+							ui.Text(c, formatMonthDayTime(cg.UpdatedAt)).
+								FontSize(11.5).
+								TextColor(colors.Text3).
+								FontFeatures("tnum").
+								NoWrap()
+						}
+
+						ui.Spacer(c)
+
+						ui.Row(c).AlignItems(ui.Center).Gap(2).Shrink(0).Children(func() {
+							histLabel := "历史"
+							if expanded {
+								histLabel = "收起历史"
+							}
+							if uiIconButton(c, "hist-cog-"+cg.ID, histLabel, iconHistory, iconBtnSmall, colors, expanded).Clicked() {
+								if expanded {
+									s.expandedCognitionID = ""
+								} else {
+									s.expandedCognitionID = cg.ID
+								}
+							}
+
+							pinLabel := "置顶"
+							var pinTint ui.Color
+							if cg.Pinned {
+								pinLabel = "取消置顶"
+								pinTint = colors.Accent
+							}
+							if uiIconButtonStyled(c, "pin-cog-"+cg.ID, pinLabel, iconPin, iconBtnSmall, colors, false, pinTint, false).Clicked() {
+								nextPinned := !cg.Pinned
+								enqueue(model.Command{
+									Kind:     model.CmdPinCognition,
+									TargetID: cg.ID,
+									Pinned:   &nextPinned,
+								})
+							}
+
+							if uiIconButtonStyled(c, "del-cog-"+cg.ID, "删除", iconTrash, iconBtnSmall, colors, false, ui.Color{}, true).Clicked() {
+								enqueue(model.Command{
+									Kind:     model.CmdRemoveCognition,
+									TargetID: cg.ID,
+								})
+							}
+						})
+					})
+
+					if expanded {
+						s.renderCognitionHistoryTimeline(c, cg, colors)
+					}
+				})
+			}
 		})
+	})
+}
+
+func (s *State) renderCognitionHistoryTimeline(c *ui.Context, cg model.Cognition, colors palette) {
+	if len(cg.History) == 0 {
+		ui.Text(c, "暂无更早版本").FontSize(12).TextColor(colors.Text3).Margin(10, 0, 2, 0)
 		return
 	}
 
-	for _, cog := range cognitions {
-		cg := cog
-		expanded := s.expandedCognitionID == cg.ID
+	// Display newest revision first so the active version sits at the top.
+	ordered := make([]model.CognitionVersion, len(cg.History))
+	for i := range cg.History {
+		ordered[i] = cg.History[len(cg.History)-1-i]
+	}
 
-		ui.Column(c.Key("cog-" + cg.ID)).
-			FillWidth().
-			Padding(12, 14).
-			Radius(10).
-			Background(colors.Canvas).
-			Border(1, colors.Border).
-			Gap(8).
-			Children(func() {
-				// Clickable cognition body to toggle version history
-				bodyBtn := ui.ButtonBase(c.Key("cog-body-" + cg.ID)).
-					FillWidth().
-					Justify(ui.Start).
-					AlignItems(ui.Start).
-					Cursor(ui.CursorPointer).
-					Children(func() {
-						ui.Text(c, cg.Text).FontSize(13.5).LineHeight(1.48).TextColor(colors.Text)
+	ui.Column(c).FillWidth().Margin(12, 0, 2, 0).Children(func() {
+		for idx, ver := range ordered {
+			isFirst := idx == 0
+			isLast := idx == len(ordered)-1
+			isCurrent := isFirst || ver.Version == cg.Version
+
+			ui.Row(c.Key(fmt.Sprintf("ver-%s-%d", cg.ID, ver.Version))).
+				FillWidth().
+				AlignItems(ui.Stretch).
+				Children(func() {
+					// Left vertical timeline rail with dot
+					ui.Box(c).Width(20).Shrink(0).Draw(func(p *ui.Painter, r ui.Rect) {
+						cx := r.X + 7
+						cy := r.Y + 10
+						if !isFirst {
+							p.Fill(ui.Rect{X: cx - 0.5, Y: r.Y, W: 1, H: cy - r.Y}, colors.LineStrong, 0)
+						}
+						if !isLast {
+							p.Fill(ui.Rect{X: cx - 0.5, Y: cy, W: 1, H: r.Y + r.H - cy}, colors.LineStrong, 0)
+						}
+						dotRect := ui.Rect{X: cx - 4, Y: cy - 4, W: 8, H: 8}
+						if isCurrent {
+							p.Fill(dotRect, colors.Accent, 4)
+						} else {
+							p.Fill(dotRect, colors.Surface, 4)
+							p.Stroke(dotRect, colors.LineStrong, 4, 1)
+						}
 					})
-				if bodyBtn.Clicked() {
-					if expanded {
-						s.expandedCognitionID = ""
-					} else {
-						s.expandedCognitionID = cg.ID
+
+					padBottom := float32(12)
+					if isLast {
+						padBottom = 0
 					}
-				}
+					textCol := colors.Text2
+					if isCurrent {
+						textCol = colors.Text
+					}
 
-				// Compact meta & quiet actions row
-				ui.Row(c).FillWidth().AlignItems(ui.Center).Justify(ui.SpaceBetween).Gap(6).Children(func() {
-					ui.Row(c).AlignItems(ui.Center).Gap(6).Children(func() {
-						ui.Text(c, fmt.Sprintf("v%d", cg.Version)).
-							FontSize(11).
-							TextColor(colors.TextMuted).
-							Padding(1.5, 6).
-							Radius(5).
-							Background(colors.SurfaceSoft).
-							NoWrap()
-						if cg.Pinned {
-							ui.Text(c, "已置顶").
+					ui.Column(c).Grow(1).MinWidth(0).Padding(0, 0, padBottom, 0).Gap(3).Children(func() {
+						ui.Text(c, ver.Text).
+							FontSize(12.5).
+							LineHeight(1.5).
+							TextColor(textCol).
+							Selectable()
+
+						ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(6).Wrap().Children(func() {
+							ui.Text(c, fmt.Sprintf("v%d", ver.Version)).
+								Font(fontMono).
 								FontSize(11).
-								TextColor(colors.Accent).
-								Padding(1.5, 6).
-								Radius(5).
-								Background(colors.AccentSoft).
+								TextColor(colors.Text2).
+								Padding(0.5, 5).
+								Radius(4).
+								Background(colors.Surface2).
 								NoWrap()
-						}
-						if !cg.UpdatedAt.IsZero() {
-							ui.Text(c, formatLocalTime(cg.UpdatedAt)).FontSize(11.5).TextColor(colors.TextDim).NoWrap()
-						}
-					})
 
-					ui.Row(c).AlignItems(ui.Center).Gap(2).Shrink(0).Children(func() {
-						histLabel := "历史"
-						if expanded {
-							histLabel = "收起"
-						}
-						if uiQuietAction(c, "hist-cog-"+cg.ID, histLabel, colors, false).Clicked() {
-							if expanded {
-								s.expandedCognitionID = ""
-							} else {
-								s.expandedCognitionID = cg.ID
+							var parts []string
+							if r := strings.TrimSpace(ver.Reason); r != "" {
+								parts = append(parts, r)
 							}
-						}
-
-						pinLabel := "置顶"
-						if cg.Pinned {
-							pinLabel = "取消置顶"
-						}
-						if uiQuietAction(c, "pin-cog-"+cg.ID, pinLabel, colors, false).Clicked() {
-							nextPinned := !cg.Pinned
-							enqueue(model.Command{
-								Kind:     model.CmdPinCognition,
-								TargetID: cg.ID,
-								Pinned:   &nextPinned,
-							})
-						}
-
-						if uiQuietAction(c, "del-cog-"+cg.ID, "删除", colors, true).Clicked() {
-							enqueue(model.Command{
-								Kind:     model.CmdRemoveCognition,
-								TargetID: cg.ID,
-							})
-						}
-					})
-				})
-
-				// Expanded version history (v1 -> v2 with date & reason)
-				if expanded {
-					ui.Column(c).
-						FillWidth().
-						Padding(10, 12).
-						Radius(8).
-						Background(colors.SurfaceSoft).
-						Gap(8).
-						Children(func() {
-							if len(cg.History) == 0 {
-								ui.Text(c, "暂无更早版本").FontSize(12).TextColor(colors.TextDim)
-							} else {
-								for idx, ver := range cg.History {
-									ui.Column(c.Key(fmt.Sprintf("ver-%s-%d", cg.ID, idx))).
-										FillWidth().
-										Gap(3).
-										Children(func() {
-											if idx > 0 {
-												ui.Divider(c).Background(colors.Border)
-											}
-											ui.Row(c).AlignItems(ui.Center).Gap(6).Children(func() {
-												ui.Text(c, fmt.Sprintf("v%d", ver.Version)).FontSize(11).Bold().TextColor(colors.Accent)
-												if !ver.UpdatedAt.IsZero() {
-													ui.Text(c, formatLocalTime(ver.UpdatedAt)).FontSize(11).TextColor(colors.TextDim)
-												}
-											})
-											ui.Text(c, ver.Text).FontSize(12.5).LineHeight(1.45).TextColor(colors.Text).Selectable()
-											if strings.TrimSpace(ver.Reason) != "" {
-												ui.Text(c, ver.Reason).FontSize(11.5).TextColor(colors.TextMuted)
-											}
-										})
-								}
+							if !ver.UpdatedAt.IsZero() {
+								parts = append(parts, ver.UpdatedAt.Local().Format("15:04"))
+							}
+							if len(parts) > 0 {
+								ui.Text(c, strings.Join(parts, " · ")).
+									FontSize(11.5).
+									TextColor(colors.Text3).
+									FontFeatures("tnum")
 							}
 						})
-				}
-			})
-	}
+					})
+				})
+		}
+	})
 }
 
-// --- 3. Reminders Sheet ---
+// --- 3. Reminders Page ---
 
-func (s *State) renderRemindersSheet(c *ui.Context, colors palette, enqueue func(model.Command)) {
+func (s *State) renderRemindersPage(c *ui.Context, colors palette, enqueue func(model.Command)) {
 	now := s.now()
 
-	ui.Column(c).Fill().Children(func() {
-		s.renderSheetHeader(c, "提醒", colors, nil)
+	var pendingList, doneList []model.Reminder
+	for _, r := range s.reminders {
+		if r.Status == model.ReminderActive || r.Status == model.ReminderPaused {
+			pendingList = append(pendingList, r)
+		} else {
+			doneList = append(doneList, r)
+		}
+	}
 
-		// Compact inline quick-add section
-		ui.Column(c).
-			FillWidth().
-			Padding(12, 16).
-			BorderWidth(0, 0, 1, 0).
-			BorderColor(colors.Border).
-			Gap(8).
-			Shrink(0).
-			Children(func() {
-				// Quick presets
-				ui.Row(c).AlignItems(ui.Center).Gap(6).Wrap().Children(func() {
-					for _, preset := range []string{"+30m", "明天 09:00"} {
-						p := preset
-						if uiChoicePill(c, "rem-preset-"+p, p, strings.TrimSpace(s.reminderWhenInput) == p, colors).Clicked() {
-							s.reminderWhenInput = p
+	ui.Column(c).Fill().Background(colors.Canvas).Children(func() {
+		s.renderPageHeader(c, "提醒", colors, nil)
+
+		ui.Scroll(c).Grow(1).FillWidth().MinHeight(0).Children(func() {
+			ui.Column(c).FillWidth().Padding(14, 16, 20, 16).Gap(14).Children(func() {
+				// Quick-add card
+				uiCard(c, "rem-new-card", colors).Padding(12).Gap(10).Children(func() {
+					uiField(c, "rem-text", &s.reminderTextInput, "要提醒什么", "提醒内容", false, colors)
+
+					whenTrim := strings.TrimSpace(s.reminderWhenInput)
+					showCustomInput := s.reminderCustomTimeOpen || (whenTrim != "" && whenTrim != "+30m" && whenTrim != "明天 09:00")
+
+					ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(6).Children(func() {
+						if uiQChip(c, "rem-preset-30m", "30 分钟后", nil, !s.reminderCustomTimeOpen && whenTrim == "+30m", colors).Clicked() {
+							s.reminderWhenInput = "+30m"
+							s.reminderCustomTimeOpen = false
 							s.reminderFormError = ""
 						}
-					}
-				})
-
-				ui.Row(c).FillWidth().Gap(6).AlignItems(ui.Center).Children(func() {
-					ui.Row(c).
-						Width(118).
-						PaddingX(9).
-						PaddingY(6).
-						Background(colors.Canvas).
-						Border(1, colors.Border).
-						Radius(8).
-						Shrink(0).
-						Children(func() {
-							ui.TextInputBase(c.Key("rem-when"), &s.reminderWhenInput).
-								Grow(1).
-								Placeholder("+30m").
-								FontSize(12.5).
-								TextColor(colors.Text)
-						})
-					ui.Row(c).
-						Grow(1).
-						PaddingX(9).
-						PaddingY(6).
-						Background(colors.Canvas).
-						Border(1, colors.Border).
-						Radius(8).
-						Children(func() {
-							ui.TextInputBase(c.Key("rem-text"), &s.reminderTextInput).
-								Grow(1).
-								Placeholder("提醒内容…").
-								FontSize(12.5).
-								TextColor(colors.Text)
-						})
-					if uiCompactButton(c, "rem-add", "添加", colors, true, false).Clicked() {
-						text := strings.TrimSpace(s.reminderTextInput)
-						when := strings.TrimSpace(s.reminderWhenInput)
-						if text == "" {
-							s.reminderFormError = "请输入提醒内容"
-						} else {
-							fireAt, cronExpr, err := parseReminderSchedule(when, now)
-							if err != nil {
-								s.reminderFormError = err.Error()
+						if uiQChip(c, "rem-preset-tom9", "明天 09:00", nil, !s.reminderCustomTimeOpen && whenTrim == "明天 09:00", colors).Clicked() {
+							s.reminderWhenInput = "明天 09:00"
+							s.reminderCustomTimeOpen = false
+							s.reminderFormError = ""
+						}
+						if uiQChip(c, "rem-preset-custom", "选时间", iconCalendar, showCustomInput, colors).Clicked() {
+							s.reminderCustomTimeOpen = !s.reminderCustomTimeOpen
+							s.reminderFormError = ""
+						}
+						ui.Spacer(c)
+						if uiButton(c, "rem-add", "添加", nil, btnPrimary, colors, false).Clicked() {
+							text := strings.TrimSpace(s.reminderTextInput)
+							when := strings.TrimSpace(s.reminderWhenInput)
+							if when == "" {
+								when = "+30m"
+							}
+							if text == "" {
+								s.reminderFormError = "请输入提醒内容"
 							} else {
-								s.reminderWhenInput = ""
-								s.reminderTextInput = ""
-								s.reminderFormError = ""
-								enqueue(model.Command{
-									Kind:     model.CmdAddReminder,
-									Text:     text,
-									FireAt:   fireAt,
-									CronExpr: cronExpr,
-								})
+								fireAt, cronExpr, err := parseReminderSchedule(when, now)
+								if err != nil {
+									s.reminderFormError = err.Error()
+								} else {
+									s.reminderWhenInput = "+30m"
+									s.reminderTextInput = ""
+									s.reminderCustomTimeOpen = false
+									s.reminderFormError = ""
+									enqueue(model.Command{
+										Kind:     model.CmdAddReminder,
+										Text:     text,
+										FireAt:   fireAt,
+										CronExpr: cronExpr,
+									})
+								}
 							}
 						}
+					})
+
+					if showCustomInput {
+						uiField(c, "rem-when", &s.reminderWhenInput, "例如 +30m、明天 09:00 或 0 9 * * *", "提醒时间", false, colors)
+					}
+					if s.reminderFormError != "" {
+						ui.Text(c, s.reminderFormError).FontSize(11.5).TextColor(colors.Danger)
 					}
 				})
 
-				if s.reminderFormError != "" {
-					ui.Text(c, s.reminderFormError).FontSize(11.5).TextColor(colors.Danger)
-				}
-			})
-
-		// Reminder list
-		ui.Scroll(c).Grow(1).FillWidth().MinHeight(0).Children(func() {
-			ui.Column(c).FillWidth().Padding(12, 16, 18, 16).Gap(8).Children(func() {
-				if len(s.reminders) == 0 {
+				if len(pendingList) == 0 && len(doneList) == 0 {
 					ui.Box(c).FillWidth().Padding(28, 12).Center().Children(func() {
-						ui.Text(c, "暂无提醒").FontSize(12.5).TextColor(colors.TextDim)
+						ui.Text(c, "暂无提醒").FontSize(12.5).TextColor(colors.Text3)
 					})
 					return
 				}
 
-				for _, item := range s.reminders {
-					rem := item
-					dotCol := colors.TextDim
-					switch rem.Status {
-					case model.ReminderActive:
-						dotCol = colors.Success
-					case model.ReminderPaused:
-						dotCol = colors.Warning
-					case model.ReminderFired:
-						dotCol = colors.Accent
-					}
-
-					sched := formatHumanTime(rem.FireAt, now)
-					if rem.CronExpr != "" {
-						sched = "周期 " + rem.CronExpr
-					}
-
-					ui.Column(c.Key("rem-" + rem.ID)).
-						FillWidth().
-						Padding(11, 14).
-						Radius(10).
-						Background(colors.Canvas).
-						Border(1, colors.Border).
-						Gap(6).
-						Children(func() {
-							ui.Text(c, rem.Text).FontSize(13.5).LineHeight(1.45).TextColor(colors.Text).Selectable()
-
-							ui.Row(c).FillWidth().AlignItems(ui.Center).Justify(ui.SpaceBetween).Gap(8).Children(func() {
-								ui.Row(c).AlignItems(ui.Center).Gap(6).Children(func() {
-									ui.Box(c).Size(6, 6).Radius(3).Background(dotCol).Shrink(0)
-									ui.Text(c, rem.Status.NaturalZH()).FontSize(11.5).TextColor(colors.TextMuted).NoWrap()
-									ui.Text(c, "·").FontSize(11.5).TextColor(colors.TextDim)
-									ui.Text(c, sched).FontSize(11.5).TextColor(colors.TextDim).NoWrap()
-								})
-
-								ui.Row(c).AlignItems(ui.Center).Gap(2).Shrink(0).Children(func() {
-									switch rem.Status {
-									case model.ReminderActive:
-										if uiQuietAction(c, "pause-rem-"+rem.ID, "暂停", colors, false).Clicked() {
-											enqueue(model.Command{Kind: model.CmdPauseReminder, TargetID: rem.ID})
-										}
-									case model.ReminderPaused:
-										if uiQuietAction(c, "resume-rem-"+rem.ID, "恢复", colors, false).Clicked() {
-											enqueue(model.Command{Kind: model.CmdResumeReminder, TargetID: rem.ID})
-										}
-									}
-									if rem.Status != model.ReminderCancelled {
-										if uiQuietAction(c, "del-rem-"+rem.ID, "删除", colors, true).Clicked() {
-											enqueue(model.Command{Kind: model.CmdDeleteReminder, TargetID: rem.ID})
-										}
-									}
-								})
-							})
+				if len(pendingList) > 0 {
+					ui.Column(c).FillWidth().Gap(8).Children(func() {
+						uiSectionLabel(c, "待提醒", fmt.Sprintf("%d", len(pendingList)), colors)
+						uiCard(c, "rem-pending-card", colors).Children(func() {
+							for i, item := range pendingList {
+								if i > 0 {
+									uiRowDivider(c, colors)
+								}
+								s.renderReminderRow(c, item, now, false, colors, enqueue)
+							}
 						})
+					})
+				}
+
+				if len(doneList) > 0 {
+					ui.Column(c).FillWidth().Gap(8).Children(func() {
+						uiSectionLabel(c, "已提醒", fmt.Sprintf("%d", len(doneList)), colors)
+						uiCard(c, "rem-done-card", colors).Children(func() {
+							for i, item := range doneList {
+								if i > 0 {
+									uiRowDivider(c, colors)
+								}
+								s.renderReminderRow(c, item, now, true, colors, enqueue)
+							}
+						})
+					})
 				}
 			})
 		})
 	})
 }
 
-// --- 4. Settings Sheet (外观 / 当前 Agent 与模型 / 折叠高级区) ---
+func (s *State) renderReminderRow(c *ui.Context, rem model.Reminder, now time.Time, done bool, colors palette, enqueue func(model.Command)) {
+	hh, dd := formatReminderTimeParts(rem, now)
+	statusText := formatReminderStatusLine(rem, now)
 
-func (s *State) renderSettingsSheet(c *ui.Context, maxBodyH float32, colors palette, enqueue func(model.Command)) {
+	primaryFg := colors.Text
+	if done {
+		primaryFg = colors.Text3
+	}
+	dotCol := colors.Text3
+	if rem.Status == model.ReminderActive {
+		dotCol = colors.Success
+	}
+
+	ui.Row(c.Key("rem-"+rem.ID)).
+		FillWidth().
+		Padding(12, 14).
+		Gap(14).
+		AlignItems(ui.Start).
+		Children(func() {
+			// Left tabular time column
+			ui.Column(c).Width(84).Shrink(0).Children(func() {
+				ui.Text(c, hh).
+					FontSize(20).
+					FontWeight(500).
+					LineHeight(1.2).
+					TextColor(primaryFg).
+					FontFeatures("tnum").
+					NoWrap()
+				if dd != "" {
+					ui.Text(c, dd).
+						FontSize(11.5).
+						TextColor(colors.Text3).
+						Margin(2, 0, 0, 0).
+						MaxLines(1).
+						Ellipsis("…")
+				}
+			})
+
+			// Right text + status + icon actions
+			ui.Column(c).Grow(1).MinWidth(0).Children(func() {
+				ui.Text(c, rem.Text).
+					FontSize(13.5).
+					LineHeight(1.5).
+					TextColor(primaryFg).
+					Selectable()
+
+				ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(8).Margin(6, 0, 0, 0).Children(func() {
+					ui.Row(c).AlignItems(ui.Center).Gap(5).Children(func() {
+						uiDot(c, dotCol, 6)
+						ui.Text(c, statusText).FontSize(11.5).TextColor(colors.Text3).NoWrap()
+					})
+
+					ui.Spacer(c)
+
+					ui.Row(c).AlignItems(ui.Center).Gap(2).Shrink(0).Children(func() {
+						switch rem.Status {
+						case model.ReminderActive:
+							if uiIconButton(c, "pause-rem-"+rem.ID, "暂停", iconPause, iconBtnSmall, colors, false).Clicked() {
+								enqueue(model.Command{Kind: model.CmdPauseReminder, TargetID: rem.ID})
+							}
+						case model.ReminderPaused:
+							if uiIconButton(c, "resume-rem-"+rem.ID, "恢复", iconPlay, iconBtnSmall, colors, false).Clicked() {
+								enqueue(model.Command{Kind: model.CmdResumeReminder, TargetID: rem.ID})
+							}
+						}
+						if rem.Status != model.ReminderCancelled {
+							if uiIconButtonStyled(c, "del-rem-"+rem.ID, "删除", iconTrash, iconBtnSmall, colors, false, ui.Color{}, true).Clicked() {
+								enqueue(model.Command{Kind: model.CmdDeleteReminder, TargetID: rem.ID})
+							}
+						}
+					})
+				})
+			})
+		})
+}
+
+// --- 4. Settings Page ---
+
+func (s *State) renderSettingsPage(c *ui.Context, colors palette, enqueue func(model.Command)) {
 	themeIdx := 0
 	switch strings.ToLower(strings.TrimSpace(s.config.Theme)) {
 	case "light":
@@ -924,16 +1066,28 @@ func (s *State) renderSettingsSheet(c *ui.Context, maxBodyH float32, colors pale
 		themeIdx = 2
 	}
 
-	ui.Column(c).FillWidth().Children(func() {
-		s.renderSheetHeader(c, "设置", colors, nil)
+	agentID := s.activeAgentIDLocked()
+	agentName := s.activeAgentDisplayNameLocked()
+	modelDisplay := strings.TrimSpace(s.config.Harness.Model)
+	if modelDisplay == "" || strings.EqualFold(modelDisplay, defaultModelID) {
+		modelDisplay = "CLI 默认"
+	} else {
+		modelDisplay = compactModelName(modelDisplay)
+	}
+	if eff := strings.TrimSpace(s.config.Harness.Effort); eff != "" {
+		modelDisplay += " · 思考 " + effortLabelZH(eff)
+	}
 
-		ui.Scroll(c).FillWidth().MaxHeight(maxBodyH).Children(func() {
-			ui.Column(c).FillWidth().Padding(14, 16, 16, 16).Gap(14).Children(func() {
+	ui.Column(c).Fill().Background(colors.Canvas).Children(func() {
+		s.renderPageHeader(c, "设置", colors, nil)
+
+		ui.Scroll(c).Grow(1).FillWidth().MinHeight(0).Children(func() {
+			ui.Column(c).FillWidth().Padding(14, 16, 20, 16).Gap(14).Children(func() {
 				// 1. 外观
 				ui.Column(c).FillWidth().Gap(8).Children(func() {
-					ui.Text(c, "外观").FontSize(12.5).Bold().TextColor(colors.TextMuted)
+					uiSectionLabel(c, "外观", "", colors)
 					nextIdx := themeIdx
-					uiSegmentedControl(c, "theme-selector", &nextIdx, []string{"跟随系统", "浅色", "深色"}, colors)
+					uiSegmentedControl(c, "theme-selector", &nextIdx, []string{"跟随系统", "浅色", "深色"}, nil, colors)
 					if nextIdx != themeIdx {
 						nextTheme := "system"
 						switch nextIdx {
@@ -951,130 +1105,137 @@ func (s *State) renderSettingsSheet(c *ui.Context, maxBodyH float32, colors pale
 					}
 				})
 
-				// 2. 当前 Agent 与模型
-				ui.Column(c).FillWidth().Gap(10).Children(func() {
-					ui.Text(c, "Agent 与模型").FontSize(12.5).Bold().TextColor(colors.TextMuted)
-
-					agentName := s.activeAgentDisplayNameLocked()
-					modelDisplay := strings.TrimSpace(s.config.Harness.Model)
-					if modelDisplay == "" || strings.EqualFold(modelDisplay, defaultModelID) {
-						modelDisplay = "CLI 默认"
-					}
-					if eff := strings.TrimSpace(s.config.Harness.Effort); eff != "" {
-						modelDisplay += " · " + effortLabelZH(eff)
-					}
-
-					ui.Row(c).
-						FillWidth().
-						Padding(12, 14).
-						Radius(10).
-						Background(colors.Canvas).
-						Border(1, colors.Border).
-						AlignItems(ui.Center).
-						Justify(ui.SpaceBetween).
-						Gap(10).
-						Children(func() {
+				// 2. 大脑
+				ui.Column(c).FillWidth().Gap(8).Children(func() {
+					uiSectionLabel(c, "大脑", "", colors)
+					uiCard(c, "settings-brain-card", colors).Children(func() {
+						brainBtn := ui.ButtonBase(c.Key("settings-open-agents")).
+							FillWidth().
+							MinHeight(54).
+							Padding(12, 14).
+							Gap(12).
+							AlignItems(ui.Center).
+							Cursor(ui.CursorPointer).
+							Transition(uiColorTransition)
+						if brainBtn.Hovered() {
+							brainBtn.Background(colors.Hover)
+						}
+						brainBtn.Children(func() {
+							uiSeal(c, agentMonogram(agentName, agentID), 32, 13, colors.Surface2, colors.Text, false)
 							ui.Column(c).Grow(1).MinWidth(0).Gap(2).Children(func() {
-								ui.Text(c, agentName).FontSize(13.5).Bold().TextColor(colors.Text).MaxLines(1).Ellipsis("…")
-								ui.Text(c, modelDisplay).FontSize(12).TextColor(colors.TextMuted).MaxLines(1).Ellipsis("…")
+								ui.Text(c, agentName).FontSize(13.5).TextColor(colors.Text).MaxLines(1).Ellipsis("…")
+								ui.Text(c, modelDisplay).
+									Font(fontMono).
+									FontSize(12).
+									TextColor(colors.Text3).
+									MaxLines(1).
+									Ellipsis("…")
 							})
-							if uiCompactButton(c, "settings-open-agents", "切换", colors, false, false).Clicked() {
-								s.activeOverlay = OverlayAgentPicker
-								s.pickerAgentID = s.activeAgentIDLocked()
-								s.pickerEffortDraft = strings.TrimSpace(s.config.Harness.Effort)
-								s.triggerLazyProbeLocked(s.pickerAgentID, enqueue)
-							}
+							ui.Icon(c, iconChevronRight).FontSize(16).TextColor(colors.Text3).Shrink(0)
 						})
+						if brainBtn.Clicked() {
+							s.activeOverlay = OverlayAgentPicker
+							s.pickerAgentID = s.activeAgentIDLocked()
+							s.pickerEffortDraft = strings.TrimSpace(s.config.Harness.Effort)
+							s.pickerShowAddCustom = false
+							s.triggerLazyProbeLocked(s.pickerAgentID, enqueue)
+						}
 
-					// Optional gateway URL
-					ui.Column(c).FillWidth().Gap(6).Children(func() {
-						uiFieldRow(c, "settings-magpie-url", "网关地址（可选）", &s.magpieURLInput, "留空则直连", colors)
-						ui.Row(c).FillWidth().AlignItems(ui.Center).Justify(ui.SpaceBetween).Children(func() {
-							if s.settingsSaved != "" {
-								ui.Text(c, s.settingsSaved).FontSize(11.5).TextColor(colors.Success)
-							} else {
+						uiRowDivider(c, colors)
+
+						ui.Column(c).FillWidth().Padding(12, 14).Gap(8).Children(func() {
+							ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(6).Children(func() {
+								ui.Text(c, "网关地址").FontSize(13.5).TextColor(colors.Text).NoWrap()
+								ui.Text(c, "可选").FontSize(11.5).TextColor(colors.Text3).NoWrap()
 								ui.Spacer(c)
-							}
-							if uiCompactButton(c, "settings-save-gateway", "保存网关", colors, false, false).Clicked() {
-								next := s.config.Harness
-								next.MagpieURL = strings.TrimSpace(s.magpieURLInput)
-								s.config.Harness = next
-								s.settingsSaved = "已保存"
-								enqueue(model.Command{
-									Kind:    model.CmdSwitchHarness,
-									Harness: &next,
+								if s.settingsSaved != "" {
+									ui.Text(c, s.settingsSaved).FontSize(11.5).TextColor(colors.Success).NoWrap()
+								}
+							})
+							dirty := strings.TrimSpace(s.magpieURLInput) != strings.TrimSpace(s.config.Harness.MagpieURL)
+							ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(8).Children(func() {
+								ui.Box(c).Grow(1).MinWidth(0).Children(func() {
+									uiField(c, "settings-magpie-url", &s.magpieURLInput, "留空则直连", "网关地址", true, colors)
 								})
-							}
+								if uiButton(c, "settings-save-gateway", "保存", nil, btnQuiet, colors, !dirty).Clicked() && dirty {
+									next := s.config.Harness
+									next.MagpieURL = strings.TrimSpace(s.magpieURLInput)
+									s.config.Harness = next
+									s.settingsSaved = "已保存"
+									enqueue(model.Command{
+										Kind:    model.CmdSwitchHarness,
+										Harness: &next,
+									})
+								}
+							})
 						})
 					})
 				})
 
-				ui.Divider(c).Background(colors.Border)
-
-				// 3. Collapsed-by-default 高级 section
+				// 3. 更多
 				ui.Column(c).FillWidth().Gap(8).Children(func() {
-					disc := ui.ButtonBase(c.Key("settings-toggle-advanced")).
-						FillWidth().
-						Padding(6, 6).
-						Gap(6).
-						Justify(ui.Start).
-						AlignItems(ui.Center).
-						Cursor(ui.CursorPointer).
-						Radius(6)
-					if disc.Hovered() {
-						disc.Background(colors.SurfaceHover)
-					}
-					disc.Children(func() {
-						deg := float32(0)
-						if s.settingsAdvanced {
-							deg = 90
-						}
-						uiChevron(c, deg, colors.TextDim)
-						ui.Text(c, "高级").FontSize(12.5).TextColor(colors.TextMuted).NoWrap()
-					})
-					if disc.Clicked() {
-						s.settingsAdvanced = !s.settingsAdvanced
-					}
-
-					if s.settingsAdvanced {
-						segID := s.status.SegmentID
-						if segID == "" {
-							segID = s.segment.SegmentID
-						}
-						if segID == "" {
-							segID = "—"
-						}
-						acpID := s.status.ACPSessionID
-						if acpID == "" {
-							acpID = s.segment.ACPSessionID
-						}
-						if acpID == "" {
-							acpID = "—"
-						}
-						ipcAddr := s.status.IPCAddr
-						if ipcAddr == "" {
-							ipcAddr = "—"
-						}
-						browserState := "未启动"
-						if s.status.BrowserConnected {
-							browserState = "已连接"
-						}
-
-						ui.Column(c).
+					uiSectionLabel(c, "更多", "", colors)
+					uiCard(c, "settings-more-card", colors).Children(func() {
+						advBtn := ui.ButtonBase(c.Key("settings-toggle-advanced")).
 							FillWidth().
+							MinHeight(50).
 							Padding(12, 14).
-							Radius(10).
-							Background(colors.Canvas).
-							Border(1, colors.Border).
-							Gap(8).
-							Children(func() {
+							Gap(10).
+							AlignItems(ui.Center).
+							Cursor(ui.CursorPointer).
+							Transition(uiColorTransition)
+						if advBtn.Hovered() {
+							advBtn.Background(colors.Hover)
+						}
+						advChev := iconChevronRight
+						if s.settingsAdvanced {
+							advChev = iconChevronDown
+						}
+						advBtn.Children(func() {
+							ui.Text(c, "高级").FontSize(13.5).TextColor(colors.Text).Grow(1).NoWrap()
+							ui.Text(c, "数据目录 · 诊断").FontSize(12).TextColor(colors.Text3).NoWrap()
+							ui.Icon(c, advChev).FontSize(16).TextColor(colors.Text3).Shrink(0)
+						})
+						if advBtn.Clicked() {
+							s.settingsAdvanced = !s.settingsAdvanced
+						}
+
+						if s.settingsAdvanced {
+							segID := s.status.SegmentID
+							if segID == "" {
+								segID = s.segment.SegmentID
+							}
+							if segID == "" {
+								segID = "—"
+							}
+							acpID := s.status.ACPSessionID
+							if acpID == "" {
+								acpID = s.segment.ACPSessionID
+							}
+							if acpID == "" {
+								acpID = "—"
+							}
+							ipcAddr := s.status.IPCAddr
+							if ipcAddr == "" {
+								ipcAddr = "—"
+							}
+							browserState := "未启动"
+							if s.status.BrowserConnected {
+								browserState = "已连接"
+							}
+
+							uiRowDivider(c, colors)
+							ui.Column(c).FillWidth().Padding(12, 14).Gap(8).Children(func() {
+								if strings.TrimSpace(s.config.DataDir) != "" {
+									renderDiagRow(c, "数据目录", s.config.DataDir, colors)
+								}
 								renderDiagRow(c, "段号", segID, colors)
 								renderDiagRow(c, "会话", acpID, colors)
 								renderDiagRow(c, "IPC", ipcAddr, colors)
 								renderDiagRow(c, "浏览器", browserState, colors)
 
 								ui.Row(c).FillWidth().Justify(ui.End).Padding(4, 0, 0, 0).Children(func() {
-									if uiCompactButton(c, "settings-rotate-segment", "手动换段", colors, false, false).Clicked() {
+									if uiButton(c, "settings-rotate-segment", "手动换段", nil, btnQuiet, colors, false).Clicked() {
 										enqueue(model.Command{
 											Kind:   model.CmdRotateSegment,
 											Reason: "manual_from_settings",
@@ -1082,7 +1243,8 @@ func (s *State) renderSettingsSheet(c *ui.Context, maxBodyH float32, colors pale
 									}
 								})
 							})
-					}
+						}
+					})
 				})
 			})
 		})
@@ -1091,7 +1253,13 @@ func (s *State) renderSettingsSheet(c *ui.Context, maxBodyH float32, colors pale
 
 func renderDiagRow(c *ui.Context, label, value string, colors palette) {
 	ui.Row(c).FillWidth().AlignItems(ui.Center).Justify(ui.SpaceBetween).Gap(10).Children(func() {
-		ui.Text(c, label).FontSize(12).TextColor(colors.TextDim).NoWrap()
-		ui.Text(c, value).FontSize(12).TextColor(colors.TextMuted).MaxLines(1).Ellipsis("…").Selectable()
+		ui.Text(c, label).FontSize(12).TextColor(colors.Text3).NoWrap()
+		ui.Text(c, value).
+			Font(fontMono).
+			FontSize(12).
+			TextColor(colors.Text2).
+			MaxLines(1).
+			Ellipsis("…").
+			Selectable()
 	})
 }

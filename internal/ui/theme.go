@@ -8,88 +8,87 @@ import (
 	"github.com/egoist/mygo/ui/markdown"
 )
 
+// Font stacks. mygo resolves each comma-separated family against the app's
+// and the system's fonts, so the serif face is used where installed and the
+// UI font draws the rest; nothing is bundled.
+const (
+	fontDisplay = "Noto Serif SC, Source Han Serif SC, Songti SC, Georgia, SimSun"
+	fontUI      = "Segoe UI Variable Text, Segoe UI, Microsoft YaHei UI, PingFang SC, system-ui"
+	fontMono    = "Cascadia Mono, JetBrains Mono, Consolas, monospace"
+)
+
+// palette mirrors the "纸与黄铜" tokens.css: warm paper neutrals, a brass
+// accent, and hairlines drawn as translucent text color.
 type palette struct {
-	Dark         bool
-	Canvas       ui.Color
-	Surface      ui.Color
-	SurfaceSoft  ui.Color
-	SurfaceHover ui.Color
-	Border       ui.Color
-	BorderFocus  ui.Color
-	Text         ui.Color
-	TextMuted    ui.Color
-	TextDim      ui.Color
-	Accent       ui.Color
-	AccentHover  ui.Color
-	AccentText   ui.Color
-	AccentSoft   ui.Color
-	Danger       ui.Color
-	DangerSoft   ui.Color
-	Warning      ui.Color
-	WarningSoft  ui.Color
-	Success      ui.Color
-	SuccessSoft  ui.Color
+	Dark        bool
+	Canvas      ui.Color
+	Surface     ui.Color
+	Surface2    ui.Color
+	Bubble      ui.Color
+	Hover       ui.Color
+	Line        ui.Color
+	LineStrong  ui.Color
+	Text        ui.Color
+	Text2       ui.Color
+	Text3       ui.Color
+	Accent      ui.Color
+	AccentHover ui.Color
+	AccentSoft  ui.Color
+	OnAccent    ui.Color
+	Success     ui.Color
+	Danger      ui.Color
+	DangerSoft  ui.Color
+	Scrim       ui.Color
+	ShadowPop   ui.Color
+	ShadowSoft  ui.Color
 }
 
-func makePalette(
-	dark bool,
-	canvas, surface, surfaceSoft, surfaceHover string,
-	border, borderFocus string,
-	text, textMuted, textDim string,
-	accent, accentHover, accentText string,
-	danger, warning, success string,
-) palette {
-	accentCol := ui.Hex(accent)
-	dangerCol := ui.Hex(danger)
-	warningCol := ui.Hex(warning)
-	successCol := ui.Hex(success)
-
-	tintAlpha := float32(0.11)
-	if dark {
-		tintAlpha = 0.16
-	}
-
-	return palette{
-		Dark:         dark,
-		Canvas:       ui.Hex(canvas),
-		Surface:      ui.Hex(surface),
-		SurfaceSoft:  ui.Hex(surfaceSoft),
-		SurfaceHover: ui.Hex(surfaceHover),
-		Border:       ui.Hex(border),
-		BorderFocus:  ui.Hex(borderFocus),
-		Text:         ui.Hex(text),
-		TextMuted:    ui.Hex(textMuted),
-		TextDim:      ui.Hex(textDim),
-		Accent:       accentCol,
-		AccentHover:  ui.Hex(accentHover),
-		AccentText:   ui.Hex(accentText),
-		AccentSoft:   accentCol.Alpha(tintAlpha),
-		Danger:       dangerCol,
-		DangerSoft:   dangerCol.Alpha(tintAlpha),
-		Warning:      warningCol,
-		WarningSoft:  warningCol.Alpha(tintAlpha),
-		Success:      successCol,
-		SuccessSoft:  successCol.Alpha(tintAlpha),
-	}
+var lightPalette = palette{
+	Canvas:      ui.Hex("#f6f4ef"),
+	Surface:     ui.Hex("#ffffff"),
+	Surface2:    ui.Hex("#eeebe4"),
+	Bubble:      ui.Hex("#ebe7de"),
+	Hover:       ui.Hex("#1f1b16").Alpha(0.05),
+	Line:        ui.Hex("#1f1b16").Alpha(0.09),
+	LineStrong:  ui.Hex("#1f1b16").Alpha(0.16),
+	Text:        ui.Hex("#1f1b16"),
+	Text2:       ui.Hex("#5f584d"),
+	Text3:       ui.Hex("#8a8275"),
+	Accent:      ui.Hex("#8a5a22"),
+	AccentHover: ui.Hex("#744a18"),
+	AccentSoft:  ui.Hex("#8a5a22").Alpha(0.09),
+	OnAccent:    ui.Hex("#ffffff"),
+	Success:     ui.Hex("#2f7d4f"),
+	Danger:      ui.Hex("#b42318"),
+	DangerSoft:  ui.Hex("#b42318").Alpha(0.08),
+	Scrim:       ui.Hex("#1f1b16").Alpha(0.18),
+	ShadowPop:   ui.Hex("#1f1b16").Alpha(0.14),
+	ShadowSoft:  ui.Hex("#1f1b16").Alpha(0.05),
 }
 
-var darkPalette = makePalette(
-	true,
-	"#131519", "#1B1E24", "#22262E", "#282D37",
-	"#272B33", "#4B5563",
-	"#ECEFF4", "#9AA3B2", "#697282",
-	"#C98A4B", "#D69A5E", "#141210",
-	"#E06C75", "#D19A66", "#57B887",
-)
-
-var lightPalette = makePalette(
-	false,
-	"#FAFAFB", "#FFFFFF", "#F1F3F6", "#E8ECF1",
-	"#E6E9EF", "#B8C1CE",
-	"#171A1F", "#5F6878", "#8E97A6",
-	"#A96828", "#93581F", "#FFFFFF",
-	"#C53030", "#A96828", "#1F7A4C",
-)
+var darkPalette = palette{
+	Dark:        true,
+	Canvas:      ui.Hex("#171614"),
+	Surface:     ui.Hex("#201e1b"),
+	Surface2:    ui.Hex("#2a2824"),
+	Bubble:      ui.Hex("#2c2925"),
+	Hover:       ui.Hex("#fff8eb").Alpha(0.05),
+	Line:        ui.Hex("#fff8eb").Alpha(0.08),
+	LineStrong:  ui.Hex("#fff8eb").Alpha(0.14),
+	Text:        ui.Hex("#eeeae3"),
+	Text2:       ui.Hex("#b0a899"),
+	Text3:       ui.Hex("#80796e"),
+	Accent:      ui.Hex("#d39d5b"),
+	AccentHover: ui.Hex("#e0ad6d"),
+	AccentSoft:  ui.Hex("#d39d5b").Alpha(0.12),
+	OnAccent:    ui.Hex("#1a140c"),
+	Success:     ui.Hex("#5cb883"),
+	Danger:      ui.Hex("#e5776b"),
+	DangerSoft:  ui.Hex("#e5776b").Alpha(0.12),
+	Scrim:       ui.Hex("#000000").Alpha(0.4),
+	ShadowPop:   ui.Hex("#000000").Alpha(0.45),
+	ShadowSoft:  ui.Transparent,
+}
 
 func paletteFor(dark bool) palette {
 	if dark {
@@ -121,26 +120,26 @@ func buildDorothyTheme(dark bool) *ui.Theme {
 		t = ui.LightTheme()
 	}
 	t.Dark = dark
+	t.Font = fontUI
 	t.Background = colors.Canvas
 	t.Surface = colors.Surface
-	t.SurfaceHover = colors.SurfaceHover
-	t.SurfacePressed = colors.SurfaceHover
-	t.Border = colors.Border
+	t.SurfaceHover = colors.Hover
+	t.SurfacePressed = colors.Hover
+	t.Border = colors.Line
 	t.Text = colors.Text
-	t.TextMuted = colors.TextMuted
+	t.TextMuted = colors.Text2
 	t.Accent = colors.Accent
 	t.AccentHover = colors.AccentHover
 	t.AccentPressed = colors.AccentHover
-	t.AccentText = colors.AccentText
+	t.AccentText = colors.OnAccent
 	t.InactiveAccent = colors.Accent.Alpha(0.7)
 	t.Danger = colors.Danger
-	t.Warning = colors.Warning
 	t.Success = colors.Success
-	t.Selection = colors.Accent.Alpha(0.24)
-	t.Focus = colors.BorderFocus
+	t.Selection = colors.Accent.Alpha(0.22)
+	t.Focus = colors.Accent.Alpha(0.5)
 	t.FocusRingWidth = 1.5
 	t.FocusRingOffset = 1
-	t.Scrollbar = colors.BorderFocus
+	t.Scrollbar = colors.LineStrong
 	t.ScrollbarWidth = 5
 	t.Radius = 8
 	t.Spacing = 4
@@ -150,29 +149,31 @@ func buildDorothyTheme(dark bool) *ui.Theme {
 
 func buildMarkdownTheme(colors palette) *markdown.Theme {
 	return &markdown.Theme{
+		Font:                fontUI,
+		CodeFont:            fontMono,
 		FontSize:            13.5,
-		LineHeight:          1.58,
+		LineHeight:          1.6,
 		CodeLineHeight:      1.42,
 		Text:                colors.Text,
-		Muted:               colors.TextMuted,
+		Muted:               colors.Text3,
 		Strong:              colors.Text,
 		StrongWeight:        600,
 		Link:                colors.Accent,
 		Code:                colors.Text,
-		CodeBackground:      colors.SurfaceSoft,
-		CodeSize:            0.88,
-		BlockSpacing:        0.72,
-		ItemSpacing:         0.28,
-		QuoteBar:            colors.BorderFocus,
-		QuoteBarWidth:       2.5,
-		QuoteText:           colors.TextMuted,
-		Rule:                colors.Border,
+		CodeBackground:      colors.Surface2,
+		CodeSize:            0.89,
+		BlockSpacing:        0.6,
+		ItemSpacing:         0.22,
+		QuoteBar:            colors.LineStrong,
+		QuoteBarWidth:       2,
+		QuoteText:           colors.Text2,
+		Rule:                colors.Line,
 		CodeBlockBackground: colors.Surface,
-		CodeBlockBorder:     colors.Border,
-		CodeBlockRadius:     8,
+		CodeBlockBorder:     colors.Line,
+		CodeBlockRadius:     10,
 		CodeBlockPadding:    0.8,
-		TableBorder:         colors.Border,
-		TableHeader:         colors.SurfaceSoft,
+		TableBorder:         colors.Line,
+		TableHeader:         colors.Surface2,
 	}
 }
 
@@ -181,243 +182,262 @@ var (
 		Colors:    true,
 		Animation: &ui.Snappy,
 	}
-	uiSheetTransition = ui.ElementTransition{
+	uiPopTransition = ui.ElementTransition{
 		Animation: &ui.Snappy,
-		Enter:     &ui.Motion{Scale: 0.98, Opacity: 0},
+		Enter:     &ui.Motion{Scale: 0.98, Y: 4, Opacity: 0},
 	}
 )
 
-func composerShadow(dark bool) ui.Color {
-	if dark {
-		return ui.Hex("#000000").Alpha(0.28)
-	}
-	return ui.Hex("#0F172A").Alpha(0.06)
+// --- Shared primitives ---
+
+type iconButtonSize int
+
+const (
+	iconBtnBar    iconButtonSize = iota // 32px, 18px glyph (.ib)
+	iconBtnWindow                       // 28px, 16px glyph (.win .ib)
+	iconBtnSmall                        // 26px, 14px glyph (.ib.sm)
+)
+
+// uiIconButton is an icon-only button; label names it for assistive tech and tests.
+func uiIconButton(c *ui.Context, key, label string, icon *ui.SVG, size iconButtonSize, colors palette, active bool) ui.Element {
+	return uiIconButtonStyled(c, key, label, icon, size, colors, active, ui.Color{}, false)
 }
 
-func sheetShadow(dark bool) ui.Color {
-	if dark {
-		return ui.Hex("#000000").Alpha(0.42)
+func uiIconButtonStyled(c *ui.Context, key, label string, icon *ui.SVG, size iconButtonSize, colors palette, active bool, tint ui.Color, dangerHover bool) ui.Element {
+	box, glyph, radius, fg := float32(32), float32(18), float32(8), colors.Text2
+	switch size {
+	case iconBtnWindow:
+		box, glyph, fg = 28, 16, colors.Text3
+	case iconBtnSmall:
+		box, glyph, radius, fg = 26, 14, 6, colors.Text3
 	}
-	return ui.Hex("#0F172A").Alpha(0.14)
-}
-
-func applySheetChrome(backdrop, panel ui.Element, colors palette) {
-	scrim := ui.Hex("#000000").Alpha(0.28)
-	if colors.Dark {
-		scrim = ui.Hex("#000000").Alpha(0.52)
+	if tint.A > 0 {
+		fg = tint
 	}
-	backdrop.Background(scrim)
-	panel.
-		Background(colors.Surface).
-		Border(1, colors.Border).
-		Radius(14).
-		Shadow(0, 12, 32, 0, sheetShadow(colors.Dark)).
-		Transition(uiSheetTransition)
-}
-
-func uiGhostButton(c *ui.Context, key, label string, colors palette, active bool, showDot bool) ui.Element {
 	btn := ui.ButtonBase(c.Key(key)).
-		PaddingX(7).
-		PaddingY(4).
+		Size(box, box).
+		Label(label).
+		Tooltip(label).
+		Center().
+		Cursor(ui.CursorPointer).
+		Radius(radius).
+		Transition(uiColorTransition).
+		Shrink(0)
+	switch {
+	case active:
+		btn.Background(colors.Surface2)
+		if tint.A == 0 {
+			fg = colors.Text
+		}
+	case btn.Hovered() || btn.Pressed():
+		btn.Background(colors.Hover)
+		if dangerHover {
+			fg = colors.Danger
+		} else if tint.A == 0 {
+			fg = colors.Text
+		}
+	}
+	btn.Children(func() {
+		ui.Icon(c, icon).FontSize(glyph).TextColor(fg)
+	})
+	return btn
+}
+
+type buttonVariant int
+
+const (
+	btnPrimary buttonVariant = iota
+	btnQuiet
+	btnGhost
+)
+
+// uiButton is the .btn family: 32px, radius 9, optional leading icon.
+func uiButton(c *ui.Context, key, label string, icon *ui.SVG, variant buttonVariant, colors palette, disabled bool) ui.Element {
+	btn := ui.ButtonBase(c.Key(key)).
+		Height(32).
+		PaddingX(14).
+		Gap(6).
+		AlignItems(ui.Center).
+		Cursor(ui.CursorPointer).
+		Radius(9).
+		Transition(uiColorTransition).
+		Disabled(disabled).
+		Shrink(0)
+	hot := !disabled && (btn.Hovered() || btn.Pressed())
+	fg := colors.Text
+	switch variant {
+	case btnPrimary:
+		bg := colors.Accent
+		if hot {
+			bg = colors.AccentHover
+		}
+		btn.Background(bg)
+		fg = colors.OnAccent
+	case btnQuiet:
+		btn.Background(colors.Surface2)
+		if hot {
+			btn.Background(colors.LineStrong)
+		}
+	case btnGhost:
+		btn.PaddingX(10)
+		fg = colors.Text2
+		if hot {
+			btn.Background(colors.Hover)
+			fg = colors.Text
+		}
+	}
+	if disabled {
+		btn.Opacity(0.5)
+	}
+	btn.Children(func() {
+		if icon != nil {
+			ui.Icon(c, icon).FontSize(14).TextColor(fg)
+		}
+		ui.Text(c, label).FontSize(12.5).FontWeight(500).TextColor(fg).NoWrap()
+	})
+	return btn
+}
+
+// uiQChip is a 26px pill: reminder quick times and agent picks.
+func uiQChip(c *ui.Context, key, label string, icon *ui.SVG, pressed bool, colors palette) ui.Element {
+	btn := ui.ButtonBase(c.Key(key)).
+		Height(26).
+		PaddingX(10).
 		Gap(4).
 		AlignItems(ui.Center).
 		Cursor(ui.CursorPointer).
-		Radius(6).
+		Radius(13).
 		Transition(uiColorTransition).
 		Shrink(0)
-
-	fg := colors.TextMuted
-	if active {
-		fg = colors.Text
-		btn.Background(colors.SurfaceSoft)
-	} else if btn.Hovered() || btn.Pressed() {
-		fg = colors.Text
-		btn.Background(colors.SurfaceHover)
-	}
-
-	btn.Children(func() {
-		txt := ui.Text(c, label).FontSize(12.5).TextColor(fg).NoWrap()
-		if active {
-			txt.Bold()
-		}
-		if showDot {
-			ui.Box(c).Size(5, 5).Radius(2.5).Background(colors.Accent).Shrink(0)
-		}
-	})
-	return btn
-}
-
-func uiCompactButton(c *ui.Context, key, label string, colors palette, primary, danger bool) ui.Element {
-	btn := ui.ButtonBase(c.Key(key)).
-		PaddingX(10).
-		PaddingY(5).
-		AlignItems(ui.Center).
-		Cursor(ui.CursorPointer).
-		Radius(7).
-		Transition(uiColorTransition).
-		Shrink(0)
-
-	var bg, hoverBg, fg, border ui.Color
+	bg, border, fg := colors.Surface, colors.LineStrong, colors.Text2
 	switch {
-	case primary:
-		bg, hoverBg, fg, border = colors.Accent, colors.AccentHover, colors.AccentText, ui.Transparent
-	case danger:
-		bg, hoverBg, fg, border = ui.Transparent, colors.DangerSoft, colors.Danger, ui.Transparent
-	default:
-		bg, hoverBg, fg, border = colors.SurfaceSoft, colors.SurfaceHover, colors.Text, colors.Border
-	}
-
-	fill := bg
-	if btn.Hovered() || btn.Pressed() {
-		fill = hoverBg
-	}
-
-	btn.Draw(func(p *ui.Painter, r ui.Rect) {
-		drawFill, drawBorder := fill, border
-		if btn.IsDisabled() {
-			drawFill = colors.SurfaceSoft
-			drawBorder = ui.Transparent
-		}
-		if drawFill != ui.Transparent {
-			p.Fill(r, drawFill, 7)
-		}
-		if drawBorder != ui.Transparent {
-			p.Stroke(r, drawBorder, 7, 1)
-		}
-	}).Children(func() {
-		txtCol := fg
-		if btn.IsDisabled() {
-			txtCol = colors.TextDim
-		}
-		ui.Text(c, label).FontSize(12).TextColor(txtCol).NoWrap()
-	})
-	return btn
-}
-
-func uiQuietAction(c *ui.Context, key, label string, colors palette, danger bool) ui.Element {
-	btn := ui.ButtonBase(c.Key(key)).
-		PaddingX(6).
-		PaddingY(3).
-		AlignItems(ui.Center).
-		Cursor(ui.CursorPointer).
-		Radius(5).
-		Transition(uiColorTransition).
-		Shrink(0)
-
-	fg := colors.TextMuted
-	if danger {
-		fg = colors.TextMuted
-		if btn.Hovered() || btn.Pressed() {
-			fg = colors.Danger
-			btn.Background(colors.DangerSoft)
-		}
-	} else if btn.Hovered() || btn.Pressed() {
+	case pressed:
+		bg, border, fg = colors.AccentSoft, colors.Accent, colors.Accent
+	case btn.Hovered() || btn.Pressed():
 		fg = colors.Text
-		btn.Background(colors.SurfaceHover)
 	}
-
-	btn.Children(func() {
-		ui.Text(c, label).FontSize(11.5).TextColor(fg).NoWrap()
+	btn.Background(bg).Border(1, border).Children(func() {
+		if icon != nil {
+			ui.Icon(c, icon).FontSize(12).TextColor(fg)
+		}
+		ui.Text(c, label).FontSize(12).TextColor(fg).FontFeatures("tnum").NoWrap()
 	})
 	return btn
 }
 
-func uiChoicePill(c *ui.Context, key, label string, selected bool, colors palette) ui.Element {
-	btn := ui.ButtonBase(c.Key(key)).
-		PaddingX(10).
-		PaddingY(5).
-		AlignItems(ui.Center).
-		Cursor(ui.CursorPointer).
-		Radius(8).
-		Transition(uiColorTransition).
-		Shrink(0)
-
-	btn.Draw(func(p *ui.Painter, r ui.Rect) {
-		bg, border := colors.Surface, colors.Border
-		if selected {
-			bg, border = colors.AccentSoft, colors.Accent
-		} else if btn.Hovered() || btn.Pressed() {
-			bg = colors.SurfaceHover
-		}
-		p.Fill(r, bg, 8)
-		p.Stroke(r, border, 8, 1)
-	}).Children(func() {
-		fg := colors.Text
-		if selected {
-			fg = colors.Accent
-		}
-		txt := ui.Text(c, label).FontSize(12).TextColor(fg).NoWrap()
-		if selected {
-			txt.Bold()
-		}
-	})
-	return btn
-}
-
-func uiSegmentedControl(c *ui.Context, key string, selected *int, labels []string, colors palette) {
+// uiSegmentedControl is the .seg control. counts, when given, trail each label in text-3.
+func uiSegmentedControl(c *ui.Context, key string, selected *int, labels, counts []string, colors palette) ui.Element {
 	tabs := ui.TabsBase(c.Key(key), selected, len(labels))
 	tabs.List.
 		FillWidth().
 		Gap(2).
-		Padding(2).
-		Background(colors.SurfaceSoft).
-		Radius(9).
+		Padding(3).
+		Background(colors.Surface2).
+		Radius(10).
 		Children(func() {
 			for i, lbl := range labels {
 				active := *selected == i
 				tab := tabs.Tab(i).
 					Grow(1).
-					PaddingX(8).
-					PaddingY(5).
+					Height(28).
+					Gap(5).
 					Center().
 					Cursor(ui.CursorPointer).
-					Radius(7)
-				fg := colors.TextMuted
+					Radius(7).
+					Transition(uiColorTransition)
+				fg := colors.Text2
 				if active {
 					fg = colors.Text
-					tab.Background(colors.Surface).Border(1, colors.Border)
+					tab.Background(colors.Surface).Border(1, colors.Line).Shadow(0, 1, 2, 0, colors.ShadowSoft)
 				} else if tab.Hovered() {
 					fg = colors.Text
 				}
 				tab.Children(func() {
 					txt := ui.Text(c, lbl).FontSize(12.5).TextColor(fg).NoWrap()
 					if active {
-						txt.Bold()
+						txt.FontWeight(500)
+					}
+					if i < len(counts) && counts[i] != "" {
+						ui.Text(c, counts[i]).FontSize(12.5).TextColor(colors.Text3).FontFeatures("tnum").NoWrap()
 					}
 				})
 			}
 		})
+	return tabs.List
 }
 
-func uiFieldRow(c *ui.Context, key, label string, value *string, placeholder string, colors palette) {
-	ui.Column(c).FillWidth().Gap(5).Children(func() {
+// uiField is the 34px .field input.
+func uiField(c *ui.Context, key string, value *string, placeholder, label string, mono bool, colors palette) ui.Element {
+	row := ui.Row(c.Key(key + "-box")).
+		FillWidth().
+		Height(34).
+		PaddingX(11).
+		AlignItems(ui.Center).
+		Background(colors.Surface).
+		Radius(9).
+		Transition(uiColorTransition)
+	border := colors.LineStrong
+	row.Children(func() {
+		in := ui.TextInputBase(c.Key(key), value).
+			Grow(1).
+			Placeholder(placeholder).
+			FontSize(13).
+			TextColor(colors.Text)
 		if label != "" {
-			ui.Text(c, label).FontSize(12).TextColor(colors.TextMuted)
+			in.Label(label)
 		}
-		ui.Row(c).
-			FillWidth().
-			PaddingX(10).
-			PaddingY(7).
-			AlignItems(ui.Center).
-			Background(colors.Canvas).
-			Border(1, colors.Border).
-			Radius(8).
-			Children(func() {
-				ui.TextInputBase(c.Key(key), value).
-					Grow(1).
-					Placeholder(placeholder).
-					FontSize(12.5).
-					TextColor(colors.Text)
-			})
+		if mono {
+			in.Font(fontMono).FontSize(12.5)
+		}
+		if in.Focused() {
+			border = colors.Accent
+		}
+	})
+	row.Border(1, border)
+	return row
+}
+
+// uiCard is the .card container: rows inside are separated by uiRowDivider.
+func uiCard(c *ui.Context, key string, colors palette) ui.Element {
+	return ui.Column(c.Key(key)).
+		FillWidth().
+		Background(colors.Surface).
+		Border(1, colors.Line).
+		Radius(14).
+		Clip()
+}
+
+// uiRowDivider draws the hairline between two rows of a card.
+func uiRowDivider(c *ui.Context, colors palette) {
+	ui.Box(c).FillWidth().Height(1).Background(colors.Line).Shrink(0)
+}
+
+// uiSectionLabel is the .label caption above a card, with an optional meta on the right.
+func uiSectionLabel(c *ui.Context, label, meta string, colors palette) {
+	ui.Row(c).FillWidth().AlignItems(ui.End).Justify(ui.SpaceBetween).Padding(0, 2).Gap(8).Children(func() {
+		ui.Text(c, label).FontSize(12).FontWeight(500).TextColor(colors.Text2).NoWrap()
+		if meta != "" {
+			ui.Text(c, meta).FontSize(11.5).TextColor(colors.Text3).FontFeatures("tnum").NoWrap()
+		}
 	})
 }
 
-func uiChevron(c *ui.Context, deg float32, color ui.Color) ui.Element {
-	return ui.Box(c).Size(12, 12).Shrink(0).Rotate(deg).Draw(func(p *ui.Painter, r ui.Rect) {
-		var path ui.Path
-		path.MoveTo(r.X+4, r.Y+2.5).LineTo(r.X+8.5, r.Y+6).LineTo(r.X+4, r.Y+9.5)
-		p.StrokePath(&path, 1.4, color)
+// uiSeal is the round brass monogram.
+func uiSeal(c *ui.Context, text string, size, fontSize float32, bg, fg ui.Color, serif bool) {
+	ui.Box(c).Size(size, size).Radius(size / 2).Background(bg).Center().Shrink(0).Children(func() {
+		t := ui.Text(c, text).FontSize(fontSize).FontWeight(600).TextColor(fg).LineHeight(1).NoWrap()
+		if serif {
+			t.Font(fontDisplay)
+		}
 	})
+}
+
+func uiDot(c *ui.Context, color ui.Color, size float32) {
+	ui.Box(c).Size(size, size).Radius(size / 2).Background(color).Shrink(0)
+}
+
+func uiVSep(c *ui.Context, colors palette) {
+	ui.Box(c).Width(1).Height(16).Margin(0, 4).Background(colors.LineStrong).Shrink(0)
 }
 
 func uiPulseDot(c *ui.Context, color ui.Color, size float32, pulse bool) ui.Element {
@@ -438,76 +458,13 @@ func uiPulseDot(c *ui.Context, color ui.Color, size float32, pulse bool) ui.Elem
 	})
 }
 
-func uiCloseIconButton(c *ui.Context, key string, colors palette) ui.Element {
-	btn := ui.ButtonBase(c.Key(key)).
-		Size(26, 26).
-		Label("关闭").
-		Cursor(ui.CursorPointer).
-		Radius(6).
-		Transition(uiColorTransition).
-		Shrink(0)
-	hovered := btn.Hovered()
-	btn.Draw(func(p *ui.Painter, r ui.Rect) {
-		icon := colors.TextMuted
-		if hovered {
-			p.Fill(r, colors.SurfaceHover, 6)
-			icon = colors.Text
-		}
-		cx, cy := r.X+r.W/2, r.Y+r.H/2
-		var path ui.Path
-		path.MoveTo(cx-4, cy-4).LineTo(cx+4, cy+4)
-		path.MoveTo(cx+4, cy-4).LineTo(cx-4, cy+4)
-		p.StrokePath(&path, 1.3, icon)
-	})
-	return btn
-}
-
+// uiWindowButtons are the frameless window's minimize and close-to-tray buttons.
 func uiWindowButtons(c *ui.Context, controls *WindowControls, colors palette) {
-	ui.Row(c).Gap(2).AlignItems(ui.Center).Shrink(0).Children(func() {
-		// Minimize button
-		minBtn := ui.ButtonBase(c.Key("win-minimize")).
-			Size(26, 26).
-			Label("最小化").
-			Cursor(ui.CursorPointer).
-			Radius(6).
-			Transition(uiColorTransition)
-		minHover := minBtn.Hovered()
-		minBtn.Draw(func(p *ui.Painter, r ui.Rect) {
-			icon := colors.TextMuted
-			if minHover {
-				p.Fill(r, colors.SurfaceHover, 6)
-				icon = colors.Text
-			}
-			cx, cy := r.X+r.W/2, r.Y+r.H/2
-			var path ui.Path
-			path.MoveTo(cx-4.5, cy+0.5).LineTo(cx+4.5, cy+0.5)
-			p.StrokePath(&path, 1.3, icon)
-		})
-		if minBtn.Clicked() && controls != nil && controls.Minimize != nil {
+	ui.Row(c).AlignItems(ui.Center).Shrink(0).Children(func() {
+		if uiIconButton(c, "win-minimize", "最小化", iconMinus, iconBtnWindow, colors, false).Clicked() && controls != nil && controls.Minimize != nil {
 			controls.Minimize()
 		}
-
-		// Close-to-tray button
-		closeBtn := ui.ButtonBase(c.Key("win-close")).
-			Size(26, 26).
-			Label("收起到托盘").
-			Cursor(ui.CursorPointer).
-			Radius(6).
-			Transition(uiColorTransition)
-		closeHover := closeBtn.Hovered()
-		closeBtn.Draw(func(p *ui.Painter, r ui.Rect) {
-			icon := colors.TextMuted
-			if closeHover {
-				p.Fill(r, colors.SurfaceHover, 6)
-				icon = colors.Text
-			}
-			cx, cy := r.X+r.W/2, r.Y+r.H/2
-			var path ui.Path
-			path.MoveTo(cx-4, cy-4).LineTo(cx+4, cy+4)
-			path.MoveTo(cx+4, cy-4).LineTo(cx-4, cy+4)
-			p.StrokePath(&path, 1.3, icon)
-		})
-		if closeBtn.Clicked() && controls != nil && controls.Close != nil {
+		if uiIconButton(c, "win-close", "收起到托盘", iconX, iconBtnWindow, colors, false).Clicked() && controls != nil && controls.Close != nil {
 			controls.Close()
 		}
 	})
