@@ -17,13 +17,17 @@ const (
 	chatRowDate chatRowKind = iota
 	chatRowMessage
 	chatRowStreaming
+	chatRowWelcomeBack
 )
 
 type chatDisplayRow struct {
-	kind      chatRowKind
-	key       string
-	dateLabel string
-	msg       model.HistoryMessage
+	kind       chatRowKind
+	key        string
+	dateLabel  string
+	msg        model.HistoryMessage
+	segOrdinal int
+	awayGap    time.Duration
+	lastMsgTS  time.Time
 }
 
 // Render builds Dorothy's immediate-mode vertical companion interface for one frame.
@@ -32,14 +36,16 @@ func (s *State) Render(c *ui.Context) {
 
 	dark := resolveDarkMode(s.config.Theme, c)
 	colors := paletteFor(dark)
-	s.md.Theme = buildMarkdownTheme(colors)
+	fontSize := float32(model.ClampFontSize(s.config.FontSize))
+	fontStack := resolveChatFontStack(s.config.FontFamily)
+	s.md.Theme = buildMarkdownTheme(colors, fontSize, fontStack)
 
 	var pending []model.Command
 	enqueue := func(cmd model.Command) {
 		pending = append(pending, cmd)
 	}
 
-	ui.Themed(c, buildDorothyTheme(dark)).Fill().Background(colors.Canvas).Children(func() {
+	ui.Themed(c, buildDorothyTheme(dark, fontSize, fontStack)).Fill().Background(colors.Canvas).Children(func() {
 		switch s.activeOverlay {
 		case OverlayMemory:
 			s.renderMemoryPage(c, colors, enqueue)
@@ -298,9 +304,11 @@ func (s *State) renderChatStream(c *ui.Context, colors palette, mdOpts *markdown
 		case chatRowDate:
 			s.renderDateDivider(c, row.dateLabel, colors)
 		case chatRowMessage:
-			s.renderHistoryMessage(c, row.msg, maxBubbleW, colors, mdOpts)
+			s.renderHistoryMessage(c, row.msg, row.segOrdinal, maxBubbleW, colors, mdOpts, enqueue)
 		case chatRowStreaming:
 			s.renderStreamingReply(c, colors, mdOpts)
+		case chatRowWelcomeBack:
+			s.renderWelcomeBackCard(c, row.awayGap, row.lastMsgTS, colors, enqueue)
 		}
 	}).Grow(1).FillWidth().Padding(16, 18, 8, 18).Gap(18)
 }
@@ -328,7 +336,11 @@ func (s *State) renderEmptyChatState(c *ui.Context, colors palette, enqueue func
 		Children(func() {
 			uiSeal(c, "D", 44, 22, colors.Accent, colors.OnAccent, true)
 
-			ui.Text(c, "有什么需要我办的？").
+			greeting := "有什么需要我办的？"
+			if addr := model.NormalizeAddress(s.config.Address); addr != "" && addr != model.DefaultAddress {
+				greeting = addr + "，有什么需要我办的？"
+			}
+			ui.Text(c, greeting).
 				Font(fontDisplay).
 				FontSize(22).
 				FontWeight(600).
@@ -424,7 +436,22 @@ func (s *State) renderDateDivider(c *ui.Context, label string, colors palette) {
 		})
 }
 
-func (s *State) renderHistoryMessage(c *ui.Context, msg model.HistoryMessage, maxBubbleW float32, colors palette, mdOpts *markdown.Options) {
+func (s *State) renderHistoryMessage(c *ui.Context, msg model.HistoryMessage, segOrdinal int, maxBubbleW float32, colors palette, mdOpts *markdown.Options, enqueue func(model.Command)) {
+	switch msg.Kind {
+	case model.MessageKindSegment:
+		s.renderSegmentDivider(c, msg, segOrdinal, colors)
+		return
+	case model.MessageKindReminder:
+		s.renderReminderStreamCard(c, msg, colors, enqueue)
+		return
+	case model.MessageKindError:
+		s.renderErrorStreamRow(c, msg, colors, enqueue)
+		return
+	}
+
+	fontSize := float32(model.ClampFontSize(s.config.FontSize))
+	fontStack := resolveChatFontStack(s.config.FontFamily)
+
 	switch msg.Speaker {
 	case model.SpeakerMaster:
 		// Right-aligned soft warm paper bubble with asymmetric 14/14/4/14 radius.
@@ -436,7 +463,8 @@ func (s *State) renderHistoryMessage(c *ui.Context, msg model.HistoryMessage, ma
 				Background(colors.Bubble).
 				Children(func() {
 					ui.Text(c, msg.Text).
-						FontSize(13.5).
+						Font(fontStack).
+						FontSize(fontSize).
 						LineHeight(1.6).
 						TextColor(colors.Text).
 						Selectable()
@@ -451,72 +479,56 @@ func (s *State) renderHistoryMessage(c *ui.Context, msg model.HistoryMessage, ma
 		})
 
 	default:
-		// Dorothy reply: borderless editorial markdown directly on Canvas.
-		ui.Column(c).FillWidth().Children(func() {
-			markdown.View(c, msg.Text, mdOpts)
+		// Dorothy reply: optional thinking block + borderless markdown + optional collapsed tool receipt.
+		msgKey := msg.ID
+		if msgKey == "" {
+			msgKey = fmt.Sprintf("dot-%d", msg.Timestamp.UnixNano())
+		}
+		ui.Column(c).FillWidth().Gap(8).Children(func() {
+			if strings.TrimSpace(msg.Thought) != "" {
+				s.renderThinkingBlock(c, msgKey, msg.Thought, msg.ThoughtSeconds, false, colors)
+			}
+			if strings.TrimSpace(msg.Text) != "" {
+				markdown.View(c, msg.Text, mdOpts)
+			}
+			if len(msg.Tools) > 0 || strings.TrimSpace(msg.ResultSummary) != "" {
+				s.renderToolActivityCard(c, msgKey, msg.Tools, msg.ResultSummary, false, colors)
+			}
 		})
 	}
 }
 
 func (s *State) renderStreamingReply(c *ui.Context, colors palette, mdOpts *markdown.Options) {
 	ui.Column(c).FillWidth().Gap(10).Children(func() {
-		activity := strings.TrimSpace(s.ActiveToolTitle)
-		if activity == "" && s.StreamingText == "" {
-			activity = "正在思考…"
+		if strings.TrimSpace(s.StreamingThought) != "" {
+			s.renderThinkingBlock(c, streamDisclosureKey, s.StreamingThought, s.streamingThoughtSecondsLocked(), s.streamingThoughtInProgressLocked(), colors)
 		}
-		if activity != "" || len(s.activeToolSteps) > 0 {
-			headTitle := activity
-			if len(s.activeToolSteps) > 0 {
-				headTitle = "正在办"
+
+		if len(s.StreamingPlan) > 0 {
+			s.renderPlanCard(c, s.StreamingPlan, colors)
+		}
+
+		if len(s.StreamingTools) > 0 {
+			s.renderToolActivityCard(c, streamDisclosureKey, s.StreamingTools, "", true, colors)
+		} else if s.StreamingText == "" && strings.TrimSpace(s.StreamingThought) == "" && len(s.StreamingPlan) == 0 {
+			activity := strings.TrimSpace(s.ActiveToolTitle)
+			if activity == "" {
+				activity = "正在思考…"
 			}
-			ui.Column(c).
+			ui.Row(c).
 				FillWidth().
-				Padding(8, 12, 9, 12).
+				AlignItems(ui.Center).
+				Gap(6).
+				Padding(6, 10).
 				Radius(10).
 				Background(colors.AccentSoft).
 				Border(1, colors.Accent.Alpha(0.18)).
-				Gap(6).
 				Children(func() {
-					ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(6).Children(func() {
-						uiPulseDot(c, colors.Accent, 6, true)
-						ui.Text(c, headTitle).FontSize(12).FontWeight(500).TextColor(colors.Text).NoWrap()
-					})
-					if len(s.activeToolSteps) > 0 {
-						ui.Column(c).
-							FillWidth().
-							Padding(6, 0, 0, 0).
-							BorderWidth(1, 0, 0, 0).
-							BorderStyle(ui.BorderDashed).
-							BorderColor(colors.Line).
-							Gap(3).
-							Children(func() {
-								for i, step := range s.activeToolSteps {
-									isCurrent := i == len(s.activeToolSteps)-1 && activity != ""
-									numCol := colors.Text3
-									txtCol := colors.Text2
-									if isCurrent {
-										numCol = colors.Accent
-										txtCol = colors.Accent
-									}
-									ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(8).Children(func() {
-										ui.Text(c, fmt.Sprintf("%d", i+1)).
-											Font(fontMono).
-											FontSize(11).
-											TextColor(numCol).
-											Width(14).
-											Shrink(0)
-										ui.Text(c, step).
-											FontSize(12).
-											TextColor(txtCol).
-											Grow(1).
-											MaxLines(1).
-											Ellipsis("…")
-									})
-								}
-							})
-					}
+					uiPulseDot(c, colors.Accent, 6, true)
+					ui.Text(c, activity).FontSize(12).FontWeight(500).TextColor(colors.Text).NoWrap()
 				})
 		}
+
 		if s.StreamingText != "" {
 			markdown.Stream(c, s.StreamingText, mdOpts)
 		}
@@ -578,6 +590,7 @@ func (s *State) renderComposer(c *ui.Context, colors palette, enqueue func(model
 					k.SetText("")
 					s.mu.Lock()
 					s.chatInput = ""
+					s.dismissedWelcome = true
 					s.mu.Unlock()
 					s.sendCommands([]model.Command{{
 						Kind: model.CmdSendMessage,
@@ -690,6 +703,7 @@ func (s *State) renderComposer(c *ui.Context, colors palette, enqueue func(model
 							})
 							if sendBtn.Clicked() && canSend {
 								s.chatInput = ""
+								s.dismissedWelcome = true
 								enqueue(model.Command{
 									Kind: model.CmdSendMessage,
 									Text: trimmed,

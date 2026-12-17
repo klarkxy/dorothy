@@ -649,6 +649,7 @@ func TestSettingsOverlayThemeAndCollapsedAdvanced(t *testing.T) {
 	if !tt.HasText("seg-secret-99") || !tt.HasText("acp-secret-42") || !tt.HasText("http://127.0.0.1:43210") {
 		t.Fatalf("expected runtime diagnostics after expanding 高级; texts=%v", tt.Texts())
 	}
+	tt.Scroll(230, 500, 0, 240)
 	if err := tt.Click("手动换段"); err != nil {
 		t.Fatalf("click 手动换段: %v", err)
 	}
@@ -736,6 +737,378 @@ func TestParseReminderSchedule(t *testing.T) {
 	}
 }
 
+func TestProcessVisibilityThinkingPlanAndTools(t *testing.T) {
+	base := time.Date(2026, 12, 17, 15, 0, 0, 0, time.Local)
+	snap := sampleSnapshot()
+	snap.Messages = []model.HistoryMessage{
+		{
+			ID:        "m1",
+			Timestamp: base,
+			Speaker:   model.SpeakerMaster,
+			Text:      "帮我打开验收页并截图",
+		},
+	}
+	bridge := newFakeBridge(snap)
+	st := NewState(bridge)
+	now := base.Add(10 * time.Second)
+	st.nowFn = func() time.Time { return now }
+	tt := ui.NewTester(st.Render, defaultWidth, defaultHeight)
+	defer tt.Frame()
+
+	// Stream thought, plan, and tools (completed, failed with detail, running).
+	st.ApplyEvent(model.Event{
+		Kind:      model.EventTurnDelta,
+		Timestamp: base.Add(1 * time.Second),
+		Turn: &model.TurnEvent{
+			Type: model.TurnEventThoughtDelta,
+			Text: "先打开页面确认输入框的位置，再填值提交。",
+		},
+	})
+	st.ApplyEvent(model.Event{
+		Kind:      model.EventTurnDelta,
+		Timestamp: base.Add(5 * time.Second),
+		Turn: &model.TurnEvent{
+			Type: model.TurnEventThoughtDelta,
+			Text: "最后读一下状态。",
+		},
+	})
+	st.ApplyEvent(model.Event{
+		Kind:      model.EventTurnPlan,
+		Timestamp: base.Add(5 * time.Second),
+		Turn: &model.TurnEvent{
+			Type: model.TurnEventPlan,
+			Plan: []model.PlanEntry{
+				{Content: "打开验收页", Status: "completed"},
+				{Content: "填入验证码并提交", Status: "completed"},
+				{Content: "截图并读取页面状态", Status: "in_progress"},
+				{Content: "回复结果", Status: "pending"},
+			},
+		},
+	})
+	st.ApplyEvent(model.Event{
+		Kind:      model.EventTurnTool,
+		Timestamp: base.Add(5 * time.Second),
+		Turn: &model.TurnEvent{
+			Type:       model.TurnEventToolStart,
+			ToolCallID: "t1",
+			ToolTitle:  "打开页面",
+			ToolKind:   "read",
+			ToolStatus: "running",
+			ToolInput:  "127.0.0.1:1658/task",
+		},
+	})
+	st.ApplyEvent(model.Event{
+		Kind:      model.EventTurnTool,
+		Timestamp: base.Add(7 * time.Second),
+		Turn: &model.TurnEvent{
+			Type:       model.TurnEventToolUpdate,
+			ToolCallID: "t1",
+			ToolStatus: "completed",
+		},
+	})
+	st.ApplyEvent(model.Event{
+		Kind:      model.EventTurnTool,
+		Timestamp: base.Add(7 * time.Second),
+		Turn: &model.TurnEvent{
+			Type:       model.TurnEventToolStart,
+			ToolCallID: "t2",
+			ToolTitle:  "点击「提交确认」",
+			ToolKind:   "edit",
+			ToolStatus: "failed",
+			ToolInput:  "#submit",
+			ToolOutput: "element not interactable: #submit",
+		},
+	})
+	st.ApplyEvent(model.Event{
+		Kind:      model.EventTurnTool,
+		Timestamp: base.Add(8 * time.Second),
+		Turn: &model.TurnEvent{
+			Type:       model.TurnEventToolStart,
+			ToolCallID: "t3",
+			ToolTitle:  "读取页面文字",
+			ToolKind:   "read",
+			ToolStatus: "in_progress",
+			ToolInput:  "body",
+		},
+	})
+	tt.Frame()
+
+	// Thinking is collapsed by default; clicking header expands and re-collapses it.
+	if tt.HasText("先打开页面确认输入框的位置") {
+		t.Fatalf("expected thinking body collapsed by default; texts=%v", tt.Texts())
+	}
+	if err := tt.Click("思考了 4 秒"); err != nil {
+		t.Fatalf("expand thinking block: %v", err)
+	}
+	if !tt.HasText("先打开页面确认输入框的位置") {
+		t.Fatalf("expected thinking body after expanding; texts=%v", tt.Texts())
+	}
+
+	// Plan card renders title and done/total progress.
+	if !tt.HasText("计划") || !tt.HasText("2 / 4") || !tt.HasText("截图并读取页面状态") {
+		t.Fatalf("expected live plan card; texts=%v", tt.Texts())
+	}
+
+	// Tool activity card is expanded by default during streaming and shows summary + failure detail on click.
+	if !tt.HasText("3 次工具") || !tt.HasText("1 运行中 · 1 失败") || !tt.HasText("失败") {
+		t.Fatalf("expected live tool activity summary; texts=%v", tt.Texts())
+	}
+	if tt.HasText("element not interactable: #submit") {
+		t.Fatalf("expected tool detail collapsed until row clicked; texts=%v", tt.Texts())
+	}
+	if err := tt.Click("点击「提交确认」"); err != nil {
+		t.Fatalf("click failed tool row to expand detail: %v", err)
+	}
+	if !tt.HasText("element not interactable: #submit") {
+		t.Fatalf("expected failed tool mono detail after clicking row; texts=%v", tt.Texts())
+	}
+
+	// Collapsing tool list hides rows cleanly.
+	if err := tt.Click("3 次工具"); err != nil {
+		t.Fatalf("collapse live tool list: %v", err)
+	}
+	if tt.HasText("读取页面文字") {
+		t.Fatalf("expected tool rows hidden after collapsing list; texts=%v", tt.Texts())
+	}
+
+	// EventTurnDone clears live plan, tools, and thought.
+	st.ApplyEvent(model.Event{Kind: model.EventTurnDone})
+	tt.Frame()
+	if len(st.StreamingPlan) != 0 || len(st.StreamingTools) != 0 || st.StreamingThought != "" {
+		t.Fatalf("expected live streaming process state cleared on EventTurnDone")
+	}
+}
+
+func TestStreamEventCardsSegmentReminderErrorAndWelcomeBack(t *testing.T) {
+	base := time.Date(2026, 12, 17, 19, 10, 0, 0, time.Local)
+	snap := sampleSnapshot()
+	snap.Messages = []model.HistoryMessage{
+		{
+			ID:        "m-dot",
+			Timestamp: base,
+			Speaker:   model.SpeakerDot,
+			Text:      "好，出差前一天提醒你带充电器。",
+			Thought:   "需要添加一个一次性提醒。",
+			ThoughtSeconds: 2,
+			Tools: []model.ToolStep{
+				{
+					ID:         "done-1",
+					Title:      "添加提醒",
+					Kind:       "edit",
+					Status:     "completed",
+					Input:      "带充电器",
+					StartedAt:  base.Add(-2 * time.Second),
+					FinishedAt: base.Add(-1 * time.Second),
+				},
+			},
+		},
+		{
+			ID:             "m-seg",
+			Timestamp:      base.Add(2 * time.Minute),
+			Speaker:        model.SpeakerSystem,
+			Kind:           model.MessageKindSegment,
+			SegmentID:      "seg-20261217-05",
+			RotationReason: "max_tokens",
+		},
+		{
+			ID:         "m-rem",
+			Timestamp:  base.Add(3 * time.Minute),
+			Speaker:    model.SpeakerSystem,
+			Kind:       model.MessageKindReminder,
+			ReminderID: "rem-1",
+			Text:       "该吃药了。",
+		},
+		{
+			ID:        "m-me",
+			Timestamp: base.Add(4 * time.Minute),
+			Speaker:   model.SpeakerMaster,
+			Text:      "帮我看看 GitHub 上有没有新通知",
+		},
+		{
+			ID:        "m-err",
+			Timestamp: base.Add(5 * time.Minute),
+			Speaker:   model.SpeakerSystem,
+			Kind:      model.MessageKindError,
+			Text:      "OpenCode 没响应，已等 180 秒。",
+		},
+	}
+
+	bridge := newFakeBridge(snap)
+	st := NewState(bridge)
+	// 2h14m after last message -> triggers welcome-back card with rotate option.
+	now := base.Add(5*time.Minute + 2*time.Hour + 14*time.Minute)
+	st.nowFn = func() time.Time { return now }
+	tt := ui.NewTester(st.Render, defaultWidth, 920)
+	defer tt.Frame()
+
+	// Completed tool receipt starts collapsed, expands on click.
+	if !tt.HasText("办妥 1 件事") {
+		t.Fatalf("expected completed tool receipt header; texts=%v", tt.Texts())
+	}
+	if tt.HasText("添加提醒") {
+		t.Fatalf("expected completed tool receipt collapsed by default; texts=%v", tt.Texts())
+	}
+	if err := tt.Click("办妥 1 件事"); err != nil {
+		t.Fatalf("expand completed tool receipt: %v", err)
+	}
+	if !tt.HasText("添加提醒") {
+		t.Fatalf("expected tool step after expanding completed receipt; texts=%v", tt.Texts())
+	}
+
+	// Segment divider expands to show segment ID.
+	if !tt.HasText("第 5 段 · 上下文已满 · 19:12") {
+		t.Fatalf("expected humanized segment divider; texts=%v", tt.Texts())
+	}
+	if tt.HasText("seg-20261217-05") {
+		t.Fatalf("expected segment metadata collapsed initially; texts=%v", tt.Texts())
+	}
+	if err := tt.Click("第 5 段 · 上下文已满 · 19:12"); err != nil {
+		t.Fatalf("expand segment divider: %v", err)
+	}
+	if !tt.HasText("seg-20261217-05") {
+		t.Fatalf("expected segment ID after expanding divider; texts=%v", tt.Texts())
+	}
+
+	// Reminder card snooze enqueues CmdAddReminder (+10m) and collapses buttons.
+	if !tt.HasText("该吃药了。") {
+		t.Fatalf("expected reminder card text; texts=%v", tt.Texts())
+	}
+	if err := tt.Click("10 分钟后再提醒"); err != nil {
+		t.Fatalf("click snooze on reminder card: %v", err)
+	}
+	if !tt.HasText("已确认") || tt.HasText("10 分钟后再提醒") {
+		t.Fatalf("expected reminder card acknowledged after snooze; texts=%v", tt.Texts())
+	}
+
+	// Error row retry re-sends the last master message.
+	if !tt.HasText("OpenCode 没响应，已等 180 秒。") {
+		t.Fatalf("expected inline error row; texts=%v", tt.Texts())
+	}
+	if err := tt.Click("重试"); err != nil {
+		t.Fatalf("click retry on error row: %v", err)
+	}
+
+	// Welcome-back card shows absence duration and rotates segment on click.
+	if !tt.HasText("欢迎回来") || !tt.HasText("离开了 2 小时 14 分") {
+		t.Fatalf("expected welcome-back card; texts=%v", tt.Texts())
+	}
+	if err := tt.Click("换段，重新开始"); err != nil {
+		t.Fatalf("click rotate on welcome-back card: %v", err)
+	}
+	if tt.HasText("欢迎回来") {
+		t.Fatalf("expected welcome-back card dismissed after action; texts=%v", tt.Texts())
+	}
+
+	cmds := bridge.Commands()
+	if len(cmds) != 3 {
+		t.Fatalf("expected 3 commands (snooze, retry, rotate), got %+v", cmds)
+	}
+	if cmds[0].Kind != model.CmdAddReminder || cmds[0].Text != "该吃药了。" || cmds[0].FireAt == nil || !cmds[0].FireAt.Equal(now.Add(10*time.Minute)) {
+		t.Fatalf("expected CmdAddReminder(+10m), got %+v", cmds[0])
+	}
+	if cmds[1].Kind != model.CmdSendMessage || cmds[1].Text != "帮我看看 GitHub 上有没有新通知" {
+		t.Fatalf("expected CmdSendMessage retry with last master text, got %+v", cmds[1])
+	}
+	if cmds[2].Kind != model.CmdRotateSegment {
+		t.Fatalf("expected CmdRotateSegment from welcome-back card, got %+v", cmds[2])
+	}
+}
+
+func TestSettingsV2ControlsAndMemoryDreamToggle(t *testing.T) {
+	bridge := newFakeBridge(sampleSnapshot())
+	st := NewState(bridge)
+	tt := ui.NewTester(st.Render, defaultWidth, defaultHeight)
+	defer tt.Frame()
+
+	if err := tt.Click("设置"); err != nil {
+		t.Fatalf("open settings: %v", err)
+	}
+
+	// 1. Address edit + save
+	st.mu.Lock()
+	st.addressInput = "老板"
+	st.mu.Unlock()
+	tt.Frame()
+	if err := tt.Click("保存称呼"); err != nil {
+		t.Fatalf("click 保存称呼: %v", err)
+	}
+
+	// 2. Font size stepper (+ then -)
+	if err := tt.Click("增大字号"); err != nil {
+		t.Fatalf("click 增大字号: %v", err)
+	}
+	if !tt.HasText("15") {
+		t.Fatalf("expected font size 15; texts=%v", tt.Texts())
+	}
+	if err := tt.Click("减小字号"); err != nil {
+		t.Fatalf("click 减小字号: %v", err)
+	}
+
+	// 3. Font family cycle
+	if err := tt.Click("对话字体"); err != nil {
+		t.Fatalf("click 对话字体: %v", err)
+	}
+	if !tt.HasText("微软雅黑") {
+		t.Fatalf("expected font family label 微软雅黑 after cycling; texts=%v", tt.Texts())
+	}
+
+	// 4. Switches: ShowThought, SystemNotifications, EnableDeepUI
+	if err := tt.Click("显示思考过程"); err != nil {
+		t.Fatalf("toggle 显示思考过程: %v", err)
+	}
+	if err := tt.Click("系统通知"); err != nil {
+		t.Fatalf("toggle 系统通知: %v", err)
+	}
+	if st.SystemNotificationsEnabled() {
+		t.Fatalf("expected SystemNotificationsEnabled false after toggle")
+	}
+	if err := tt.Click("图表卡片"); err != nil {
+		t.Fatalf("toggle 图表卡片: %v", err)
+	}
+
+	// 5. Memory page 自动整理 switch
+	if err := tt.Click("返回对话"); err != nil {
+		t.Fatalf("return to chat: %v", err)
+	}
+	if err := tt.Click("记忆"); err != nil {
+		t.Fatalf("open memory: %v", err)
+	}
+	if err := tt.Click("自动整理"); err != nil {
+		t.Fatalf("toggle 自动整理: %v", err)
+	}
+
+	cmds := bridge.Commands()
+	if len(cmds) != 8 {
+		t.Fatalf("expected 8 CmdUpdateConfig commands, got %d: %+v", len(cmds), cmds)
+	}
+	for i, cmd := range cmds {
+		if cmd.Kind != model.CmdUpdateConfig || cmd.Config == nil {
+			t.Fatalf("cmd[%d] expected CmdUpdateConfig, got %+v", i, cmd)
+		}
+	}
+	if cmds[0].Config.Address != "老板" {
+		t.Fatalf("expected Address=老板, got %q", cmds[0].Config.Address)
+	}
+	if cmds[1].Config.FontSize != 15 || cmds[2].Config.FontSize != 14 {
+		t.Fatalf("unexpected font size progression: %d -> %d", cmds[1].Config.FontSize, cmds[2].Config.FontSize)
+	}
+	if cmds[3].Config.FontFamily != "Microsoft YaHei UI" {
+		t.Fatalf("expected FontFamily=Microsoft YaHei UI, got %q", cmds[3].Config.FontFamily)
+	}
+	if cmds[4].Config.ShowThought {
+		t.Fatalf("expected ShowThought=false")
+	}
+	if cmds[5].Config.SystemNotifications {
+		t.Fatalf("expected SystemNotifications=false")
+	}
+	if cmds[6].Config.EnableDeepUI {
+		t.Fatalf("expected EnableDeepUI=false")
+	}
+	if cmds[7].Config.Dream.Enabled {
+		t.Fatalf("expected Dream.Enabled=false")
+	}
+}
+
 func TestAllIconButtonsHaveAccessibleNames(t *testing.T) {
 	snap := sampleSnapshot()
 	for _, view := range []OverlayKind{TabChat, TabMemory, TabReminders, TabSettings, TabAgents} {
@@ -745,8 +1118,24 @@ func TestAllIconButtonsHaveAccessibleNames(t *testing.T) {
 		}
 		tt := ui.NewTester(st.Render, defaultWidth, defaultHeight)
 		for _, node := range tt.AccessAll() {
-			if node.Role == ui.RoleButton && strings.TrimSpace(node.Name) == "" {
-				t.Errorf("view %q has button without accessible name at %+v", view, node.Bounds)
+			if (node.Role == ui.RoleButton || node.Role == ui.RoleSwitch) && strings.TrimSpace(node.Name) == "" {
+				t.Errorf("view %q has %v without accessible name at %+v", view, node.Role, node.Bounds)
+			}
+		}
+		tt.Frame()
+	}
+
+	// Also verify process visibility & stream event views.
+	now := time.Date(2026, 12, 17, 17, 50, 0, 0, time.Local)
+	for name, st := range map[string]*State{
+		"process": buildEvidenceProcessState(now),
+		"events":  buildEvidenceEventsState(now),
+	} {
+		st.nowFn = func() time.Time { return now }
+		tt := ui.NewTester(st.Render, defaultWidth, defaultHeight)
+		for _, node := range tt.AccessAll() {
+			if (node.Role == ui.RoleButton || node.Role == ui.RoleSwitch) && strings.TrimSpace(node.Name) == "" {
+				t.Errorf("view %q has %v without accessible name at %+v", name, node.Role, node.Bounds)
 			}
 		}
 		tt.Frame()
@@ -855,6 +1244,178 @@ func TestRenderEvidenceV2(t *testing.T) {
 		},
 	})
 	writePNG("busy-dark.png", busySt, 400*time.Millisecond)
+
+	// 8. process.png (light: expanded thought + 4-step plan + 5 tools with failed expanded row)
+	writePNG("process.png", buildEvidenceProcessState(now), 200*time.Millisecond)
+
+	// 9. events.png (light: completed receipt + segment divider + welcome-back + reminder + error)
+	writePNG("events.png", buildEvidenceEventsState(now), 0)
+}
+
+func buildEvidenceProcessState(now time.Time) *State {
+	snap := evidenceSnapshot(now)
+	snap.Messages = []model.HistoryMessage{
+		{
+			ID:        "p-1",
+			Timestamp: now.Add(-12 * time.Second),
+			Speaker:   model.SpeakerMaster,
+			Text:      "帮我用 doro browser 打开 http://127.0.0.1:1658/task，填入 Dorothy-Phase1-OK，提交后截图告诉我结果。",
+		},
+	}
+	st := NewStateFromSnapshot(snap, TabChat)
+	st.nowFn = func() time.Time { return now }
+	st.ApplyEvent(model.Event{
+		Kind: model.EventStatusChanged,
+		Status: &model.RuntimeStatus{
+			Busy:    true,
+			Harness: model.HarnessOpenCode,
+			Model:   "remote-magpie/deepseek-v4.1-flash",
+		},
+	})
+	st.ApplyEvent(model.Event{
+		Kind:      model.EventTurnDelta,
+		Timestamp: now.Add(-10 * time.Second),
+		Turn: &model.TurnEvent{
+			Type: model.TurnEventThoughtDelta,
+			Text: "先打开页面确认输入框的位置，再填值提交。截图要存到工作目录，最后读一下页面状态文字。",
+		},
+	})
+	st.ApplyEvent(model.Event{
+		Kind:      model.EventTurnDelta,
+		Timestamp: now.Add(-6 * time.Second),
+		Turn:      &model.TurnEvent{Type: model.TurnEventThoughtDelta, Text: ""},
+	})
+	st.ApplyEvent(model.Event{
+		Kind:      model.EventTurnPlan,
+		Timestamp: now.Add(-6 * time.Second),
+		Turn: &model.TurnEvent{
+			Type: model.TurnEventPlan,
+			Plan: []model.PlanEntry{
+				{Content: "打开验收页", Status: "completed"},
+				{Content: "填入验证码并提交", Status: "completed"},
+				{Content: "截图并读取页面状态", Status: "in_progress"},
+				{Content: "回复结果", Status: "pending"},
+			},
+		},
+	})
+	st.mu.Lock()
+	st.StreamingTools = []model.ToolStep{
+		{
+			ID:         "t1",
+			Title:      "打开页面",
+			Kind:       "read",
+			Status:     "completed",
+			Input:      "127.0.0.1:1658/task",
+			StartedAt:  now.Add(-9 * time.Second),
+			FinishedAt: now.Add(-6900 * time.Millisecond),
+		},
+		{
+			ID:         "t2",
+			Title:      "点击「提交确认」",
+			Kind:       "exec",
+			Status:     "failed",
+			Input:      "#submit",
+			Output:     "element not interactable: #submit\n已改用按钮文字重新定位",
+			StartedAt:  now.Add(-6800 * time.Millisecond),
+			FinishedAt: now.Add(-6200 * time.Millisecond),
+		},
+		{
+			ID:         "t3",
+			Title:      "点击「提交确认」",
+			Kind:       "exec",
+			Status:     "completed",
+			Input:      "text=提交确认",
+			StartedAt:  now.Add(-6100 * time.Millisecond),
+			FinishedAt: now.Add(-5500 * time.Millisecond),
+		},
+		{
+			ID:         "t4",
+			Title:      "写入截图",
+			Kind:       "write",
+			Status:     "completed",
+			Input:      "task-screenshot.png",
+			StartedAt:  now.Add(-5400 * time.Millisecond),
+			FinishedAt: now.Add(-4500 * time.Millisecond),
+		},
+		{
+			ID:        "t5",
+			Title:     "读取页面文字",
+			Kind:      "read",
+			Status:    "in_progress",
+			Input:     "body",
+			StartedAt: now.Add(-1200 * time.Millisecond),
+		},
+	}
+	st.ActiveToolTitle = "正在办事 · 读取网页"
+	st.StreamingThoughtEndedAt = now.Add(-6 * time.Second)
+	st.mu.Unlock()
+	st.SetThoughtExpanded(streamDisclosureKey, true)
+	st.SetToolRowExpanded(streamDisclosureKey+":t2", true)
+	return st
+}
+
+func buildEvidenceEventsState(now time.Time) *State {
+	snap := evidenceSnapshot(now)
+	base := now.Add(-(2*time.Hour + 14*time.Minute))
+	snap.Reminders = []model.Reminder{
+		{
+			ID:          "r-win",
+			Text:        "检查阳台窗户有没有关",
+			Status:      model.ReminderFired,
+			LastFiredAt: base.Add(35 * time.Minute),
+		},
+	}
+	snap.Messages = []model.HistoryMessage{
+		{
+			ID:        "e-1",
+			Timestamp: base.Add(-4 * time.Minute),
+			Speaker:   model.SpeakerDot,
+			Text:      "好，出差前一天下午 1 点提醒你带充电器。",
+			Tools: []model.ToolStep{
+				{
+					ID:         "rem-add",
+					Title:      "添加提醒",
+					Kind:       "edit",
+					Status:     "completed",
+					Input:      "doro reminder add",
+					StartedAt:  base.Add(-5 * time.Minute),
+					FinishedAt: base.Add(-4*time.Minute - 58*time.Second),
+				},
+			},
+		},
+		{
+			ID:             "e-2",
+			Timestamp:      base.Add(-3 * time.Minute),
+			Speaker:        model.SpeakerSystem,
+			Kind:           model.MessageKindSegment,
+			SegmentID:      "seg-20261217-05",
+			RotationReason: "max_tokens",
+		},
+		{
+			ID:         "e-3",
+			Timestamp:  base.Add(-2 * time.Minute),
+			Speaker:    model.SpeakerSystem,
+			Kind:       model.MessageKindReminder,
+			ReminderID: "r-med",
+			Text:       "主人，该吃药了。",
+		},
+		{
+			ID:        "e-4",
+			Timestamp: base.Add(-1 * time.Minute),
+			Speaker:   model.SpeakerMaster,
+			Text:      "帮我看看 GitHub 上有没有新通知",
+		},
+		{
+			ID:        "e-5",
+			Timestamp: base,
+			Speaker:   model.SpeakerSystem,
+			Kind:      model.MessageKindError,
+			Text:      "OpenCode 没响应，已等 180 秒。\nagent prompt failed: context deadline exceeded",
+		},
+	}
+	st := NewStateFromSnapshot(snap, TabChat)
+	st.nowFn = func() time.Time { return now }
+	return st
 }
 
 func evidenceSnapshot(now time.Time) model.StateSnapshot {

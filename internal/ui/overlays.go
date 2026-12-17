@@ -2,6 +2,7 @@ package ui
 
 import (
 	"fmt"
+	"strconv"
 	"strings"
 	"time"
 
@@ -10,38 +11,73 @@ import (
 	"dorothy/internal/model"
 )
 
+func extractSegmentOrdinal(segID string, fallback int) int {
+	trimmed := strings.TrimSpace(segID)
+	if trimmed != "" {
+		if idx := strings.LastIndexAny(trimmed, "-_#"); idx >= 0 && idx+1 < len(trimmed) {
+			if n, err := strconv.Atoi(trimmed[idx+1:]); err == nil && n > 0 && n < 10000 {
+				return n
+			}
+		}
+	}
+	return fallback
+}
+
 func (s *State) buildDisplayRowsLocked() []chatDisplayRow {
 	now := s.now()
-	hasStream := s.streamingActive || s.StreamingText != "" || s.StreamingThought != "" || s.ActiveToolTitle != "" || s.status.Busy
+	hasStream := s.streamingActive || s.StreamingText != "" || s.StreamingThought != "" || len(s.StreamingPlan) > 0 || len(s.StreamingTools) > 0 || s.ActiveToolTitle != "" || s.status.Busy
 	if len(s.messages) == 0 && !hasStream {
 		return nil
 	}
 
-	rows := make([]chatDisplayRow, 0, len(s.messages)+4)
+	rows := make([]chatDisplayRow, 0, len(s.messages)+5)
 	var lastDay time.Time
 	hasLastDay := false
+	var lastMsgTS time.Time
+	segCount := 0
+
 	for i, msg := range s.messages {
-		if !msg.Timestamp.IsZero() && (!hasLastDay || !sameLocalDay(lastDay, msg.Timestamp)) {
-			label := formatDateDivider(msg.Timestamp, now)
-			if label != "" {
-				rows = append(rows, chatDisplayRow{
-					kind:      chatRowDate,
-					key:       "date-" + msg.Timestamp.Local().Format("2006-01-02"),
-					dateLabel: label,
-				})
-				lastDay = msg.Timestamp
-				hasLastDay = true
+		if !msg.Timestamp.IsZero() {
+			lastMsgTS = msg.Timestamp
+			if !hasLastDay || !sameLocalDay(lastDay, msg.Timestamp) {
+				label := formatDateDivider(msg.Timestamp, now)
+				if label != "" {
+					rows = append(rows, chatDisplayRow{
+						kind:      chatRowDate,
+						key:       "date-" + msg.Timestamp.Local().Format("2006-01-02"),
+						dateLabel: label,
+					})
+					lastDay = msg.Timestamp
+					hasLastDay = true
+				}
 			}
 		}
 		key := msg.ID
 		if key == "" {
 			key = fmt.Sprintf("msg-%d", i)
 		}
+		segOrdinal := 0
+		if msg.Kind == model.MessageKindSegment {
+			segCount++
+			segOrdinal = extractSegmentOrdinal(msg.SegmentID, segCount+1)
+		}
 		rows = append(rows, chatDisplayRow{
-			kind: chatRowMessage,
-			key:  key,
-			msg:  msg,
+			kind:       chatRowMessage,
+			key:        key,
+			msg:        msg,
+			segOrdinal: segOrdinal,
 		})
+	}
+
+	if !s.dismissedWelcome && len(s.messages) > 0 && !hasStream && !lastMsgTS.IsZero() {
+		if gap := now.Sub(lastMsgTS); gap >= welcomeGapThreshold {
+			rows = append(rows, chatDisplayRow{
+				kind:      chatRowWelcomeBack,
+				key:       "__welcome_back__",
+				awayGap:   gap,
+				lastMsgTS: lastMsgTS,
+			})
+		}
 	}
 
 	if hasStream {
@@ -589,9 +625,35 @@ func (s *State) renderMemoryPage(c *ui.Context, colors palette, enqueue func(mod
 
 	ui.Column(c).Fill().Background(colors.Canvas).Children(func() {
 		s.renderPageHeader(c, "记忆", colors, func() {
-			if uiButton(c, "trigger-dream", "整理", nil, btnGhost, colors, false).Clicked() {
-				enqueue(model.Command{Kind: model.CmdTriggerDream})
-			}
+			ui.Row(c).AlignItems(ui.Center).Gap(8).Shrink(0).Children(func() {
+				autoDream := s.config.Dream.Enabled
+				sw := ui.SwitchBase(c.Key("memory-auto-dream"), &autoDream).
+					AlignItems(ui.Center).
+					Gap(6).
+					Padding(4, 6).
+					Radius(8).
+					Label("自动整理").
+					Cursor(ui.CursorPointer).
+					Transition(uiColorTransition).
+					Shrink(0)
+				hot := sw.Hovered() || sw.Pressed()
+				if hot {
+					sw.Background(colors.Hover)
+				}
+				checked := autoDream
+				sw.Children(func() {
+					ui.Text(c, "自动整理").FontSize(12).TextColor(colors.Text2).NoWrap()
+					uiSwitchPill(c, checked, hot, colors)
+				})
+				if autoDream != s.config.Dream.Enabled {
+					s.sendConfigPatch(func(cfg *model.AppConfig) {
+						cfg.Dream.Enabled = autoDream
+					}, enqueue)
+				}
+				if uiButton(c, "trigger-dream", "整理", nil, btnGhost, colors, false).Clicked() {
+					enqueue(model.Command{Kind: model.CmdTriggerDream})
+				}
+			})
 		})
 
 		ui.Scroll(c).Grow(1).FillWidth().MinHeight(0).Children(func() {
@@ -1055,7 +1117,7 @@ func (s *State) renderReminderRow(c *ui.Context, rem model.Reminder, now time.Ti
 		})
 }
 
-// --- 4. Settings Page ---
+// --- 4. Settings Page (v2) ---
 
 func (s *State) renderSettingsPage(c *ui.Context, colors palette, enqueue func(model.Command)) {
 	themeIdx := 0
@@ -1065,6 +1127,9 @@ func (s *State) renderSettingsPage(c *ui.Context, colors palette, enqueue func(m
 	case "dark":
 		themeIdx = 2
 	}
+
+	fontSize := model.ClampFontSize(s.config.FontSize)
+	fontLabel := chatFontLabel(s.config.FontFamily)
 
 	agentID := s.activeAgentIDLocked()
 	agentName := s.activeAgentDisplayNameLocked()
@@ -1083,7 +1148,75 @@ func (s *State) renderSettingsPage(c *ui.Context, colors palette, enqueue func(m
 
 		ui.Scroll(c).Grow(1).FillWidth().MinHeight(0).Children(func() {
 			ui.Column(c).FillWidth().Padding(14, 16, 20, 16).Gap(14).Children(func() {
-				// 1. 外观
+				// 1. 她怎么称呼你
+				ui.Column(c).FillWidth().Gap(8).Children(func() {
+					uiSectionLabel(c, "她怎么称呼你", "", colors)
+					addrDirty := model.NormalizeAddress(s.addressInput) != model.NormalizeAddress(s.config.Address)
+					ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(8).Children(func() {
+						box := ui.Row(c.Key("settings-address-box")).
+							Grow(1).
+							MinWidth(0).
+							Height(34).
+							PaddingX(11).
+							AlignItems(ui.Center).
+							Background(colors.Surface).
+							Radius(9).
+							Transition(uiColorTransition)
+						border := colors.LineStrong
+						wasFocused := s.addressFocused
+						nowFocused := false
+						box.Children(func() {
+							in := ui.TextInputBase(c.Key("settings-address"), &s.addressInput).
+								Grow(1).
+								Placeholder(model.DefaultAddress).
+								Label("称呼").
+								FontSize(13).
+								TextColor(colors.Text)
+							nowFocused = in.Focused()
+							if nowFocused {
+								border = colors.Accent
+							}
+							in.OnTextKey(func(k ui.TextKey) bool {
+								if k.Key != ui.KeyEnter || k.Mods != 0 {
+									return false
+								}
+								nextAddr := model.NormalizeAddress(k.Text())
+								k.SetText(nextAddr)
+								var cmd model.Command
+								s.mu.Lock()
+								s.sendConfigPatch(func(cfg *model.AppConfig) {
+									cfg.Address = nextAddr
+								}, func(c model.Command) {
+									cmd = c
+								})
+								s.mu.Unlock()
+								if cmd.Kind != "" {
+									s.sendCommands([]model.Command{cmd})
+								}
+								return true
+							})
+						})
+						box.Border(1, border)
+						s.addressFocused = nowFocused
+						if wasFocused && !nowFocused && addrDirty {
+							nextAddr := model.NormalizeAddress(s.addressInput)
+							s.sendConfigPatch(func(cfg *model.AppConfig) {
+								cfg.Address = nextAddr
+							}, enqueue)
+						}
+
+						if addrDirty {
+							if uiButton(c, "settings-save-address", "保存称呼", nil, btnQuiet, colors, false).Clicked() {
+								nextAddr := model.NormalizeAddress(s.addressInput)
+								s.sendConfigPatch(func(cfg *model.AppConfig) {
+									cfg.Address = nextAddr
+								}, enqueue)
+							}
+						}
+					})
+				})
+
+				// 2. 外观
 				ui.Column(c).FillWidth().Gap(8).Children(func() {
 					uiSectionLabel(c, "外观", "", colors)
 					nextIdx := themeIdx
@@ -1096,16 +1229,119 @@ func (s *State) renderSettingsPage(c *ui.Context, colors palette, enqueue func(m
 						case 2:
 							nextTheme = "dark"
 						}
-						s.config.Theme = nextTheme
-						updated := s.config
-						enqueue(model.Command{
-							Kind:   model.CmdUpdateConfig,
-							Config: &updated,
-						})
+						s.sendConfigPatch(func(cfg *model.AppConfig) {
+							cfg.Theme = nextTheme
+						}, enqueue)
 					}
+
+					uiCard(c, "settings-appearance-card", colors).Children(func() {
+						// 对话字号 stepper
+						ui.Row(c).
+							FillWidth().
+							MinHeight(46).
+							Padding(10, 14).
+							Gap(10).
+							AlignItems(ui.Center).
+							Children(func() {
+								ui.Text(c, "对话字号").FontSize(13.5).TextColor(colors.Text).Grow(1).NoWrap()
+								ui.Row(c).AlignItems(ui.Center).Gap(2).Shrink(0).Children(func() {
+									canDec := fontSize > model.MinFontSize
+									decBtn := uiIconButton(c, "settings-font-dec", "减小字号", iconMinus, iconBtnSmall, colors, false).Disabled(!canDec)
+									if !canDec {
+										decBtn.Opacity(0.4)
+									}
+									if decBtn.Clicked() && canDec {
+										s.sendConfigPatch(func(cfg *model.AppConfig) {
+											cfg.FontSize = fontSize - 1
+										}, enqueue)
+									}
+
+									ui.Box(c).MinWidth(34).Center().Children(func() {
+										ui.Text(c, fmt.Sprintf("%d", fontSize)).
+											FontSize(13).
+											FontWeight(500).
+											TextColor(colors.Text).
+											FontFeatures("tnum").
+											NoWrap()
+									})
+
+									canInc := fontSize < model.MaxFontSize
+									incBtn := uiIconButton(c, "settings-font-inc", "增大字号", iconPlus, iconBtnSmall, colors, false).Disabled(!canInc)
+									if !canInc {
+										incBtn.Opacity(0.4)
+									}
+									if incBtn.Clicked() && canInc {
+										s.sendConfigPatch(func(cfg *model.AppConfig) {
+											cfg.FontSize = fontSize + 1
+										}, enqueue)
+									}
+								})
+							})
+
+						uiRowDivider(c, colors)
+
+						// 对话字体 selector (click cycles through options)
+						fontBtn := ui.ButtonBase(c.Key("settings-font-family")).
+							FillWidth().
+							MinHeight(46).
+							Padding(10, 14).
+							Gap(8).
+							AlignItems(ui.Center).
+							Label("对话字体").
+							Cursor(ui.CursorPointer).
+							Transition(uiColorTransition)
+						if fontBtn.Hovered() || fontBtn.Pressed() {
+							fontBtn.Background(colors.Hover)
+						}
+						fontBtn.Children(func() {
+							ui.Text(c, "对话字体").FontSize(13.5).TextColor(colors.Text).Grow(1).NoWrap()
+							ui.Text(c, fontLabel).FontSize(12.5).TextColor(colors.Text2).NoWrap()
+							ui.Icon(c, iconChevronRight).FontSize(16).TextColor(colors.Text3).Shrink(0)
+						})
+						if fontBtn.Clicked() {
+							nextFont := nextChatFontFamily(s.config.FontFamily)
+							s.sendConfigPatch(func(cfg *model.AppConfig) {
+								cfg.FontFamily = nextFont
+							}, enqueue)
+						}
+					})
 				})
 
-				// 2. 大脑
+				// 3. 办事
+				ui.Column(c).FillWidth().Gap(8).Children(func() {
+					uiSectionLabel(c, "办事", "", colors)
+					uiCard(c, "settings-work-card", colors).Children(func() {
+						showThought := s.config.ShowThought
+						renderSettingsToggleRow(c, "settings-show-thought", "显示思考过程", "回复上方可展开，默认收起", &showThought, colors)
+						if showThought != s.config.ShowThought {
+							s.sendConfigPatch(func(cfg *model.AppConfig) {
+								cfg.ShowThought = showThought
+							}, enqueue)
+						}
+
+						uiRowDivider(c, colors)
+
+						sysNotif := s.config.SystemNotifications
+						renderSettingsToggleRow(c, "settings-sys-notif", "系统通知", "窗口不在前台时，提醒和提问会弹通知", &sysNotif, colors)
+						if sysNotif != s.config.SystemNotifications {
+							s.sendConfigPatch(func(cfg *model.AppConfig) {
+								cfg.SystemNotifications = sysNotif
+							}, enqueue)
+						}
+
+						uiRowDivider(c, colors)
+
+						enableDeep := s.config.EnableDeepUI
+						renderSettingsToggleRow(c, "settings-deep-ui", "图表卡片", "让她用表格、图表、流程图回答", &enableDeep, colors)
+						if enableDeep != s.config.EnableDeepUI {
+							s.sendConfigPatch(func(cfg *model.AppConfig) {
+								cfg.EnableDeepUI = enableDeep
+							}, enqueue)
+						}
+					})
+				})
+
+				// 4. 大脑
 				ui.Column(c).FillWidth().Gap(8).Children(func() {
 					uiSectionLabel(c, "大脑", "", colors)
 					uiCard(c, "settings-brain-card", colors).Children(func() {
@@ -1115,6 +1351,7 @@ func (s *State) renderSettingsPage(c *ui.Context, colors palette, enqueue func(m
 							Padding(12, 14).
 							Gap(12).
 							AlignItems(ui.Center).
+							Label(agentName).
 							Cursor(ui.CursorPointer).
 							Transition(uiColorTransition)
 						if brainBtn.Hovered() {
@@ -1143,45 +1380,13 @@ func (s *State) renderSettingsPage(c *ui.Context, colors palette, enqueue func(m
 
 						uiRowDivider(c, colors)
 
-						ui.Column(c).FillWidth().Padding(12, 14).Gap(8).Children(func() {
-							ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(6).Children(func() {
-								ui.Text(c, "网关地址").FontSize(13.5).TextColor(colors.Text).NoWrap()
-								ui.Text(c, "可选").FontSize(11.5).TextColor(colors.Text3).NoWrap()
-								ui.Spacer(c)
-								if s.settingsSaved != "" {
-									ui.Text(c, s.settingsSaved).FontSize(11.5).TextColor(colors.Success).NoWrap()
-								}
-							})
-							dirty := strings.TrimSpace(s.magpieURLInput) != strings.TrimSpace(s.config.Harness.MagpieURL)
-							ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(8).Children(func() {
-								ui.Box(c).Grow(1).MinWidth(0).Children(func() {
-									uiField(c, "settings-magpie-url", &s.magpieURLInput, "留空则直连", "网关地址", true, colors)
-								})
-								if uiButton(c, "settings-save-gateway", "保存", nil, btnQuiet, colors, !dirty).Clicked() && dirty {
-									next := s.config.Harness
-									next.MagpieURL = strings.TrimSpace(s.magpieURLInput)
-									s.config.Harness = next
-									s.settingsSaved = "已保存"
-									enqueue(model.Command{
-										Kind:    model.CmdSwitchHarness,
-										Harness: &next,
-									})
-								}
-							})
-						})
-					})
-				})
-
-				// 3. 更多
-				ui.Column(c).FillWidth().Gap(8).Children(func() {
-					uiSectionLabel(c, "更多", "", colors)
-					uiCard(c, "settings-more-card", colors).Children(func() {
 						advBtn := ui.ButtonBase(c.Key("settings-toggle-advanced")).
 							FillWidth().
-							MinHeight(50).
-							Padding(12, 14).
+							MinHeight(48).
+							Padding(11, 14).
 							Gap(10).
 							AlignItems(ui.Center).
+							Label("高级").
 							Cursor(ui.CursorPointer).
 							Transition(uiColorTransition)
 						if advBtn.Hovered() {
@@ -1193,7 +1398,7 @@ func (s *State) renderSettingsPage(c *ui.Context, colors palette, enqueue func(m
 						}
 						advBtn.Children(func() {
 							ui.Text(c, "高级").FontSize(13.5).TextColor(colors.Text).Grow(1).NoWrap()
-							ui.Text(c, "数据目录 · 诊断").FontSize(12).TextColor(colors.Text3).NoWrap()
+							ui.Text(c, "网关 · 数据目录 · 诊断").FontSize(12).TextColor(colors.Text3).NoWrap()
 							ui.Icon(c, advChev).FontSize(16).TextColor(colors.Text3).Shrink(0)
 						})
 						if advBtn.Clicked() {
@@ -1225,7 +1430,34 @@ func (s *State) renderSettingsPage(c *ui.Context, colors palette, enqueue func(m
 							}
 
 							uiRowDivider(c, colors)
-							ui.Column(c).FillWidth().Padding(12, 14).Gap(8).Children(func() {
+							ui.Column(c).FillWidth().Padding(12, 14).Gap(10).Children(func() {
+								ui.Column(c).FillWidth().Gap(6).Children(func() {
+									ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(6).Children(func() {
+										ui.Text(c, "网关地址").FontSize(12.5).TextColor(colors.Text).NoWrap()
+										ui.Text(c, "可选").FontSize(11.5).TextColor(colors.Text3).NoWrap()
+										ui.Spacer(c)
+										if s.settingsSaved != "" {
+											ui.Text(c, s.settingsSaved).FontSize(11.5).TextColor(colors.Success).NoWrap()
+										}
+									})
+									dirty := strings.TrimSpace(s.magpieURLInput) != strings.TrimSpace(s.config.Harness.MagpieURL)
+									ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(8).Children(func() {
+										ui.Box(c).Grow(1).MinWidth(0).Children(func() {
+											uiField(c, "settings-magpie-url", &s.magpieURLInput, "留空则直连", "网关地址", true, colors)
+										})
+										if uiButton(c, "settings-save-gateway", "保存", nil, btnQuiet, colors, !dirty).Clicked() && dirty {
+											next := s.config.Harness
+											next.MagpieURL = strings.TrimSpace(s.magpieURLInput)
+											s.config.Harness = next
+											s.settingsSaved = "已保存"
+											enqueue(model.Command{
+												Kind:    model.CmdSwitchHarness,
+												Harness: &next,
+											})
+										}
+									})
+								})
+
 								if strings.TrimSpace(s.config.DataDir) != "" {
 									renderDiagRow(c, "数据目录", s.config.DataDir, colors)
 								}
@@ -1248,6 +1480,30 @@ func (s *State) renderSettingsPage(c *ui.Context, colors palette, enqueue func(m
 				})
 			})
 		})
+	})
+}
+
+func renderSettingsToggleRow(c *ui.Context, key, title, subtitle string, on *bool, colors palette) {
+	sw := ui.SwitchBase(c.Key(key), on).
+		FillWidth().
+		MinHeight(52).
+		Padding(10, 14).
+		Gap(12).
+		AlignItems(ui.Center).
+		Label(title).
+		Cursor(ui.CursorPointer).
+		Transition(uiColorTransition)
+	hot := sw.Hovered() || sw.Pressed()
+	if hot {
+		sw.Background(colors.Hover)
+	}
+	checked := *on
+	sw.Children(func() {
+		ui.Column(c).Grow(1).MinWidth(0).Gap(2).Children(func() {
+			ui.Text(c, title).FontSize(13.5).TextColor(colors.Text).NoWrap()
+			ui.Text(c, subtitle).FontSize(12).LineHeight(1.4).TextColor(colors.Text3)
+		})
+		uiSwitchPill(c, checked, hot, colors)
 	})
 }
 
