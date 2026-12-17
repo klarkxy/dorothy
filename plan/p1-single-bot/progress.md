@@ -63,3 +63,17 @@
 
 ### 下一步
 - 启动 Wave 2 三个完全解耦的并行包：`internal/core`、`internal/cli` + `cmd/doro`、`internal/ui`；随后收口 `cmd/dorothy` 入口并进入实机验收。
+
+## 2026-12-17 17:30 — 完成 Wave 2 核心引擎、`doro` 命令行与 `mygo` 原生界面
+
+### 做了什么
+- 并行实现并通过全量 `go test ./...` 与 `go vet ./...`：
+  - `internal/core`（7/7 测试通过）：`Engine`（实现 `CoreBridge` 的 `Send`/`Subscribe`/`Snapshot`）、持久化串行主队列（含崩溃恢复）、隐藏连续会话与 D39/D40 换段状态机、秒级提醒调度与主动唤醒、空闲进程回收、隔离做梦反思执行器、以及 `127.0.0.1` HTTP+Bearer IPC 服务（含 D41 约定出处硬校验）。
+  - `internal/cli` + `cmd/doro`（8/8 测试通过，`go build ./cmd/doro` 通过）：完整 `doro` 命令树、`--stdin`/`--json-stdin`/`--file` 原始 UTF-8 防转义通道、前置/后置 flag 兼容、`#` 路径转义与 `ipc.json`/环境变量自动发现。
+  - `internal/ui`（7/7 `ui.Tester` / `ui.Render` 测试通过）：基于 `mygo@v0.10.0` 的暗色管家原生桌面界面（对话流/Markdown/IME 安全输入框、记忆面板含约定出处与认知完整版本历史及手动做梦、提醒面板、设置切换 Harness 与诊断卡）与系统托盘关窗隐藏，严格仅依赖 `internal/model` + `mygo`。
+
+### 结论
+- 全部 8 个内部包与 `cmd/doro` 均已实现并通过测试，模块边界完全符合 [architecture.md](architecture.md)。
+
+### 下一步
+- 实现 `cmd/dorothy/main.go` 组装完整桌面程序（保持 D12 边界，不向 agent IPC 暴露伪造主人消息入口），编译 `dorothy.exe` 与 `doro.exe`，随后启动实机验收（AC-1 至 AC-8）。

@@ -1,0 +1,173 @@
+package core
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
+	"time"
+
+	"dorothy/internal/acpclient"
+	"dorothy/internal/model"
+	"dorothy/internal/persona"
+	"dorothy/internal/storage"
+)
+
+const (
+	dreamHistoryBatchSize    = 100
+	dreamForceFallbackRecent = 30
+	defaultDreamTimeout      = 2 * time.Minute
+)
+
+// TriggerDream executes an isolated background cognition reflection pass (D37).
+// When force is false, normal interval/idle/cooldown gates apply.
+func (e *Engine) TriggerDream(ctx context.Context, force bool) (model.DreamTriggerResponse, error) {
+	if err := e.ensureRunning(); err != nil {
+		return model.DreamTriggerResponse{}, err
+	}
+
+	e.dreamMu.Lock()
+	defer e.dreamMu.Unlock()
+
+	dreamState, err := e.store.GetDreamState()
+	if err != nil {
+		return model.DreamTriggerResponse{}, fmt.Errorf("core: load dream state: %w", err)
+	}
+
+	cfg := e.getConfig()
+	now := e.now()
+
+	if !force {
+		seg, segErr := e.store.GetSegmentState()
+		if segErr != nil {
+			return model.DreamTriggerResponse{}, fmt.Errorf("core: load segment state for dream: %w", segErr)
+		}
+		if ok, reason := isPeriodicDreamEligible(cfg.Dream, dreamState, seg, now); !ok {
+			return model.DreamTriggerResponse{
+				Triggered:     false,
+				SkippedReason: reason,
+				State:         dreamState,
+			}, nil
+		}
+	}
+
+	msgs, err := e.history.Since(dreamState.LastDreamHistoryMsgID, dreamHistoryBatchSize)
+	if err != nil {
+		return model.DreamTriggerResponse{}, fmt.Errorf("core: read history for dream: %w", err)
+	}
+	if len(msgs) == 0 && force {
+		msgs, err = e.history.Recent(dreamForceFallbackRecent)
+		if err != nil {
+			return model.DreamTriggerResponse{}, fmt.Errorf("core: read recent history for forced dream: %w", err)
+		}
+	}
+	if len(msgs) == 0 {
+		return model.DreamTriggerResponse{
+			Triggered:     false,
+			SkippedReason: "no_history",
+			State:         dreamState,
+		}, nil
+	}
+
+	baseVersion := dreamState.CognitionStoreVersion
+	lastMsgID := msgs[len(msgs)-1].ID
+
+	agreements, err := e.store.ListAgreements(false)
+	if err != nil {
+		return model.DreamTriggerResponse{}, fmt.Errorf("core: list agreements for dream: %w", err)
+	}
+	cognitions, err := e.store.ListCognitions(false)
+	if err != nil {
+		return model.DreamTriggerResponse{}, fmt.Errorf("core: list cognitions for dream: %w", err)
+	}
+
+	prompt := persona.BuildDreamPrompt(persona.DreamInput{
+		LastDreamAt:     dreamState.LastDreamAt,
+		Agreements:      agreements,
+		Cognitions:      cognitions,
+		HistoryMessages: msgs,
+	})
+
+	dreamDir := filepath.Join(cfg.DataDir, "dream-workspace")
+	if err := os.MkdirAll(dreamDir, 0o755); err != nil {
+		return model.DreamTriggerResponse{}, fmt.Errorf("core: create dream workspace: %w", err)
+	}
+
+	dreamCtx := ctx
+	if dreamCtx == nil {
+		dreamCtx = context.Background()
+	}
+	var cancel context.CancelFunc
+	if _, hasDeadline := dreamCtx.Deadline(); !hasDeadline {
+		dreamCtx, cancel = context.WithTimeout(dreamCtx, defaultDreamTimeout)
+		defer cancel()
+	}
+
+	// Start an isolated short-lived ACP runner WITHOUT DORO_ADDR/DORO_TOKEN/DORO_HOME/DoroBinDir
+	// so the dream pass physically cannot invoke doro write tools (D37).
+	runner := e.newACPClient()
+	defer func() {
+		_ = runner.Close()
+	}()
+
+	recordFailure := func(runErr error) (model.DreamTriggerResponse, error) {
+		if latest, lErr := e.store.GetDreamState(); lErr == nil {
+			latest.LastFailureAt = now.UTC()
+			_ = e.store.SaveDreamState(latest)
+		}
+		return model.DreamTriggerResponse{}, runErr
+	}
+
+	if err := runner.Start(dreamCtx, acpclient.StartOptions{
+		CWD:    dreamDir,
+		Config: cfg.Harness,
+	}); err != nil {
+		return recordFailure(fmt.Errorf("core: start dream acp runner: %w", err))
+	}
+
+	sessionID, err := runner.NewSession(dreamCtx, dreamDir, cfg.Harness.Model, cfg.Harness.Effort)
+	if err != nil {
+		return recordFailure(fmt.Errorf("core: create dream session: %w", err))
+	}
+
+	var output strings.Builder
+	if _, err := runner.Prompt(dreamCtx, sessionID, prompt, func(ev model.TurnEvent) {
+		if ev.Type == model.TurnEventTextDelta {
+			output.WriteString(ev.Text)
+		}
+	}); err != nil {
+		return recordFailure(fmt.Errorf("core: dream prompt failed: %w", err))
+	}
+
+	res, err := persona.ParseDreamResult(output.String())
+	if err != nil {
+		return recordFailure(fmt.Errorf("core: parse dream result: %w", err))
+	}
+
+	changed, updatedState, err := e.store.ApplyDreamOps(baseVersion, res, lastMsgID, now)
+	if err != nil {
+		if errors.Is(err, storage.ErrVersionConflict) {
+			return model.DreamTriggerResponse{
+				Triggered:     true,
+				SkippedReason: "version_conflict",
+				Result:        &res,
+				State:         updatedState,
+			}, nil
+		}
+		return recordFailure(fmt.Errorf("core: apply dream ops: %w", err))
+	}
+
+	if changed || strings.TrimSpace(res.AgreementNotes) != "" {
+		_, _ = e.markNeedsRotation("dream_updated")
+		e.emitMemoryChanged()
+		e.emitStatusChanged()
+	}
+
+	return model.DreamTriggerResponse{
+		Triggered: true,
+		Result:    &res,
+		State:     updatedState,
+	}, nil
+}
