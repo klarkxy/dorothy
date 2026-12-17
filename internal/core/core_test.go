@@ -16,6 +16,7 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"dorothy/internal/acpclient"
 	"dorothy/internal/browser"
@@ -1060,5 +1061,32 @@ func TestReminderTimeAndCronParsing(t *testing.T) {
 	}
 	if !nextEvery.Equal(now.Add(30 * time.Minute)) {
 		t.Fatalf("nextCronFire(every 30m) = %v, want %v", nextEvery, now.Add(30*time.Minute))
+	}
+}
+
+func TestFormatToolSummaryUTF8Safe(t *testing.T) {
+	// Reproduce multi-byte Chinese tool titles exceeding maxSummaryLength (160)
+	// that previously sliced mid-rune with byte indexing.
+	longChinese := strings.Repeat("检查阳台窗户有没有关", 20)
+	tools := []string{
+		`exec: doro reminder add --at "+15s" --text "检查阳台窗户有没有关"`,
+		"任务工具：" + longChinese,
+	}
+
+	got := formatToolSummary(tools)
+	if !utf8.ValidString(got) {
+		t.Fatalf("formatToolSummary produced invalid UTF-8: %q", got)
+	}
+	if runeLen := utf8.RuneCountInString(got); runeLen > maxSummaryLength {
+		t.Fatalf("expected rune length <= %d, got %d (%q)", maxSummaryLength, runeLen, got)
+	}
+	if !strings.HasSuffix(got, "...") {
+		t.Fatalf("expected truncated summary to end with '...', got %q", got)
+	}
+
+	// Short summary should remain untouched.
+	short := formatToolSummary([]string{"检查窗户"})
+	if short != "tools: 检查窗户" || !utf8.ValidString(short) {
+		t.Fatalf("unexpected short summary: %q", short)
 	}
 }
