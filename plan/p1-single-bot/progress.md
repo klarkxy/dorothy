@@ -77,3 +77,16 @@
 
 ### 下一步
 - 实现 `cmd/dorothy/main.go` 组装完整桌面程序（保持 D12 边界，不向 agent IPC 暴露伪造主人消息入口），编译 `dorothy.exe` 与 `doro.exe`，随后启动实机验收（AC-1 至 AC-8）。
+
+## 2026-12-17 17:35 — 完成 `cmd/dorothy` 集成、双端编译、跨平台交叉编译与托盘冒烟
+
+### 做了什么
+- 实现 `cmd/dorothy/main.go` 与 `cmd/dorothy/main_test.go`（4/4 单测通过，`go vet ./...` 零告警），支持 GUI 默认模式、`--headless`（stdio JSON-lines 命令/事件边界，严格守住 D12）、`--render-tabs`、`--smoke-tray` 以及 `--data-dir`/`--harness`/`--model`/`--effort`/`--magpie-url` 覆写。
+- 编译产出 `bin/dorothy.exe`（26.6 MB）与 `bin/doro.exe`（10.1 MB）；验证零 cgo 交叉编译 `darwin/arm64` 与 `linux/amd64` 均 exit 0。
+- 在 `H:\Temp\dorothy-dev-home\smoke-integrator\` 上跑通实机 `--smoke-tray`：实测关窗隐藏托盘（`visible=false, destroyed=false`）、托盘恢复（`visible=true, destroyed=false`）、渲染全部 4 个原生视图 PNG 并干净退出清理 `ipc.json`。
+
+### 结论
+- 阶段 1 完整桌面原型已可运行。
+
+### 下一步
+- 启动实机端到端验收（AC-1 至 AC-8），在真实运行的 `dorothy.exe` + `doro.exe` + Magpie `ds-flash` + 多家 ACP Agent + 独立 Chrome Profile 上逐条验证，收集证据到 `plan/p1-single-bot/evidence/` 并撰写 `plan/p1-single-bot/acceptance.md`；如发现真实缺陷立即修复并复测。
