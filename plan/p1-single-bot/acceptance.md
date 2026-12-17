@@ -114,11 +114,12 @@
      - `after_close`: `{"visible": false, "destroyed": false}`（关窗隐藏到托盘不销毁）
      - `after_show`: `{"visible": true, "destroyed": false}`（从托盘恢复窗口正常）
      - `passed`: `true`
-  3. 4 张原生 mygo 视图截图经人工/视觉核验均完整呈现本次验收真实数据：
-     - [evidence/ui/chat.png](evidence/ui/chat.png)：连续对话流（含提醒主动唤醒、浏览器任务、OpenCode 回复）与「在线候命 opencode / 常驻托盘守护中」状态；
-     - [evidence/ui/memory.png](evidence/ui/memory.png)：`a1` 约定（带 `出处: 2026-12-17#007` 与主人原话）、`上次做梦` 时间与展开的 `c1` `v1 → v2` 版本演进记录；
-     - [evidence/ui/reminders.png](evidence/ui/reminders.png)：`r1`（进行中）与 `r2`（已触发）提醒列表；
-     - [evidence/ui/settings.png](evidence/ui/settings.png)：`opencode` 引擎配置与 `seg-005` / `ses_d7c97a471ffeyO2a6qS6hPSupm` 运行诊断。
+  3. 5 张原生 mygo 竖条界面截图（460×780，无侧边栏重做版）经视觉核验完整呈现本次验收真实数据与本机自动发现的 10 家 ACP Agent：
+     - [evidence/ui/chat.png](evidence/ui/chat.png)：无侧边栏竖条连续对话流（无边框 Dot 回复、柔和主人气泡、底栏紧凑输入框与 Agent/模型触发条）；
+     - [evidence/ui/agents.png](evidence/ui/agents.png)：DS Bot 风格 Agent 与模型浮层（自动扫描本机 10 家可用 ACP CLI + 动态模型列表 + `+ 自定义` 入口）；
+     - [evidence/ui/memory.png](evidence/ui/memory.png)：记忆浮层（`约定`/`认知` 分段、`a1` 原话来源、展开的 `c1` `v1 → v2` 版本历史与 `整理记忆`）；
+     - [evidence/ui/reminders.png](evidence/ui/reminders.png)：提醒浮层（`r1` 进行中与 `r2` 已触发列表及快捷添加）；
+     - [evidence/ui/settings.png](evidence/ui/settings.png)：设置浮层（外观浅/深/跟随系统、当前 Agent 与模型、默认折叠隐藏的 `高级` 诊断区）。
 - **证据**：[evidence/ui/tray-smoke.json](evidence/ui/tray-smoke.json)、[evidence/ac8-summary.json](evidence/ac8-summary.json)
 
 ---

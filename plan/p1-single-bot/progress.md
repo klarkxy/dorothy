@@ -162,3 +162,17 @@ go build -o bin/doro.exe ./cmd/doro
 2. **App 扩展面与通用 MCP → `doro` 桥接（D13/D15）**：定义带版本号的 App 清单格式，将 `internal/browser` 的单一 MCP 托管抽象为通用 MCP App 管理器，按需在 `doro --help` 动态挂载/卸载子命令，并调研 MCP Apps 标准覆盖网页 → Dot 消息入口。
 3. **侧边栏浏览器 CDP Screencast（D22）**：基于当前核心已托管的 Playwright 浏览器，专项实测 CDP screencast 帧率、中文 IME 组字转发、剪贴板、文件对话框与高分屏缩放，再决定是否接入原生侧边栏。
 4. **跨平台真机冒烟与打包**：在 macOS 和 Linux（X11/Wayland）补跑原生 UI、托盘与 ACP 子进程回收实机验证，并补齐 `@playwright/mcp` 环境检测与引导。
+
+## 2026-12-17 19:55 — 按体验反馈重做 ACP/模型接入与竖条对话界面（D46–D47）
+
+### 做了什么
+- **全量具体 ACP 目录与动态模型探测（D46，commit `26e035b`）**：
+  - 参照 `H:\Code\DeepSeek-Bot` 的 `local-agents` 实现，在 `internal/acpclient`、`internal/model`、`internal/core` 落地 23 家内置具体 ACP CLI 目录 + 自定义 ACP 条目，自动扫描本机安装路径（在本机自动识别出 10 家可用 ACP CLI）并在 Windows 下解包 `.cmd` shim 直调 `node`/原生程序。
+  - 支持从 ACP `configOptions`、`modes.availableModes` 与旧协议 `models.availableModels` 动态读取模型/思考强度/模式，提供按需 `ProbeAgent` 探测与 `session/set_model` 回退，补齐 `NO_PROXY` 环回保护。
+- **无侧边栏竖条对话界面重做（D47）**：
+  - 彻底移除 180px 左侧导航栏与后台面板噪音；窗口重构为 `460×780` 无边框紧凑竖条（`TitleBarHidden` + `.DragWindow()` + 托盘隐藏），为后续向右展开浏览器/App 侧边留出自然形态。
+  - 采用参照 Margo 的浅/深双色克制配色（默认跟随系统），Dot 回复无边框排版在画布上，主人消息用柔和无框气泡；记忆、提醒、设置与全量 Agent/模型选择器均收进点击才展开的轻量浮层，底层诊断默认折叠隐藏。
+- 全仓 `go test -count=1 ./...`、`go vet ./...` 全部通过，重新编译 `bin/dorothy.exe`、`bin/doro.exe`，重跑 `--smoke-tray` 验证托盘隐藏与恢复并更新 [evidence/ui/](evidence/ui/) 全部 5 张新版 460×780 截图（含 [agents.png](evidence/ui/agents.png)）。
+
+### 结论
+- 界面形态、视觉克制度与 ACP/模型通用接入均已对齐要求并实测通过。

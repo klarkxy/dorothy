@@ -17,15 +17,32 @@ type CoreBridge interface {
 	Snapshot() model.StateSnapshot
 }
 
-// Tab identifies one of the four primary navigation destinations in Dorothy.
+// Tab identifies the active view or modal overlay sheet in Dorothy.
+// TabChat represents the uncluttered vertical conversation canvas with no sheet open.
 type Tab string
+
+// OverlayKind is an alias for Tab identifying which modal overlay sheet is open.
+type OverlayKind = Tab
 
 const (
 	TabChat      Tab = "chat"
 	TabMemory    Tab = "memory"
 	TabReminders Tab = "reminders"
 	TabSettings  Tab = "settings"
+	TabAgents    Tab = "agents"
+
+	OverlayNone        OverlayKind = TabChat
+	OverlayMemory      OverlayKind = TabMemory
+	OverlayReminders   OverlayKind = TabReminders
+	OverlaySettings    OverlayKind = TabSettings
+	OverlayAgentPicker OverlayKind = TabAgents
 )
+
+// WindowControls binds the frameless header's minimal window buttons to the host window.
+type WindowControls struct {
+	Minimize func()
+	Close    func()
+}
 
 // RunOptions configures the desktop application window, data isolation, and
 // optional automated verification hooks.

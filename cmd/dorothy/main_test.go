@@ -205,7 +205,7 @@ func TestRenderTabsWithExpandedCognitionHistory(t *testing.T) {
 		t.Fatalf("--render-tabs failed with code %d: %s", code, stderrBuf.String())
 	}
 
-	for _, name := range []string{"chat.png", "memory.png", "reminders.png", "settings.png"} {
+	for _, name := range []string{"chat.png", "memory.png", "reminders.png", "settings.png", "agents.png"} {
 		path := filepath.Join(outDir, name)
 		raw, err := os.ReadFile(path)
 		if err != nil {

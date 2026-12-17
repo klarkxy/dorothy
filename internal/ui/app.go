@@ -22,11 +22,13 @@ import (
 
 const (
 	defaultTitle  = "Dorothy"
-	defaultWidth  = 1120
-	defaultHeight = 760
+	defaultWidth  = 460
+	defaultHeight = 780
+	minWidth      = 380
+	minHeight     = 560
 )
 
-// Run launches Dorothy's native desktop window and system tray loop.
+// Run launches Dorothy's frameless vertical companion window and system tray loop.
 // It must be called on the main goroutine (mygo.App.Run requirement).
 func Run(bridge CoreBridge, opts RunOptions) error {
 	if opts.Title == "" {
@@ -66,15 +68,22 @@ func Run(bridge CoreBridge, opts RunOptions) error {
 		iconPNG := generateTrayIconPNG()
 
 		win := mygo.NewWindow(mygo.WindowOptions{
-			Title:           opts.Title,
-			Width:           opts.Width,
-			Height:          opts.Height,
-			MinWidth:        860,
-			MinHeight:       560,
-			BackgroundColor: "#0d1117",
-			Content:         ui.View(st.Render),
+			Title:             opts.Title,
+			Width:             opts.Width,
+			Height:            opts.Height,
+			MinWidth:          minWidth,
+			MinHeight:         minHeight,
+			TitleBarStyle:     mygo.TitleBarHidden,
+			HideWindowButtons: true,
+			BackgroundColor:   "light-dark(#FAFAFB, #131519)",
+			Content:           ui.View(st.Render),
 		})
 		_ = win.SetIcon(iconPNG)
+
+		st.SetWindowControls(&WindowControls{
+			Minimize: win.Minimize,
+			Close:    win.Close,
+		})
 
 		trayMenu := mygo.NewMenu([]*mygo.MenuItem{
 			{
@@ -171,9 +180,9 @@ func Run(bridge CoreBridge, opts RunOptions) error {
 	return app.Run()
 }
 
-// RenderViewPNG renders a single frame of the specified Dorothy tab to a PNG
-// file using mygo's headless ui.Render.
-func RenderViewPNG(snap model.StateSnapshot, tab Tab, width, height int, outPath string) error {
+// RenderViewPNG renders a single frame of Dorothy's vertical companion UI
+// (with optional modal overlay sheet open) to a PNG file via mygo's ui.Render.
+func RenderViewPNG(snap model.StateSnapshot, view OverlayKind, width, height int, outPath string) error {
 	if width <= 0 {
 		width = defaultWidth
 	}
@@ -184,7 +193,7 @@ func RenderViewPNG(snap model.StateSnapshot, tab Tab, width, height int, outPath
 		return errors.New("outPath is required")
 	}
 
-	st := NewStateFromSnapshot(snap, tab)
+	st := NewStateFromSnapshot(snap, view)
 	img := ui.Render(st.Render, width, height, 1)
 
 	if dir := filepath.Dir(outPath); dir != "" && dir != "." {
@@ -203,17 +212,17 @@ func RenderViewPNG(snap model.StateSnapshot, tab Tab, width, height int, outPath
 	return nil
 }
 
-// generateTrayIconPNG creates a crisp 32x32 PNG tray icon in memory: a dark
-// slate circle bordered with warm brass-amber and a bold centered "D" emblem.
+// generateTrayIconPNG creates a crisp 32x32 PNG tray icon in memory: a calm
+// charcoal circle accented with subtle warm terracotta-amber and a centered "D".
 func generateTrayIconPNG() []byte {
 	const size = 32
 	img := image.NewNRGBA(image.Rect(0, 0, size, size))
 
-	bgFill := color.NRGBA{R: 21, G: 27, B: 38, A: 255}
-	amber := color.NRGBA{R: 217, G: 161, B: 74, A: 255}
+	bgFill := color.NRGBA{R: 27, G: 30, B: 36, A: 255}
+	accent := color.NRGBA{R: 201, G: 138, B: 75, A: 255}
 	cx, cy := 15.5, 15.5
 	outerR := 14.5
-	innerR := 12.2
+	innerR := 12.6
 
 	for y := 0; y < size; y++ {
 		for x := 0; x < size; x++ {
@@ -223,7 +232,7 @@ func generateTrayIconPNG() []byte {
 			if dist <= outerR+0.5 {
 				var c color.NRGBA
 				if dist >= innerR {
-					c = amber
+					c = accent
 				} else {
 					c = bgFill
 				}
@@ -236,21 +245,19 @@ func generateTrayIconPNG() []byte {
 		}
 	}
 
-	// Draw a crisp geometric "D" monogram in warm amber
 	for y := 9; y <= 22; y++ {
 		for x := 11; x <= 21; x++ {
 			inStem := x >= 11 && x <= 13
 			inTopBar := y >= 9 && y <= 11 && x <= 17
 			inBotBar := y >= 20 && y <= 22 && x <= 17
 
-			// Curved right bow centered at (16.5, 15.5)
 			bdx := float64(x) - 16.0
 			bdy := float64(y) - 15.5
 			bdist := math.Hypot(bdx, bdy)
 			inBow := x >= 16 && bdist >= 4.0 && bdist <= 6.5
 
 			if inStem || inTopBar || inBotBar || inBow {
-				img.SetNRGBA(x, y, amber)
+				img.SetNRGBA(x, y, accent)
 			}
 		}
 	}

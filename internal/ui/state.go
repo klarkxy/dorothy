@@ -3,6 +3,7 @@ package ui
 import (
 	"fmt"
 	"regexp"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -14,15 +15,25 @@ import (
 	"dorothy/internal/model"
 )
 
+const defaultModelID = "default"
+
 var (
-	harnessOptions = []model.HarnessKind{
-		model.HarnessClaude,
-		model.HarnessCodex,
-		model.HarnessOpenCode,
-		model.HarnessCustom,
+	relDaysRe        = regexp.MustCompile(`^\+?(\d+)d$`)
+	slugSanitizeRe   = regexp.MustCompile(`[^a-z0-9_-]+`)
+	effortOrderIndex = map[string]int{
+		"none":    0,
+		"off":     0,
+		"minimal": 1,
+		"min":     1,
+		"low":     2,
+		"medium":  3,
+		"med":     3,
+		"normal":  3,
+		"high":    4,
+		"xhigh":   5,
+		"very_high": 5,
+		"max":     6,
 	}
-	effortOptions = []string{"low", "medium", "high"}
-	relDaysRe     = regexp.MustCompile(`^\+?(\d+)d$`)
 )
 
 // State is the thread-safe UI projection hydrated from CoreBridge.Snapshot and
@@ -34,6 +45,7 @@ type State struct {
 	// Projection from Core
 	status     model.RuntimeStatus
 	config     model.AppConfig
+	agents     []model.DiscoveredAgent
 	messages   []model.HistoryMessage
 	agreements []model.Agreement
 	cognitions []model.Cognition
@@ -47,38 +59,50 @@ type State struct {
 	ActiveToolTitle  string
 	streamingActive  bool
 
-	// Banners and navigation
-	selectedTab         Tab
+	// Overlays, sheets, and banners
+	activeOverlay       OverlayKind
+	memorySubTab        int // 0 = 约定, 1 = 认知
+	expandedCognitionID string
+	settingsAdvanced    bool
 	errorBanner         string
 	reminderBanner      string
-	expandedCognitionID string
+
+	// Agent & model picker sheet state
+	pickerAgentID         string
+	pickerEffortDraft     string
+	pickerShowUninstalled bool
+	pickerShowAddCustom   bool
+	customNameInput       string
+	customCmdInput        string
+	customArgsInput       string
+	customFormError       string
+	probedOnOpen          map[string]bool
 
 	// Composer & form drafts
 	chatInput         string
 	reminderWhenInput string
 	reminderTextInput string
+	reminderFormError string
+	magpieURLInput    string
+	settingsSaved     string
 
-	// Settings draft fields
-	harnessIdx     int
-	modelInput     string
-	effortIdx      int
-	magpieURLInput string
-	settingsSaved  string
+	// Window controls for frameless header
+	windowControls *WindowControls
 
 	// mygo widget state
 	chatList ui.ListState
 	md       markdown.Options
-	theme    *ui.Theme
 
-	// clock allows deterministic tests for relative reminder parsing
+	// clock allows deterministic tests for relative reminder parsing & date dividers
 	nowFn func() time.Time
 }
 
 // NewState creates a UI projection state hydrated from bridge.Snapshot().
 func NewState(bridge CoreBridge) *State {
 	st := &State{
-		bridge:      bridge,
-		selectedTab: TabChat,
+		bridge:        bridge,
+		activeOverlay: OverlayNone,
+		probedOnOpen:  make(map[string]bool),
 		md: markdown.Options{
 			WrapCode: true,
 			Reveal: &markdown.Reveal{
@@ -86,7 +110,6 @@ func NewState(bridge CoreBridge) *State {
 				Fade:    120 * time.Millisecond,
 			},
 		},
-		theme: buildDorothyTheme(),
 		nowFn: time.Now,
 	}
 	if bridge != nil {
@@ -97,13 +120,20 @@ func NewState(bridge CoreBridge) *State {
 
 // NewStateFromSnapshot creates a standalone UI state from a snapshot for
 // headless rendering or tests.
-func NewStateFromSnapshot(snap model.StateSnapshot, tab Tab) *State {
+func NewStateFromSnapshot(snap model.StateSnapshot, view OverlayKind) *State {
 	st := NewState(nil)
 	st.Hydrate(snap)
-	if tab != "" {
-		st.selectedTab = tab
+	if view != "" {
+		st.activeOverlay = view
 	}
 	return st
+}
+
+// SetWindowControls wires the host window actions for the frameless header bar.
+func (s *State) SetWindowControls(ctrl *WindowControls) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.windowControls = ctrl
 }
 
 // Hydrate replaces the projected Core state from a full StateSnapshot.
@@ -116,6 +146,7 @@ func (s *State) Hydrate(snap model.StateSnapshot) {
 func (s *State) applySnapshotLocked(snap model.StateSnapshot) {
 	s.status = snap.Status
 	s.config = snap.Config
+	s.agents = cloneDiscoveredAgents(snap.Agents)
 	s.messages = append([]model.HistoryMessage(nil), snap.Messages...)
 	s.agreements = append([]model.Agreement(nil), snap.Agreements...)
 	s.cognitions = cloneCognitions(snap.Cognitions)
@@ -126,6 +157,9 @@ func (s *State) applySnapshotLocked(snap model.StateSnapshot) {
 		s.errorBanner = snap.Status.LastError
 	}
 	s.syncSettingsDraftLocked(snap.Config)
+	if s.pickerAgentID == "" {
+		s.pickerAgentID = s.activeAgentIDLocked()
+	}
 }
 
 func cloneCognitions(in []model.Cognition) []model.Cognition {
@@ -142,30 +176,41 @@ func cloneCognitions(in []model.Cognition) []model.Cognition {
 	return out
 }
 
+func cloneDiscoveredAgents(in []model.DiscoveredAgent) []model.DiscoveredAgent {
+	if len(in) == 0 {
+		return nil
+	}
+	out := make([]model.DiscoveredAgent, len(in))
+	for i, a := range in {
+		if len(a.Args) > 0 {
+			a.Args = append([]string(nil), a.Args...)
+		}
+		if len(a.Models) > 0 {
+			models := make([]model.ModelOption, len(a.Models))
+			for j, m := range a.Models {
+				if len(m.Efforts) > 0 {
+					m.Efforts = append([]string(nil), m.Efforts...)
+				}
+				models[j] = m
+			}
+			a.Models = models
+		}
+		if len(a.Efforts) > 0 {
+			a.Efforts = append([]string(nil), a.Efforts...)
+		}
+		if len(a.Modes) > 0 {
+			a.Modes = append([]string(nil), a.Modes...)
+		}
+		out[i] = a
+	}
+	return out
+}
+
 func (s *State) syncSettingsDraftLocked(cfg model.AppConfig) {
-	s.harnessIdx = harnessKindToIndex(cfg.Harness.Kind)
-	s.modelInput = cfg.Harness.Model
-	s.effortIdx = effortToIndex(cfg.Harness.Effort)
 	s.magpieURLInput = cfg.Harness.MagpieURL
-}
-
-func harnessKindToIndex(kind model.HarnessKind) int {
-	for i, k := range harnessOptions {
-		if k == kind {
-			return i
-		}
+	if s.pickerEffortDraft == "" {
+		s.pickerEffortDraft = strings.TrimSpace(cfg.Harness.Effort)
 	}
-	return 0
-}
-
-func effortToIndex(effort string) int {
-	norm := strings.ToLower(strings.TrimSpace(effort))
-	for i, opt := range effortOptions {
-		if opt == norm {
-			return i
-		}
-	}
-	return 0
 }
 
 // ApplyEvent applies a single Core event to the UI projection. It returns true
@@ -222,14 +267,7 @@ func (s *State) ApplyEvent(ev model.Event) bool {
 			if status == "completed" || status == "done" || status == "failed" || status == "cancelled" {
 				s.ActiveToolTitle = ""
 			} else {
-				title := strings.TrimSpace(ev.Turn.ToolTitle)
-				if title == "" {
-					title = strings.TrimSpace(ev.Turn.ToolKind)
-				}
-				if title == "" {
-					title = "正在执行任务"
-				}
-				s.ActiveToolTitle = title
+				s.ActiveToolTitle = humanizeToolActivity(ev.Turn.ToolTitle, ev.Turn.ToolKind)
 				s.streamingActive = true
 			}
 		}
@@ -276,13 +314,20 @@ func (s *State) ApplyEvent(ev model.Event) bool {
 	case model.EventReminderNotification:
 		if ev.Reminder != nil {
 			s.upsertReminderLocked(*ev.Reminder)
-			s.reminderBanner = fmt.Sprintf("到点提醒：%s", ev.Reminder.Text)
+			s.reminderBanner = fmt.Sprintf("提醒：%s", ev.Reminder.Text)
 		}
 
 	case model.EventConfigChanged:
 		if ev.Config != nil {
 			s.config = *ev.Config
 			s.syncSettingsDraftLocked(*ev.Config)
+		} else {
+			return true
+		}
+
+	case model.EventAgentsUpdated:
+		if ev.Agents != nil {
+			s.agents = cloneDiscoveredAgents(ev.Agents)
 		} else {
 			return true
 		}
@@ -320,35 +365,77 @@ func (s *State) upsertReminderLocked(rem model.Reminder) {
 	s.reminders = append(s.reminders, rem)
 }
 
-// SetTab switches the active navigation tab.
+// SetTab switches the active overlay sheet (TabChat closes any open sheet).
 func (s *State) SetTab(tab Tab) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	s.selectedTab = tab
+	s.SetOverlay(tab)
 }
 
-// SelectedTab returns the currently active navigation tab.
+// SelectedTab returns the active overlay sheet or TabChat when none is open.
 func (s *State) SelectedTab() Tab {
+	return s.ActiveOverlay()
+}
+
+// SetOverlay opens the given modal sheet or closes all sheets when OverlayNone.
+func (s *State) SetOverlay(kind OverlayKind) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return s.selectedTab
+	if kind == "" {
+		kind = OverlayNone
+	}
+	s.activeOverlay = kind
+	if kind == OverlayAgentPicker {
+		s.pickerAgentID = s.activeAgentIDLocked()
+		s.pickerEffortDraft = strings.TrimSpace(s.config.Harness.Effort)
+	}
+}
+
+// ActiveOverlay returns the currently open modal overlay sheet.
+func (s *State) ActiveOverlay() OverlayKind {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.activeOverlay == "" {
+		return OverlayNone
+	}
+	return s.activeOverlay
+}
+
+// SetMemorySubTab selects 0 (约定) or 1 (认知) inside the Memory sheet.
+func (s *State) SetMemorySubTab(idx int) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if idx < 0 || idx > 1 {
+		idx = 0
+	}
+	s.memorySubTab = idx
 }
 
 // SetExpandedCognition sets or clears the cognition ID whose version history is expanded.
+// When a non-empty ID is set, the Memory sheet also focuses the 认知 sub-tab so the
+// expanded history is visible immediately.
 func (s *State) SetExpandedCognition(id string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.expandedCognitionID = id
+	if id != "" {
+		s.memorySubTab = 1
+	}
 }
 
-// DismissError clears the top error banner.
+// SetSettingsAdvancedOpen controls whether the collapsed Advanced section in Settings is expanded.
+func (s *State) SetSettingsAdvancedOpen(open bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.settingsAdvanced = open
+}
+
+// DismissError clears the inline error banner.
 func (s *State) DismissError() {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.errorBanner = ""
 }
 
-// DismissReminderBanner clears the reminder notification banner.
+// DismissReminderBanner clears the inline reminder notification banner.
 func (s *State) DismissReminderBanner() {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -368,7 +455,7 @@ func (s *State) sendCommands(cmds []model.Command) {
 	for _, cmd := range cmds {
 		if err := bridge.Send(cmd); err != nil {
 			s.mu.Lock()
-			s.errorBanner = fmt.Sprintf("操作未能送达：%v", err)
+			s.errorBanner = fmt.Sprintf("操作未能完成：%v", err)
 			s.mu.Unlock()
 		}
 	}
@@ -381,12 +468,332 @@ func (s *State) now() time.Time {
 	return time.Now()
 }
 
-// parseReminderSchedule parses relative offsets (+30s, +5m, +1h, +2d),
+// --- Agent catalog & display helpers ---
+
+func (s *State) activeAgentIDLocked() string {
+	if id := strings.TrimSpace(string(s.config.Harness.Kind)); id != "" {
+		return id
+	}
+	if id := strings.TrimSpace(string(s.status.Harness)); id != "" {
+		return id
+	}
+	return string(model.HarnessClaude)
+}
+
+func (s *State) findAgentLocked(id string) (model.DiscoveredAgent, bool) {
+	needle := strings.TrimSpace(id)
+	for _, a := range s.agents {
+		if strings.EqualFold(a.ID, needle) {
+			return a, true
+		}
+	}
+	return model.DiscoveredAgent{}, false
+}
+
+func (s *State) installedAgentsLocked() []model.DiscoveredAgent {
+	var out []model.DiscoveredAgent
+	for _, a := range s.agents {
+		if a.Installed {
+			out = append(out, a)
+		}
+	}
+	return out
+}
+
+func (s *State) uninstalledAgentsLocked() []model.DiscoveredAgent {
+	var out []model.DiscoveredAgent
+	for _, a := range s.agents {
+		if !a.Installed {
+			out = append(out, a)
+		}
+	}
+	return out
+}
+
+func (s *State) activeAgentInstalledLocked() bool {
+	if len(s.agents) == 0 {
+		return true
+	}
+	agent, ok := s.findAgentLocked(s.activeAgentIDLocked())
+	if !ok {
+		return false
+	}
+	return agent.Installed
+}
+
+func (s *State) activeAgentDisplayNameLocked() string {
+	id := s.activeAgentIDLocked()
+	if agent, ok := s.findAgentLocked(id); ok && strings.TrimSpace(agent.Name) != "" {
+		return agent.Name
+	}
+	return shortAgentFallbackName(id)
+}
+
+func (s *State) currentAgentChipLabelLocked() string {
+	agentName := compactAgentName(s.activeAgentDisplayNameLocked())
+	modelName := strings.TrimSpace(s.config.Harness.Model)
+	if modelName == "" {
+		modelName = strings.TrimSpace(s.status.Model)
+	}
+	if modelName == "" || strings.EqualFold(modelName, defaultModelID) {
+		return agentName
+	}
+	shortModel := compactModelName(modelName)
+	return agentName + " · " + shortModel
+}
+
+func shortAgentFallbackName(id string) string {
+	switch strings.ToLower(strings.TrimSpace(id)) {
+	case "claude":
+		return "Claude Code"
+	case "codex":
+		return "Codex CLI"
+	case "opencode":
+		return "OpenCode"
+	case "gemini":
+		return "Gemini CLI"
+	case "kimi":
+		return "Kimi CLI"
+	case "agy":
+		return "Antigravity"
+	case "cursor":
+		return "Cursor CLI"
+	case "copilot":
+		return "Copilot"
+	case "minimax":
+		return "MiniMax Code"
+	case "custom":
+		return "自定义 ACP"
+	default:
+		if id == "" {
+			return "Claude"
+		}
+		return id
+	}
+}
+
+func compactAgentName(name string) string {
+	n := strings.TrimSpace(name)
+	n = strings.TrimSuffix(n, " Code")
+	n = strings.TrimSuffix(n, " CLI")
+	if n == "" {
+		return "Agent"
+	}
+	return n
+}
+
+func compactModelName(modelSlug string) string {
+	m := strings.TrimSpace(modelSlug)
+	if idx := strings.LastIndex(m, "/"); idx >= 0 && idx+1 < len(m) {
+		m = m[idx+1:]
+	}
+	for _, prefix := range []string{"claude-", "openai-", "anthropic-", "google-"} {
+		if strings.HasPrefix(strings.ToLower(m), prefix) && len(m) > len(prefix) {
+			m = m[len(prefix):]
+			break
+		}
+	}
+	if len(m) > 22 {
+		m = m[:21] + "…"
+	}
+	return m
+}
+
+func canonicalEfforts(in []string) []string {
+	if len(in) == 0 {
+		return nil
+	}
+	seen := make(map[string]bool, len(in))
+	out := make([]string, 0, len(in))
+	for _, raw := range in {
+		v := strings.TrimSpace(raw)
+		if v == "" {
+			continue
+		}
+		key := strings.ToLower(v)
+		if seen[key] {
+			continue
+		}
+		seen[key] = true
+		out = append(out, v)
+	}
+	sort.SliceStable(out, func(i, j int) bool {
+		ri, okI := effortOrderIndex[strings.ToLower(out[i])]
+		rj, okJ := effortOrderIndex[strings.ToLower(out[j])]
+		if okI && okJ {
+			return ri < rj
+		}
+		if okI != okJ {
+			return okI
+		}
+		return false
+	})
+	return out
+}
+
+func effortLabelZH(effort string) string {
+	switch strings.ToLower(strings.TrimSpace(effort)) {
+	case "none", "off":
+		return "关闭"
+	case "minimal", "min":
+		return "极简"
+	case "low":
+		return "低"
+	case "medium", "med", "normal":
+		return "中"
+	case "high":
+		return "高"
+	case "xhigh", "very_high":
+		return "极高"
+	case "max":
+		return "最强"
+	default:
+		return effort
+	}
+}
+
+func normalizedAgentModels(agent model.DiscoveredAgent) []model.ModelOption {
+	out := []model.ModelOption{
+		{ID: defaultModelID, Name: "CLI 默认"},
+	}
+	seen := map[string]bool{defaultModelID: true}
+	for _, m := range agent.Models {
+		id := strings.TrimSpace(m.ID)
+		if id == "" || seen[strings.ToLower(id)] {
+			continue
+		}
+		seen[strings.ToLower(id)] = true
+		if strings.TrimSpace(m.Name) == "" {
+			m.Name = id
+		}
+		out = append(out, m)
+	}
+	return out
+}
+
+func effortsForAgentModel(agent model.DiscoveredAgent, selectedModelID string) []string {
+	for _, m := range agent.Models {
+		if strings.EqualFold(strings.TrimSpace(m.ID), strings.TrimSpace(selectedModelID)) && len(m.Efforts) > 0 {
+			return canonicalEfforts(m.Efforts)
+		}
+	}
+	if len(agent.Efforts) > 0 {
+		return canonicalEfforts(agent.Efforts)
+	}
+	return nil
+}
+
+func (s *State) triggerLazyProbeLocked(agentID string, enqueue func(model.Command)) {
+	agent, ok := s.findAgentLocked(agentID)
+	if !ok || !agent.Installed || agent.Probed || agent.Probing {
+		return
+	}
+	key := strings.ToLower(agent.ID)
+	if s.probedOnOpen == nil {
+		s.probedOnOpen = make(map[string]bool)
+	}
+	if s.probedOnOpen[key] {
+		return
+	}
+	s.probedOnOpen[key] = true
+	enqueue(model.Command{
+		Kind:     model.CmdProbeAgent,
+		TargetID: agent.ID,
+	})
+}
+
+func slugifyAgentID(name, cmd string) string {
+	base := strings.ToLower(strings.TrimSpace(name))
+	if base == "" {
+		base = strings.ToLower(strings.TrimSpace(cmd))
+	}
+	slug := slugSanitizeRe.ReplaceAllString(base, "-")
+	slug = strings.Trim(slug, "-_")
+	if slug == "" {
+		return "custom-acp"
+	}
+	return slug
+}
+
+// --- Human-friendly activity & date helpers ---
+
+func humanizeToolActivity(title, kind string) string {
+	combined := strings.ToLower(strings.TrimSpace(title + " " + kind))
+	switch {
+	case strings.Contains(combined, "browser") || strings.Contains(combined, "playwright") || strings.Contains(combined, "navigate") || strings.Contains(combined, "网页") || strings.Contains(combined, "web"):
+		return "正在查看网页…"
+	case strings.Contains(combined, "memory") || strings.Contains(combined, "agreement") || strings.Contains(combined, "cognition") || strings.Contains(combined, "history") || strings.Contains(combined, "记忆"):
+		return "正在查阅记忆…"
+	case strings.Contains(combined, "reminder") || strings.Contains(combined, "提醒") || strings.Contains(combined, "日程"):
+		return "正在核对提醒…"
+	case strings.Contains(combined, "search") || strings.Contains(combined, "grep") || strings.Contains(combined, "find") || strings.Contains(combined, "查询"):
+		return "正在查找资料…"
+	case strings.Contains(combined, "read") || strings.Contains(combined, "file") || strings.Contains(combined, "edit") || strings.Contains(combined, "write"):
+		return "正在查看文件…"
+	case strings.Contains(combined, "bash") || strings.Contains(combined, "shell") || strings.Contains(combined, "exec") || strings.Contains(combined, "terminal"):
+		return "正在处理操作…"
+	}
+
+	// If title is already natural Chinese (contains CJK runes and no raw underscore/JSON syntax), show it cleanly.
+	clean := strings.TrimSpace(title)
+	if clean != "" && containsCJK(clean) && !strings.ContainsAny(clean, "_{}[]") {
+		if !strings.HasSuffix(clean, "…") && !strings.HasSuffix(clean, "...") {
+			clean += "…"
+		}
+		return clean
+	}
+	return "正在处理…"
+}
+
+func containsCJK(s string) bool {
+	for _, r := range s {
+		if r >= 0x4E00 && r <= 0x9FFF {
+			return true
+		}
+	}
+	return false
+}
+
+func formatDateDivider(ts, now time.Time) string {
+	if ts.IsZero() {
+		return ""
+	}
+	local := ts.Local()
+	cur := now.Local()
+	ly, lm, ld := local.Date()
+	cy, cm, cd := cur.Date()
+	if ly == cy && lm == cm && ld == cd {
+		return "今天"
+	}
+	yest := cur.AddDate(0, 0, -1)
+	yy, ym, yd := yest.Date()
+	if ly == yy && lm == ym && ld == yd {
+		return "昨天"
+	}
+	if ly == cy {
+		return fmt.Sprintf("%d月%d日", int(lm), ld)
+	}
+	return fmt.Sprintf("%d年%d月%d日", ly, int(lm), ld)
+}
+
+func sameLocalDay(a, b time.Time) bool {
+	if a.IsZero() || b.IsZero() {
+		return a.IsZero() && b.IsZero()
+	}
+	ay, am, ad := a.Local().Date()
+	by, bm, bd := b.Local().Date()
+	return ay == by && am == bm && ad == bd
+}
+
+// --- Reminder schedule parsing ---
+
+// parseReminderSchedule parses relative offsets (+30s, +30m, +1h, +2d),
+// natural Chinese day-time phrases (明天 09:00, 今天 18:00),
 // absolute timestamps (RFC3339, YYYY-MM-DD HH:MM[:SS], HH:MM), or 5-field cron expressions.
 func parseReminderSchedule(raw string, now time.Time) (*time.Time, string, error) {
 	text := strings.TrimSpace(raw)
 	if text == "" {
-		return nil, "", fmt.Errorf("请输入提醒时间（如 +30s、2026-12-17 18:00）或 Cron 表达式")
+		return nil, "", fmt.Errorf("请输入时间，例如 +30m 或 明天 09:00")
 	}
 
 	if strings.HasPrefix(strings.ToLower(text), "cron:") {
@@ -400,6 +807,29 @@ func parseReminderSchedule(raw string, now time.Time) (*time.Time, string, error
 		return nil, strings.Join(fields, " "), nil
 	}
 
+	loc := now.Location()
+
+	// Natural Chinese "明天 HH:MM" / "今天 HH:MM"
+	for _, prefix := range []struct {
+		word      string
+		dayOffset int
+	}{
+		{"今天", 0},
+		{"明天", 1},
+		{"后天", 2},
+	} {
+		if strings.HasPrefix(text, prefix.word) {
+			rest := strings.TrimSpace(strings.TrimPrefix(text, prefix.word))
+			for _, layout := range []string{"15:04:05", "15:04"} {
+				if tod, err := time.ParseInLocation(layout, rest, loc); err == nil {
+					base := now.AddDate(0, 0, prefix.dayOffset)
+					candidate := time.Date(base.Year(), base.Month(), base.Day(), tod.Hour(), tod.Minute(), tod.Second(), 0, loc)
+					return &candidate, "", nil
+				}
+			}
+		}
+	}
+
 	// Relative days (e.g. +1d / 2d)
 	if m := relDaysRe.FindStringSubmatch(strings.ToLower(text)); len(m) == 2 {
 		days, err := strconv.Atoi(m[1])
@@ -409,7 +839,7 @@ func parseReminderSchedule(raw string, now time.Time) (*time.Time, string, error
 		}
 	}
 
-	// Relative Go duration (+30s, +5m, 1h30m)
+	// Relative Go duration (+30s, +30m, 1h30m)
 	durStr := strings.TrimPrefix(text, "+")
 	if d, err := time.ParseDuration(durStr); err == nil {
 		if d <= 0 {
@@ -425,7 +855,6 @@ func parseReminderSchedule(raw string, now time.Time) (*time.Time, string, error
 	}
 
 	// Local date-time layouts
-	loc := now.Location()
 	layouts := []string{
 		"2006-01-02 15:04:05",
 		"2006-01-02 15:04",
@@ -449,19 +878,30 @@ func parseReminderSchedule(raw string, now time.Time) (*time.Time, string, error
 		}
 	}
 
-	return nil, "", fmt.Errorf("无法识别的时间格式：%q（支持 +30s、2026-12-17 18:00 或 5 段 Cron）", text)
+	return nil, "", fmt.Errorf("无法识别时间 %q（支持 +30m、明天 09:00 或 5 段 Cron）", text)
 }
 
 func formatLocalTime(t time.Time) string {
 	if t.IsZero() {
 		return "—"
 	}
-	return t.Local().Format("2006-01-02 15:04")
+	return t.Local().Format("01-02 15:04")
 }
 
-func formatShortTime(t time.Time) string {
+func formatHumanTime(t, now time.Time) string {
 	if t.IsZero() {
-		return ""
+		return "—"
 	}
-	return t.Local().Format("15:04")
+	local := t.Local()
+	cur := now.Local()
+	if sameLocalDay(local, cur) {
+		return "今天 " + local.Format("15:04")
+	}
+	if sameLocalDay(local, cur.AddDate(0, 0, 1)) {
+		return "明天 " + local.Format("15:04")
+	}
+	if local.Year() == cur.Year() {
+		return fmt.Sprintf("%d月%d日 %s", int(local.Month()), local.Day(), local.Format("15:04"))
+	}
+	return local.Format("2006-01-02 15:04")
 }
