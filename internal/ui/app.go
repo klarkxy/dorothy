@@ -149,8 +149,13 @@ func Run(bridge CoreBridge, opts RunOptions) error {
 						if st.ApplyEvent(ev) {
 							st.Hydrate(bridge.Snapshot())
 						}
-						if ev.Kind == model.EventReminderNotification && ev.Reminder != nil && tray != nil {
-							tray.SetToolTip(fmt.Sprintf("%s · 提醒：%s", opts.Title, ev.Reminder.Text))
+						if ev.Kind == model.EventReminderNotification && ev.Reminder != nil {
+							if tray != nil {
+								tray.SetToolTip(fmt.Sprintf("%s · 提醒：%s", opts.Title, ev.Reminder.Text))
+							}
+							if st.SystemNotificationsEnabled() {
+								showReminderNotification(opts.Title, ev.Reminder, win)
+							}
 						}
 						win.Invalidate()
 					}
@@ -178,6 +183,30 @@ func Run(bridge CoreBridge, opts RunOptions) error {
 	})
 
 	return app.Run()
+}
+
+func showReminderNotification(appTitle string, rem *model.Reminder, win *mygo.Window) {
+	if rem == nil {
+		return
+	}
+	title := "Dorothy · 提醒"
+	if appTitle != "" && appTitle != defaultTitle {
+		title = appTitle + " · 提醒"
+	}
+	notif := mygo.NewNotification(mygo.NotificationOptions{
+		ID:    "dorothy-reminder-" + rem.ID,
+		Title: title,
+		Body:  rem.Text,
+	})
+	if win != nil {
+		notif.OnClick(func() {
+			win.Show()
+			win.Focus()
+		})
+	}
+	if err := notif.Show(); err != nil && !errors.Is(err, errors.ErrUnsupported) {
+		log.Printf("ui: show notification failed: %v", err)
+	}
 }
 
 // RenderViewPNG renders a single frame of Dorothy's vertical companion UI

@@ -17,6 +17,54 @@ const (
 	fontMono    = "Cascadia Mono, JetBrains Mono, Consolas, monospace"
 )
 
+type fontFamilyOption struct {
+	id    string
+	label string
+	stack string
+}
+
+var chatFontOptions = []fontFamilyOption{
+	{id: "", label: "跟随系统", stack: fontUI},
+	{id: "Microsoft YaHei UI", label: "微软雅黑", stack: "Microsoft YaHei UI, Microsoft YaHei, PingFang SC, system-ui"},
+	{id: "SimSun", label: "宋体", stack: "Noto Serif SC, Source Han Serif SC, Songti SC, SimSun, Georgia, serif"},
+	{id: "KaiTi", label: "楷体", stack: "KaiTi, Kaiti SC, STKaiti, BiauKai, serif"},
+}
+
+func resolveChatFontOption(pref string) fontFamilyOption {
+	trimmed := strings.TrimSpace(pref)
+	if trimmed == "" || strings.EqualFold(trimmed, "system") {
+		return chatFontOptions[0]
+	}
+	for _, opt := range chatFontOptions {
+		if strings.EqualFold(opt.id, trimmed) || opt.label == trimmed {
+			return opt
+		}
+	}
+	return fontFamilyOption{
+		id:    trimmed,
+		label: trimmed,
+		stack: trimmed + ", " + fontUI,
+	}
+}
+
+func resolveChatFontStack(pref string) string {
+	return resolveChatFontOption(pref).stack
+}
+
+func chatFontLabel(pref string) string {
+	return resolveChatFontOption(pref).label
+}
+
+func nextChatFontFamily(pref string) string {
+	cur := resolveChatFontOption(pref)
+	for i, opt := range chatFontOptions {
+		if strings.EqualFold(opt.id, cur.id) {
+			return chatFontOptions[(i+1)%len(chatFontOptions)].id
+		}
+	}
+	return chatFontOptions[0].id
+}
+
 // palette mirrors the "纸与黄铜" tokens.css: warm paper neutrals, a brass
 // accent, and hairlines drawn as translucent text color.
 type palette struct {
@@ -111,8 +159,14 @@ func resolveDarkMode(themePref string, c *ui.Context) bool {
 	}
 }
 
-func buildDorothyTheme(dark bool) *ui.Theme {
+func buildDorothyTheme(dark bool, fontSize float32, fontStack string) *ui.Theme {
 	colors := paletteFor(dark)
+	if fontSize <= 0 {
+		fontSize = 14
+	}
+	if strings.TrimSpace(fontStack) == "" {
+		fontStack = fontUI
+	}
 	var t *ui.Theme
 	if dark {
 		t = ui.DarkTheme()
@@ -120,7 +174,7 @@ func buildDorothyTheme(dark bool) *ui.Theme {
 		t = ui.LightTheme()
 	}
 	t.Dark = dark
-	t.Font = fontUI
+	t.Font = fontStack
 	t.Background = colors.Canvas
 	t.Surface = colors.Surface
 	t.SurfaceHover = colors.Hover
@@ -143,15 +197,21 @@ func buildDorothyTheme(dark bool) *ui.Theme {
 	t.ScrollbarWidth = 5
 	t.Radius = 8
 	t.Spacing = 4
-	t.FontSize = 13.5
+	t.FontSize = fontSize
 	return t
 }
 
-func buildMarkdownTheme(colors palette) *markdown.Theme {
+func buildMarkdownTheme(colors palette, fontSize float32, fontStack string) *markdown.Theme {
+	if fontSize <= 0 {
+		fontSize = 14
+	}
+	if strings.TrimSpace(fontStack) == "" {
+		fontStack = fontUI
+	}
 	return &markdown.Theme{
-		Font:                fontUI,
+		Font:                fontStack,
 		CodeFont:            fontMono,
-		FontSize:            13.5,
+		FontSize:            fontSize,
 		LineHeight:          1.6,
 		CodeLineHeight:      1.42,
 		Text:                colors.Text,
@@ -468,4 +528,76 @@ func uiWindowButtons(c *ui.Context, controls *WindowControls, colors palette) {
 			controls.Close()
 		}
 	})
+}
+
+// uiSwitchPill draws just the 34x20 brass toggle pill visual inside a SwitchBase container.
+func uiSwitchPill(c *ui.Context, checked, hot bool, colors palette) ui.Element {
+	bg := colors.LineStrong
+	if checked {
+		bg = colors.Accent
+		if hot {
+			bg = colors.AccentHover
+		}
+	} else if hot {
+		bg = colors.Text3
+	}
+	return ui.Box(c).
+		Size(34, 20).
+		Radius(10).
+		Background(bg).
+		Transition(uiColorTransition).
+		Shrink(0).
+		Draw(func(p *ui.Painter, r ui.Rect) {
+			knobX := r.X + 2
+			if checked {
+				knobX = r.X + r.W - 18
+			}
+			p.Fill(ui.Rect{X: knobX, Y: r.Y + 2, W: 16, H: 16}, ui.Hex("#ffffff"), 8)
+		})
+}
+
+// uiSwitch draws a standalone 34x20 brass pill toggle using mygo's SwitchBase for RoleSwitch accessibility.
+func uiSwitch(c *ui.Context, key, label string, on *bool, colors palette) ui.Element {
+	sw := ui.SwitchBase(c.Key(key), on).
+		Size(34, 20).
+		Radius(10).
+		Label(label).
+		Cursor(ui.CursorPointer).
+		Shrink(0)
+	checked := *on
+	hot := sw.Hovered() || sw.Pressed()
+	sw.Children(func() {
+		uiSwitchPill(c, checked, hot, colors)
+	})
+	return sw
+}
+
+// uiChipButton is the compact 26px .chip-btn used on stream event cards.
+func uiChipButton(c *ui.Context, key, label string, plain bool, colors palette) ui.Element {
+	btn := ui.ButtonBase(c.Key(key)).
+		Height(26).
+		PaddingX(10).
+		Radius(7).
+		Center().
+		Label(label).
+		Cursor(ui.CursorPointer).
+		Transition(uiColorTransition).
+		Shrink(0)
+	fg := colors.Text
+	if plain {
+		fg = colors.Text2
+		if btn.Hovered() || btn.Pressed() {
+			btn.Background(colors.Hover)
+			fg = colors.Text
+		}
+	} else {
+		btn.Background(colors.Surface).Border(1, colors.LineStrong)
+		if btn.Hovered() || btn.Pressed() {
+			btn.Background(colors.Surface2)
+		}
+	}
+	btn.Children(func() {
+		ui.Text(c, label).FontSize(12).TextColor(fg).NoWrap()
+	})
+	return btn
 }
