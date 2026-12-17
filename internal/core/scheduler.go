@@ -73,6 +73,23 @@ func (e *Engine) checkDueReminders(now time.Time) {
 		})
 		e.emitReminderChanged(&remCopy)
 
+		if e.history != nil {
+			seg, _ := e.store.GetSegmentState()
+			if remMsg, appendErr := e.history.AppendMessage(model.HistoryMessage{
+				Speaker:    model.SpeakerSystem,
+				Kind:       model.MessageKindReminder,
+				Text:       r.Text,
+				SegmentID:  seg.SegmentID,
+				ReminderID: r.ID,
+			}); appendErr == nil {
+				e.broadcast(model.Event{
+					Kind:      model.EventMessageAdded,
+					Timestamp: now.UTC(),
+					Message:   &remMsg,
+				})
+			}
+		}
+
 		if err := e.enqueueReminderFired(r.ID, r.Text); err != nil {
 			e.emitError(fmt.Sprintf("enqueue fired reminder %s: %v", r.ID, err))
 		}

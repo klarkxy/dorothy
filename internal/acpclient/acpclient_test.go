@@ -945,3 +945,114 @@ func TestClientMockACPSubprocess(t *testing.T) {
 		}
 	})
 }
+
+func TestSessionUpdateToolPayloadAndPlanEvents(t *testing.T) {
+	adapter := &acpClientAdapter{}
+	var events []model.TurnEvent
+	adapter.setEventHandler(func(ev model.TurnEvent) {
+		events = append(events, ev)
+	})
+
+	// 1. ToolCall with RawInput, Content (text + diff), and oversized payload truncation.
+	longText := strings.Repeat("中文日志输出12345", 300) // > 2KB UTF-8
+	startJSON := fmt.Sprintf(`{
+		"sessionId": "s1",
+		"update": {
+			"sessionUpdate": "tool_call",
+			"toolCallId": "tc-1",
+			"title": "edit file",
+			"kind": "edit",
+			"status": "in_progress",
+			"rawInput": {"command": "doro status", "extra": %q},
+			"content": [
+				{"type": "content", "content": {"type": "text", "text": "applied patch"}},
+				{"type": "diff", "path": "/workspace/notes.md", "newText": "hello"}
+			]
+		}
+	}`, longText)
+	var startNotif acp.SessionNotification
+	if err := json.Unmarshal([]byte(startJSON), &startNotif); err != nil {
+		t.Fatalf("unmarshal tool_call: %v", err)
+	}
+	if err := adapter.SessionUpdate(context.Background(), startNotif); err != nil {
+		t.Fatalf("SessionUpdate(tool_call): %v", err)
+	}
+
+	// 2. ToolCallUpdate with Patch fields for RawInput, RawOutput, and Content.
+	updateJSON := `{
+		"sessionId": "s1",
+		"update": {
+			"sessionUpdate": "tool_call_update",
+			"toolCallId": "tc-1",
+			"status": "completed",
+			"rawInput": {"command": "doro status --verbose"},
+			"rawOutput": {"exitCode": 0},
+			"content": [
+				{"type": "content", "content": {"type": "text", "text": "all checks green"}}
+			]
+		}
+	}`
+	var updateNotif acp.SessionNotification
+	if err := json.Unmarshal([]byte(updateJSON), &updateNotif); err != nil {
+		t.Fatalf("unmarshal tool_call_update: %v", err)
+	}
+	if err := adapter.SessionUpdate(context.Background(), updateNotif); err != nil {
+		t.Fatalf("SessionUpdate(tool_call_update): %v", err)
+	}
+
+	// 3. Plan update with multiple entries.
+	planJSON := `{
+		"sessionId": "s1",
+		"update": {
+			"sessionUpdate": "plan",
+			"entries": [
+				{"content": "Inspect workspace", "priority": "high", "status": "completed"},
+				{"content": "Apply fix", "priority": "medium", "status": "in_progress"}
+			]
+		}
+	}`
+	var planNotif acp.SessionNotification
+	if err := json.Unmarshal([]byte(planJSON), &planNotif); err != nil {
+		t.Fatalf("unmarshal plan: %v", err)
+	}
+	if err := adapter.SessionUpdate(context.Background(), planNotif); err != nil {
+		t.Fatalf("SessionUpdate(plan): %v", err)
+	}
+
+	if len(events) != 3 {
+		t.Fatalf("expected 3 turn events, got %d: %+v", len(events), events)
+	}
+
+	evStart := events[0]
+	if evStart.Type != model.TurnEventToolStart || evStart.ToolCallID != "tc-1" || evStart.ToolTitle != "edit file" {
+		t.Fatalf("unexpected ToolStart event: %+v", evStart)
+	}
+	if len(evStart.ToolInput) > maxToolPayloadBytes || !strings.HasSuffix(evStart.ToolInput, "...") {
+		t.Fatalf("expected ToolInput capped at %d bytes with ellipsis, got len=%d", maxToolPayloadBytes, len(evStart.ToolInput))
+	}
+	if !strings.Contains(evStart.ToolOutput, "applied patch") || !strings.Contains(evStart.ToolOutput, "diff: /workspace/notes.md") {
+		t.Fatalf("unexpected ToolStart output: %q", evStart.ToolOutput)
+	}
+
+	evUpd := events[1]
+	if evUpd.Type != model.TurnEventToolUpdate || evUpd.ToolStatus != "completed" {
+		t.Fatalf("unexpected ToolUpdate event: %+v", evUpd)
+	}
+	if !strings.Contains(evUpd.ToolInput, "doro status --verbose") {
+		t.Fatalf("expected updated ToolInput, got %q", evUpd.ToolInput)
+	}
+	if !strings.Contains(evUpd.ToolOutput, "all checks green") || !strings.Contains(evUpd.ToolOutput, `"exitCode":0`) {
+		t.Fatalf("expected combined ToolUpdate output, got %q", evUpd.ToolOutput)
+	}
+
+	evPlan := events[2]
+	if evPlan.Type != model.TurnEventPlan || len(evPlan.Plan) != 2 {
+		t.Fatalf("unexpected Plan event: %+v", evPlan)
+	}
+	if evPlan.Plan[0].Content != "Inspect workspace" || evPlan.Plan[0].Priority != "high" || evPlan.Plan[0].Status != "completed" {
+		t.Fatalf("unexpected Plan[0]: %+v", evPlan.Plan[0])
+	}
+	if evPlan.Plan[1].Content != "Apply fix" || evPlan.Plan[1].Status != "in_progress" {
+		t.Fatalf("unexpected Plan[1]: %+v", evPlan.Plan[1])
+	}
+}
