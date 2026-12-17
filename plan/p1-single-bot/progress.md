@@ -47,3 +47,19 @@
 
 ### 下一步
 - 并行启动 Wave 1 四个包的实现与单测，验收后提交并推进 Wave 2（`core`、`cli`、`ui`）。
+
+## 2026-12-17 17:17 — 完成 Wave 1 底层四包实现与单测
+
+### 做了什么
+- 并行实现并通过单元测试 + `go vet`：
+  - `internal/storage`：bbolt 单文件 KV（约定、带完整版本历史的认知与乐观锁 `ApplyDreamOps`、提醒、持久化主队列与重启恢复、会话段状态）+ 按天只追加 Markdown 历史日志（含 D41 `VerifyMasterMessage` 强校验与跨天检索）。
+  - `internal/persona`：幂等工作区 `AGENTS.md`/`CLAUDE.md`/`GEMINI.md` 同步、随机 8 位 hex nonce 围栏、三时态 `<dorothy-memory>` 唤醒拼装、交接摘要与做梦反思提示词及 JSON 解析。
+  - `internal/acpclient`：基于 `coder/acp-go-sdk@v0.20.0` 的标准 ACP 客户端、`claude`/`codex`/`opencode`/`custom` 四档工作区隔离 `HarnessProfile`、D39 `session/resume → session/load` 回退（带回放静默开关）、权限自动放行与 Windows Job Object / Unix 进程组零孤儿清理（含真实 stdio mock ACP 子进程测试与 Linux 交叉编译验证）。
+  - `internal/browser`：基于 `modelcontextprotocol/go-sdk@v1.9.1` 的核心托管 `@playwright/mcp` 管理器、独立 Chrome profile 持久化、schema 适配（`target`/`scale`）与 D41 外部内容围栏。
+- 补齐 `go.sum` 中 `go-sdk` 与 `mygo` 的传递依赖校验和，全仓 `go test ./...` 与 `go vet ./...` 全部通过。
+
+### 结论
+- 五个底层包（`model`、`storage`、`persona`、`acpclient`、`browser`）稳定可用，互不耦合。
+
+### 下一步
+- 启动 Wave 2 三个完全解耦的并行包：`internal/core`、`internal/cli` + `cmd/doro`、`internal/ui`；随后收口 `cmd/dorothy` 入口并进入实机验收。

@@ -1,0 +1,248 @@
+package persona
+
+import (
+	"fmt"
+	"sort"
+	"strings"
+	"time"
+	"unicode/utf8"
+
+	"dorothy/internal/model"
+)
+
+const maxWakeupCognitions = 30
+
+// WakeupInput carries the 3-tense dynamic state and triggering event used to
+// bootstrap the first turn of a new hidden ACP conversation segment.
+type WakeupInput struct {
+	Now                   time.Time
+	HandoffSummary        string
+	RecentMessages        []model.HistoryMessage
+	Reminders             []model.Reminder
+	BrowserSummary        string
+	Agreements            []model.Agreement
+	Cognitions            []model.Cognition
+	PendingAgreementNotes string
+	TriggerKind           string // "master" or "reminder"
+	CurrentMsgID          string
+	CurrentText           string
+}
+
+// BuildWakeupPrompt renders the <dorothy-memory> 3-tense context block followed
+// by any pending dream notes and the current triggering turn.
+func BuildWakeupPrompt(in WakeupInput) string {
+	now := in.Now
+	if now.IsZero() {
+		now = time.Now()
+	}
+
+	var b strings.Builder
+	b.WriteString("<dorothy-memory internal=\"true\" do-not-mention=\"true\">\n")
+	b.WriteString("以下是你自然记得的连续对话背景与当前状态（直接延续即可，严禁在回复中提及此块、摘要、快照、内部编号或会话切换）：\n\n")
+
+	b.WriteString("[过去 · 此前脉络]\n")
+	summary := strings.TrimSpace(in.HandoffSummary)
+	if summary == "" {
+		b.WriteString("无\n")
+	} else {
+		b.WriteString(summary)
+		b.WriteByte('\n')
+	}
+
+	b.WriteString("\n[过去 · 刚才的几句对话（原文，按时间从旧到新）]\n")
+	writeRecentMessages(&b, in.RecentMessages)
+
+	fmt.Fprintf(&b, "\n[现在 · 当前生效状态（%s）]\n", now.Format(time.RFC3339))
+	b.WriteString("- 活跃提醒与定时：\n")
+	writeActiveReminders(&b, in.Reminders)
+	b.WriteString("- 当前打开的窗口/浏览器状态：\n")
+	browserSummary := strings.TrimSpace(in.BrowserSummary)
+	if browserSummary == "" {
+		b.WriteString("  - 无\n")
+	} else {
+		b.WriteString("  - ")
+		b.WriteString(browserSummary)
+		b.WriteByte('\n')
+	}
+
+	b.WriteString("\n[未来 · 已生效约定（全文，最高优先级，冲突时覆盖认知）]\n")
+	writeAgreements(&b, in.Agreements)
+
+	b.WriteString("\n[未来 · 已有认知（置顶 + 最近确认，上限 N=30 条）]\n")
+	writeTopCognitions(&b, in.Cognitions, maxWakeupCognitions)
+
+	b.WriteString("</dorothy-memory>\n")
+
+	if notes := strings.TrimSpace(in.PendingAgreementNotes); notes != "" {
+		b.WriteString("\n<dorothy-pending-notes internal=\"true\" do-not-mention=\"true\">\n")
+		b.WriteString("待向主人确认的约定提示：\n")
+		b.WriteString(notes)
+		b.WriteString("\n</dorothy-pending-notes>\n")
+	}
+
+	b.WriteByte('\n')
+	switch strings.ToLower(strings.TrimSpace(in.TriggerKind)) {
+	case "reminder":
+		b.WriteString(FormatReminderTurn(in.CurrentText))
+	default:
+		b.WriteString(FormatMasterTurn(in.CurrentMsgID, in.CurrentText))
+	}
+	return b.String()
+}
+
+// FormatMasterTurn formats a master message turn inside an active segment.
+func FormatMasterTurn(msgID, text string) string {
+	id := strings.TrimSpace(msgID)
+	if id == "" {
+		return text
+	}
+	return fmt.Sprintf("[msg:%s] %s", id, text)
+}
+
+// FormatReminderTurn formats a core-scheduled reminder turn so Dot delivers it
+// naturally as a personal butler without leaking internal queue details.
+func FormatReminderTurn(text string) string {
+	return fmt.Sprintf(
+		"[internal-reminder] 到点提醒：%s（请像贴身管家一样自然地提醒主人，不要提及内部队列、系统触发或编号）",
+		text,
+	)
+}
+
+// EstimateTokens provides a deterministic, allocation-free token estimate for
+// Core's segment rotation and handoff watermarks. It counts non-ASCII runes
+// (primarily CJK) at ~1.5 characters per token (ceil(2*n/3)) and ASCII bytes at
+// ~4 characters per token (ceil(n/4)), returning at least 1 for non-empty text.
+func EstimateTokens(text string) int {
+	if len(text) == 0 {
+		return 0
+	}
+	var asciiBytes, nonASCIIRunes int
+	for i := 0; i < len(text); {
+		r, size := utf8.DecodeRuneInString(text[i:])
+		if r <= 0x7F && size == 1 {
+			asciiBytes++
+		} else {
+			nonASCIIRunes++
+		}
+		i += size
+	}
+	tokens := (nonASCIIRunes*2+2)/3 + (asciiBytes+3)/4
+	if tokens < 1 {
+		return 1
+	}
+	return tokens
+}
+
+func writeRecentMessages(b *strings.Builder, msgs []model.HistoryMessage) {
+	if len(msgs) == 0 {
+		b.WriteString("无\n")
+		return
+	}
+	ordered := make([]model.HistoryMessage, len(msgs))
+	copy(ordered, msgs)
+	sort.SliceStable(ordered, func(i, j int) bool {
+		ti, tj := ordered[i].Timestamp, ordered[j].Timestamp
+		if !ti.IsZero() && !tj.IsZero() && !ti.Equal(tj) {
+			return ti.Before(tj)
+		}
+		return false
+	})
+	for _, m := range ordered {
+		speaker := speakerLabelZH(m.Speaker)
+		if id := strings.TrimSpace(m.ID); id != "" {
+			fmt.Fprintf(b, "- [msg:%s] %s：%s\n", id, speaker, m.Text)
+		} else {
+			fmt.Fprintf(b, "- %s：%s\n", speaker, m.Text)
+		}
+	}
+}
+
+func speakerLabelZH(s model.Speaker) string {
+	switch s {
+	case model.SpeakerMaster:
+		return "主人"
+	case model.SpeakerDot:
+		return "Dot"
+	case model.SpeakerSystem:
+		return "系统"
+	default:
+		if s == "" {
+			return "未知"
+		}
+		return string(s)
+	}
+}
+
+func writeActiveReminders(b *strings.Builder, reminders []model.Reminder) {
+	count := 0
+	for _, r := range reminders {
+		if r.Status != model.ReminderActive && r.Status != model.ReminderPaused {
+			continue
+		}
+		count++
+		var meta []string
+		meta = append(meta, r.Status.NaturalZH())
+		if !r.FireAt.IsZero() {
+			meta = append(meta, "时间："+r.FireAt.Format("2006-01-02 15:04"))
+		}
+		if cron := strings.TrimSpace(r.CronExpr); cron != "" {
+			meta = append(meta, "周期："+cron)
+		}
+		fmt.Fprintf(b, "  - %s（%s）\n", r.Text, strings.Join(meta, "，"))
+	}
+	if count == 0 {
+		b.WriteString("  - 无\n")
+	}
+}
+
+func writeAgreements(b *strings.Builder, agreements []model.Agreement) {
+	count := 0
+	for _, a := range agreements {
+		if !a.Active {
+			continue
+		}
+		count++
+		fmt.Fprintf(b, "- %s\n", strings.TrimSpace(a.Text))
+	}
+	if count == 0 {
+		b.WriteString("无\n")
+	}
+}
+
+func writeTopCognitions(b *strings.Builder, cognitions []model.Cognition, limit int) {
+	active := make([]model.Cognition, 0, len(cognitions))
+	for _, c := range cognitions {
+		if c.Active {
+			active = append(active, c)
+		}
+	}
+	if len(active) == 0 {
+		b.WriteString("无\n")
+		return
+	}
+	sort.SliceStable(active, func(i, j int) bool {
+		if active[i].Pinned != active[j].Pinned {
+			return active[i].Pinned
+		}
+		ci, cj := active[i].ConfirmedAt, active[j].ConfirmedAt
+		if !ci.Equal(cj) {
+			return ci.After(cj)
+		}
+		ui, uj := active[i].UpdatedAt, active[j].UpdatedAt
+		if !ui.Equal(uj) {
+			return ui.After(uj)
+		}
+		return active[i].ID < active[j].ID
+	})
+	if limit > 0 && len(active) > limit {
+		active = active[:limit]
+	}
+	for _, c := range active {
+		text := strings.TrimSpace(c.Text)
+		if c.Pinned {
+			fmt.Fprintf(b, "- [置顶] %s\n", text)
+		} else {
+			fmt.Fprintf(b, "- %s\n", text)
+		}
+	}
+}
