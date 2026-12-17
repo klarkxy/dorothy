@@ -1,0 +1,181 @@
+// Package model defines Dorothy's shared serializable data shapes, configuration,
+// and UI/CLI protocol DTOs. It depends strictly on the Go standard library so
+// every internal package can import it without cycles or external dependency weight.
+package model
+
+import "time"
+
+// Speaker identifies who produced a message in the continuous history log.
+type Speaker string
+
+const (
+	SpeakerMaster Speaker = "master"
+	SpeakerDot    Speaker = "dot"
+	SpeakerSystem Speaker = "system"
+)
+
+// HistoryMessage is a single append-only entry recorded in daily history markdown.
+type HistoryMessage struct {
+	ID            string    `json:"id"`
+	Timestamp     time.Time `json:"timestamp"`
+	Speaker       Speaker   `json:"speaker"`
+	Text          string    `json:"text"`
+	ResultSummary string    `json:"result_summary,omitempty"`
+	SegmentID     string    `json:"segment_id,omitempty"`
+}
+
+// HistorySearchHit represents a match returned by history search across daily markdown files.
+type HistorySearchHit struct {
+	MsgID     string    `json:"msg_id"`
+	Date      string    `json:"date"`
+	Timestamp time.Time `json:"timestamp"`
+	Speaker   Speaker   `json:"speaker"`
+	Text      string    `json:"text"`
+	Snippet   string    `json:"snippet"`
+}
+
+// Agreement is a standing rule explicitly established by the master, linked to a verified
+// master history message ID (D18, D27, D41).
+type Agreement struct {
+	ID          string    `json:"id"`
+	Text        string    `json:"text"`
+	SourceMsgID string    `json:"source_msg_id"`
+	SourceQuote string    `json:"source_quote,omitempty"`
+	CreatedAt   time.Time `json:"created_at"`
+	UpdatedAt   time.Time `json:"updated_at"`
+	Active      bool      `json:"active"`
+}
+
+// CognitionVersion captures one immutable historical revision of a Cognition entry.
+type CognitionVersion struct {
+	Version   int       `json:"version"`
+	Text      string    `json:"text"`
+	Reason    string    `json:"reason,omitempty"`
+	UpdatedAt time.Time `json:"updated_at"`
+	Source    string    `json:"source,omitempty"`
+}
+
+// Cognition is a versioned long-term understanding maintained by Dot or the dream pass (D18, D37).
+type Cognition struct {
+	ID          string             `json:"id"`
+	Text        string             `json:"text"`
+	Version     int                `json:"version"`
+	Pinned      bool               `json:"pinned"`
+	Active      bool               `json:"active"`
+	CreatedAt   time.Time          `json:"created_at"`
+	ConfirmedAt time.Time          `json:"confirmed_at"`
+	UpdatedAt   time.Time          `json:"updated_at"`
+	History     []CognitionVersion `json:"history,omitempty"`
+}
+
+// DreamOp is a single structured mutation proposed by a background dream pass.
+type DreamOp struct {
+	Op     string `json:"op"`
+	ID     string `json:"id,omitempty"`
+	Text   string `json:"text,omitempty"`
+	Reason string `json:"reason,omitempty"`
+}
+
+// DreamResult is the JSON payload produced by the background dream reflection pass.
+type DreamResult struct {
+	Ops            []DreamOp `json:"ops"`
+	AgreementNotes string    `json:"agreement_notes,omitempty"`
+}
+
+// DreamState tracks scheduling, optimistic locking, and pending notes for dream passes.
+type DreamState struct {
+	LastDreamAt           time.Time `json:"last_dream_at,omitempty"`
+	LastDreamHistoryMsgID string    `json:"last_dream_history_msg_id,omitempty"`
+	LastFailureAt         time.Time `json:"last_failure_at,omitempty"`
+	CognitionStoreVersion int64     `json:"cognition_store_version"`
+	PendingAgreementNotes string    `json:"pending_agreement_notes,omitempty"`
+}
+
+// ReminderStatus represents the lifecycle state of a Reminder.
+type ReminderStatus string
+
+const (
+	ReminderActive    ReminderStatus = "active"
+	ReminderPaused    ReminderStatus = "paused"
+	ReminderFired     ReminderStatus = "fired"
+	ReminderCancelled ReminderStatus = "cancelled"
+)
+
+// NaturalZH returns the natural Chinese status description used in dynamic memory
+// snapshots so internal English enum identifiers do not leak into Dot's replies (D40).
+func (s ReminderStatus) NaturalZH() string {
+	switch s {
+	case ReminderActive:
+		return "进行中"
+	case ReminderPaused:
+		return "已暂停"
+	case ReminderFired:
+		return "已触发"
+	case ReminderCancelled:
+		return "已取消"
+	default:
+		return string(s)
+	}
+}
+
+// Reminder represents a one-shot or recurring scheduled reminder owned by Dorothy Core (D20, D37).
+type Reminder struct {
+	ID          string         `json:"id"`
+	Text        string         `json:"text"`
+	FireAt      time.Time      `json:"fire_at,omitempty"`
+	CronExpr    string         `json:"cron_expr,omitempty"`
+	Status      ReminderStatus `json:"status"`
+	CreatedAt   time.Time      `json:"created_at"`
+	LastFiredAt time.Time      `json:"last_fired_at,omitempty"`
+	UpdatedAt   time.Time      `json:"updated_at"`
+}
+
+// QueueItemKind identifies the event category in the persistent main queue (D20).
+type QueueItemKind string
+
+const (
+	QueueMasterMessage QueueItemKind = "master_message"
+	QueueReminderFired QueueItemKind = "reminder_fired"
+	QueueDreamTick     QueueItemKind = "dream_tick"
+	QueueRotateSegment QueueItemKind = "rotate_segment"
+	QueueSystemEvent   QueueItemKind = "system_event"
+)
+
+// QueueItemStatus identifies the processing state of a persistent queue item.
+type QueueItemStatus string
+
+const (
+	QueuePending    QueueItemStatus = "pending"
+	QueueProcessing QueueItemStatus = "processing"
+	QueueDone       QueueItemStatus = "done"
+	QueueFailed     QueueItemStatus = "failed"
+)
+
+// QueueItem is a persisted work item processed sequentially by the main conversation loop.
+type QueueItem struct {
+	ID        string          `json:"id"`
+	Kind      QueueItemKind   `json:"kind"`
+	Status    QueueItemStatus `json:"status"`
+	Payload   string          `json:"payload"`
+	RefID     string          `json:"ref_id,omitempty"`
+	CreatedAt time.Time       `json:"created_at"`
+	UpdatedAt time.Time       `json:"updated_at"`
+	Attempts  int             `json:"attempts"`
+	LastError string          `json:"last_error,omitempty"`
+}
+
+// SegmentState tracks the active hidden ACP conversation segment and its handoff metadata (D8, D14, D40).
+type SegmentState struct {
+	SegmentID        string      `json:"segment_id"`
+	ACPSessionID     string      `json:"acp_session_id,omitempty"`
+	Harness          HarnessKind `json:"harness"`
+	Model            string      `json:"model,omitempty"`
+	CreatedAt        time.Time   `json:"created_at"`
+	LastReplyAt      time.Time   `json:"last_reply_at,omitempty"`
+	TurnCount        int         `json:"turn_count"`
+	EstimatedTokens  int         `json:"estimated_tokens"`
+	HandoffSummary   string      `json:"handoff_summary,omitempty"`
+	LastHistoryMsgID string      `json:"last_history_msg_id,omitempty"`
+	NeedsRotation    bool        `json:"needs_rotation"`
+	RotationReason   string      `json:"rotation_reason,omitempty"`
+}

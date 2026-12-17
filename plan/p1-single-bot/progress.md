@@ -34,3 +34,16 @@
 ### 下一步
 - 提交实测报告与定案文档（首个可验证提交）。
 - 设计阶段 1 完整数据形状与互不重叠的 Go 包边界，先搭建 `go.mod` 与共享类型脚手架，再并行派发各包实现。
+
+## 2026-12-17 17:10 — 完成数据形状与包边界脚手架（`internal/model`）
+
+### 做了什么
+- 建立 Go 模块 `dorothy`（`go 1.27.3` via `GOTOOLCHAIN=auto`），锁定四个实测通过的核心依赖：`bbolt v1.4.3`、`coder/acp-go-sdk v0.20.0`、`modelcontextprotocol/go-sdk v1.9.1`、`egoist/mygo v0.10.0`。
+- 完成纯标准库零依赖的共享数据契约 `internal/model`（`types.go`、`config.go`、`protocol.go`、`model_test.go`），覆盖全部领域模型、配置读写、UI ↔ Core 可序列化 `Command`/`Event` 边界与 `doro` HTTP IPC DTO，单元测试全通。
+- 输出完整包边界与协议规格文档 [architecture.md](architecture.md)，划分 8 个互不重叠的内部包与 2 个可执行入口（`cmd/dorothy`、`cmd/doro`）。
+
+### 结论
+- 共享契约已稳定，Wave 1 四个底层包（`storage`、`persona`、`acpclient`、`browser`）完全解耦，可并行实现与单测。
+
+### 下一步
+- 并行启动 Wave 1 四个包的实现与单测，验收后提交并推进 Wave 2（`core`、`cli`、`ui`）。
