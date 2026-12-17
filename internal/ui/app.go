@@ -75,7 +75,7 @@ func Run(bridge CoreBridge, opts RunOptions) error {
 			MinHeight:         minHeight,
 			TitleBarStyle:     mygo.TitleBarHidden,
 			HideWindowButtons: true,
-			BackgroundColor:   "light-dark(#FAFAFB, #131519)",
+			BackgroundColor:   "light-dark(#F6F4EF, #171614)",
 			Content:           ui.View(st.Render),
 		})
 		_ = win.SetIcon(iconPNG)
