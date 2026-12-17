@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
 	"strings"
 	"time"
 
@@ -23,13 +24,20 @@ const (
 // initial session, explicit NeedsRotation flag, harness/model mismatch,
 // calendar day rollover, or idle expiry above token threshold.
 func needsRotationBeforeDelivery(seg model.SegmentState, cfg model.AppConfig, now time.Time) (bool, string) {
-	if strings.TrimSpace(seg.ACPSessionID) == "" || strings.TrimSpace(seg.SegmentID) == "" {
+	if strings.TrimSpace(seg.SegmentID) == "" {
 		return true, "initial_session"
 	}
 	if seg.NeedsRotation {
 		reason := strings.TrimSpace(seg.RotationReason)
 		if reason == "" {
 			reason = "needs_rotation"
+		}
+		return true, reason
+	}
+	if strings.TrimSpace(seg.ACPSessionID) == "" {
+		reason := strings.TrimSpace(seg.RotationReason)
+		if reason == "" {
+			reason = "initial_session"
 		}
 		return true, reason
 	}
@@ -96,6 +104,7 @@ func (e *Engine) deliverTurn(ctx context.Context, triggerKind, msgID, text strin
 
 	// Branch 2: Rotate into a fresh ACP segment with 3-tense wakeup.
 	if shouldRotate {
+		prevSegID := strings.TrimSpace(seg.SegmentID)
 		handoff := seg.HandoffSummary
 		if e.acpClient != nil && e.acpClient.Alive() && seg.ACPSessionID != "" && seg.TurnCount > 0 {
 			if fresh, hErr := e.generateHandoffLocked(ctx, seg.ACPSessionID); hErr == nil && strings.TrimSpace(fresh) != "" {
@@ -143,6 +152,23 @@ func (e *Engine) deliverTurn(ctx context.Context, triggerKind, msgID, text strin
 			return err
 		}
 		isFreshSegment = true
+
+		// Record a segment divider only when rotating after at least one prior segment.
+		if prevSegID != "" && e.history != nil {
+			if rotMsg, appendErr := e.history.AppendMessage(model.HistoryMessage{
+				Speaker:        model.SpeakerSystem,
+				Kind:           model.MessageKindSegment,
+				Text:           formatSegmentRotationText(reason),
+				SegmentID:      newSegID,
+				RotationReason: reason,
+			}); appendErr == nil {
+				e.broadcast(model.Event{
+					Kind:      model.EventMessageAdded,
+					Timestamp: e.now().UTC(),
+					Message:   &rotMsg,
+				})
+			}
+		}
 	}
 
 	client := e.acpClient
@@ -168,6 +194,7 @@ func (e *Engine) deliverTurn(ctx context.Context, triggerKind, msgID, text strin
 		consumedPendingNotes = strings.TrimSpace(dreamState.PendingAgreementNotes)
 		promptText = persona.BuildWakeupPrompt(persona.WakeupInput{
 			Now:                   now,
+			Address:               cfg.Address,
 			HandoffSummary:        seg.HandoffSummary,
 			RecentMessages:        recentMsgs,
 			Reminders:             reminders,
@@ -180,7 +207,7 @@ func (e *Engine) deliverTurn(ctx context.Context, triggerKind, msgID, text strin
 			CurrentText:           text,
 		})
 	} else if triggerKind == "reminder" {
-		promptText = persona.FormatReminderTurn(text)
+		promptText = persona.FormatReminderTurnWithAddress(text, cfg.Address)
 	} else {
 		promptText = persona.FormatMasterTurn(msgID, text)
 	}
@@ -193,8 +220,12 @@ func (e *Engine) deliverTurn(ctx context.Context, triggerKind, msgID, text strin
 	}()
 
 	var replyBuf strings.Builder
+	var thoughtBuf strings.Builder
+	var thoughtStart, thoughtEnd time.Time
 	var toolsRun []string
 	toolsSeen := make(map[string]struct{})
+	toolOrder := make([]string, 0)
+	toolSteps := make(map[string]*model.ToolStep)
 	recordTool := func(label string) {
 		label = strings.TrimSpace(label)
 		if label == "" {
@@ -206,24 +237,79 @@ func (e *Engine) deliverTurn(ctx context.Context, triggerKind, msgID, text strin
 		toolsSeen[label] = struct{}{}
 		toolsRun = append(toolsRun, label)
 	}
+	updateToolStep := func(ev model.TurnEvent, ts time.Time) {
+		stepID := strings.TrimSpace(ev.ToolCallID)
+		if stepID == "" {
+			if ev.Type == model.TurnEventToolUpdate && len(toolOrder) > 0 {
+				stepID = toolOrder[len(toolOrder)-1]
+			} else {
+				stepID = fmt.Sprintf("tool-%d", len(toolOrder)+1)
+			}
+		}
+		step, ok := toolSteps[stepID]
+		if !ok {
+			step = &model.ToolStep{
+				ID:        stepID,
+				StartedAt: ts,
+			}
+			toolSteps[stepID] = step
+			toolOrder = append(toolOrder, stepID)
+		}
+		if ev.ToolTitle != "" {
+			step.Title = ev.ToolTitle
+		}
+		if ev.ToolKind != "" {
+			step.Kind = ev.ToolKind
+		}
+		if ev.ToolStatus != "" {
+			step.Status = ev.ToolStatus
+		}
+		if ev.ToolInput != "" {
+			step.Input = ev.ToolInput
+		}
+		if ev.ToolOutput != "" {
+			step.Output = ev.ToolOutput
+		}
+		if isTerminalToolStatus(ev.ToolStatus) && step.FinishedAt.IsZero() {
+			step.FinishedAt = ts
+		}
+	}
 
 	stopReason, promptErr := client.Prompt(turnCtx, seg.ACPSessionID, promptText, func(ev model.TurnEvent) {
 		evCopy := ev
+		nowUTC := e.now().UTC()
 		switch ev.Type {
 		case model.TurnEventTextDelta:
 			replyBuf.WriteString(ev.Text)
 			e.broadcast(model.Event{
 				Kind:      model.EventTurnDelta,
-				Timestamp: e.now().UTC(),
+				Timestamp: nowUTC,
 				Turn:      &evCopy,
 			})
 		case model.TurnEventThoughtDelta:
+			if thoughtStart.IsZero() {
+				thoughtStart = nowUTC
+			}
+			thoughtEnd = nowUTC
+			thoughtBuf.WriteString(ev.Text)
 			e.broadcast(model.Event{
 				Kind:      model.EventTurnDelta,
-				Timestamp: e.now().UTC(),
+				Timestamp: nowUTC,
 				Turn:      &evCopy,
 			})
-		case model.TurnEventToolStart, model.TurnEventToolUpdate, model.TurnEventPermissionAutoAllowed:
+		case model.TurnEventToolStart, model.TurnEventToolUpdate:
+			label := ev.ToolTitle
+			if label == "" {
+				label = ev.ToolKind
+			}
+			recordTool(label)
+			updateToolStep(ev, nowUTC)
+			e.broadcast(model.Event{
+				Kind:      model.EventTurnTool,
+				Timestamp: nowUTC,
+				Turn:      &evCopy,
+			})
+		case model.TurnEventPermissionAutoAllowed:
 			label := ev.ToolTitle
 			if label == "" {
 				label = ev.ToolKind
@@ -231,7 +317,13 @@ func (e *Engine) deliverTurn(ctx context.Context, triggerKind, msgID, text strin
 			recordTool(label)
 			e.broadcast(model.Event{
 				Kind:      model.EventTurnTool,
-				Timestamp: e.now().UTC(),
+				Timestamp: nowUTC,
+				Turn:      &evCopy,
+			})
+		case model.TurnEventPlan:
+			e.broadcast(model.Event{
+				Kind:      model.EventTurnPlan,
+				Timestamp: nowUTC,
 				Turn:      &evCopy,
 			})
 		case model.TurnEventError:
@@ -250,27 +342,52 @@ func (e *Engine) deliverTurn(ctx context.Context, triggerKind, msgID, text strin
 				Timestamp: e.now().UTC(),
 				Turn:      &doneEv,
 			})
+		} else if !errors.Is(promptErr, context.Canceled) && ctx.Err() == nil && e.history != nil {
+			if errMsg, appendErr := e.history.AppendMessage(model.HistoryMessage{
+				Speaker:   model.SpeakerSystem,
+				Kind:      model.MessageKindError,
+				Text:      promptErr.Error(),
+				SegmentID: seg.SegmentID,
+			}); appendErr == nil {
+				e.broadcast(model.Event{
+					Kind:      model.EventMessageAdded,
+					Timestamp: e.now().UTC(),
+					Message:   &errMsg,
+				})
+			}
 		}
 		e.emitError(fmt.Sprintf("agent prompt failed: %v", promptErr))
 		return promptErr
 	}
 
+	doneTime := e.now().UTC()
 	doneEv := model.TurnEvent{
 		Type:       model.TurnEventTurnDone,
 		StopReason: stopReason,
 	}
 	e.broadcast(model.Event{
 		Kind:      model.EventTurnDone,
-		Timestamp: e.now().UTC(),
+		Timestamp: doneTime,
 		Turn:      &doneEv,
 	})
 
 	replyText := strings.TrimSpace(replyBuf.String())
 	resultSummary := formatToolSummary(toolsRun)
+	thoughtText := strings.TrimSpace(thoughtBuf.String())
+	thoughtSeconds := computeThoughtSeconds(thoughtText, thoughtStart, thoughtEnd)
+	steps := finalizeToolSteps(toolOrder, toolSteps, doneTime)
 
 	var dotMsg model.HistoryMessage
 	if replyText != "" {
-		dotMsg, err = e.history.Append(model.SpeakerDot, replyText, seg.SegmentID, resultSummary)
+		dotMsg, err = e.history.AppendMessage(model.HistoryMessage{
+			Speaker:        model.SpeakerDot,
+			Text:           replyText,
+			SegmentID:      seg.SegmentID,
+			ResultSummary:  resultSummary,
+			Thought:        thoughtText,
+			ThoughtSeconds: thoughtSeconds,
+			Tools:          steps,
+		})
 		if err != nil {
 			e.emitError(fmt.Sprintf("append dot reply: %v", err))
 			return err
@@ -518,13 +635,16 @@ func (e *Engine) recentMessagesExcluding(limit int, excludeMsgID string) []model
 	if limit <= 0 {
 		limit = defaultRecentTurns
 	}
-	msgs, err := e.history.Recent(limit + 1)
+	msgs, err := e.history.Recent(limit*3 + 4)
 	if err != nil || len(msgs) == 0 {
 		return nil
 	}
 	filtered := make([]model.HistoryMessage, 0, len(msgs))
 	for _, m := range msgs {
 		if excludeMsgID != "" && m.ID == excludeMsgID {
+			continue
+		}
+		if m.Kind == model.MessageKindSegment || m.Kind == model.MessageKindError {
 			continue
 		}
 		filtered = append(filtered, m)
@@ -561,4 +681,59 @@ func formatToolSummary(tools []string) string {
 		summary = string(runes[:maxSummaryLength-3]) + "..."
 	}
 	return summary
+}
+
+func isTerminalToolStatus(status string) bool {
+	switch strings.ToLower(strings.TrimSpace(status)) {
+	case "completed", "done", "failed", "error", "cancelled", "canceled":
+		return true
+	default:
+		return false
+	}
+}
+
+func computeThoughtSeconds(thoughtText string, start, end time.Time) int {
+	if thoughtText == "" || start.IsZero() {
+		return 0
+	}
+	dur := end.Sub(start)
+	secs := int(math.Round(dur.Seconds()))
+	if secs < 1 {
+		return 1
+	}
+	return secs
+}
+
+func finalizeToolSteps(order []string, byID map[string]*model.ToolStep, doneAt time.Time) []model.ToolStep {
+	if len(order) == 0 {
+		return nil
+	}
+	out := make([]model.ToolStep, 0, len(order))
+	for _, id := range order {
+		st, ok := byID[id]
+		if !ok || st == nil {
+			continue
+		}
+		copyStep := *st
+		if copyStep.FinishedAt.IsZero() {
+			copyStep.FinishedAt = doneAt
+		}
+		out = append(out, copyStep)
+	}
+	return out
+}
+
+func formatSegmentRotationText(reason string) string {
+	switch strings.TrimSpace(reason) {
+	case "harness_switched":
+		return "已切换对话引擎，延续上下文"
+	case "model_switched":
+		return "已切换模型，延续上下文"
+	case "day_rollover":
+		return "新的一天，已延续对话上下文"
+	case "memory_updated", "dream_updated":
+		return "记忆已更新，已延续对话上下文"
+	default:
+		return "已开启新对话段，延续上下文"
+	}
 }
