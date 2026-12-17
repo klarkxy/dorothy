@@ -149,6 +149,9 @@ func NewEngine(opts EngineOptions) (*Engine, error) {
 	if strings.TrimSpace(cfg.Theme) == "" {
 		cfg.Theme = "system"
 	}
+	cfg.Address = model.NormalizeAddress(cfg.Address)
+	cfg.FontSize = model.ClampFontSize(cfg.FontSize)
+	cfg.FontFamily = strings.TrimSpace(cfg.FontFamily)
 
 	if cfgPath == "" {
 		cfgPath = filepath.Join(cfg.DataDir, "config.json")
@@ -240,7 +243,10 @@ func (e *Engine) Start(ctx context.Context) error {
 		return fmt.Errorf("core: open history log: %w", err)
 	}
 
-	if err := persona.SyncWorkspaceFiles(cfg.WorkspaceDir); err != nil {
+	if err := persona.SyncWorkspaceFilesWithOptions(cfg.WorkspaceDir, persona.WorkspaceOptions{
+		Address:      cfg.Address,
+		EnableDeepUI: cfg.EnableDeepUI,
+	}); err != nil {
 		_ = store.Close()
 		e.lifeMu.Unlock()
 		return fmt.Errorf("core: sync workspace files: %w", err)
@@ -652,13 +658,19 @@ func (e *Engine) applyConfigUpdate(next model.AppConfig, reason string) error {
 			next.Theme = "system"
 		}
 	}
+	next.Address = model.NormalizeAddress(next.Address)
+	next.FontSize = model.ClampFontSize(next.FontSize)
+	next.FontFamily = strings.TrimSpace(next.FontFamily)
 
 	if err := model.SaveConfig(e.configPath, next); err != nil {
 		return fmt.Errorf("core: save config: %w", err)
 	}
 
-	if next.WorkspaceDir != oldCfg.WorkspaceDir {
-		if err := persona.SyncWorkspaceFiles(next.WorkspaceDir); err != nil {
+	if next.WorkspaceDir != oldCfg.WorkspaceDir || next.Address != oldCfg.Address || next.EnableDeepUI != oldCfg.EnableDeepUI {
+		if err := persona.SyncWorkspaceFilesWithOptions(next.WorkspaceDir, persona.WorkspaceOptions{
+			Address:      next.Address,
+			EnableDeepUI: next.EnableDeepUI,
+		}); err != nil {
 			return fmt.Errorf("core: sync workspace files: %w", err)
 		}
 	}

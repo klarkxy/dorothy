@@ -14,14 +14,49 @@ const (
 	SpeakerSystem Speaker = "system"
 )
 
+// MessageKind classifies special chat stream entries alongside normal chat messages.
+type MessageKind string
+
+const (
+	MessageKindChat     MessageKind = ""
+	MessageKindSegment  MessageKind = "segment"
+	MessageKindReminder MessageKind = "reminder"
+	MessageKindError    MessageKind = "error"
+)
+
+// ToolStep records one tool invocation performed during a turn for process visibility.
+type ToolStep struct {
+	ID         string    `json:"id,omitempty"`
+	Title      string    `json:"title,omitempty"`
+	Kind       string    `json:"kind,omitempty"`
+	Status     string    `json:"status,omitempty"`
+	Input      string    `json:"input,omitempty"`
+	Output     string    `json:"output,omitempty"`
+	StartedAt  time.Time `json:"started_at,omitempty"`
+	FinishedAt time.Time `json:"finished_at,omitempty"`
+}
+
+// PlanEntry represents one step in an ACP agent's execution plan.
+type PlanEntry struct {
+	Content  string `json:"content"`
+	Priority string `json:"priority,omitempty"`
+	Status   string `json:"status,omitempty"`
+}
+
 // HistoryMessage is a single append-only entry recorded in daily history markdown.
 type HistoryMessage struct {
-	ID            string    `json:"id"`
-	Timestamp     time.Time `json:"timestamp"`
-	Speaker       Speaker   `json:"speaker"`
-	Text          string    `json:"text"`
-	ResultSummary string    `json:"result_summary,omitempty"`
-	SegmentID     string    `json:"segment_id,omitempty"`
+	ID             string      `json:"id"`
+	Timestamp      time.Time   `json:"timestamp"`
+	Speaker        Speaker     `json:"speaker"`
+	Text           string      `json:"text"`
+	ResultSummary  string      `json:"result_summary,omitempty"`
+	SegmentID      string      `json:"segment_id,omitempty"`
+	Kind           MessageKind `json:"kind,omitempty"`
+	Thought        string      `json:"thought,omitempty"`
+	ThoughtSeconds int         `json:"thought_seconds,omitempty"`
+	Tools          []ToolStep  `json:"tools,omitempty"`
+	ReminderID     string      `json:"reminder_id,omitempty"`
+	RotationReason string      `json:"rotation_reason,omitempty"`
 }
 
 // HistorySearchHit represents a match returned by history search across daily markdown files.

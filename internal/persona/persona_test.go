@@ -401,3 +401,92 @@ func TestEstimateTokens(t *testing.T) {
 		t.Errorf("EstimateTokens is non-deterministic")
 	}
 }
+
+func TestSyncWorkspaceFilesWithOptionsAndWakeupAddress(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "workspace")
+
+	// 1. Default SyncWorkspaceFiles enables Deep View and uses default address "主人".
+	if err := SyncWorkspaceFiles(dir); err != nil {
+		t.Fatalf("SyncWorkspaceFiles: %v", err)
+	}
+	rawDefault, err := os.ReadFile(filepath.Join(dir, "AGENTS.md"))
+	if err != nil {
+		t.Fatalf("read default AGENTS.md: %v", err)
+	}
+	defaultContent := string(rawDefault)
+	for _, want := range []string{
+		"称呼主人为“主人”",
+		"## Deep View 卡片界面（```deepui）",
+		"Stack(children)",
+		"Row(children)",
+		"Tabs(label, children)",
+		"Text(text, tone?)",
+		"Callout(text, tone?)",
+		"Badge(text, tone?)",
+		"Metric(label, value, unit?, tone?, caption?)",
+		"Progress(label, percent, tone?)",
+		"Steps(items)",
+		"Sources(items)",
+		"Table(columns, rows, caption?)",
+		"Chart(kind, categories, series, unit?, caption?)",
+		"Flow(nodes, edges, caption?)",
+		"Slider(label, min, max, value, step?, unit?)",
+		"Number(label, value, min?, max?, step?, unit?)",
+		"Choice(label, options, value?)",
+		"Toggle(label, value)",
+		"Input(label, placeholder?, value?)",
+		"Options(options)",
+		"Submit(label?)",
+		"title = \"调用链与性能对比\"",
+		"title = \"资源月度估算\"",
+	} {
+		if !strings.Contains(defaultContent, want) {
+			t.Errorf("default AGENTS.md missing %q", want)
+		}
+	}
+	for _, forbidden := range []string{"deepui-html", "show_canvas", "Math({", "Map({"} {
+		if strings.Contains(defaultContent, forbidden) {
+			t.Errorf("default AGENTS.md should not mention unsupported feature %q", forbidden)
+		}
+	}
+
+	// 2. Custom address + EnableDeepUI=false updates AGENTS.md accordingly.
+	if err := SyncWorkspaceFilesWithOptions(dir, WorkspaceOptions{
+		Address:      "阿明",
+		EnableDeepUI: false,
+	}); err != nil {
+		t.Fatalf("SyncWorkspaceFilesWithOptions: %v", err)
+	}
+	rawCustom, err := os.ReadFile(filepath.Join(dir, "AGENTS.md"))
+	if err != nil {
+		t.Fatalf("read custom AGENTS.md: %v", err)
+	}
+	customContent := string(rawCustom)
+	if !strings.Contains(customContent, "称呼主人为“阿明”") {
+		t.Errorf("custom AGENTS.md missing custom address:\n%s", customContent)
+	}
+	if strings.Contains(customContent, "## Deep View 卡片界面") {
+		t.Errorf("custom AGENTS.md should omit Deep View section when EnableDeepUI=false")
+	}
+
+	// 3. WakeupInput.Address updates speaker label, pending notes, and reminder trigger.
+	prompt := BuildWakeupPrompt(WakeupInput{
+		Now:     time.Date(2026, 12, 17, 10, 0, 0, 0, time.UTC),
+		Address: "老板",
+		RecentMessages: []model.HistoryMessage{
+			{ID: "2026-12-17#001", Speaker: model.SpeakerMaster, Text: "查一下进度"},
+		},
+		PendingAgreementNotes: "确认报告格式",
+		TriggerKind:           "reminder",
+		CurrentText:           "站会",
+	})
+	for _, want := range []string{
+		"- [msg:2026-12-17#001] 老板：查一下进度",
+		"待向老板确认的约定提示：",
+		"自然地提醒老板",
+	} {
+		if !strings.Contains(prompt, want) {
+			t.Errorf("wakeup prompt with custom address missing %q:\n%s", want, prompt)
+		}
+	}
+}

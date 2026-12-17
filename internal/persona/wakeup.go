@@ -16,6 +16,7 @@ const maxWakeupCognitions = 30
 // bootstrap the first turn of a new hidden ACP conversation segment.
 type WakeupInput struct {
 	Now                   time.Time
+	Address               string
 	HandoffSummary        string
 	RecentMessages        []model.HistoryMessage
 	Reminders             []model.Reminder
@@ -35,6 +36,7 @@ func BuildWakeupPrompt(in WakeupInput) string {
 	if now.IsZero() {
 		now = time.Now()
 	}
+	addr := model.NormalizeAddress(in.Address)
 
 	var b strings.Builder
 	b.WriteString("<dorothy-memory internal=\"true\" do-not-mention=\"true\">\n")
@@ -50,7 +52,7 @@ func BuildWakeupPrompt(in WakeupInput) string {
 	}
 
 	b.WriteString("\n[过去 · 刚才的几句对话（原文，按时间从旧到新）]\n")
-	writeRecentMessages(&b, in.RecentMessages)
+	writeRecentMessages(&b, in.RecentMessages, addr)
 
 	fmt.Fprintf(&b, "\n[现在 · 当前生效状态（%s）]\n", now.Format(time.RFC3339))
 	b.WriteString("- 活跃提醒与定时：\n")
@@ -75,7 +77,7 @@ func BuildWakeupPrompt(in WakeupInput) string {
 
 	if notes := strings.TrimSpace(in.PendingAgreementNotes); notes != "" {
 		b.WriteString("\n<dorothy-pending-notes internal=\"true\" do-not-mention=\"true\">\n")
-		b.WriteString("待向主人确认的约定提示：\n")
+		fmt.Fprintf(&b, "待向%s确认的约定提示：\n", addr)
 		b.WriteString(notes)
 		b.WriteString("\n</dorothy-pending-notes>\n")
 	}
@@ -83,7 +85,7 @@ func BuildWakeupPrompt(in WakeupInput) string {
 	b.WriteByte('\n')
 	switch strings.ToLower(strings.TrimSpace(in.TriggerKind)) {
 	case "reminder":
-		b.WriteString(FormatReminderTurn(in.CurrentText))
+		b.WriteString(FormatReminderTurnWithAddress(in.CurrentText, addr))
 	default:
 		b.WriteString(FormatMasterTurn(in.CurrentMsgID, in.CurrentText))
 	}
@@ -102,9 +104,17 @@ func FormatMasterTurn(msgID, text string) string {
 // FormatReminderTurn formats a core-scheduled reminder turn so Dot delivers it
 // naturally as a personal butler without leaking internal queue details.
 func FormatReminderTurn(text string) string {
+	return FormatReminderTurnWithAddress(text, model.DefaultAddress)
+}
+
+// FormatReminderTurnWithAddress formats a core-scheduled reminder turn using
+// the user's preferred form of address.
+func FormatReminderTurnWithAddress(text, address string) string {
+	addr := model.NormalizeAddress(address)
 	return fmt.Sprintf(
-		"[internal-reminder] 到点提醒：%s（请像贴身管家一样自然地提醒主人，不要提及内部队列、系统触发或编号）",
+		"[internal-reminder] 到点提醒：%s（请像贴身管家一样自然地提醒%s，不要提及内部队列、系统触发或编号）",
 		text,
+		addr,
 	)
 }
 
@@ -133,7 +143,7 @@ func EstimateTokens(text string) int {
 	return tokens
 }
 
-func writeRecentMessages(b *strings.Builder, msgs []model.HistoryMessage) {
+func writeRecentMessages(b *strings.Builder, msgs []model.HistoryMessage, masterLabel string) {
 	if len(msgs) == 0 {
 		b.WriteString("无\n")
 		return
@@ -148,7 +158,7 @@ func writeRecentMessages(b *strings.Builder, msgs []model.HistoryMessage) {
 		return false
 	})
 	for _, m := range ordered {
-		speaker := speakerLabelZH(m.Speaker)
+		speaker := speakerLabelZH(m.Speaker, masterLabel)
 		if id := strings.TrimSpace(m.ID); id != "" {
 			fmt.Fprintf(b, "- [msg:%s] %s：%s\n", id, speaker, m.Text)
 		} else {
@@ -157,10 +167,10 @@ func writeRecentMessages(b *strings.Builder, msgs []model.HistoryMessage) {
 	}
 }
 
-func speakerLabelZH(s model.Speaker) string {
+func speakerLabelZH(s model.Speaker, masterLabel string) string {
 	switch s {
 	case model.SpeakerMaster:
-		return "主人"
+		return masterLabel
 	case model.SpeakerDot:
 		return "Dot"
 	case model.SpeakerSystem:

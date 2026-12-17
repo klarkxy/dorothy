@@ -2,7 +2,9 @@ package storage
 
 import (
 	"errors"
+	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -638,5 +640,130 @@ func TestHistoryLogStartupScanAndMultiHitOrder(t *testing.T) {
 	}
 	if len(hits) != 2 || hits[0].MsgID != a3.ID || hits[1].MsgID != a2.ID {
 		t.Fatalf("expected newest-first [a3 a2], got %+v", hits)
+	}
+}
+
+func TestHistoryLogRichMetadataAndLegacyCompatibility(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "history")
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		t.Fatalf("mkdir history: %v", err)
+	}
+
+	// Seed a legacy daily file without <!-- meta:... --> comments.
+	legacyMD := "## [msg:2026-12-16#001] 2026-12-16T09:00:00Z master\n" +
+		"<!-- segment:seg-001 -->\n" +
+		"旧格式消息\n\n" +
+		"## [msg:2026-12-16#002] 2026-12-16T09:00:05Z dot\n" +
+		"<!-- segment:seg-001 -->\n" +
+		"<!-- summary:tools: doro status -->\n" +
+		"旧格式回复\n\n"
+	if err := os.WriteFile(filepath.Join(dir, "2026-12-16.md"), []byte(legacyMD), 0o644); err != nil {
+		t.Fatalf("write legacy md: %v", err)
+	}
+
+	h, err := NewHistoryLog(dir)
+	if err != nil {
+		t.Fatalf("NewHistoryLog: %v", err)
+	}
+	cur := time.Date(2026, 12, 17, 10, 0, 0, 0, time.UTC)
+	h.nowFunc = func() time.Time { return cur }
+
+	// 1. Rich Dot reply with thought containing "-->" + newlines + tools.
+	dotIn := model.HistoryMessage{
+		Speaker:        model.SpeakerDot,
+		Text:           "检查完毕，状态正常。",
+		SegmentID:      "seg-002",
+		ResultSummary:  "tools: doro status",
+		Thought:        "先看状态 --> 再总结\n第二行思考",
+		ThoughtSeconds: 4,
+		Tools: []model.ToolStep{
+			{
+				ID:         "tc-1",
+				Title:      "doro status",
+				Kind:       "execute",
+				Status:     "completed",
+				Input:      `{"cmd":"doro status"}`,
+				Output:     "ok --> done",
+				StartedAt:  cur,
+				FinishedAt: cur.Add(2 * time.Second),
+			},
+		},
+	}
+	dotOut, err := h.AppendMessage(dotIn)
+	if err != nil {
+		t.Fatalf("AppendMessage(dot): %v", err)
+	}
+
+	// 2. Fired reminder card.
+	cur = cur.Add(10 * time.Second)
+	remOut, err := h.AppendMessage(model.HistoryMessage{
+		Speaker:    model.SpeakerSystem,
+		Kind:       model.MessageKindReminder,
+		Text:       "喝水拉伸",
+		SegmentID:  "seg-002",
+		ReminderID: "r1",
+	})
+	if err != nil {
+		t.Fatalf("AppendMessage(reminder): %v", err)
+	}
+
+	// 3. Segment rotation marker.
+	cur = cur.Add(10 * time.Second)
+	segOut, err := h.AppendMessage(model.HistoryMessage{
+		Speaker:        model.SpeakerSystem,
+		Kind:           model.MessageKindSegment,
+		Text:           "已切换新对话段",
+		SegmentID:      "seg-003",
+		RotationReason: "manual_rotate",
+	})
+	if err != nil {
+		t.Fatalf("AppendMessage(segment): %v", err)
+	}
+
+	// 4. Turn error card.
+	cur = cur.Add(10 * time.Second)
+	errOut, err := h.AppendMessage(model.HistoryMessage{
+		Speaker:   model.SpeakerSystem,
+		Kind:      model.MessageKindError,
+		Text:      "upstream timeout",
+		SegmentID: "seg-003",
+	})
+	if err != nil {
+		t.Fatalf("AppendMessage(error): %v", err)
+	}
+
+	// Reopen and verify both legacy and rich messages parse identically.
+	reopened, err := NewHistoryLog(dir)
+	if err != nil {
+		t.Fatalf("reopen NewHistoryLog: %v", err)
+	}
+	all, err := reopened.Recent(20)
+	if err != nil {
+		t.Fatalf("Recent: %v", err)
+	}
+	if len(all) != 6 {
+		t.Fatalf("expected 6 messages (2 legacy + 4 rich), got %d", len(all))
+	}
+
+	// Verify legacy messages remain untouched.
+	if all[0].ID != "2026-12-16#001" || all[0].Kind != model.MessageKindChat || all[0].Text != "旧格式消息" {
+		t.Fatalf("legacy msg 0 mismatch: %+v", all[0])
+	}
+	if all[1].ID != "2026-12-16#002" || all[1].ResultSummary != "tools: doro status" || len(all[1].Tools) != 0 {
+		t.Fatalf("legacy msg 1 mismatch: %+v", all[1])
+	}
+
+	// Verify rich messages round-trip cleanly.
+	if !reflect.DeepEqual(all[2], dotOut) {
+		t.Fatalf("rich dot msg mismatch:\ngot  %+v\nwant %+v", all[2], dotOut)
+	}
+	if !reflect.DeepEqual(all[3], remOut) {
+		t.Fatalf("reminder msg mismatch:\ngot  %+v\nwant %+v", all[3], remOut)
+	}
+	if !reflect.DeepEqual(all[4], segOut) {
+		t.Fatalf("segment msg mismatch:\ngot  %+v\nwant %+v", all[4], segOut)
+	}
+	if !reflect.DeepEqual(all[5], errOut) {
+		t.Fatalf("error msg mismatch:\ngot  %+v\nwant %+v", all[5], errOut)
 	}
 }

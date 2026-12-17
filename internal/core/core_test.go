@@ -1090,3 +1090,283 @@ func TestFormatToolSummaryUTF8Safe(t *testing.T) {
 		t.Fatalf("unexpected short summary: %q", short)
 	}
 }
+
+func TestEngineProcessVisibilityToolsThoughtAndPlan(t *testing.T) {
+	dataDir := t.TempDir()
+	cfg := model.DefaultConfig(dataDir)
+	cfg.Dream.Enabled = false
+
+	var clock atomic.Int64
+	baseTime := time.Date(2026, 12, 17, 11, 0, 0, 0, time.UTC)
+	clock.Store(baseTime.UnixNano())
+	nowFn := func() time.Time { return time.Unix(0, clock.Load()).UTC() }
+
+	factory := newFakeACPFactory()
+	factory.onPrompt = func(c *fakeACPClient, sessionID, text string, onEvent func(model.TurnEvent)) (string, error) {
+		onEvent(model.TurnEvent{
+			Type: model.TurnEventPlan,
+			Plan: []model.PlanEntry{
+				{Content: "Check status", Priority: "high", Status: "in_progress"},
+				{Content: "Report back", Priority: "medium", Status: "pending"},
+			},
+		})
+		onEvent(model.TurnEvent{Type: model.TurnEventThoughtDelta, Text: "先查一下"})
+		clock.Store(baseTime.Add(3 * time.Second).UnixNano())
+		onEvent(model.TurnEvent{Type: model.TurnEventThoughtDelta, Text: "再回答"})
+
+		onEvent(model.TurnEvent{
+			Type:       model.TurnEventToolStart,
+			ToolCallID: "tc-1",
+			ToolTitle:  "doro status",
+			ToolKind:   "execute",
+			ToolStatus: "in_progress",
+			ToolInput:  `{"cmd":"doro status"}`,
+		})
+		clock.Store(baseTime.Add(5 * time.Second).UnixNano())
+		onEvent(model.TurnEvent{
+			Type:       model.TurnEventToolUpdate,
+			ToolCallID: "tc-1",
+			ToolStatus: "completed",
+			ToolOutput: "status ok",
+		})
+		onEvent(model.TurnEvent{
+			Type:       model.TurnEventToolStart,
+			ToolCallID: "tc-2",
+			ToolTitle:  "doro reminder list",
+			ToolKind:   "read",
+			ToolStatus: "in_progress",
+			ToolInput:  `{"all":false}`,
+		})
+		clock.Store(baseTime.Add(6 * time.Second).UnixNano())
+		onEvent(model.TurnEvent{Type: model.TurnEventTextDelta, Text: "检查完毕，全部正常。"})
+		return "end_turn", nil
+	}
+
+	eng, err := NewEngine(EngineOptions{
+		Config:            cfg,
+		NewACPClient:      factory.New,
+		Browser:           &fakeBrowser{},
+		SchedulerInterval: 50 * time.Millisecond,
+		Now:               nowFn,
+		DiscoverAgents:    func([]model.CustomAgentConfig) []model.DiscoveredAgent { return nil },
+	})
+	if err != nil {
+		t.Fatalf("NewEngine: %v", err)
+	}
+	if err := eng.Start(context.Background()); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	defer eng.Close()
+
+	evCh, unsub := eng.Subscribe()
+	defer unsub()
+
+	if err := eng.Send(model.Command{Kind: model.CmdSendMessage, Text: "帮我检查状态"}); err != nil {
+		t.Fatalf("Send: %v", err)
+	}
+
+	var gotPlan []model.PlanEntry
+	var dotMsg model.HistoryMessage
+	deadline := time.After(5 * time.Second)
+	for dotMsg.ID == "" {
+		select {
+		case ev := <-evCh:
+			if ev.Kind == model.EventTurnPlan && ev.Turn != nil {
+				gotPlan = ev.Turn.Plan
+			}
+			if ev.Kind == model.EventMessageAdded && ev.Message != nil {
+				if ev.Message.Kind == model.MessageKindSegment {
+					t.Fatalf("unexpected segment divider on very first turn of empty workspace: %+v", ev.Message)
+				}
+				if ev.Message.Speaker == model.SpeakerDot {
+					dotMsg = *ev.Message
+				}
+			}
+		case <-deadline:
+			t.Fatalf("timed out waiting for dot reply")
+		}
+	}
+
+	if len(gotPlan) != 2 || gotPlan[0].Content != "Check status" || gotPlan[1].Status != "pending" {
+		t.Fatalf("unexpected EventTurnPlan payload: %+v", gotPlan)
+	}
+	if dotMsg.Thought != "先查一下再回答" || dotMsg.ThoughtSeconds != 3 {
+		t.Fatalf("unexpected thought metadata: thought=%q secs=%d", dotMsg.Thought, dotMsg.ThoughtSeconds)
+	}
+	if len(dotMsg.Tools) != 2 {
+		t.Fatalf("expected 2 ordered tool steps, got %+v", dotMsg.Tools)
+	}
+	if dotMsg.Tools[0].ID != "tc-1" || dotMsg.Tools[0].Input != `{"cmd":"doro status"}` || dotMsg.Tools[0].Output != "status ok" || dotMsg.Tools[0].Status != "completed" {
+		t.Fatalf("unexpected tool step 0: %+v", dotMsg.Tools[0])
+	}
+	if dotMsg.Tools[0].StartedAt.IsZero() || dotMsg.Tools[0].FinishedAt.IsZero() || dotMsg.Tools[0].FinishedAt.Before(dotMsg.Tools[0].StartedAt) {
+		t.Fatalf("invalid tool step 0 timestamps: %+v", dotMsg.Tools[0])
+	}
+	if dotMsg.Tools[1].ID != "tc-2" || dotMsg.Tools[1].FinishedAt.IsZero() {
+		t.Fatalf("expected tool step 1 finalized at turn end: %+v", dotMsg.Tools[1])
+	}
+	if !strings.Contains(dotMsg.ResultSummary, "doro status") || !strings.Contains(dotMsg.ResultSummary, "doro reminder list") {
+		t.Fatalf("expected backwards-compatible ResultSummary, got %q", dotMsg.ResultSummary)
+	}
+
+	// Verify persisted snapshot contains identical rich metadata and no spurious segment card.
+	snap := eng.Snapshot()
+	if len(snap.Messages) != 2 {
+		t.Fatalf("expected 2 messages (master + dot), got %d: %+v", len(snap.Messages), snap.Messages)
+	}
+	persistedDot := snap.Messages[1]
+	if persistedDot.Thought != dotMsg.Thought || persistedDot.ThoughtSeconds != 3 || len(persistedDot.Tools) != 2 {
+		t.Fatalf("persisted dot message lost rich metadata: %+v", persistedDot)
+	}
+}
+
+func TestEngineStreamCardsErrorSegmentReminderAndConfigSync(t *testing.T) {
+	dataDir := t.TempDir()
+	cfg := model.DefaultConfig(dataDir)
+	cfg.Dream.Enabled = false
+
+	var mode atomic.Int32 // 0=ok, 1=error, 2=cancel
+	cancelStarted := make(chan struct{}, 1)
+	cancelRelease := make(chan struct{})
+
+	factory := newFakeACPFactory()
+	factory.onPrompt = func(c *fakeACPClient, sessionID, text string, onEvent func(model.TurnEvent)) (string, error) {
+		if strings.Contains(text, "[INTERNAL_HANDOFF_REQUEST") {
+			onEvent(model.TurnEvent{Type: model.TurnEventTextDelta, Text: "## 当前目标与时间节点\n测试脉络"})
+			return "end_turn", nil
+		}
+		switch mode.Load() {
+		case 1:
+			return "", errors.New("upstream gateway 503")
+		case 2:
+			select {
+			case cancelStarted <- struct{}{}:
+			default:
+			}
+			<-cancelRelease
+			return "", context.Canceled
+		default:
+			onEvent(model.TurnEvent{Type: model.TurnEventTextDelta, Text: "好的。"})
+			return "end_turn", nil
+		}
+	}
+
+	eng, err := NewEngine(EngineOptions{
+		Config:            cfg,
+		NewACPClient:      factory.New,
+		Browser:           &fakeBrowser{},
+		SchedulerInterval: 15 * time.Millisecond,
+		DiscoverAgents:    func([]model.CustomAgentConfig) []model.DiscoveredAgent { return nil },
+	})
+	if err != nil {
+		t.Fatalf("NewEngine: %v", err)
+	}
+	if err := eng.Start(context.Background()); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	defer eng.Close()
+
+	evCh, unsub := eng.Subscribe()
+	defer unsub()
+
+	// 1. Initial turn establishes seg-001 with no segment divider.
+	if err := eng.Send(model.Command{Kind: model.CmdSendMessage, Text: "第一句"}); err != nil {
+		t.Fatalf("Send 1: %v", err)
+	}
+	waitForEvent(t, evCh, 5*time.Second, func(ev model.Event) bool {
+		return ev.Kind == model.EventMessageAdded && ev.Message != nil && ev.Message.Speaker == model.SpeakerDot
+	})
+
+	// 2. Non-cancelled prompt error persists a MessageKindError card.
+	mode.Store(1)
+	if err := eng.Send(model.Command{Kind: model.CmdSendMessage, Text: "触发错误"}); err != nil {
+		t.Fatalf("Send 2: %v", err)
+	}
+	errEv := waitForEvent(t, evCh, 5*time.Second, func(ev model.Event) bool {
+		return ev.Kind == model.EventMessageAdded && ev.Message != nil && ev.Message.Kind == model.MessageKindError
+	})
+	if errEv.Message.Speaker != model.SpeakerSystem || !strings.Contains(errEv.Message.Text, "upstream gateway 503") {
+		t.Fatalf("unexpected error card message: %+v", errEv.Message)
+	}
+
+	// 3. Cancelled turn does NOT persist an error card.
+	mode.Store(2)
+	if err := eng.Send(model.Command{Kind: model.CmdSendMessage, Text: "取消这轮"}); err != nil {
+		t.Fatalf("Send 3: %v", err)
+	}
+	<-cancelStarted
+	_ = eng.Send(model.Command{Kind: model.CmdCancelTurn})
+	close(cancelRelease)
+	waitForEvent(t, evCh, 5*time.Second, func(ev model.Event) bool {
+		return ev.Kind == model.EventTurnDone && ev.Turn != nil && ev.Turn.StopReason == "cancelled"
+	})
+
+	// 4. Updating Address and EnableDeepUI immediately re-syncs AGENTS.md.
+	updatedCfg := eng.Snapshot().Config
+	updatedCfg.Address = "老板"
+	updatedCfg.EnableDeepUI = false
+	if err := eng.Send(model.Command{Kind: model.CmdUpdateConfig, Config: &updatedCfg}); err != nil {
+		t.Fatalf("CmdUpdateConfig: %v", err)
+	}
+	agentsRaw, err := os.ReadFile(filepath.Join(cfg.WorkspaceDir, "AGENTS.md"))
+	if err != nil {
+		t.Fatalf("read AGENTS.md: %v", err)
+	}
+	if !strings.Contains(string(agentsRaw), "称呼主人为“老板”") || strings.Contains(string(agentsRaw), "## Deep View 卡片界面") {
+		t.Fatalf("AGENTS.md did not reflect config update:\n%s", string(agentsRaw))
+	}
+
+	// 5. Forced rotation followed by turn 4 emits MessageKindSegment and keeps wakeup clean.
+	mode.Store(0)
+	if _, err := eng.RotateNow(context.Background(), "manual_check", true); err != nil {
+		t.Fatalf("RotateNow: %v", err)
+	}
+	if err := eng.Send(model.Command{Kind: model.CmdSendMessage, Text: "换段后第一句"}); err != nil {
+		t.Fatalf("Send 4: %v", err)
+	}
+	segEv := waitForEvent(t, evCh, 5*time.Second, func(ev model.Event) bool {
+		return ev.Kind == model.EventMessageAdded && ev.Message != nil && ev.Message.Kind == model.MessageKindSegment
+	})
+	if segEv.Message.Speaker != model.SpeakerSystem || segEv.Message.RotationReason != "manual_check" || segEv.Message.SegmentID == "" {
+		t.Fatalf("unexpected segment divider message: %+v", segEv.Message)
+	}
+	waitForEvent(t, evCh, 5*time.Second, func(ev model.Event) bool {
+		return ev.Kind == model.EventMessageAdded && ev.Message != nil && ev.Message.Speaker == model.SpeakerDot
+	})
+
+	prompts := factory.allPrompts()
+	lastPrompt := prompts[len(prompts)-1].Text
+	if !strings.Contains(lastPrompt, "老板：") {
+		t.Fatalf("expected wakeup prompt to reflect custom address 老板:\n%s", lastPrompt)
+	}
+	if strings.Contains(lastPrompt, "upstream gateway 503") || strings.Contains(lastPrompt, "已开启新对话段") {
+		t.Fatalf("internal error/segment markers leaked into wakeup prompt:\n%s", lastPrompt)
+	}
+
+	// 6. Fired reminder appends a MessageKindReminder card to history and broadcasts it.
+	info := eng.IPCInfo()
+	resp, raw := ipcDo(t, info, http.MethodPost, "/v1/reminders", model.ReminderAddRequest{
+		Text: "站起来喝口水",
+		When: "+40ms",
+	}, true)
+	if resp.StatusCode != http.StatusCreated {
+		t.Fatalf("POST /v1/reminders status=%d body=%s", resp.StatusCode, string(raw))
+	}
+	remEv := waitForEvent(t, evCh, 5*time.Second, func(ev model.Event) bool {
+		return ev.Kind == model.EventMessageAdded && ev.Message != nil && ev.Message.Kind == model.MessageKindReminder
+	})
+	if remEv.Message.Speaker != model.SpeakerSystem || remEv.Message.Text != "站起来喝口水" || remEv.Message.ReminderID == "" {
+		t.Fatalf("unexpected reminder card message: %+v", remEv.Message)
+	}
+
+	// Count error cards persisted: must be exactly 1 (non-cancelled error only).
+	errCount := 0
+	for _, m := range eng.Snapshot().Messages {
+		if m.Kind == model.MessageKindError {
+			errCount++
+		}
+	}
+	if errCount != 1 {
+		t.Fatalf("expected exactly 1 persisted error card, got %d", errCount)
+	}
+}

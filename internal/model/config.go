@@ -6,6 +6,17 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
+	"unicode/utf8"
+)
+
+const (
+	// DefaultAddress is the default form of address Dot uses for the user.
+	DefaultAddress   = "主人"
+	maxAddressRunes  = 40
+	DefaultFontSize  = 14
+	MinFontSize      = 12
+	MaxFontSize      = 18
 )
 
 // HarnessKind selects a built-in ACP agent adapter profile or a custom stdio ACP command (D9, D34, D45).
@@ -85,15 +96,49 @@ type DreamConfig struct {
 
 // AppConfig is the top-level persisted configuration for a Dorothy instance.
 type AppConfig struct {
-	DataDir         string              `json:"data_dir"`
-	WorkspaceDir    string              `json:"workspace_dir"`
-	Harness         HarnessConfig       `json:"harness"`
-	CustomAgents    []CustomAgentConfig `json:"custom_agents,omitempty"`
-	Theme           string              `json:"theme,omitempty"`
-	Browser         BrowserConfig       `json:"browser"`
-	Rotation        RotationConfig      `json:"rotation"`
-	Dream           DreamConfig         `json:"dream"`
-	IdleReapMinutes int                 `json:"idle_reap_minutes"`
+	DataDir             string              `json:"data_dir"`
+	WorkspaceDir        string              `json:"workspace_dir"`
+	Harness             HarnessConfig       `json:"harness"`
+	CustomAgents        []CustomAgentConfig `json:"custom_agents,omitempty"`
+	Theme               string              `json:"theme,omitempty"`
+	Address             string              `json:"address,omitempty"`
+	FontSize            int                 `json:"font_size,omitempty"`
+	FontFamily          string              `json:"font_family,omitempty"`
+	ShowThought         bool                `json:"show_thought"`
+	SystemNotifications bool                `json:"system_notifications"`
+	EnableDeepUI        bool                `json:"enable_deep_ui"`
+	Browser             BrowserConfig       `json:"browser"`
+	Rotation            RotationConfig      `json:"rotation"`
+	Dream               DreamConfig         `json:"dream"`
+	IdleReapMinutes     int                 `json:"idle_reap_minutes"`
+}
+
+// NormalizeAddress trims addr, falls back to DefaultAddress when empty, and
+// truncates to at most 40 runes on valid UTF-8 boundaries.
+func NormalizeAddress(addr string) string {
+	addr = strings.TrimSpace(addr)
+	if addr == "" {
+		return DefaultAddress
+	}
+	if utf8.RuneCountInString(addr) > maxAddressRunes {
+		return string([]rune(addr)[:maxAddressRunes])
+	}
+	return addr
+}
+
+// ClampFontSize returns DefaultFontSize when size is unset (<= 0) and clamps
+// explicit values into [MinFontSize, MaxFontSize].
+func ClampFontSize(size int) int {
+	if size <= 0 {
+		return DefaultFontSize
+	}
+	if size < MinFontSize {
+		return MinFontSize
+	}
+	if size > MaxFontSize {
+		return MaxFontSize
+	}
+	return size
 }
 
 // DefaultConfig returns a complete AppConfig populated with Phase 1 defaults for dataDir.
@@ -112,7 +157,13 @@ func DefaultConfig(dataDir string) AppConfig {
 			Kind:   HarnessClaude,
 			Effort: "low",
 		},
-		Theme: "system",
+		Theme:               "system",
+		Address:             DefaultAddress,
+		FontSize:            DefaultFontSize,
+		FontFamily:          "",
+		ShowThought:         true,
+		SystemNotifications: true,
+		EnableDeepUI:        true,
 		Browser: BrowserConfig{
 			PreferChrome: true,
 			Headless:     false,
@@ -174,6 +225,18 @@ func LoadConfig(path string) (AppConfig, error) {
 	}
 	if cfg.Theme == "" {
 		cfg.Theme = "system"
+	}
+	cfg.Address = NormalizeAddress(cfg.Address)
+	cfg.FontSize = ClampFontSize(cfg.FontSize)
+	cfg.FontFamily = strings.TrimSpace(cfg.FontFamily)
+	if _, ok := topKeys["show_thought"]; !ok {
+		cfg.ShowThought = true
+	}
+	if _, ok := topKeys["system_notifications"]; !ok {
+		cfg.SystemNotifications = true
+	}
+	if _, ok := topKeys["enable_deep_ui"]; !ok {
+		cfg.EnableDeepUI = true
 	}
 
 	return cfg, nil
