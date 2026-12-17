@@ -1,0 +1,32 @@
+{
+  "tray_smoke": {
+    "data_dir": "H:\\Temp\\dorothy-dev-home\\acceptance",
+    "output_dir": "H:\\Code\\dorothy\\plan\\p1-single-bot\\evidence\\ui",
+    "rendered_tabs": [
+      "chat.png",
+      "memory.png",
+      "reminders.png",
+      "settings.png"
+    ],
+    "tray_active": true,
+    "after_close": {
+      "visible": false,
+      "destroyed": false
+    },
+    "after_show": {
+      "visible": true,
+      "destroyed": false
+    },
+    "passed": true,
+    "timestamp": "2026-12-17T09:49:49.9420782Z"
+  },
+  "ui_screenshots": {
+    "chat.png": 94682,
+    "memory.png": 75379,
+    "reminders.png": 44504,
+    "settings.png": 59584
+  },
+  "orphan_processes": [],
+  "global_config_diffs": [],
+  "passed": true
+}
