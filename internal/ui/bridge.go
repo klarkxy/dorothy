@@ -38,10 +38,14 @@ const (
 	OverlayAgentPicker OverlayKind = TabAgents
 )
 
-// WindowControls binds the frameless header's minimal window buttons to the host window.
+// WindowControls binds the frameless header's minimal window buttons and native
+// OS path pickers to the host window.
 type WindowControls struct {
-	Minimize func()
-	Close    func()
+	Minimize   func()
+	Close      func()
+	PickImages func(onPick func([]string))
+	PickFiles  func(onPick func([]string))
+	PickFolder func(onPick func([]string))
 }
 
 // RunOptions configures the desktop application window, data isolation, and

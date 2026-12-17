@@ -2,6 +2,8 @@ package ui
 
 import (
 	"fmt"
+	"os"
+	"path/filepath"
 	"regexp"
 	"sort"
 	"strconv"
@@ -14,6 +16,21 @@ import (
 
 	"dorothy/internal/model"
 )
+
+type attachmentKind string
+
+const (
+	attachFile   attachmentKind = "file"
+	attachImage  attachmentKind = "image"
+	attachFolder attachmentKind = "folder"
+)
+
+// ComposerAttachment is a local file, image, or directory path queued in the
+// composer so the ACP agent can inspect it directly with its own tools.
+type ComposerAttachment struct {
+	Path string
+	Kind attachmentKind
+}
 
 const defaultModelID = "default"
 
@@ -33,6 +50,7 @@ var (
 		"xhigh":     5,
 		"very_high": 5,
 		"max":       6,
+		"ultra":     7,
 	}
 )
 
@@ -83,7 +101,9 @@ type State struct {
 
 	// Agent & model picker sheet state
 	pickerAgentID         string
+	pickerModelQuery      string
 	pickerEffortDraft     string
+	pickerEffortSlider    float64
 	pickerShowUninstalled bool
 	pickerShowAddCustom   bool
 	customNameInput       string
@@ -94,6 +114,7 @@ type State struct {
 
 	// Composer & form drafts
 	chatInput              string
+	attachments            []ComposerAttachment
 	addressInput           string
 	addressFocused         bool
 	reminderWhenInput      string
@@ -720,15 +741,140 @@ func (s *State) activeAgentDisplayNameLocked() string {
 }
 
 func (s *State) currentAgentChipPartsLocked() (agentName, modelName string) {
+	agentID := s.activeAgentIDLocked()
 	agentName = compactAgentName(s.activeAgentDisplayNameLocked())
 	rawModel := strings.TrimSpace(s.config.Harness.Model)
 	if rawModel == "" {
 		rawModel = strings.TrimSpace(s.status.Model)
 	}
 	if rawModel != "" && !strings.EqualFold(rawModel, defaultModelID) {
-		modelName = compactModelName(rawModel)
+		modelName = s.displayModelNameLocked(agentID, rawModel)
 	}
 	return agentName, modelName
+}
+
+func (s *State) displayModelNameLocked(agentID, rawModel string) string {
+	rawModel = strings.TrimSpace(rawModel)
+	if rawModel == "" || strings.EqualFold(rawModel, defaultModelID) {
+		return "CLI 默认"
+	}
+	if ag, ok := s.findAgentLocked(agentID); ok {
+		for _, opt := range ag.Models {
+			if strings.EqualFold(strings.TrimSpace(opt.ID), rawModel) {
+				info := formatModelOption(opt, ag.Name)
+				label := info.Title
+				for _, b := range info.Badges {
+					if b == "深度思考" {
+						label += " · 思考"
+						break
+					}
+				}
+				return truncateRunes(label, 24)
+			}
+		}
+	}
+	return compactModelName(rawModel)
+}
+
+// AddAttachments appends one or more local file, image, or folder paths to the
+// composer attachment list, deduplicating by cleaned path. Safe to call from
+// async native file-dialog goroutines.
+func (s *State) AddAttachments(paths []string, forcedKind attachmentKind) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.addAttachmentsLocked(paths, forcedKind)
+}
+
+func (s *State) addAttachmentsLocked(paths []string, forcedKind attachmentKind) {
+	if len(paths) == 0 {
+		return
+	}
+	existing := make(map[string]bool, len(s.attachments))
+	for _, att := range s.attachments {
+		existing[strings.ToLower(att.Path)] = true
+	}
+	for _, raw := range paths {
+		p := strings.TrimSpace(raw)
+		if p == "" {
+			continue
+		}
+		p = filepath.Clean(p)
+		key := strings.ToLower(p)
+		if existing[key] {
+			continue
+		}
+		kind := forcedKind
+		if kind == "" {
+			kind = classifyAttachmentPath(p)
+		}
+		existing[key] = true
+		s.attachments = append(s.attachments, ComposerAttachment{
+			Path: p,
+			Kind: kind,
+		})
+	}
+}
+
+func (s *State) removeAttachmentLocked(path string) {
+	if len(s.attachments) == 0 {
+		return
+	}
+	out := s.attachments[:0]
+	for _, att := range s.attachments {
+		if att.Path != path {
+			out = append(out, att)
+		}
+	}
+	s.attachments = out
+}
+
+func (s *State) composeOutgoingMessageLocked(text string) string {
+	trimmed := strings.TrimSpace(text)
+	if len(s.attachments) == 0 {
+		return trimmed
+	}
+	var b strings.Builder
+	if trimmed != "" {
+		b.WriteString(trimmed)
+		b.WriteString("\n\n[已附路径，请用工具自行读取]\n")
+	} else {
+		b.WriteString("请查看以下路径：\n")
+	}
+	for _, att := range s.attachments {
+		label := "文件"
+		switch att.Kind {
+		case attachImage:
+			label = "图片"
+		case attachFolder:
+			label = "文件夹"
+		}
+		b.WriteString("- ")
+		b.WriteString(label)
+		b.WriteString(": ")
+		b.WriteString(att.Path)
+		b.WriteByte('\n')
+	}
+	return strings.TrimRight(b.String(), "\n")
+}
+
+func classifyAttachmentPath(path string) attachmentKind {
+	if info, err := os.Stat(path); err == nil && info.IsDir() {
+		return attachFolder
+	}
+	switch strings.ToLower(filepath.Ext(path)) {
+	case ".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp", ".svg", ".ico", ".avif", ".heic":
+		return attachImage
+	default:
+		return attachFile
+	}
+}
+
+func truncateRunes(s string, maxLen int) string {
+	r := []rune(s)
+	if len(r) <= maxLen || maxLen <= 1 {
+		return s
+	}
+	return string(r[:maxLen-1]) + "…"
 }
 
 func agentMonogram(name, id string) string {
@@ -815,20 +961,25 @@ func compactAgentName(name string) string {
 }
 
 func compactModelName(modelSlug string) string {
-	m := strings.TrimSpace(modelSlug)
-	if idx := strings.LastIndex(m, "/"); idx >= 0 && idx+1 < len(m) {
-		m = m[idx+1:]
+	raw := strings.TrimSpace(modelSlug)
+	if raw == "" || strings.EqualFold(raw, defaultModelID) {
+		return "CLI 默认"
 	}
+	info := formatModelOption(model.ModelOption{ID: raw}, "")
+	m := info.Title
 	for _, prefix := range []string{"claude-", "openai-", "anthropic-", "google-"} {
 		if strings.HasPrefix(strings.ToLower(m), prefix) && len(m) > len(prefix) {
 			m = m[len(prefix):]
 			break
 		}
 	}
-	if len(m) > 22 {
-		m = m[:21] + "…"
+	for _, b := range info.Badges {
+		if b == "深度思考" {
+			m += " · 思考"
+			break
+		}
 	}
-	return m
+	return truncateRunes(m, 24)
 }
 
 func canonicalEfforts(in []string) []string {
@@ -913,6 +1064,16 @@ func effortsForAgentModel(agent model.DiscoveredAgent, selectedModelID string) [
 		return canonicalEfforts(agent.Efforts)
 	}
 	return nil
+}
+
+// effortsForConcreteModel returns the CLI-configured reasoning efforts only
+// after a concrete model (not CLI default) is selected.
+func effortsForConcreteModel(agent model.DiscoveredAgent, selectedModelID string) []string {
+	sel := strings.TrimSpace(selectedModelID)
+	if sel == "" || strings.EqualFold(sel, defaultModelID) {
+		return nil
+	}
+	return effortsForAgentModel(agent, sel)
 }
 
 func (s *State) triggerLazyProbeLocked(agentID string, enqueue func(model.Command)) {

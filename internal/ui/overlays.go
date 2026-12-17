@@ -2,6 +2,7 @@ package ui
 
 import (
 	"fmt"
+	"math"
 	"strconv"
 	"strings"
 	"time"
@@ -143,10 +144,11 @@ func (s *State) renderAgentPickerPopover(c *ui.Context, colors palette, enqueue 
 	if isCurrentAgent && strings.TrimSpace(s.config.Harness.Model) != "" {
 		currentModel = strings.TrimSpace(s.config.Harness.Model)
 	}
+	hasConcreteModel := isCurrentAgent && currentModel != "" && !strings.EqualFold(currentModel, defaultModelID)
 
 	var efforts []string
-	if hasSelected && selectedAgent.Installed {
-		efforts = effortsForAgentModel(selectedAgent, currentModel)
+	if hasSelected && selectedAgent.Installed && hasConcreteModel {
+		efforts = effortsForConcreteModel(selectedAgent, currentModel)
 	}
 	currentEffort := strings.TrimSpace(s.pickerEffortDraft)
 	if currentEffort == "" && isCurrentAgent {
@@ -157,8 +159,14 @@ func (s *State) renderAgentPickerPopover(c *ui.Context, colors palette, enqueue 
 	}
 
 	_, winH := c.Size()
-	maxPopH := max(float32(240), winH-52-132-16)
-	colsH := min(float32(360), max(float32(180), maxPopH-50))
+	maxPopH := max(float32(260), winH-52-132-16)
+	footerReserve := float32(0)
+	if s.pickerShowAddCustom {
+		footerReserve = 48
+	} else if len(efforts) > 0 {
+		footerReserve = 82
+	}
+	colsH := min(float32(360), max(float32(180), maxPopH-footerReserve))
 
 	ui.Overlay(c, func() {
 		scrim := ui.Column(c.Key("picker-scrim")).
@@ -181,8 +189,7 @@ func (s *State) renderAgentPickerPopover(c *ui.Context, colors palette, enqueue 
 				Radius(14).
 				Clip().
 				Role(ui.RoleDialog).
-				Label("Agent 与模型").
-				Transition(uiPopTransition)
+				Label("Agent 与模型")
 
 			if !colors.Dark {
 				panel.Shadow(0, 2, 6, 0, ui.Hex("#1f1b16").Alpha(0.06))
@@ -192,64 +199,28 @@ func (s *State) renderAgentPickerPopover(c *ui.Context, colors palette, enqueue 
 			panel.Children(func() {
 				if s.pickerShowAddCustom {
 					s.renderAddCustomAgentForm(c, colors, enqueue)
-				} else {
-					s.renderAgentPickerColumns(c, installed, uninstalled, activeID, selectedAgent, hasSelected, currentModel, currentEffort, colsH, colors, enqueue)
-				}
-
-				// Footer: reasoning effort segmented control + custom button
-				ui.Row(c).
-					FillWidth().
-					BorderWidth(1, 0, 0, 0).
-					BorderColor(colors.Line).
-					Padding(8, 10).
-					Gap(8).
-					AlignItems(ui.Center).
-					Shrink(0).
-					Children(func() {
-						if !s.pickerShowAddCustom && len(efforts) > 0 {
-							ui.Text(c, "思考强度").FontSize(11.5).TextColor(colors.Text2).NoWrap()
-							effIdx := 0
-							effLabels := make([]string, len(efforts))
-							for i, ef := range efforts {
-								effLabels[i] = effortLabelZH(ef)
-								if strings.EqualFold(currentEffort, ef) {
-									effIdx = i
-								}
-							}
-							nextIdx := effIdx
-							ui.Box(c).Grow(1).MinWidth(0).Children(func() {
-								uiSegmentedControl(c, "picker-efforts-"+selectedAgent.ID, &nextIdx, effLabels, nil, colors)
-							})
-							if nextIdx != effIdx && nextIdx >= 0 && nextIdx < len(efforts) {
-								eff := efforts[nextIdx]
-								s.pickerEffortDraft = eff
-								next := s.config.Harness
-								next.Kind = model.HarnessKind(selectedAgent.ID)
-								if !isCurrentAgent {
-									next.Model = ""
-								}
-								next.Effort = eff
-								enqueue(model.Command{
-									Kind:    model.CmdSwitchHarness,
-									Harness: &next,
-								})
-							}
-						} else {
-							ui.Spacer(c)
-						}
-
-						if s.pickerShowAddCustom {
+					ui.Row(c).
+						FillWidth().
+						BorderWidth(1, 0, 0, 0).
+						BorderColor(colors.Line).
+						Padding(8, 10).
+						Justify(ui.End).
+						Shrink(0).
+						Children(func() {
 							if uiButton(c, "toggle-add-custom", "取消", nil, btnGhost, colors, false).Clicked() {
 								s.pickerShowAddCustom = false
 								s.customFormError = ""
 							}
-						} else {
-							if uiButton(c, "toggle-add-custom", "自定义", iconPlus, btnGhost, colors, false).Clicked() {
-								s.pickerShowAddCustom = true
-								s.customFormError = ""
-							}
-						}
-					})
+						})
+				} else {
+					s.renderAgentPickerColumns(c, installed, uninstalled, activeID, selectedAgent, hasSelected, currentModel, currentEffort, colsH, colors, enqueue)
+
+					// Effort slider appears ONLY after a concrete model is selected and
+					// the CLI advertises reasoning effort options for it.
+					if hasConcreteModel && len(efforts) > 0 {
+						s.renderEffortSliderFooter(c, selectedAgent, efforts, currentEffort, colors, enqueue)
+					}
+				}
 			})
 
 			if panel.PressedOutside() || scrim.OverlayShortcut(0, ui.KeyEscape) {
@@ -258,6 +229,144 @@ func (s *State) renderAgentPickerPopover(c *ui.Context, colors palette, enqueue 
 			}
 		})
 	})
+}
+
+func (s *State) renderEffortSliderFooter(
+	c *ui.Context,
+	selectedAgent model.DiscoveredAgent,
+	efforts []string,
+	currentEffort string,
+	colors palette,
+	enqueue func(model.Command),
+) {
+	effIdx := 0
+	for i, ef := range efforts {
+		if strings.EqualFold(currentEffort, ef) {
+			effIdx = i
+			break
+		}
+	}
+	s.pickerEffortSlider = float64(effIdx)
+
+	applyEffortIdx := func(idx int) {
+		if idx < 0 || idx >= len(efforts) || idx == effIdx {
+			return
+		}
+		eff := efforts[idx]
+		s.pickerEffortDraft = eff
+		s.pickerEffortSlider = float64(idx)
+		next := s.config.Harness
+		next.Kind = model.HarnessKind(selectedAgent.ID)
+		next.Effort = eff
+		s.config.Harness = next
+		enqueue(model.Command{
+			Kind:    model.CmdSwitchHarness,
+			Harness: &next,
+		})
+	}
+
+	ui.Column(c).
+		FillWidth().
+		BorderWidth(1, 0, 0, 0).
+		BorderColor(colors.Line).
+		Padding(10, 14, 10, 14).
+		Gap(6).
+		Shrink(0).
+		Children(func() {
+			ui.Row(c).
+				FillWidth().
+				AlignItems(ui.Center).
+				Gap(8).
+				Children(func() {
+					ui.Text(c, "思考强度").FontSize(11.5).TextColor(colors.Text2).NoWrap()
+					ui.Text(c, effortLabelZH(efforts[effIdx])).
+						FontSize(12).
+						FontWeight(600).
+						TextColor(colors.Accent).
+						NoWrap()
+					ui.Spacer(c)
+					if uiButton(c, "picker-done", "完成", nil, btnGhost, colors, false).Clicked() {
+						s.activeOverlay = OverlayNone
+					}
+				})
+
+			if len(efforts) >= 2 {
+				maxIdx := float64(len(efforts) - 1)
+				sl := ui.SliderBase(c.Key("picker-effort-slider-"+selectedAgent.ID), &s.pickerEffortSlider, 0, maxIdx).
+					FillWidth().
+					Height(20).
+					PaddingX(8).
+					Step(1).
+					Label("思考强度").
+					Cursor(ui.CursorPointer)
+
+				frac := float32(s.pickerEffortSlider / maxIdx)
+				frac = max(0, min(1, frac))
+				nSteps := len(efforts)
+				sl.Draw(func(p *ui.Painter, r ui.Rect) {
+					trackX := r.X + 8
+					trackW := max(1, r.W-16)
+					trackY := r.Y + (r.H-4)/2
+					p.Fill(ui.Rect{X: trackX, Y: trackY, W: trackW, H: 4}, colors.Surface2, 2)
+					if frac > 0 {
+						p.Fill(ui.Rect{X: trackX, Y: trackY, W: trackW * frac, H: 4}, colors.Accent, 2)
+					}
+					for i := 0; i < nSteps; i++ {
+						tx := trackX + trackW*float32(i)/float32(nSteps-1)
+						tickCol := colors.LineStrong
+						if i <= effIdx {
+							tickCol = colors.Accent
+						}
+						p.Fill(ui.Rect{X: tx - 2.5, Y: r.Y + (r.H-5)/2, W: 5, H: 5}, tickCol, 2.5)
+					}
+					kx := trackX + trackW*frac
+					knob := ui.Rect{X: kx - 7, Y: r.Y + (r.H-14)/2, W: 14, H: 14}
+					if !colors.Dark {
+						p.Shadow(knob, 7, 0, 1, 3, 0, ui.Hex("#1f1b16").Alpha(0.14))
+					}
+					p.Fill(knob, colors.Surface, 7)
+					p.Stroke(knob, colors.Accent, 7, 1.5)
+				})
+
+				if sl.Changed() {
+					nextIdx := int(math.Round(s.pickerEffortSlider))
+					applyEffortIdx(nextIdx)
+				}
+
+				ui.Row(c).
+					FillWidth().
+					Justify(ui.SpaceBetween).
+					AlignItems(ui.Center).
+					PaddingX(2).
+					Children(func() {
+						for i, ef := range efforts {
+							idx := i
+							lbl := effortLabelZH(ef)
+							btn := ui.ButtonBase(c.Key("picker-eff-lbl-"+selectedAgent.ID+"-"+ef)).
+								Padding(2, 4).
+								Radius(5).
+								Label("思考强度 " + lbl).
+								Cursor(ui.CursorPointer).
+								Shrink(0)
+							fg := colors.Text3
+							if idx == effIdx {
+								fg = colors.Accent
+							} else if btn.Hovered() {
+								fg = colors.Text
+							}
+							btn.Children(func() {
+								t := ui.Text(c, lbl).FontSize(11).TextColor(fg).NoWrap()
+								if idx == effIdx {
+									t.FontWeight(600)
+								}
+							})
+							if btn.Clicked() {
+								applyEffortIdx(idx)
+							}
+						}
+					})
+			}
+		})
 }
 
 func (s *State) renderAddCustomAgentForm(c *ui.Context, colors palette, enqueue func(model.Command)) {
@@ -340,7 +449,7 @@ func (s *State) renderAgentPickerColumns(
 						NoWrap()
 				})
 
-			ui.Scroll(c).Shrink(1).FillWidth().MinHeight(0).MaxHeight(colsH - 32).Children(func() {
+			ui.Scroll(c).Grow(1).Shrink(1).FillWidth().MinHeight(0).MaxHeight(colsH - 70).Children(func() {
 				ui.Column(c).FillWidth().Padding(0, 6, 6, 6).Gap(1).Children(func() {
 					if len(installed) == 0 {
 						ui.Text(c, "未检测到已安装的 Agent，可点击右下角自定义添加。").
@@ -391,6 +500,9 @@ func (s *State) renderAgentPickerColumns(
 										}
 									})
 									if row.Clicked() {
+										if !strings.EqualFold(s.pickerAgentID, agent.ID) {
+											s.pickerModelQuery = ""
+										}
 										s.pickerAgentID = agent.ID
 										if strings.EqualFold(activeID, agent.ID) {
 											s.pickerEffortDraft = strings.TrimSpace(s.config.Harness.Effort)
@@ -463,12 +575,26 @@ func (s *State) renderAgentPickerColumns(
 					}
 				})
 			})
+
+			// Left column footer: + 自定义 Agent
+			ui.Row(c).
+				FillWidth().
+				BorderWidth(1, 0, 0, 0).
+				BorderColor(colors.Line).
+				Padding(4, 6).
+				Shrink(0).
+				Children(func() {
+					if uiButton(c, "toggle-add-custom", "自定义", iconPlus, btnGhost, colors, false).Clicked() {
+						s.pickerShowAddCustom = true
+						s.customFormError = ""
+					}
+				})
 		})
 
 		// Vertical hairline divider between columns
 		ui.Box(c).Width(1).Background(colors.Line).Shrink(0)
 
-		// Right column: selected agent's models
+		// Right column: selected agent's models + search
 		ui.Column(c).Grow(1).MinWidth(0).MaxHeight(colsH).Children(func() {
 			if !hasSelected || !selectedAgent.Installed {
 				ui.Box(c).Fill().Center().Padding(16).Children(func() {
@@ -495,16 +621,32 @@ func (s *State) renderAgentPickerColumns(
 				}
 			}
 
-			// Right column header with refresh icon button
+			type filteredModel struct {
+				opt  model.ModelOption
+				info modelDisplayInfo
+			}
+			filtered := make([]filteredModel, 0, len(models))
+			for _, m := range models {
+				info := formatModelOption(m, selectedAgent.Name)
+				if matchesModelQuery(info, s.pickerModelQuery) {
+					filtered = append(filtered, filteredModel{opt: m, info: info})
+				}
+			}
+
+			// Right column header with count + refresh icon button
 			ui.Row(c).
 				FillWidth().
-				Padding(6, 8, 4, 14).
+				Padding(6, 8, 4, 12).
 				AlignItems(ui.Center).
 				Justify(ui.SpaceBetween).
 				Gap(6).
 				Shrink(0).
 				Children(func() {
-					ui.Text(c, selectedAgent.Name+" 的模型").
+					hdr := selectedAgent.Name + " 的模型"
+					if strings.TrimSpace(s.pickerModelQuery) != "" {
+						hdr = fmt.Sprintf("匹配 %d / %d", len(filtered), len(models))
+					}
+					ui.Text(c, hdr).
 						FontSize(11.5).
 						TextColor(colors.Text3).
 						Grow(1).
@@ -525,7 +667,38 @@ func (s *State) renderAgentPickerColumns(
 					}
 				})
 
-			ui.Scroll(c).Shrink(1).FillWidth().MinHeight(0).MaxHeight(colsH - 36).Children(func() {
+			// Search bar for filtering models
+			ui.Box(c).FillWidth().Padding(0, 8, 6, 8).Shrink(0).Children(func() {
+				searchBox := ui.Row(c.Key("picker-model-search-box")).
+					FillWidth().
+					Height(30).
+					Padding(0, 6, 0, 8).
+					Gap(6).
+					AlignItems(ui.Center).
+					Radius(8).
+					Background(colors.Canvas).
+					Border(1, colors.Line)
+				searchBox.Children(func() {
+					ui.Icon(c, iconSearch).FontSize(13).TextColor(colors.Text3).Shrink(0)
+					inp := ui.TextInputBase(c.Key("picker-model-search"), &s.pickerModelQuery).
+						Grow(1).
+						MinWidth(0).
+						Placeholder("搜索模型…").
+						Label("搜索模型").
+						FontSize(12).
+						TextColor(colors.Text)
+					if inp.Focused() {
+						searchBox.Border(1, colors.Accent)
+					}
+					if strings.TrimSpace(s.pickerModelQuery) != "" {
+						if uiIconButton(c, "picker-model-search-clear", "清空搜索", iconX, iconBtnSmall, colors, false).Clicked() {
+							s.pickerModelQuery = ""
+						}
+					}
+				})
+			})
+
+			ui.Scroll(c).Shrink(1).FillWidth().MinHeight(0).MaxHeight(colsH - 72).Children(func() {
 				ui.Column(c).FillWidth().Padding(0, 6, 6, 6).Gap(2).Children(func() {
 					if selectedAgent.Probing {
 						ui.Text(c, "正在获取模型…").FontSize(11.5).TextColor(colors.Text3).Padding(4, 8)
@@ -536,15 +709,23 @@ func (s *State) renderAgentPickerColumns(
 							TextColor(colors.Text3).
 							Padding(4, 8)
 					}
+					if len(filtered) == 0 && strings.TrimSpace(s.pickerModelQuery) != "" {
+						ui.Text(c, "没有匹配的模型").
+							FontSize(12).
+							TextColor(colors.Text3).
+							Padding(12, 8)
+					}
 
-					for _, opt := range models {
-						m := opt
+					for _, item := range filtered {
+						m := item.opt
+						info := item.info
 						selected := isCurrentAgent && (strings.EqualFold(currentModel, m.ID) || (m.ID == defaultModelID && strings.TrimSpace(s.config.Harness.Model) == ""))
 
 						btn := ui.ButtonBase(c.Key("pick-model-"+selectedAgent.ID+"-"+m.ID)).
 							FillWidth().
 							Padding(6, 8).
 							Radius(7).
+							Tooltip(m.ID).
 							Cursor(ui.CursorPointer).
 							Transition(uiColorTransition)
 
@@ -556,30 +737,34 @@ func (s *State) renderAgentPickerColumns(
 						}
 
 						btn.Children(func() {
-							ui.Column(c).FillWidth().Gap(1).Children(func() {
+							ui.Column(c).FillWidth().Gap(2).Children(func() {
 								ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(6).Children(func() {
-									lbl := ui.Text(c, m.Name).
+									lbl := ui.Text(c, info.Title).
 										FontSize(13).
 										TextColor(colors.Text).
 										Grow(1).
+										MinWidth(0).
 										MaxLines(1).
 										Ellipsis("…")
 									if selected {
 										lbl.FontWeight(500)
 									}
+									for _, bdg := range info.Badges {
+										ui.Box(c).
+											Padding(1, 5).
+											Radius(4).
+											Background(colors.AccentSoft).
+											Shrink(0).
+											Children(func() {
+												ui.Text(c, bdg).FontSize(10).TextColor(colors.Accent).NoWrap()
+											})
+									}
 									if selected {
 										ui.Icon(c, iconCheck).FontSize(14).TextColor(colors.Accent).Shrink(0)
 									}
 								})
-								if m.ID == defaultModelID {
-									ui.Text(c, "跟随 "+selectedAgent.Name+" 配置").
-										FontSize(11).
-										TextColor(colors.Text3).
-										MaxLines(1).
-										Ellipsis("…")
-								} else if !strings.EqualFold(m.Name, m.ID) {
-									ui.Text(c, m.ID).
-										Font(fontMono).
+								if info.Subtitle != "" {
+									ui.Text(c, info.Subtitle).
 										FontSize(11).
 										TextColor(colors.Text3).
 										MaxLines(1).
@@ -591,15 +776,37 @@ func (s *State) renderAgentPickerColumns(
 						if btn.Clicked() {
 							next := s.config.Harness
 							next.Kind = model.HarnessKind(selectedAgent.ID)
+							effs := effortsForConcreteModel(selectedAgent, m.ID)
 							if m.ID == defaultModelID {
 								next.Model = ""
+								next.Effort = ""
 							} else {
 								next.Model = m.ID
+								chosenEff := ""
+								for _, ef := range effs {
+									if strings.EqualFold(ef, currentEffort) {
+										chosenEff = ef
+										break
+									}
+								}
+								if chosenEff == "" && len(effs) > 0 {
+									for _, ef := range effs {
+										if strings.EqualFold(ef, selectedAgent.CurrentEffort) {
+											chosenEff = ef
+											break
+										}
+									}
+									if chosenEff == "" {
+										chosenEff = effs[len(effs)/2]
+									}
+								}
+								next.Effort = chosenEff
+								s.pickerEffortDraft = chosenEff
 							}
-							if currentEffort != "" {
-								next.Effort = currentEffort
+							s.config.Harness = next
+							if m.ID == defaultModelID || len(effs) == 0 {
+								s.activeOverlay = OverlayNone
 							}
-							s.activeOverlay = OverlayNone
 							enqueue(model.Command{
 								Kind:    model.CmdSwitchHarness,
 								Harness: &next,
@@ -1133,14 +1340,11 @@ func (s *State) renderSettingsPage(c *ui.Context, colors palette, enqueue func(m
 
 	agentID := s.activeAgentIDLocked()
 	agentName := s.activeAgentDisplayNameLocked()
-	modelDisplay := strings.TrimSpace(s.config.Harness.Model)
-	if modelDisplay == "" || strings.EqualFold(modelDisplay, defaultModelID) {
-		modelDisplay = "CLI 默认"
-	} else {
-		modelDisplay = compactModelName(modelDisplay)
-	}
-	if eff := strings.TrimSpace(s.config.Harness.Effort); eff != "" {
-		modelDisplay += " · 思考 " + effortLabelZH(eff)
+	modelDisplay := s.displayModelNameLocked(agentID, s.config.Harness.Model)
+	if strings.TrimSpace(s.config.Harness.Model) != "" && !strings.EqualFold(strings.TrimSpace(s.config.Harness.Model), defaultModelID) {
+		if eff := strings.TrimSpace(s.config.Harness.Effort); eff != "" {
+			modelDisplay += " · 思考 " + effortLabelZH(eff)
+		}
 	}
 
 	ui.Column(c).Fill().Background(colors.Canvas).Children(func() {
@@ -1373,6 +1577,7 @@ func (s *State) renderSettingsPage(c *ui.Context, colors palette, enqueue func(m
 						if brainBtn.Clicked() {
 							s.activeOverlay = OverlayAgentPicker
 							s.pickerAgentID = s.activeAgentIDLocked()
+							s.pickerModelQuery = ""
 							s.pickerEffortDraft = strings.TrimSpace(s.config.Harness.Effort)
 							s.pickerShowAddCustom = false
 							s.triggerLazyProbeLocked(s.pickerAgentID, enqueue)

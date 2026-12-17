@@ -2,6 +2,7 @@ package ui
 
 import (
 	"fmt"
+	"path/filepath"
 	"strings"
 	"time"
 
@@ -60,6 +61,12 @@ func (s *State) Render(c *ui.Context) {
 	enqueue := func(cmd model.Command) {
 		pending = append(pending, cmd)
 	}
+	var postUnlock []func()
+	deferAction := func(fn func()) {
+		if fn != nil {
+			postUnlock = append(postUnlock, fn)
+		}
+	}
 
 	ui.Themed(c, buildDorothyTheme(dark, fontSize, fontStack)).Fill().Background(colors.Canvas).Children(func() {
 		switch s.activeOverlay {
@@ -74,7 +81,7 @@ func (s *State) Render(c *ui.Context) {
 				s.renderHeaderBar(c, colors)
 				s.renderInlineBanners(c, colors, enqueue)
 				s.renderChatStream(c, colors, &s.md, enqueue)
-				s.renderComposer(c, colors, enqueue)
+				s.renderComposer(c, colors, enqueue, deferAction)
 			})
 
 			if s.activeOverlay == OverlayAgentPicker {
@@ -85,6 +92,9 @@ func (s *State) Render(c *ui.Context) {
 
 	s.mu.Unlock()
 	s.sendCommands(pending)
+	for _, fn := range postUnlock {
+		fn()
+	}
 }
 
 func (s *State) renderHeaderBar(c *ui.Context, colors palette) {
@@ -333,22 +343,13 @@ func (s *State) renderEmptyChatState(c *ui.Context, colors palette, enqueue func
 	installed := s.installedAgentsLocked()
 	activeMissing := !s.activeAgentInstalledLocked()
 
-	suggestions := []struct {
-		key  string
-		icon *ui.SVG
-		text string
-	}{
-		{"sug-rem", iconBell, "明天 9 点提醒我开周会"},
-		{"sug-mem", iconBookOpen, "记住：我喝咖啡只喝美式"},
-		{"sug-web", iconGlobe, "打开浏览器看看 GitHub 通知"},
-	}
-
 	ui.Column(c).
 		Grow(1).
 		FillWidth().
-		Justify(ui.End).
-		Padding(20, 24, 20, 24).
-		Gap(12).
+		Justify(ui.Center).
+		AlignItems(ui.Center).
+		Padding(24, 28, 36, 28).
+		Gap(14).
 		Children(func() {
 			uiSeal(c, "D", 44, 22, colors.Accent, colors.OnAccent, true)
 
@@ -358,22 +359,17 @@ func (s *State) renderEmptyChatState(c *ui.Context, colors palette, enqueue func
 			}
 			ui.Text(c, greeting).
 				Font(fontDisplay).
-				FontSize(22).
+				FontSize(20).
 				FontWeight(600).
 				LineHeight(1.35).
-				TextColor(colors.Text).
-				Margin(4, 0, 0, 0)
-
-			ui.Text(c, "我会记住我们的约定，按时提醒，也能替你操作浏览器和本机文件。").
-				FontSize(13.5).
-				LineHeight(1.6).
-				TextColor(colors.Text2)
+				TextColor(colors.Text)
 
 			if activeMissing && len(installed) > 0 {
 				ui.Column(c).
 					FillWidth().
+					AlignItems(ui.Center).
 					Gap(8).
-					Margin(2, 0, 0, 0).
+					Margin(6, 0, 0, 0).
 					Children(func() {
 						ui.Text(c, "本机检测到以下可用 Agent，点一下即可切换").
 							FontSize(12).
@@ -381,6 +377,7 @@ func (s *State) renderEmptyChatState(c *ui.Context, colors palette, enqueue func
 						ui.Row(c).
 							FillWidth().
 							Wrap().
+							Justify(ui.Center).
 							Gap(6).
 							Children(func() {
 								for _, ag := range installed {
@@ -398,40 +395,6 @@ func (s *State) renderEmptyChatState(c *ui.Context, colors palette, enqueue func
 							})
 					})
 			}
-
-			ui.Column(c).
-				FillWidth().
-				Margin(8, 0, 0, 0).
-				BorderWidth(1, 0, 0, 0).
-				BorderColor(colors.Line).
-				Children(func() {
-					for _, sug := range suggestions {
-						item := sug
-						btn := ui.ButtonBase(c.Key(item.key)).
-							FillWidth().
-							Height(44).
-							Gap(10).
-							AlignItems(ui.Center).
-							BorderWidth(0, 0, 1, 0).
-							BorderColor(colors.Line).
-							Cursor(ui.CursorPointer).
-							Transition(uiColorTransition)
-						fg := colors.Text
-						goFg := colors.Text3
-						if btn.Hovered() || btn.Pressed() {
-							fg = colors.Accent
-							goFg = colors.Accent
-						}
-						btn.Children(func() {
-							ui.Icon(c, item.icon).FontSize(16).TextColor(colors.Text3).Shrink(0)
-							ui.Text(c, item.text).FontSize(13.5).TextColor(fg).Grow(1).MaxLines(1).Ellipsis("…")
-							ui.Icon(c, iconArrowUpRight).FontSize(16).TextColor(goFg).Shrink(0)
-						})
-						if btn.Clicked() {
-							s.chatInput = item.text
-						}
-					}
-				})
 		})
 }
 
@@ -553,7 +516,7 @@ func (s *State) renderStreamingReply(c *ui.Context, colors palette, mdOpts *mark
 	})
 }
 
-func (s *State) renderComposer(c *ui.Context, colors palette, enqueue func(model.Command)) {
+func (s *State) renderComposer(c *ui.Context, colors palette, enqueue func(model.Command), deferAction func(func())) {
 	busy := s.status.Busy || s.streamingActive
 	trimmed := strings.TrimSpace(s.chatInput)
 	agentName, modelName := s.currentAgentChipPartsLocked()
@@ -580,7 +543,75 @@ func (s *State) renderComposer(c *ui.Context, colors palette, enqueue func(model
 			}
 
 			borderCol := colors.LineStrong
+			if dropped := card.DroppedFiles(); len(dropped) > 0 {
+				s.addAttachmentsLocked(dropped, "")
+			}
+			if card.FileDragOver() {
+				borderCol = colors.Accent
+			}
 			card.Children(func() {
+				if len(s.attachments) > 0 {
+					ui.Row(c).
+						FillWidth().
+						Wrap().
+						Gap(6).
+						Padding(0, 6, 6, 0).
+						Children(func() {
+							atts := make([]ComposerAttachment, len(s.attachments))
+							copy(atts, s.attachments)
+							for i, att := range atts {
+								item := att
+								ic := iconFile
+								switch item.Kind {
+								case attachImage:
+									ic = iconImage
+								case attachFolder:
+									ic = iconFolder
+								}
+								base := filepath.Base(item.Path)
+								if base == "" || base == "." || base == string(filepath.Separator) {
+									base = item.Path
+								}
+								if item.Kind == attachFolder {
+									base += "/"
+								}
+								ui.Row(c.Key(fmt.Sprintf("att-chip-%d", i))).
+									Height(26).
+									Padding(0, 4, 0, 8).
+									Gap(5).
+									AlignItems(ui.Center).
+									Radius(7).
+									Background(colors.Surface2).
+									Border(1, colors.Line).
+									Tooltip(item.Path).
+									Children(func() {
+										ui.Icon(c, ic).FontSize(13).TextColor(colors.Text2).Shrink(0)
+										ui.Text(c, truncateRunes(base, 24)).
+											FontSize(12).
+											TextColor(colors.Text).
+											NoWrap()
+										rm := ui.ButtonBase(c.Key(fmt.Sprintf("att-rm-%d", i))).
+											Size(18, 18).
+											Radius(5).
+											Center().
+											Label("移除附件 " + base).
+											Cursor(ui.CursorPointer)
+										rmFg := colors.Text3
+										if rm.Hovered() {
+											rm.Background(colors.Hover)
+											rmFg = colors.Text
+										}
+										rm.Children(func() {
+											ui.Icon(c, iconX).FontSize(11).TextColor(rmFg)
+										})
+										if rm.Clicked() {
+											s.removeAttachmentLocked(item.Path)
+										}
+									})
+							}
+						})
+				}
+
 				area := ui.TextAreaBase(c.Key("chat-composer"), &s.chatInput).
 					Label("给 Dorothy 的消息").
 					Placeholder("吩咐 Dorothy…").
@@ -602,26 +633,29 @@ func (s *State) renderComposer(c *ui.Context, colors palette, enqueue func(model
 						return false
 					}
 					text := strings.TrimSpace(k.Text())
-					if text == "" {
+					s.mu.Lock()
+					if text == "" && len(s.attachments) == 0 {
+						s.mu.Unlock()
 						return true
 					}
-					k.SetText("")
-					s.mu.Lock()
+					outgoing := s.composeOutgoingMessageLocked(text)
 					s.chatInput = ""
+					s.attachments = nil
 					s.dismissedWelcome = true
 					s.mu.Unlock()
+					k.SetText("")
 					s.sendCommands([]model.Command{{
 						Kind: model.CmdSendMessage,
-						Text: text,
+						Text: outgoing,
 					}})
 					return true
 				})
 
-				// Bottom bar: agent chip + Enter hint + round 32px send/stop button
+				// Bottom bar: agent chip + path pickers (image/file/folder) + round 32px send/stop button
 				ui.Row(c).
 					FillWidth().
 					AlignItems(ui.Center).
-					Gap(8).
+					Gap(4).
 					Children(func() {
 						chip := ui.ButtonBase(c.Key("composer-agent-chip")).
 							Height(28).
@@ -665,6 +699,7 @@ func (s *State) renderComposer(c *ui.Context, colors palette, enqueue func(model
 							} else {
 								s.activeOverlay = OverlayAgentPicker
 								s.pickerAgentID = s.activeAgentIDLocked()
+								s.pickerModelQuery = ""
 								s.pickerEffortDraft = strings.TrimSpace(s.config.Harness.Effort)
 								s.pickerShowAddCustom = false
 								s.triggerLazyProbeLocked(s.pickerAgentID, enqueue)
@@ -673,8 +708,33 @@ func (s *State) renderComposer(c *ui.Context, colors palette, enqueue func(model
 
 						ui.Spacer(c)
 
-						if !busy {
-							ui.Text(c, "Enter 发送").FontSize(11).TextColor(colors.Text3).NoWrap()
+						// Path-based attachment pickers: model reads these paths via tools.
+						if uiIconButton(c, "attach-image", "添加图片路径", iconImage, iconBtnSmall, colors, false).Clicked() {
+							if controls := s.windowControls; controls != nil && controls.PickImages != nil {
+								deferAction(func() {
+									controls.PickImages(func(paths []string) {
+										s.AddAttachments(paths, attachImage)
+									})
+								})
+							}
+						}
+						if uiIconButton(c, "attach-file", "添加文件路径", iconPaperclip, iconBtnSmall, colors, false).Clicked() {
+							if controls := s.windowControls; controls != nil && controls.PickFiles != nil {
+								deferAction(func() {
+									controls.PickFiles(func(paths []string) {
+										s.AddAttachments(paths, "")
+									})
+								})
+							}
+						}
+						if uiIconButton(c, "attach-folder", "添加文件夹路径", iconFolder, iconBtnSmall, colors, false).Clicked() {
+							if controls := s.windowControls; controls != nil && controls.PickFolder != nil {
+								deferAction(func() {
+									controls.PickFolder(func(paths []string) {
+										s.AddAttachments(paths, attachFolder)
+									})
+								})
+							}
 						}
 
 						if busy {
@@ -698,7 +758,7 @@ func (s *State) renderComposer(c *ui.Context, colors palette, enqueue func(model
 								enqueue(model.Command{Kind: model.CmdCancelTurn})
 							}
 						} else {
-							canSend := trimmed != ""
+							canSend := trimmed != "" || len(s.attachments) > 0
 							sendBtn := ui.ButtonBase(c.Key("chat-send")).
 								Size(32, 32).
 								Radius(16).
@@ -720,11 +780,13 @@ func (s *State) renderComposer(c *ui.Context, colors palette, enqueue func(model
 								ui.Icon(c, iconArrowUp).FontSize(16).TextColor(fg)
 							})
 							if sendBtn.Clicked() && canSend {
+								outgoing := s.composeOutgoingMessageLocked(trimmed)
 								s.chatInput = ""
+								s.attachments = nil
 								s.dismissedWelcome = true
 								enqueue(model.Command{
 									Kind: model.CmdSendMessage,
-									Text: trimmed,
+									Text: outgoing,
 								})
 							}
 						}

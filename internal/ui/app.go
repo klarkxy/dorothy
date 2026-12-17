@@ -80,9 +80,49 @@ func Run(bridge CoreBridge, opts RunOptions) error {
 		})
 		_ = win.SetIcon(iconPNG)
 
+		pickAsync := func(openOpts mygo.OpenDialogOptions, onPick func([]string)) {
+			if onPick == nil {
+				return
+			}
+			openOpts.Parent = win
+			go func() {
+				paths, err := mygo.Dialog.Open(openOpts)
+				if err != nil || len(paths) == 0 {
+					return
+				}
+				onPick(paths)
+				win.Invalidate()
+			}()
+		}
+
 		st.SetWindowControls(&WindowControls{
 			Minimize: win.Minimize,
 			Close:    win.Close,
+			PickImages: func(onPick func([]string)) {
+				pickAsync(mygo.OpenDialogOptions{
+					Title:    "选择图片",
+					Multiple: true,
+					Filters: []mygo.FileFilter{
+						{
+							Name:       "图片文件",
+							Extensions: []string{"png", "jpg", "jpeg", "gif", "webp", "bmp", "svg"},
+						},
+					},
+				}, onPick)
+			},
+			PickFiles: func(onPick func([]string)) {
+				pickAsync(mygo.OpenDialogOptions{
+					Title:    "选择文件",
+					Multiple: true,
+				}, onPick)
+			},
+			PickFolder: func(onPick func([]string)) {
+				pickAsync(mygo.OpenDialogOptions{
+					Title:     "选择文件夹",
+					Directory: true,
+					Multiple:  true,
+				}, onPick)
+			},
 		})
 
 		trayMenu := mygo.NewMenu([]*mygo.MenuItem{
