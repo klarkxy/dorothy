@@ -54,11 +54,23 @@ type State struct {
 	segment    model.SegmentState
 
 	// Live streaming turn buffer
-	StreamingText    string
-	StreamingThought string
-	ActiveToolTitle  string
-	activeToolSteps  []string
-	streamingActive  bool
+	StreamingText             string
+	StreamingThought          string
+	StreamingThoughtStartedAt time.Time
+	StreamingThoughtEndedAt   time.Time
+	StreamingPlan             []model.PlanEntry
+	StreamingTools            []model.ToolStep
+	ActiveToolTitle           string
+	activeToolSteps           []string
+	streamingActive           bool
+
+	// Stream disclosure & dismissal state
+	expandedThoughts   map[string]bool
+	expandedToolLists  map[string]bool
+	expandedToolRows   map[string]bool
+	expandedSegments   map[string]bool
+	dismissedReminders map[string]bool
+	dismissedWelcome   bool
 
 	// Overlays, sheets, and banners
 	activeOverlay       OverlayKind
@@ -82,6 +94,8 @@ type State struct {
 
 	// Composer & form drafts
 	chatInput              string
+	addressInput           string
+	addressFocused         bool
 	reminderWhenInput      string
 	reminderTextInput      string
 	reminderCustomTimeOpen bool
@@ -103,10 +117,16 @@ type State struct {
 // NewState creates a UI projection state hydrated from bridge.Snapshot().
 func NewState(bridge CoreBridge) *State {
 	st := &State{
-		bridge:            bridge,
-		activeOverlay:     OverlayNone,
-		probedOnOpen:      make(map[string]bool),
-		reminderWhenInput: "+30m",
+		bridge:             bridge,
+		activeOverlay:      OverlayNone,
+		probedOnOpen:       make(map[string]bool),
+		expandedThoughts:   make(map[string]bool),
+		expandedToolLists:  make(map[string]bool),
+		expandedToolRows:   make(map[string]bool),
+		expandedSegments:   make(map[string]bool),
+		dismissedReminders: make(map[string]bool),
+		addressInput:       model.DefaultAddress,
+		reminderWhenInput:  "+30m",
 		md: markdown.Options{
 			WrapCode: true,
 			Reveal: &markdown.Reveal{
@@ -211,9 +231,147 @@ func cloneDiscoveredAgents(in []model.DiscoveredAgent) []model.DiscoveredAgent {
 }
 
 func (s *State) syncSettingsDraftLocked(cfg model.AppConfig) {
+	s.config.Address = model.NormalizeAddress(cfg.Address)
+	s.config.FontSize = model.ClampFontSize(cfg.FontSize)
+	s.config.FontFamily = strings.TrimSpace(cfg.FontFamily)
+	s.addressInput = s.config.Address
 	s.magpieURLInput = cfg.Harness.MagpieURL
 	if s.pickerEffortDraft == "" {
 		s.pickerEffortDraft = strings.TrimSpace(cfg.Harness.Effort)
+	}
+}
+
+func (s *State) sendConfigPatch(mut func(*model.AppConfig), enqueue func(model.Command)) {
+	if mut != nil {
+		mut(&s.config)
+	}
+	s.config.Address = model.NormalizeAddress(s.config.Address)
+	s.config.FontSize = model.ClampFontSize(s.config.FontSize)
+	s.config.FontFamily = strings.TrimSpace(s.config.FontFamily)
+	s.addressInput = s.config.Address
+	updated := s.config
+	if enqueue != nil {
+		enqueue(model.Command{
+			Kind:   model.CmdUpdateConfig,
+			Config: &updated,
+		})
+	}
+}
+
+// SystemNotificationsEnabled reports whether native OS notifications are enabled in config.
+func (s *State) SystemNotificationsEnabled() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.config.SystemNotifications
+}
+
+// SetThoughtExpanded sets whether a thought block ("__stream__" or msg.ID) is expanded.
+func (s *State) SetThoughtExpanded(key string, open bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.expandedThoughts == nil {
+		s.expandedThoughts = make(map[string]bool)
+	}
+	s.expandedThoughts[key] = open
+}
+
+// SetToolListExpanded sets whether a tool activity card ("__stream__" or msg.ID) is expanded.
+func (s *State) SetToolListExpanded(key string, open bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.expandedToolLists == nil {
+		s.expandedToolLists = make(map[string]bool)
+	}
+	s.expandedToolLists[key] = open
+}
+
+// SetToolRowExpanded sets whether a tool row's detail block is expanded.
+func (s *State) SetToolRowExpanded(rowKey string, open bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.expandedToolRows == nil {
+		s.expandedToolRows = make(map[string]bool)
+	}
+	s.expandedToolRows[rowKey] = open
+}
+
+// SetSegmentExpanded sets whether a segment divider's metadata row is expanded.
+func (s *State) SetSegmentExpanded(segKey string, open bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.expandedSegments == nil {
+		s.expandedSegments = make(map[string]bool)
+	}
+	s.expandedSegments[segKey] = open
+}
+
+func (s *State) clearStreamingStateLocked() {
+	s.StreamingText = ""
+	s.StreamingThought = ""
+	s.StreamingThoughtStartedAt = time.Time{}
+	s.StreamingThoughtEndedAt = time.Time{}
+	s.StreamingPlan = nil
+	s.StreamingTools = nil
+	s.ActiveToolTitle = ""
+	s.activeToolSteps = nil
+	s.streamingActive = false
+	delete(s.expandedThoughts, streamDisclosureKey)
+	delete(s.expandedToolLists, streamDisclosureKey)
+	for k := range s.expandedToolRows {
+		if strings.HasPrefix(k, streamDisclosureKey+":") {
+			delete(s.expandedToolRows, k)
+		}
+	}
+}
+
+func (s *State) eventTimeLocked(ts time.Time) time.Time {
+	if !ts.IsZero() {
+		return ts
+	}
+	return s.now()
+}
+
+func (s *State) upsertStreamingToolLocked(turn model.TurnEvent, ts time.Time) {
+	stepID := strings.TrimSpace(turn.ToolCallID)
+	if stepID == "" {
+		if turn.Type == model.TurnEventToolUpdate && len(s.StreamingTools) > 0 {
+			stepID = s.StreamingTools[len(s.StreamingTools)-1].ID
+		} else {
+			stepID = fmt.Sprintf("tool-%d", len(s.StreamingTools)+1)
+		}
+	}
+	idx := -1
+	for i := range s.StreamingTools {
+		if s.StreamingTools[i].ID == stepID {
+			idx = i
+			break
+		}
+	}
+	if idx < 0 {
+		s.StreamingTools = append(s.StreamingTools, model.ToolStep{
+			ID:        stepID,
+			StartedAt: ts,
+		})
+		idx = len(s.StreamingTools) - 1
+	}
+	step := &s.StreamingTools[idx]
+	if turn.ToolTitle != "" {
+		step.Title = turn.ToolTitle
+	}
+	if turn.ToolKind != "" {
+		step.Kind = turn.ToolKind
+	}
+	if turn.ToolStatus != "" {
+		step.Status = turn.ToolStatus
+	}
+	if turn.ToolInput != "" {
+		step.Input = turn.ToolInput
+	}
+	if turn.ToolOutput != "" {
+		step.Output = turn.ToolOutput
+	}
+	if isTerminalToolStatus(step.Status) && step.FinishedAt.IsZero() {
+		step.FinishedAt = ts
 	}
 }
 
@@ -237,21 +395,28 @@ func (s *State) ApplyEvent(ev model.Event) bool {
 			msg := *ev.Message
 			s.upsertMessageLocked(msg)
 			if msg.Speaker == model.SpeakerDot {
-				s.StreamingText = ""
-				s.StreamingThought = ""
-				s.ActiveToolTitle = ""
-				s.activeToolSteps = nil
-				s.streamingActive = false
+				s.clearStreamingStateLocked()
+			}
+			if msg.Speaker == model.SpeakerMaster {
+				s.dismissedWelcome = true
+			}
+			if msg.Kind == model.MessageKindReminder && s.reminderBanner != "" && strings.TrimSpace(s.reminderBanner) == strings.TrimSpace(msg.Text) {
+				s.reminderBanner = ""
 			}
 		}
 
 	case model.EventTurnDelta:
 		if ev.Turn != nil {
+			ts := s.eventTimeLocked(ev.Timestamp)
 			switch ev.Turn.Type {
 			case model.TurnEventTextDelta:
 				s.StreamingText += ev.Turn.Text
 				s.streamingActive = true
 			case model.TurnEventThoughtDelta:
+				if s.StreamingThoughtStartedAt.IsZero() {
+					s.StreamingThoughtStartedAt = ts
+				}
+				s.StreamingThoughtEndedAt = ts
 				s.StreamingThought += ev.Turn.Text
 				s.streamingActive = true
 			case model.TurnEventError:
@@ -266,10 +431,21 @@ func (s *State) ApplyEvent(ev model.Event) bool {
 			}
 		}
 
+	case model.EventTurnPlan:
+		if ev.Turn != nil {
+			if len(ev.Turn.Plan) > 0 {
+				s.StreamingPlan = append([]model.PlanEntry(nil), ev.Turn.Plan...)
+				s.streamingActive = true
+			} else {
+				s.StreamingPlan = nil
+			}
+		}
+
 	case model.EventTurnTool:
 		if ev.Turn != nil {
-			status := strings.ToLower(strings.TrimSpace(ev.Turn.ToolStatus))
-			if status == "completed" || status == "done" || status == "failed" || status == "cancelled" {
+			ts := s.eventTimeLocked(ev.Timestamp)
+			s.upsertStreamingToolLocked(*ev.Turn, ts)
+			if isTerminalToolStatus(ev.Turn.ToolStatus) {
 				s.ActiveToolTitle = ""
 			} else {
 				step := humanizeToolActivity(ev.Turn.ToolTitle, ev.Turn.ToolKind)
@@ -282,11 +458,7 @@ func (s *State) ApplyEvent(ev model.Event) bool {
 		}
 
 	case model.EventTurnDone:
-		s.StreamingText = ""
-		s.StreamingThought = ""
-		s.ActiveToolTitle = ""
-		s.activeToolSteps = nil
-		s.streamingActive = false
+		s.clearStreamingStateLocked()
 
 	case model.EventStatusChanged:
 		if ev.Status != nil {
