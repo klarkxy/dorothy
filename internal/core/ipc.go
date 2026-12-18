@@ -200,6 +200,7 @@ func (e *Engine) registerIPCRoutes(mux *http.ServeMux) {
 		writeIPCJSON(w, http.StatusOK, resp)
 	}))
 	e.registerReflexRoutes(mux)
+	e.registerReflexRuleRoutes(mux)
 
 	mux.HandleFunc("GET /v1/status", e.withCallerAuth(func(w http.ResponseWriter, r *http.Request, caller model.CallerIdentity) {
 		e.invokeHTTPAction(w, r, caller, model.ActionStatusGet, "", nil, http.StatusOK, true)

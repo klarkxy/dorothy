@@ -76,6 +76,19 @@ Commands:
   doro batch (--file <path> | --json-stdin | --stdin) [--request-id <id>] [--continue-independent] [--dry-run]
   doro reflex run (--file <path> | --json-stdin | --stdin) [--request-id <id>] [--continue-independent] [--dry-run]
   doro reflex status --request-id <id>
+  doro reflex list [--all]
+  doro reflex show --id <rule-id>
+  doro reflex save (--file <path> | --json-stdin | --stdin)
+  doro reflex test-run --id <rule-id> [--grant <grant-id>] [--file <path> | --json-stdin]
+  doro reflex enable --id <rule-id> [--grant <grant-id>]
+  doro reflex update --id <rule-id> (--file <path> | --json-stdin | --stdin)
+  doro reflex pause|resume|revoke --id <rule-id> [--reason <r>]
+  doro reflex rollback --id <rule-id> --version <n> [--reason <r>]
+  doro reflex runs [--rule <rule-id>]
+  doro reflex candidate (list | add | test-run | promote) ...
+  doro reflex grant (list | add | narrow | revoke) ...
+  doro reflex emit (--file <path> | --json-stdin | --stdin)
+  doro reflex judgments [--rule <rule-id>]
   doro task list [--workspace <ws>] [--status <s>] [--page <n>] [--page-size <n>]
 `
 
