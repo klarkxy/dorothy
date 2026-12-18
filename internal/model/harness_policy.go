@@ -474,10 +474,10 @@ func (g *SegmentModelGrant) Matches(segID, taskID string, harness HarnessKind, m
 	if g == nil || g.Revoked || !g.OneShot {
 		return false
 	}
-	if g.SegmentID != "" && strings.TrimSpace(segID) != g.SegmentID {
+	if strings.TrimSpace(g.SegmentID) != strings.TrimSpace(segID) {
 		return false
 	}
-	if g.TaskID != "" && strings.TrimSpace(taskID) != g.TaskID {
+	if strings.TrimSpace(g.TaskID) != strings.TrimSpace(taskID) {
 		return false
 	}
 	if !strings.EqualFold(strings.TrimSpace(string(g.Harness)), strings.TrimSpace(string(harness))) {
