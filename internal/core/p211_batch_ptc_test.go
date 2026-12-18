@@ -1604,3 +1604,329 @@ func TestP211VerifierRegressions(t *testing.T) {
 		}
 	})
 }
+
+// TestP211GeminiReviewRegressions covers all 6 findings from Gemini App PR #53 review (6413887903):
+//  1. Interrupted multi-item mutating foreach preserves undispatched tail coverage on pending_verification & reconcile.
+//  2. continue_independent foreach marks all-failed as ReflexStepFailed and partial-failed with partial_item_failure,
+//     skipping downstream depends_on steps cleanly.
+//  3. Target-bound foreach IdempotencyKey avoids dynamic-list index drift, checks (Action,TargetID) mismatch,
+//     and serializes concurrent cross-request_id callers sharing an IdempotencyKey.
+//  4. pruneReflexRunsLocked preserves pending_verification receipts across >256 terminal runs.
+//  5. Unknown step IDs in req.ReturnSteps are rejected statically with 400 unknown_step_ref.
+//  6. Expired ctx before write dispatch blocks local mutation without leaving dangling intents.
+func TestP211GeminiReviewRegressions(t *testing.T) {
+	dir := t.TempDir()
+	cfg := model.DefaultConfig(dir)
+	cfg.Dream.Enabled = false
+
+	eng, err := NewEngine(EngineOptions{
+		Config:         cfg,
+		NewACPClient:   newFakeACPFactory().New,
+		Browser:        &fakeBrowser{},
+		DiscoverAgents: func([]model.CustomAgentConfig) []model.DiscoveredAgent { return nil },
+	})
+	if err != nil {
+		t.Fatalf("NewEngine: %v", err)
+	}
+	if err := eng.Start(context.Background()); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	defer eng.Close()
+
+	owner := model.CallerIdentity{Kind: model.CallerOwnerClient, ID: "owner"}
+
+	// (1) Multi-item mutating foreach interrupted on item 0 retains incomplete tail coverage across reconcile.
+	t.Run("interrupted_foreach_preserves_undispatched_tail_on_reconcile", func(t *testing.T) {
+		eng.RegisterTask(model.ManagedTask{ID: "tail-1", Workspace: "proj-tail", Title: "Tail 1", Status: "in_progress", Version: 1})
+		eng.RegisterTask(model.ManagedTask{ID: "tail-2", Workspace: "proj-tail", Title: "Tail 2", Status: "in_progress", Version: 1})
+
+		eng.SetReflexHooks(nil, func(_ context.Context, step model.ReflexStep, _ string) error {
+			if step.ID == "complete_all" {
+				return ErrWriteReceiptLost
+			}
+			return nil
+		})
+		res, execErr := eng.ExecuteTemporaryReflex(context.Background(), owner, model.TemporaryReflexRequest{
+			RequestID: "req-tail-pending",
+			Mode:      model.ReflexModePTC,
+			Workspace: "proj-tail",
+			Steps: []model.ReflexStep{
+				{ID: "list", Op: model.ActionTaskList},
+				{
+					ID:   "complete_all",
+					Kind: model.ReflexStepKindForEach,
+					Op:   model.ActionTaskComplete,
+					ForEach: &model.ReflexForEachSpec{
+						From:        "list",
+						TargetField: "id",
+					},
+				},
+			},
+		})
+		eng.SetReflexHooks(nil, nil)
+		if execErr != nil {
+			t.Fatalf("unexpected error: %v", execErr)
+		}
+		st := res.Steps[1]
+		if res.Status != model.ReflexRunPendingVerification || st.Status != model.ReflexStepPendingVerification {
+			t.Fatalf("expected pending_verification, got run=%s step=%+v", res.Status, st)
+		}
+		if st.Coverage == nil || st.Coverage.TotalKnown != 2 || !st.Coverage.Incomplete || !slices.Contains(st.Coverage.Gaps, "undispatched_tail:1") {
+			t.Fatalf("expected pending foreach coverage with undispatched_tail:1, got %+v", st.Coverage)
+		}
+		// tail-2 must NOT have been completed yet.
+		if t2, _, _ := eng.lookupTask(context.Background(), "tail-2"); t2.Status != "in_progress" {
+			t.Fatalf("expected tail-2 untouched, got %+v", t2)
+		}
+
+		// Reconnect: tail-1 verifies, but run MUST stay ReflexRunIncomplete (NOT ReflexRunSucceeded) because tail-2 was never dispatched!
+		reconn, rErr := eng.GetOrVerifyTemporaryReflexRun(context.Background(), owner, "req-tail-pending")
+		if rErr != nil {
+			t.Fatalf("reconnect failed: %v", rErr)
+		}
+		if reconn.Status != model.ReflexRunIncomplete {
+			t.Fatalf("expected reconciled run with undispatched tail to remain incomplete, got %q", reconn.Status)
+		}
+		if reconn.Steps[1].Coverage == nil || !reconn.Steps[1].Coverage.Incomplete || reconn.Steps[1].Coverage.MatchedRecords != 1 || reconn.Steps[1].Coverage.TotalKnown != 2 {
+			t.Fatalf("expected reconciled foreach coverage 1/2 incomplete, got %+v", reconn.Steps[1].Coverage)
+		}
+	})
+
+	// (2) continue_independent foreach all-failed -> ReflexStepFailed & partial-failed -> skip downstream depends_on.
+	t.Run("continue_independent_foreach_failures_skip_dependents", func(t *testing.T) {
+		eng.RegisterTask(model.ManagedTask{ID: "ci-ok", Workspace: "proj-ci", Title: "OK", Status: "in_progress", Version: 1})
+		eng.RegisterTask(model.ManagedTask{ID: "ci-conflict", Workspace: "proj-ci", Title: "Conflict", Status: "in_progress", Version: 5})
+
+		// Sub-case A: 100% items fail (expected_version=99 mismatches both) -> ReflexStepFailed + dependent skipped.
+		allFailRes, err := eng.ExecuteTemporaryReflex(context.Background(), owner, model.TemporaryReflexRequest{
+			Mode:        model.ReflexModePTC,
+			Workspace:   "proj-ci",
+			ErrorPolicy: model.ReflexContinueIndependent,
+			Steps: []model.ReflexStep{
+				{ID: "list", Op: model.ActionTaskList},
+				{
+					ID:              "fe_fail_all",
+					Kind:            model.ReflexStepKindForEach,
+					Op:              model.ActionTaskComplete,
+					ExpectedVersion: 99,
+					ForEach:         &model.ReflexForEachSpec{From: "list", TargetField: "id"},
+				},
+				{ID: "after_fail", Op: model.ActionStatusGet, DependsOn: []string{"fe_fail_all"}},
+			},
+		})
+		if err != nil {
+			t.Fatalf("all-fail foreach unexpected top-level error: %v", err)
+		}
+		if allFailRes.Steps[1].Status != model.ReflexStepFailed || allFailRes.Steps[1].ErrorCode != "version_conflict" {
+			t.Fatalf("expected 100%% failed foreach to report ReflexStepFailed version_conflict, got %+v", allFailRes.Steps[1])
+		}
+		if allFailRes.Steps[2].Status != model.ReflexStepSkipped || allFailRes.Steps[2].SkipReason != "dependency_failed:fe_fail_all" {
+			t.Fatalf("expected dependent after all-fail foreach skipped, got %+v", allFailRes.Steps[2])
+		}
+		if allFailRes.Status != model.ReflexRunPartial {
+			t.Fatalf("expected partial run status (list succeeded, fe failed), got %q", allFailRes.Status)
+		}
+
+		// Sub-case B: Partial failure (expected_version=1 matches ci-ok, fails ci-conflict) -> dependent skipped & run=partial.
+		partRes, err := eng.ExecuteTemporaryReflex(context.Background(), owner, model.TemporaryReflexRequest{
+			Mode:        model.ReflexModePTC,
+			Workspace:   "proj-ci",
+			ErrorPolicy: model.ReflexContinueIndependent,
+			Steps: []model.ReflexStep{
+				{ID: "list", Op: model.ActionTaskList},
+				{
+					ID:              "fe_partial",
+					Kind:            model.ReflexStepKindForEach,
+					Op:              model.ActionTaskComplete,
+					ExpectedVersion: 1,
+					ForEach:         &model.ReflexForEachSpec{From: "list", TargetField: "id"},
+				},
+				{ID: "after_partial", Op: model.ActionStatusGet, DependsOn: []string{"fe_partial"}},
+			},
+		})
+		if err != nil {
+			t.Fatalf("partial-fail foreach unexpected top-level error: %v", err)
+		}
+		if partRes.Steps[1].ErrorCode != "partial_item_failure" || partRes.Status != model.ReflexRunPartial {
+			t.Fatalf("expected partial_item_failure and ReflexRunPartial, got step=%+v run=%s", partRes.Steps[1], partRes.Status)
+		}
+		if partRes.Steps[2].Status != model.ReflexStepSkipped || partRes.Steps[2].SkipReason != "dependency_failed:fe_partial" {
+			t.Fatalf("expected dependent after partial-fail foreach skipped, got %+v", partRes.Steps[2])
+		}
+	})
+
+	// (3) Target-bound foreach IdempotencyKey avoids dynamic-list index drift, checks mismatch, and serializes concurrent writes.
+	t.Run("idempotency_target_binding_mismatch_and_concurrent_dedup", func(t *testing.T) {
+		eng.RegisterTask(model.ManagedTask{ID: "dyn-1", Workspace: "proj-dyn", Title: "Dyn 1", Status: "in_progress", Version: 1})
+		eng.RegisterTask(model.ManagedTask{ID: "dyn-2", Workspace: "proj-dyn", Title: "Dyn 2", Status: "in_progress", Version: 1})
+
+		// First run: fail on dyn-2 so only dyn-1 completes under IdempotencyKey "dyn-batch".
+		eng.SetReflexActionObserver(func(_ context.Context, _ model.CallerIdentity, req model.ActionInvokeRequest) error {
+			if req.Action == model.ActionTaskComplete && req.TargetID == "dyn-2" {
+				return &ActionExecError{Status: http.StatusInternalServerError, Code: "transient_err", Message: "boom"}
+			}
+			return nil
+		})
+		firstRes, firstErr := eng.ExecuteTemporaryReflex(context.Background(), owner, model.TemporaryReflexRequest{
+			Mode:      model.ReflexModePTC,
+			Workspace: "proj-dyn",
+			Steps: []model.ReflexStep{
+				{ID: "list", Op: model.ActionTaskList, Params: json.RawMessage(`{"status":"in_progress"}`)},
+				{
+					ID:             "complete_dyn",
+					Kind:           model.ReflexStepKindForEach,
+					Op:             model.ActionTaskComplete,
+					IdempotencyKey: "dyn-batch",
+					ForEach:        &model.ReflexForEachSpec{From: "list", TargetField: "id"},
+				},
+			},
+		})
+		eng.SetReflexActionObserver(nil)
+		if firstErr != nil || firstRes.Steps[1].Status != model.ReflexStepFailed {
+			t.Fatalf("expected first dyn run to fail on dyn-2, got res=%+v err=%v", firstRes, firstErr)
+		}
+
+		// Second run: dyn-1 is now completed so dyn-2 shifts to slice index 0!
+		// Target-bound key must execute dyn-2 instead of falsely matching dyn-1's confirmed intent.
+		secondRes, secondErr := eng.ExecuteTemporaryReflex(context.Background(), owner, model.TemporaryReflexRequest{
+			Mode:      model.ReflexModePTC,
+			Workspace: "proj-dyn",
+			Steps: []model.ReflexStep{
+				{ID: "list", Op: model.ActionTaskList, Params: json.RawMessage(`{"status":"in_progress"}`)},
+				{
+					ID:             "complete_dyn",
+					Kind:           model.ReflexStepKindForEach,
+					Op:             model.ActionTaskComplete,
+					IdempotencyKey: "dyn-batch",
+					ForEach:        &model.ReflexForEachSpec{From: "list", TargetField: "id"},
+				},
+			},
+		})
+		if secondErr != nil || secondRes.Status != model.ReflexRunSucceeded {
+			t.Fatalf("second dyn run failed: res=%+v err=%v", secondRes, secondErr)
+		}
+		if t2, _, _ := eng.lookupTask(context.Background(), "dyn-2"); t2.Status != "completed" {
+			t.Fatalf("dyn-2 was silently skipped due to index drift! got %+v", t2)
+		}
+
+		// Reusing a single-step IdempotencyKey with a different target must return idempotency_conflict.
+		eng.RegisterTask(model.ManagedTask{ID: "idem-a", Workspace: "proj-idem", Title: "A", Status: "in_progress", Version: 1})
+		eng.RegisterTask(model.ManagedTask{ID: "idem-b", Workspace: "proj-idem", Title: "B", Status: "in_progress", Version: 1})
+		_, _ = eng.ExecuteTemporaryReflex(context.Background(), owner, model.TemporaryReflexRequest{
+			Mode:  model.ReflexModeBatch,
+			Steps: []model.ReflexStep{{ID: "c1", Op: model.ActionTaskComplete, TargetID: "idem-a", IdempotencyKey: "single-key-1"}},
+		})
+		mismatchRes, mismatchErr := eng.ExecuteTemporaryReflex(context.Background(), owner, model.TemporaryReflexRequest{
+			Mode:  model.ReflexModeBatch,
+			Steps: []model.ReflexStep{{ID: "c2", Op: model.ActionTaskComplete, TargetID: "idem-b", IdempotencyKey: "single-key-1"}},
+		})
+		if mismatchErr != nil || mismatchRes.Steps[0].Status != model.ReflexStepFailed || mismatchRes.Steps[0].ErrorCode != "idempotency_conflict" {
+			t.Fatalf("expected idempotency_conflict on target mismatch, got res=%+v err=%v", mismatchRes, mismatchErr)
+		}
+		if tb, _, _ := eng.lookupTask(context.Background(), "idem-b"); tb.Status != "in_progress" {
+			t.Fatalf("mismatched idempotency key mutated idem-b: %+v", tb)
+		}
+
+		// Concurrent requests with DIFFERENT request_ids sharing the same step.IdempotencyKey on non-idempotent cognition.add
+		// must execute the write exactly ONCE.
+		const concKey = "shared-cog-idem-key"
+		cogParams, _ := json.Marshal(model.CognitionAddRequest{Text: "并发幂等只写一次", Reason: "dedup"})
+		beforeCogs, _ := eng.store.ListCognitions(true)
+		var wg sync.WaitGroup
+		for g := 0; g < 6; g++ {
+			wg.Add(1)
+			go func(idx int) {
+				defer wg.Done()
+				res, err := eng.ExecuteTemporaryReflex(context.Background(), owner, model.TemporaryReflexRequest{
+					RequestID: fmt.Sprintf("conc-req-%d", idx),
+					Mode:      model.ReflexModeBatch,
+					Steps: []model.ReflexStep{
+						{ID: "add_cog", Op: model.ActionCognitionAdd, IdempotencyKey: concKey, Params: cogParams},
+					},
+				})
+				if err != nil || res.Status != model.ReflexRunSucceeded {
+					t.Errorf("concurrent req %d failed: res=%+v err=%v", idx, res, err)
+				}
+			}(g)
+		}
+		wg.Wait()
+		afterCogs, _ := eng.store.ListCognitions(true)
+		if len(afterCogs)-len(beforeCogs) != 1 {
+			t.Fatalf("concurrent shared IdempotencyKey created %d cognitions (want 1)", len(afterCogs)-len(beforeCogs))
+		}
+	})
+
+	// (4) pruneReflexRunsLocked preserves pending_verification receipts across >256 terminal runs.
+	t.Run("prune_protects_pending_verification_receipts", func(t *testing.T) {
+		pendKey := callerScopeKey(owner) + "|req-protected-pending"
+		_, err := eng.store.SaveReflexRun(model.TemporaryReflexRunRecord{
+			Key:         pendKey,
+			CallerScope: callerScopeKey(owner),
+			RequestID:   "req-protected-pending",
+			PayloadHash: "hash-pending",
+			Result: model.TemporaryReflexResult{
+				RequestID: "req-protected-pending",
+				RunID:     "run-pend",
+				Status:    model.ReflexRunPendingVerification,
+			},
+		})
+		if err != nil {
+			t.Fatalf("save pending run: %v", err)
+		}
+		// Write 265 terminal succeeded runs to trigger pruning well past 256.
+		for i := 0; i < 265; i++ {
+			k := fmt.Sprintf("%s|req-term-%03d", callerScopeKey(owner), i)
+			_, err := eng.store.SaveReflexRun(model.TemporaryReflexRunRecord{
+				Key:         k,
+				CallerScope: callerScopeKey(owner),
+				RequestID:   fmt.Sprintf("req-term-%03d", i),
+				PayloadHash: "hash-term",
+				Result: model.TemporaryReflexResult{
+					RequestID: fmt.Sprintf("req-term-%03d", i),
+					RunID:     fmt.Sprintf("run-%03d", i),
+					Status:    model.ReflexRunSucceeded,
+				},
+			})
+			if err != nil {
+				t.Fatalf("save terminal run %d: %v", i, err)
+			}
+		}
+		got, found, err := eng.store.GetReflexRun(pendKey)
+		if err != nil || !found || got.Result.Status != model.ReflexRunPendingVerification {
+			t.Fatalf("pending_verification receipt was evicted by terminal runs! found=%v err=%v rec=%+v", found, err, got)
+		}
+	})
+
+	// (5) Unknown step ID in req.ReturnSteps rejected statically with 400 unknown_step_ref.
+	t.Run("return_steps_unknown_id_rejected", func(t *testing.T) {
+		_, execErr := eng.ExecuteTemporaryReflex(context.Background(), owner, model.TemporaryReflexRequest{
+			Mode:        model.ReflexModePTC,
+			ReturnSteps: []string{"typo_step_id"},
+			Steps:       []model.ReflexStep{{ID: "real_step", Op: model.ActionStatusGet}},
+		})
+		if execErr == nil || execErr.Status != http.StatusBadRequest || execErr.Code != "unknown_step_ref" {
+			t.Fatalf("expected 400 unknown_step_ref on invalid return_steps, got %+v", execErr)
+		}
+	})
+
+	// (6) Already-expired ctx before write dispatch blocks local mutation cleanly.
+	t.Run("expired_ctx_blocks_write_before_mutation", func(t *testing.T) {
+		eng.RegisterTask(model.ManagedTask{ID: "exp-t1", Workspace: "proj-exp", Title: "Expired ctx task", Status: "in_progress", Version: 1})
+		expiredCtx, cancel := context.WithDeadline(context.Background(), time.Now().Add(-time.Second))
+		defer cancel()
+
+		res, execErr := eng.ExecuteTemporaryReflex(expiredCtx, owner, model.TemporaryReflexRequest{
+			Mode:  model.ReflexModeBatch,
+			Steps: []model.ReflexStep{{ID: "w1", Op: model.ActionTaskComplete, TargetID: "exp-t1"}},
+		})
+		if execErr != nil {
+			t.Fatalf("unexpected top-level error: %v", execErr)
+		}
+		if res.Steps[0].Status == model.ReflexStepSucceeded {
+			t.Fatalf("expired ctx unexpectedly succeeded write: %+v", res.Steps[0])
+		}
+		if got, _, _ := eng.lookupTask(context.Background(), "exp-t1"); got.Status != "in_progress" || got.Version != 1 {
+			t.Fatalf("expired ctx mutated task exp-t1: %+v", got)
+		}
+	})
+}
