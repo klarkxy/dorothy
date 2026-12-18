@@ -195,7 +195,7 @@ func (c *Client) Start(ctx context.Context, opts StartOptions) error {
 
 	cmd := exec.Command(exe, args...)
 	cmd.Dir = absCWD
-	cmd.Env = childEnv
+	cmd.Env = model.WithoutLocalOwnerToken(childEnv)
 	configureProcessCmd(cmd)
 
 	stdin, err := cmd.StdinPipe()

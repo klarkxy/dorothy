@@ -10,6 +10,21 @@ Dorothy（命令行 `doro`）是一个运行在桌面端的 personal agent：一
 
 阶段 1（单个 bot 形态）可运行原型已完成并通过实机验收（AC-1 ～ AC-8 全通过）。设计与验收记录见 [plan/](plan/README.md) 与 [plan/p1-single-bot/progress.md](plan/p1-single-bot/progress.md)。
 
+## 本地 Core
+
+先构建 CLI：`go build -o doro ./cmd/doro`（Windows 上使用 `doro.exe`）。
+在一个终端运行 `doro --data-dir <dir> serve`，其余终端用同一数据目录和以下命令连接：
+
+- `status`、`history recent`：查看运行状态和历史。
+- `reminder add`、`reminder list`：用现有提醒命令管理同一份数据。
+- `settings`、`message --text "稍后处理"`、`stop`：需要在调用终端设置 `DORO_OWNER_TOKEN`，值取自本次 `serve` 启动时的终端输出。它仅对当前进程有效，不保存在发现文件中。不要把它贴进聊天、脚本或日志。
+
+当前独立 Core 不运行推理，即使已有模型配置；收到的消息保留为待处理。桌面模式沿用原访问方式，不提供这些新增的主人命令。关闭普通 CLI 不会停止服务。
+
+同一目录只有一个 Core 能持有数据。第二次启动会报目录被占用，不会替换运行实例。桌面自动接入独立 Core 及到期提醒的免模型执行是后续阶段的工作。
+
+独立入口可通过 `python scripts/check-headless.py <doro路径>` 在临时目录中验证。
+
 ## 名字
 
 Dorothy 延续自作者早先的 DSH 插件 Dorothy（`ds-dot`），这是脱离任何宿主、从零重写的独立版本。命令行叫 `doro`，是为了避开 Graphviz 的 `dot` 命令。
