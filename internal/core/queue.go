@@ -248,9 +248,9 @@ func (e *Engine) turnWorkerLoop(ctx context.Context) {
 			procErr := e.processQueueItem(ctx, item)
 			e.finalizeQueueItem(ctx, seq, seqErr, procErr)
 
-			if errors.Is(procErr, ErrDriverUnavailable) {
-				// Park any pending inference items behind the unavailable driver so
-				// they stay in FIFO order and do not spin until the driver recovers.
+			if isWaitingDriverError(procErr) {
+				// Park any pending inference items behind the unavailable/blocked driver so
+				// they stay in FIFO order and do not spin until the owner repairs config/policy.
 				_, _ = e.store.ParkPendingMatching(isInferenceQueueItem, procErr.Error())
 				e.emitStatusChanged()
 				break
@@ -287,7 +287,7 @@ func (e *Engine) finalizeQueueItem(ctx context.Context, seq uint64, seqErr error
 			// QueueCancelled (which is reserved for user withdrawal) so the
 			// unanswered master message remains visible in new-segment history.
 			_ = e.store.MarkQueueFailed(seq, "stale_driver_epoch")
-		case errors.Is(procErr, ErrDriverUnavailable):
+		case isWaitingDriverError(procErr):
 			_ = e.store.ParkQueueItem(seq, procErr.Error())
 		case ctx != nil && ctx.Err() != nil:
 			// Graceful or interrupted shutdown: leave item in QueueProcessing so

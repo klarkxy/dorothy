@@ -115,6 +115,7 @@ type Event struct {
 	Status              *RuntimeStatus       `json:"status,omitempty"`
 	Reminder            *Reminder            `json:"reminder,omitempty"`
 	Config              *AppConfig           `json:"config,omitempty"`
+	ConfigChange        *ConfigChangeMeta    `json:"config_change,omitempty"`
 	Agents              []DiscoveredAgent    `json:"agents,omitempty"`
 	BranchChange        *BranchHeadChange    `json:"branch_change,omitempty"`
 	Workspace           *Workspace           `json:"workspace,omitempty"`
@@ -127,27 +128,32 @@ type Event struct {
 
 // RuntimeStatus summarizes the live operational state of Dorothy Core.
 type RuntimeStatus struct {
-	InstanceID           string      `json:"instance_id,omitempty"`
-	LastEventSeq         uint64      `json:"last_event_seq,omitempty"`
-	ConnectedClients     int         `json:"connected_clients,omitempty"`
-	NotifiableClients    int         `json:"notifiable_clients,omitempty"`
-	PendingNotifications int         `json:"pending_notifications,omitempty"`
-	ActiveBranchRef      string      `json:"active_branch_ref,omitempty"`
-	Busy                 bool        `json:"busy"`
-	AgentConnected       bool        `json:"agent_connected"`
-	AgentStarting        bool        `json:"agent_starting"`
-	BrowserConnected     bool        `json:"browser_connected"`
-	Harness              HarnessKind `json:"harness"`
-	Model                string      `json:"model,omitempty"`
-	SegmentID            string      `json:"segment_id,omitempty"`
-	ACPSessionID         string      `json:"acp_session_id,omitempty"`
-	TurnCount            int         `json:"turn_count"`
-	EstimatedTokens      int         `json:"estimated_tokens"`
-	PendingQueue         int         `json:"pending_queue"`
-	WaitingQueue         int         `json:"waiting_queue,omitempty"`
-	TurnPhase            TurnPhase   `json:"turn_phase,omitempty"`
-	IPCAddr              string      `json:"ipc_addr,omitempty"`
-	LastError            string      `json:"last_error,omitempty"`
+	InstanceID              string      `json:"instance_id,omitempty"`
+	LastEventSeq            uint64      `json:"last_event_seq,omitempty"`
+	ConnectedClients        int         `json:"connected_clients,omitempty"`
+	NotifiableClients       int         `json:"notifiable_clients,omitempty"`
+	PendingNotifications    int         `json:"pending_notifications,omitempty"`
+	ActiveBranchRef         string      `json:"active_branch_ref,omitempty"`
+	Busy                    bool        `json:"busy"`
+	AgentConnected          bool        `json:"agent_connected"`
+	AgentStarting           bool        `json:"agent_starting"`
+	BrowserConnected        bool        `json:"browser_connected"`
+	Harness                 HarnessKind `json:"harness"`
+	Model                   string      `json:"model,omitempty"`
+	ActualHarness           HarnessKind `json:"actual_harness,omitempty"`
+	ActualModel             string      `json:"actual_model,omitempty"`
+	ActualEffort            string      `json:"actual_effort,omitempty"`
+	ModelVerificationStatus string      `json:"model_verification_status,omitempty"`
+	WaitingReason           string      `json:"waiting_reason,omitempty"`
+	SegmentID               string      `json:"segment_id,omitempty"`
+	ACPSessionID            string      `json:"acp_session_id,omitempty"`
+	TurnCount               int         `json:"turn_count"`
+	EstimatedTokens         int         `json:"estimated_tokens"`
+	PendingQueue            int         `json:"pending_queue"`
+	WaitingQueue            int         `json:"waiting_queue,omitempty"`
+	TurnPhase               TurnPhase   `json:"turn_phase,omitempty"`
+	IPCAddr                 string      `json:"ipc_addr,omitempty"`
+	LastError               string      `json:"last_error,omitempty"`
 }
 
 // StateSnapshot is the full serializable view sent to UI clients on initial subscribe or refresh.

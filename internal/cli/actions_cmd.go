@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"strconv"
 	"strings"
 
@@ -29,14 +30,14 @@ func handleActions(ctx context.Context, args []string, global ClientConfig, stdo
 
 func handleConfig(ctx context.Context, args []string, global ClientConfig, stdin io.Reader, stdout, stderr io.Writer) int {
 	if len(args) == 0 {
-		return usageErr(stderr, errors.New("config requires a subcommand: get or set"))
+		return usageErr(stderr, errors.New("config requires a subcommand: list, describe, get, set, reset, history, or rollback"))
 	}
 	sub := args[0]
 	rest := args[1:]
 
 	switch sub {
 	case "get":
-		pf, help, err := parseFlags(rest, nil, nil, &global)
+		pf, help, err := parseFlags(rest, nil, map[string]bool{"branch": true, "key": true}, &global)
 		if err != nil {
 			return usageErr(stderr, err)
 		}
@@ -47,7 +48,18 @@ func handleConfig(ctx context.Context, args []string, global ClientConfig, stdin
 		if len(pf.positionals) > 0 {
 			return usageErr(stderr, fmt.Errorf("unexpected arguments for config get: %v", pf.positionals))
 		}
-		return callAndPrint(ctx, global, http.MethodGet, "/v1/config", nil, stdout, stderr)
+		path := "/v1/config"
+		var qp []string
+		if br := strings.TrimSpace(pf.strVal("branch")); br != "" {
+			qp = append(qp, "branch="+url.QueryEscape(br))
+		}
+		if k := strings.TrimSpace(pf.strVal("key")); k != "" {
+			qp = append(qp, "key="+url.QueryEscape(k))
+		}
+		if len(qp) > 0 {
+			path += "?" + strings.Join(qp, "&")
+		}
+		return callAndPrint(ctx, global, http.MethodGet, path, nil, stdout, stderr)
 
 	case "set":
 		pf, help, err := parseFlags(rest,
@@ -157,13 +169,18 @@ func handleConfig(ctx context.Context, args []string, global ClientConfig, stdin
 			req.SystemNotifications = &v
 			hasField = true
 		}
+		if ev, ok, err := parseOptionalInt64(global.ExpectedVersion, "expected-version"); err != nil {
+			return usageErr(stderr, err)
+		} else if ok {
+			req.ExpectedVersion = &ev
+		}
 		if !hasField {
 			return usageErr(stderr, errors.New("config set requires at least one setting flag or --json-stdin"))
 		}
 		return callAndPrint(ctx, global, http.MethodPost, "/v1/config", req, stdout, stderr)
 
 	default:
-		return usageErr(stderr, fmt.Errorf("unknown config subcommand %q", sub))
+		return handleConfigExtended(ctx, sub, rest, global, stdin, stdout, stderr)
 	}
 }
 

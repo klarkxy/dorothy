@@ -53,6 +53,7 @@ func (e *Engine) refreshAgents() []model.DiscoveredAgent {
 		merged[i] = next
 	}
 
+	merged = e.RecomputeLoginIsolation(merged)
 	e.agents = merged
 	out := cloneDiscoveredAgents(e.agents)
 
@@ -78,7 +79,7 @@ func (e *Engine) listAgents() []model.DiscoveredAgent {
 	if e.agents != nil {
 		out := cloneDiscoveredAgents(e.agents)
 		e.agentsMu.RUnlock()
-		return out
+		return e.RecomputeLoginIsolation(out)
 	}
 	e.agentsMu.RUnlock()
 	return e.refreshAgents()
@@ -218,6 +219,13 @@ func (e *Engine) probeAgentAsync(targetID string) error {
 			CustomAgents: cfg.CustomAgents,
 		})
 
+		if err != nil {
+			st, reason := ClassifyDriverError(err)
+			e.RecordHarnessAvailability(agentID, st, reason)
+		} else {
+			e.SyncDiscoveredModelsToPolicy(agentID, res)
+		}
+
 		e.agentsMu.Lock()
 		delete(e.probing, key)
 		for i := range e.agents {
@@ -236,10 +244,14 @@ func (e *Engine) probeAgentAsync(targetID string) error {
 					e.agents[i].Modes = cloneStrings(res.Modes)
 					e.agents[i].CurrentModel = res.CurrentModel
 					e.agents[i].CurrentEffort = res.CurrentEffort
+					if res.LoginEnvFingerprint != "" {
+						e.agents[i].LoginEnvFingerprint = res.LoginEnvFingerprint
+					}
 				}
 				break
 			}
 		}
+		e.agents = e.RecomputeLoginIsolation(e.agents)
 		updatedAgents := cloneDiscoveredAgents(e.agents)
 		e.agentsMu.Unlock()
 
@@ -270,6 +282,7 @@ func cloneDiscoveredAgents(in []model.DiscoveredAgent) []model.DiscoveredAgent {
 		a.Models = cloneModelOptions(a.Models)
 		a.Efforts = cloneStrings(a.Efforts)
 		a.Modes = cloneStrings(a.Modes)
+		a.SharedLoginWith = cloneStrings(a.SharedLoginWith)
 		out[i] = a
 	}
 	return out

@@ -52,16 +52,18 @@ var defaultAutoApproveModes = []string{
 // ProbeResult captures the models, reasoning efforts, modes, and config option IDs
 // dynamically advertised by an ACP agent.
 type ProbeResult struct {
-	Capabilities  Capabilities        `json:"capabilities"`
-	Models        []model.ModelOption `json:"models,omitempty"`
-	Efforts       []string            `json:"efforts,omitempty"`
-	Modes         []string            `json:"modes,omitempty"`
-	CurrentModel  string              `json:"current_model,omitempty"`
-	CurrentEffort string              `json:"current_effort,omitempty"`
-	CurrentMode   string              `json:"current_mode,omitempty"`
-	ModelOptionID string              `json:"model_option_id,omitempty"`
-	EffortOptID   string              `json:"effort_opt_id,omitempty"`
-	ModeOptionID  string              `json:"mode_option_id,omitempty"`
+	Capabilities        Capabilities        `json:"capabilities"`
+	Models              []model.ModelOption `json:"models,omitempty"`
+	Efforts             []string            `json:"efforts,omitempty"`
+	Modes               []string            `json:"modes,omitempty"`
+	CurrentModel        string              `json:"current_model,omitempty"`
+	CurrentEffort       string              `json:"current_effort,omitempty"`
+	CurrentMode         string              `json:"current_mode,omitempty"`
+	ModelOptionID       string              `json:"model_option_id,omitempty"`
+	EffortOptID         string              `json:"effort_opt_id,omitempty"`
+	ModeOptionID        string              `json:"mode_option_id,omitempty"`
+	LoginEnvFingerprint string              `json:"login_env_fingerprint,omitempty"`
+	OptionApplyError    string              `json:"option_apply_error,omitempty"`
 }
 
 // legacySessionModels decodes pre-configOptions ACP session/new responses that

@@ -99,8 +99,9 @@ type DreamConfig struct {
 type AppConfig struct {
 	DataDir             string              `json:"data_dir"`
 	WorkspaceDir        string              `json:"workspace_dir"`
-	Harness             HarnessConfig       `json:"harness"`
-	CustomAgents        []CustomAgentConfig `json:"custom_agents,omitempty"`
+	Harness             HarnessConfig            `json:"harness"`
+	HarnessPolicies     map[string]HarnessPolicy `json:"harness_policies,omitempty"`
+	CustomAgents        []CustomAgentConfig      `json:"custom_agents,omitempty"`
 	Theme               string              `json:"theme,omitempty"`
 	Address             string              `json:"address,omitempty"`
 	Persona             string              `json:"persona,omitempty"`
