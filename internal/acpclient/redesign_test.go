@@ -787,3 +787,28 @@ func TestDiscoverAgentsLocalSmoke(t *testing.T) {
 	}
 	t.Logf("installed local agents (%d): %s", len(installed), strings.Join(installed, "; "))
 }
+
+func TestComputeLoginEnvFingerprintIsolationAndSecretExclusion(t *testing.T) {
+	// Two aliases with same binary & same profile dirs must produce identical fingerprints
+	// even if unrelated secret vars differ (secrets are excluded from fingerprint input).
+	fp1 := ComputeLoginEnvFingerprint("/usr/bin/agy", map[string]string{
+		"HOME":            "/tmp/home-a",
+		"ANTHROPIC_TOKEN": "secret-1",
+	})
+	fp2 := ComputeLoginEnvFingerprint("/usr/bin/agy", map[string]string{
+		"HOME":            "/tmp/home-a",
+		"ANTHROPIC_TOKEN": "secret-2",
+	})
+	if fp1 != fp2 || !strings.HasPrefix(fp1, "env:") {
+		t.Fatalf("expected identical non-secret fingerprints for shared login aliases, got %q vs %q", fp1, fp2)
+	}
+
+	// Distinct login profile directory produces a distinct fingerprint.
+	fp3 := ComputeLoginEnvFingerprint("/usr/bin/agy", map[string]string{
+		"HOME":            "/tmp/home-a",
+		"AGY_PROFILE_DIR": "/tmp/agy-profile-b",
+	})
+	if fp3 == fp1 {
+		t.Fatalf("expected distinct fingerprint for isolated AGY_PROFILE_DIR, got %q", fp3)
+	}
+}

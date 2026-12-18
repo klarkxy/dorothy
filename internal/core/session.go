@@ -92,6 +92,26 @@ func (e *Engine) deliverTurn(ctx context.Context, triggerKind, msgID, text strin
 	}
 
 	now := e.now()
+
+	// P2-08 (V2-57, V2-58, V2-59): Pre-dispatch policy check BEFORE starting/reusing any driver.
+	// Main segment NEVER auto-switches harness or model without owner approval (V2-51).
+	preDec := e.EvaluateModelInvocation(string(cfg.Harness.Kind), cfg.Harness.Model, model.CallPurposeMainChat, nil, seg.SegmentID, "", nil)
+	if !preDec.Allowed {
+		_, _ = e.updateSegmentState(func(st *model.SegmentState) {
+			if st.DriverEpoch > turnEpoch {
+				return
+			}
+			st.RequestedHarness = cfg.Harness.Kind
+			st.RequestedModel = cfg.Harness.Model
+			st.RequestedEffort = cfg.Harness.Effort
+			st.ModelVerificationStatus = model.VerifyStatusPolicyBlocked
+			st.ModelVerificationReason = preDec.Reason
+			st.WaitingReason = preDec.Reason
+		})
+		e.emitError(preDec.Reason)
+		return fmt.Errorf("%w: %s", ErrModelPolicyBlocked, preDec.Reason)
+	}
+
 	shouldRotate, reason := needsRotationBeforeDelivery(seg, cfg, now)
 	isFreshSegment := false
 
@@ -100,7 +120,17 @@ func (e *Engine) deliverTurn(ctx context.Context, triggerKind, msgID, text strin
 		if e.acpClient == nil || !e.acpClient.Alive() {
 			client, startErr := e.startACPClientLocked(ctx, cfg, seg.SegmentID, turnEpoch)
 			if startErr != nil {
+				avail, availReason := ClassifyDriverError(startErr)
+				e.RecordHarnessAvailability(string(cfg.Harness.Kind), avail, availReason)
 				e.emitError(fmt.Sprintf("start agent: %v", startErr))
+				if avail == model.AvailabilityQuotaExhausted {
+					waitMsg := fmt.Sprintf("harness %q quota exhausted (%s); main retains original selection without auto-switching (available: %v)",
+						cfg.Harness.Kind, availReason, e.OtherAvailableHarnesses(string(cfg.Harness.Kind)))
+					_, _ = e.updateSegmentState(func(st *model.SegmentState) {
+						st.WaitingReason = waitMsg
+					})
+					return fmt.Errorf("%w: %v", ErrQuotaExhausted, startErr)
+				}
 				if !errors.Is(startErr, ErrStandaloneInference) {
 					return fmt.Errorf("%w: %v", ErrDriverUnavailable, startErr)
 				}
@@ -147,8 +177,16 @@ func (e *Engine) deliverTurn(ctx context.Context, triggerKind, msgID, text strin
 		prevSegID := strings.TrimSpace(seg.SegmentID)
 		handoff := seg.HandoffSummary
 		if e.acpClient != nil && e.acpClient.Alive() && seg.ACPSessionID != "" && seg.TurnCount > 0 {
-			if fresh, hErr := e.generateHandoffLocked(ctx, seg.ACPSessionID); hErr == nil && strings.TrimSpace(fresh) != "" {
-				handoff = strings.TrimSpace(fresh)
+			oldHarness := firstNonEmptyHarness(seg.ActualHarness, seg.Harness, cfg.Harness.Kind)
+			oldModel := firstNonEmptyString(seg.ActualModel, seg.Model)
+			if e.CanUseModelForHandoff(string(oldHarness), oldModel) {
+				if fresh, hErr := e.generateHandoffLocked(ctx, seg.ACPSessionID); hErr == nil && strings.TrimSpace(fresh) != "" {
+					handoff = strings.TrimSpace(fresh)
+				}
+			} else {
+				// P2-08 (D160, V2-59): Old model revoked or unavailable — skip model-cached
+				// summary completely (zero new requests) and fall back to core-checkpoint!
+				handoff = BuildCoreCheckpointSummary(seg, nil, reason)
 			}
 		}
 
@@ -171,7 +209,17 @@ func (e *Engine) deliverTurn(ctx context.Context, triggerKind, msgID, text strin
 
 		client, startErr := e.startACPClientLocked(ctx, cfg, newSegID, turnEpoch)
 		if startErr != nil {
+			avail, availReason := ClassifyDriverError(startErr)
+			e.RecordHarnessAvailability(string(cfg.Harness.Kind), avail, availReason)
 			e.emitError(fmt.Sprintf("start agent for rotation (%s): %v", reason, startErr))
+			if avail == model.AvailabilityQuotaExhausted {
+				waitMsg := fmt.Sprintf("harness %q quota exhausted (%s); main retains original selection without auto-switching (available: %v)",
+					cfg.Harness.Kind, availReason, e.OtherAvailableHarnesses(string(cfg.Harness.Kind)))
+				_, _ = e.updateSegmentState(func(st *model.SegmentState) {
+					st.WaitingReason = waitMsg
+				})
+				return fmt.Errorf("%w: %v", ErrQuotaExhausted, startErr)
+			}
 			if !errors.Is(startErr, ErrStandaloneInference) {
 				return fmt.Errorf("%w: %v", ErrDriverUnavailable, startErr)
 			}
@@ -187,7 +235,25 @@ func (e *Engine) deliverTurn(ctx context.Context, triggerKind, msgID, text strin
 			if e.driverEpoch.Load() != turnEpoch {
 				return errStaleBeforeDispatch
 			}
+			avail, availReason := ClassifyDriverError(sessErr)
+			e.RecordHarnessAvailability(string(cfg.Harness.Kind), avail, availReason)
 			e.emitError(fmt.Sprintf("create new session: %v", sessErr))
+			if errors.Is(sessErr, acpclient.ErrModelApplyFailed) {
+				_, _ = e.updateSegmentState(func(st *model.SegmentState) {
+					st.ModelVerificationStatus = model.VerifyStatusMismatch
+					st.ModelVerificationReason = sessErr.Error()
+					st.WaitingReason = sessErr.Error()
+				})
+				return fmt.Errorf("%w: %v", ErrModelVerificationFailed, sessErr)
+			}
+			if avail == model.AvailabilityQuotaExhausted {
+				waitMsg := fmt.Sprintf("harness %q quota exhausted (%s); main retains original selection without auto-switching (available: %v)",
+					cfg.Harness.Kind, availReason, e.OtherAvailableHarnesses(string(cfg.Harness.Kind)))
+				_, _ = e.updateSegmentState(func(st *model.SegmentState) {
+					st.WaitingReason = waitMsg
+				})
+				return fmt.Errorf("%w: %v", ErrQuotaExhausted, sessErr)
+			}
 			return sessErr
 		}
 
@@ -209,6 +275,9 @@ func (e *Engine) deliverTurn(ctx context.Context, triggerKind, msgID, text strin
 			st.ACPSessionID = newSessionID
 			st.Harness = cfg.Harness.Kind
 			st.Model = cfg.Harness.Model
+			st.RequestedHarness = cfg.Harness.Kind
+			st.RequestedModel = cfg.Harness.Model
+			st.RequestedEffort = cfg.Harness.Effort
 			st.CreatedAt = now.UTC()
 			st.TurnCount = 0
 			st.EstimatedTokens = 0
@@ -256,6 +325,73 @@ func (e *Engine) deliverTurn(ctx context.Context, triggerKind, msgID, text strin
 		err := errors.New("core: acp client unavailable")
 		e.emitError(err.Error())
 		return err
+	}
+
+	// P2-08 (V2-43): Apply next-turn-only Effort changes on an existing live session
+	// without rotating the segment or bumping driverEpoch.
+	if !isFreshSegment && cfg.Harness.Effort != "" && cfg.Harness.Effort != seg.ActualEffort {
+		if setter, ok := client.(acpclient.EffortSetter); ok {
+			_ = setter.SetEffort(ctx, seg.ACPSessionID, cfg.Harness.Effort)
+		}
+	}
+
+	// P2-08 (V2-59): Verify ACTUAL model reported by the live ACP session against
+	// requested selection & current harness policy BEFORE sending any Prompt!
+	var actualModel, actualEffort string
+	var hasMeta bool
+	if mp, ok := client.(acpclient.SessionMetadataProvider); ok {
+		hasMeta = true
+		meta := mp.SessionMetadata()
+		actualModel = strings.TrimSpace(meta.CurrentModel)
+		actualEffort = strings.TrimSpace(meta.CurrentEffort)
+	}
+	vStatus, vReason, vErr := e.VerifyActualSessionModel(
+		string(cfg.Harness.Kind),
+		cfg.Harness.Model,
+		actualModel,
+		hasMeta,
+		model.CallPurposeMainChat,
+		nil,
+		seg.SegmentID,
+		"",
+		nil,
+	)
+	if vErr != nil {
+		_, _ = e.updateSegmentState(func(st *model.SegmentState) {
+			if st.DriverEpoch > turnEpoch {
+				return
+			}
+			st.RequestedHarness = cfg.Harness.Kind
+			st.RequestedModel = cfg.Harness.Model
+			st.RequestedEffort = cfg.Harness.Effort
+			st.ActualHarness = cfg.Harness.Kind
+			st.ActualModel = actualModel
+			st.ActualEffort = actualEffort
+			st.ModelVerificationStatus = vStatus
+			st.ModelVerificationReason = vReason
+			st.WaitingReason = vReason
+		})
+		_ = e.closeACPClientLocked()
+		e.emitError(vReason)
+		return vErr
+	}
+	effectiveActualModel := firstNonEmptyString(actualModel, cfg.Harness.Model)
+	effectiveActualEffort := firstNonEmptyString(actualEffort, cfg.Harness.Effort)
+	if updated, uErr := e.updateSegmentState(func(st *model.SegmentState) {
+		if st.DriverEpoch > turnEpoch {
+			return
+		}
+		st.RequestedHarness = cfg.Harness.Kind
+		st.RequestedModel = cfg.Harness.Model
+		st.RequestedEffort = cfg.Harness.Effort
+		st.ActualHarness = cfg.Harness.Kind
+		st.ActualModel = effectiveActualModel
+		st.ActualEffort = effectiveActualEffort
+		st.ModelVerificationStatus = vStatus
+		st.ModelVerificationReason = ""
+		st.WaitingReason = ""
+	}); uErr == nil {
+		seg = updated
 	}
 
 	// Build prompt payload.
@@ -490,6 +626,23 @@ func (e *Engine) deliverTurn(ctx context.Context, triggerKind, msgID, text strin
 				Turn:      &doneEv,
 			})
 		} else if !errors.Is(promptErr, context.Canceled) && ctx.Err() == nil {
+			avail, availReason := ClassifyDriverError(promptErr)
+			if avail == model.AvailabilityQuotaExhausted || avail == model.AvailabilityUnauthenticated {
+				e.RecordHarnessAvailability(string(cfg.Harness.Kind), avail, availReason)
+				waitMsg := fmt.Sprintf("harness %q %s (%s); main retains original selection without auto-switching (available: %v)",
+					cfg.Harness.Kind, avail, availReason, e.OtherAvailableHarnesses(string(cfg.Harness.Kind)))
+				_, _ = e.updateSegmentState(func(st *model.SegmentState) {
+					if st.DriverEpoch > turnEpoch {
+						return
+					}
+					st.WaitingReason = waitMsg
+				})
+				e.emitError(waitMsg)
+				if avail == model.AvailabilityQuotaExhausted {
+					// Preserve unverified intent if prompt failed mid-flight so owner can verify old request before switching (V2-51).
+					return fmt.Errorf("%w: %v", ErrQuotaExhausted, promptErr)
+				}
+			}
 			if intentKey != "" && e.store != nil {
 				_ = e.store.CancelWriteIntent(intentKey, "prompt_failed")
 			}
@@ -657,10 +810,18 @@ func (e *Engine) RotateNow(ctx context.Context, reason string, force bool) (mode
 		return model.SegmentState{}, err
 	}
 
+	cfg := e.getConfig()
 	var freshHandoff string
 	if e.acpClient != nil && e.acpClient.Alive() && seg.ACPSessionID != "" && seg.TurnCount > 0 {
-		if h, hErr := e.generateHandoffLocked(ctx, seg.ACPSessionID); hErr == nil && strings.TrimSpace(h) != "" {
-			freshHandoff = strings.TrimSpace(h)
+		oldHarness := firstNonEmptyHarness(seg.ActualHarness, seg.Harness, cfg.Harness.Kind)
+		oldModel := firstNonEmptyString(seg.ActualModel, seg.Model)
+		if e.CanUseModelForHandoff(string(oldHarness), oldModel) {
+			if h, hErr := e.generateHandoffLocked(ctx, seg.ACPSessionID); hErr == nil && strings.TrimSpace(h) != "" {
+				freshHandoff = strings.TrimSpace(h)
+			}
+		} else {
+			// P2-08 (D160, V2-59): Skip model summary on revoked/exhausted model; write core-checkpoint!
+			freshHandoff = BuildCoreCheckpointSummary(seg, nil, reason)
 		}
 	}
 

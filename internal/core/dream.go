@@ -93,6 +93,17 @@ func (e *Engine) TriggerDream(ctx context.Context, force bool) (model.DreamTrigg
 		}, nil
 	}
 
+	// P2-08 (V2-58): Dream is autonomous and requires allow_use && allow_autonomous.
+	// When denied or unavailable, skip without starting any model or advancing dream cursor.
+	preDec := e.EvaluateModelInvocation(string(cfg.Harness.Kind), cfg.Harness.Model, model.CallPurposeDream, nil, "", "", nil)
+	if !preDec.Allowed {
+		return model.DreamTriggerResponse{
+			Triggered:     false,
+			SkippedReason: "model_policy_denied: " + preDec.Reason,
+			State:         dreamState,
+		}, nil
+	}
+
 	dreamEpoch := e.driverEpoch.Load()
 	baseVersion := dreamState.CognitionStoreVersion
 	lastMsgID := msgs[len(msgs)-1].ID
@@ -162,6 +173,31 @@ func (e *Engine) TriggerDream(ctx context.Context, force bool) (model.DreamTrigg
 	sessionID, err := runner.NewSession(dreamCtx, dreamDir, cfg.Harness.Model, cfg.Harness.Effort)
 	if err != nil {
 		return recordFailure(fmt.Errorf("core: create dream session: %w", err))
+	}
+
+	// P2-08 (V2-58, V2-59): Verify actual effective model BEFORE sending first dream Prompt.
+	var actualModel string
+	var hasMeta bool
+	if mp, ok := runner.(acpclient.SessionMetadataProvider); ok {
+		hasMeta = true
+		actualModel = mp.SessionMetadata().CurrentModel
+	}
+	if _, reason, vErr := e.VerifyActualSessionModel(
+		string(cfg.Harness.Kind),
+		cfg.Harness.Model,
+		actualModel,
+		hasMeta,
+		model.CallPurposeDream,
+		nil,
+		"",
+		"",
+		nil,
+	); vErr != nil {
+		return model.DreamTriggerResponse{
+			Triggered:     false,
+			SkippedReason: "model_verification_failed: " + reason,
+			State:         dreamState,
+		}, nil
 	}
 
 	var output strings.Builder
