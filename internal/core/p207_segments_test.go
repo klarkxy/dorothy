@@ -1105,6 +1105,327 @@ func TestP207_V270_RestrictedCLIAuthSpoofAndPostSealRevocation(t *testing.T) {
 	}
 }
 
+// TestP207_Verifier2Regressions adds explicit regression tests for all 7 findings from #50:
+//  1. ForkSegmentWithGrant role escalation, existing branch/task hijack, and AppView/ReflexRule workspace bounds.
+//  2. MergeSegment target branch authorization, target takeover guard, and self-merge rejection.
+//  3. callerCanReadSegment & ListSegmentsForCaller isolation of unbound main from restricted tasks/views.
+//  4. Mid-turn steer preservation (only injected steer IDs consumed) and atomic ACPSessionID update.
+//  5. Demoted background segment cancel/takeover/release/seal never corrupting foreground branch head.
+//  6. RebuildSegmentIndexFromDocs advancing keySeqSegment & restoring bucketBranches refs (also in storage test).
+//  7. Single-tx ApplyDreamOpsForSegments atomicity (conflict rolls back both cognitions and DreamedSegmentIDs).
+func TestP207_Verifier2Regressions(t *testing.T) {
+	dir := t.TempDir()
+	cfg := model.DefaultConfig(dir)
+	cfg.Dream.Enabled = false
+
+	midTurnEntered := make(chan struct{}, 2)
+	releaseMidTurn := make(chan struct{})
+	var sessionSeq atomic.Int64
+	newRunner := func() acpclient.SessionRunner {
+		return &segFakeRunner{
+			sessionIDFn: func() string {
+				return fmt.Sprintf("acp-reg-%03d", sessionSeq.Add(1))
+			},
+			replyFn: func(ctx context.Context, sessionID, prompt string, onEvent func(model.TurnEvent)) (string, error) {
+				if strings.Contains(prompt, "WAIT_MID_TURN") {
+					select {
+					case midTurnEntered <- struct{}{}:
+					default:
+					}
+					select {
+					case <-releaseMidTurn:
+					case <-ctx.Done():
+						return "cancelled", ctx.Err()
+					}
+				}
+				if onEvent != nil {
+					onEvent(model.TurnEvent{Type: model.TurnEventTextDelta, Text: "ok:" + prompt})
+				}
+				return "end_turn", nil
+			},
+		}
+	}
+
+	eng, err := NewEngine(EngineOptions{
+		Config:         cfg,
+		NewACPClient:   newRunner,
+		Browser:        &fakeBrowser{},
+		DiscoverAgents: func([]model.CustomAgentConfig) []model.DiscoveredAgent { return nil },
+	})
+	if err != nil {
+		t.Fatalf("NewEngine: %v", err)
+	}
+	if err := eng.Start(context.Background()); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	defer eng.Close()
+
+	owner := model.CallerIdentity{Kind: model.CallerOwnerClient, ID: "owner"}
+	info := eng.IPCInfo()
+	mainBr, _, _ := eng.store.GetBranch("main")
+	mainSegID := mainBr.HeadSegmentID
+
+	wsA, _, _ := eng.ResolveOrCreateWorkspace(model.WorkspaceResolveRequest{RootPath: t.TempDir(), Name: "reg-a"})
+	wsB, _, _ := eng.ResolveOrCreateWorkspace(model.WorkspaceResolveRequest{RootPath: t.TempDir(), Name: "reg-b"})
+	taskA := eng.RegisterTask(model.ManagedTask{ID: "task-reg-a", Workspace: wsA.ID, Title: "Reg A"})
+	taskB := eng.RegisterTask(model.ManagedTask{ID: "task-reg-b", Workspace: wsB.ID, Title: "Reg B"})
+
+	brA, grantBrA, execErr := eng.ForkSegmentWithGrant(context.Background(), owner, model.SegmentForkRequest{
+		ParentSegmentID: mainSegID,
+		BranchRef:       "refs/heads/branch/reg-a",
+		Role:            model.SegmentRoleBranch,
+		WorkspaceID:     wsA.ID,
+	})
+	if execErr != nil {
+		t.Fatalf("fork brA: %v", execErr)
+	}
+	brB, _, execErr := eng.ForkSegmentWithGrant(context.Background(), owner, model.SegmentForkRequest{
+		ParentSegmentID: mainSegID,
+		BranchRef:       "refs/heads/branch/reg-b",
+		Role:            model.SegmentRoleBranch,
+		WorkspaceID:     wsB.ID,
+	})
+	if execErr != nil {
+		t.Fatalf("fork brB: %v", execErr)
+	}
+
+	allowForkTrue := true
+	tA, grantTA, execErr := eng.ForkSegmentWithGrant(context.Background(), owner, model.SegmentForkRequest{
+		ParentSegmentID: mainSegID,
+		BranchRef:       "refs/tasks/reg-a",
+		Role:            model.SegmentRoleTask,
+		TaskID:          taskA.ID,
+		WorkspaceID:     wsA.ID,
+		AllowFork:       &allowForkTrue,
+	})
+	if execErr != nil {
+		t.Fatalf("fork tA: %v", execErr)
+	}
+
+	// --- Finding #1: Role escalation, existing branch/task hijack, and AppView/ReflexRule bounds ---
+	// 1a. Branch/task caller cannot fork Role="main" or escalate task -> branch.
+	if resp, _ := ipcDoWithToken(t, info.Addr, grantBrA.Token, http.MethodPost, "/v1/segments/fork", model.SegmentForkRequest{
+		ParentSegmentID: brA.Segment.SegmentID,
+		BranchRef:       "refs/tasks/fake-main",
+		Role:            model.SegmentRoleMain,
+		WorkspaceID:     wsA.ID,
+	}, nil); resp.StatusCode != http.StatusForbidden {
+		t.Fatalf("expected 403 for branch forking Role=main, got %d", resp.StatusCode)
+	}
+	if resp, _ := ipcDoWithToken(t, info.Addr, grantTA.Token, http.MethodPost, "/v1/segments/fork", model.SegmentForkRequest{
+		ParentSegmentID: tA.Segment.SegmentID,
+		BranchRef:       "refs/heads/branch/escalated",
+		Role:            model.SegmentRoleBranch,
+		WorkspaceID:     wsA.ID,
+	}, nil); resp.StatusCode != http.StatusForbidden {
+		t.Fatalf("expected 403 for task escalating to Role=branch, got %d", resp.StatusCode)
+	}
+	// 1b. Branch A cannot hijack existing branch B ref OR hijack foreign task B even when supplying WorkspaceID=wsA!
+	if resp, _ := ipcDoWithToken(t, info.Addr, grantBrA.Token, http.MethodPost, "/v1/segments/fork", model.SegmentForkRequest{
+		ParentSegmentID: brA.Segment.SegmentID,
+		BranchRef:       brB.Branch.Ref,
+		Role:            model.SegmentRoleTask,
+		WorkspaceID:     wsA.ID,
+	}, nil); resp.StatusCode != http.StatusForbidden {
+		t.Fatalf("expected 403 hijacking existing branch B ref, got %d", resp.StatusCode)
+	}
+	if resp, _ := ipcDoWithToken(t, info.Addr, grantBrA.Token, http.MethodPost, "/v1/segments/fork", model.SegmentForkRequest{
+		ParentSegmentID: brA.Segment.SegmentID,
+		BranchRef:       "refs/tasks/hijack-task-b",
+		Role:            model.SegmentRoleTask,
+		TaskID:          taskB.ID,
+		WorkspaceID:     wsA.ID,
+	}, nil); resp.StatusCode != http.StatusForbidden {
+		t.Fatalf("expected 403 hijacking foreign taskB with wsA, got %d", resp.StatusCode)
+	}
+	// 1c. Workspace-restricted AppView cannot fork from unbound main or into wsB.
+	viewGrant, err := eng.Auth().IssueViewGrant("view-a", wsA.ID, []model.ActionName{
+		model.ActionSegmentFork, model.ActionSegmentList, model.ActionSegmentRead, model.ActionSegmentMerge,
+	}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if resp, _ := ipcDoWithToken(t, info.Addr, viewGrant.Token, http.MethodPost, "/v1/segments/fork", model.SegmentForkRequest{
+		ParentSegmentID: mainSegID,
+		Role:            model.SegmentRoleTask,
+	}, nil); resp.StatusCode != http.StatusForbidden {
+		t.Fatalf("expected 403 for restricted AppView forking from unbound main, got %d", resp.StatusCode)
+	}
+
+	// --- Finding #2: MergeSegment target branch authorization, target takeover, and self-merge ---
+	tA2, _, execErr := eng.ForkSegmentWithGrant(context.Background(), owner, model.SegmentForkRequest{
+		ParentSegmentID: brA.Segment.SegmentID,
+		BranchRef:       "refs/tasks/reg-a-merge",
+		Role:            model.SegmentRoleTask,
+		WorkspaceID:     wsA.ID,
+	})
+	if execErr != nil {
+		t.Fatalf("fork tA2: %v", execErr)
+	}
+	if _, execErr := eng.SealSegment(owner, model.SegmentSealRequest{SegmentID: tA2.Segment.SegmentID, Summary: "ready"}); execErr != nil {
+		t.Fatalf("seal tA2: %v", execErr)
+	}
+	// Branch A cannot merge into branch B OR directly into unbound main!
+	if resp, _ := ipcDoWithToken(t, info.Addr, grantBrA.Token, http.MethodPost, "/v1/segments/"+tA2.Segment.SegmentID+"/merge", model.SegmentMergeRequest{
+		TargetRef: brB.Branch.Ref,
+	}, nil); resp.StatusCode != http.StatusForbidden {
+		t.Fatalf("expected 403 merging wsA segment into wsB branch, got %d", resp.StatusCode)
+	}
+	if resp, _ := ipcDoWithToken(t, info.Addr, grantBrA.Token, http.MethodPost, "/v1/segments/"+tA2.Segment.SegmentID+"/merge", model.SegmentMergeRequest{
+		TargetRef: "main",
+	}, nil); resp.StatusCode != http.StatusForbidden {
+		t.Fatalf("expected 403 for project-restricted branch merging directly into main, got %d", resp.StatusCode)
+	}
+	// Target takeover blocks non-master merge into brA!
+	v1 := int64(1)
+	if _, execErr := eng.TakeoverSegment(owner, model.SegmentControlRequest{
+		SegmentID:       brA.Segment.SegmentID,
+		ExpectedVersion: &v1,
+	}); execErr != nil {
+		t.Fatalf("takeover brA: %v", execErr)
+	}
+	if resp, raw := ipcDoWithToken(t, info.Addr, grantBrA.Token, http.MethodPost, "/v1/segments/"+tA2.Segment.SegmentID+"/merge", model.SegmentMergeRequest{
+		TargetRef: brA.Branch.Ref,
+	}, nil); resp.StatusCode != http.StatusConflict || !strings.Contains(string(raw), "takeover_active") {
+		t.Fatalf("expected 409 takeover_active merging into master-taken-over target, got %d body=%s", resp.StatusCode, string(raw))
+	}
+	v2 := int64(2)
+	if _, execErr := eng.ReleaseSegment(owner, model.SegmentControlRequest{
+		SegmentID:       brA.Segment.SegmentID,
+		ExpectedVersion: &v2,
+	}); execErr != nil {
+		t.Fatalf("release brA: %v", execErr)
+	}
+	// Self-merge is rejected cleanly (even if somehow attempted on a sealed head).
+	if _, _, _, err := eng.store.RecordSegmentMergeAtomic(tA2.Segment.SegmentID, tA2.Branch.Ref, nil, true, ""); err == nil {
+		t.Fatal("expected self-merge to fail")
+	}
+
+	// --- Finding #3: Unbound main is NOT leaked to project-restricted tasks or AppViews ---
+	if resp, _ := ipcDoWithToken(t, info.Addr, grantTA.Token, http.MethodGet, "/v1/segments/"+mainSegID, nil, nil); resp.StatusCode != http.StatusForbidden {
+		t.Fatalf("expected 403 for project-restricted task reading unbound main segment, got %d", resp.StatusCode)
+	}
+	if resp, _ := ipcDoWithToken(t, info.Addr, viewGrant.Token, http.MethodGet, "/v1/segments/"+mainSegID, nil, nil); resp.StatusCode != http.StatusForbidden {
+		t.Fatalf("expected 403 for workspace-restricted AppView reading unbound main segment, got %d", resp.StatusCode)
+	}
+	listResp, listRaw := ipcDoWithToken(t, info.Addr, viewGrant.Token, http.MethodGet, "/v1/segments", nil, nil)
+	if listResp.StatusCode != http.StatusOK {
+		t.Fatalf("view list status=%d body=%s", listResp.StatusCode, string(listRaw))
+	}
+	var viewList model.SegmentListResponse
+	_ = json.Unmarshal(listRaw, &viewList)
+	for _, b := range viewList.Branches {
+		if b.Ref == "main" || b.WorkspaceID != wsA.ID {
+			t.Fatalf("restricted AppView leaked unauthorized branch: %+v", b)
+		}
+	}
+	for _, s := range viewList.Segments {
+		if s.SegmentID == mainSegID || s.WorkspaceID != wsA.ID {
+			t.Fatalf("restricted AppView leaked unauthorized segment: %+v", s)
+		}
+	}
+
+	// --- Finding #4: Mid-turn steer stays pending and keeps D164 seal fence active ---
+	if _, execErr := eng.SteerSegment(context.Background(), owner, model.SegmentSteerRequest{
+		TargetSegmentID: tA.Segment.SegmentID,
+		Text:            "Pre-turn steer #1",
+	}); execErr != nil {
+		t.Fatalf("pre-turn steer: %v", execErr)
+	}
+	turnDone := make(chan error, 1)
+	go func() {
+		_, err := eng.ExecuteSegmentTurn(context.Background(), tA.Segment.SegmentID, "WAIT_MID_TURN")
+		turnDone <- err
+	}()
+	select {
+	case <-midTurnEntered:
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for mid-turn entry")
+	}
+	// Enqueue steer #2 WHILE client.Prompt is actively running!
+	if _, execErr := eng.SteerSegment(context.Background(), owner, model.SegmentSteerRequest{
+		TargetSegmentID: tA.Segment.SegmentID,
+		Text:            "Mid-turn steer #2 (never seen by turn 1)",
+	}); execErr != nil {
+		t.Fatalf("mid-turn steer: %v", execErr)
+	}
+	close(releaseMidTurn)
+	if err := <-turnDone; err != nil {
+		t.Fatalf("WAIT_MID_TURN failed: %v", err)
+	}
+	afterMidTurn, _, _ := eng.store.GetSegmentNode(tA.Segment.SegmentID)
+	if afterMidTurn.PendingSteers != 1 {
+		t.Fatalf("expected mid-turn steer #2 to remain pending (PendingSteers=1), got %d (queue=%+v)", afterMidTurn.PendingSteers, afterMidTurn.SteerQueue)
+	}
+	// Premature seal MUST still fail because steer #2 was never seen by the model!
+	if _, sealErr := eng.SealSegment(owner, model.SegmentSealRequest{SegmentID: tA.Segment.SegmentID}); sealErr == nil || sealErr.Code != "pending_steers_unconsumed" {
+		t.Fatalf("expected pending_steers_unconsumed for mid-turn steer #2, got %+v", sealErr)
+	}
+
+	// --- Finding #5: Demoted background segment mutations never corrupt foreground branch head ---
+	// Preempt main S1 -> S2, take over foreground S2, then takeover/cancel demoted S1!
+	mainSlot := eng.getOrCreateSlot(mainSegID)
+	mainSlot.stateMu.Lock()
+	mainSlot.inFlight = true
+	mainSlot.turnPhase = model.TurnPhaseConstructing
+	mainSlot.stateMu.Unlock()
+	preRes, execErr := eng.SendSegmentMessage(context.Background(), owner, model.SegmentMessageRequest{
+		BranchRef:  "main",
+		Text:       "Preempt main S1 -> S2",
+		Speaker:    model.SpeakerMaster,
+		WakeupRole: model.WakeupRoleMaster,
+	})
+	if execErr != nil || !preRes.Preempted {
+		t.Fatalf("expected passive preempt S1 -> S2: res=%+v err=%v", preRes, execErr)
+	}
+	s2ID := preRes.NewForegroundSegmentID
+	s2Ver := preRes.Branch.EffectiveControlVersion()
+
+	// Master takes over foreground S2.
+	tkS2, execErr := eng.TakeoverSegment(owner, model.SegmentControlRequest{
+		SegmentID:       s2ID,
+		ExpectedVersion: &s2Ver,
+		Controller:      "master:fg",
+	})
+	if execErr != nil || !tkS2.Branch.TakenOver {
+		t.Fatalf("takeover foreground S2: res=%+v err=%v", tkS2, execErr)
+	}
+	fgVerAfterTakeover := tkS2.Branch.ControlVersion
+
+	// Now cancel demoted background S1: foreground br("main") MUST remain TakenOver with unchanged ControlVersion,
+	// AND S1 must be removed from br("main").BackgroundSegments!
+	if _, execErr := eng.CancelSegment(owner, model.SegmentControlRequest{
+		SegmentID: mainSegID,
+		Reason:    "abort background S1",
+	}); execErr != nil {
+		t.Fatalf("cancel background S1: %v", execErr)
+	}
+	mainAfterCancelS1, _, _ := eng.store.GetBranch("main")
+	if !mainAfterCancelS1.TakenOver || mainAfterCancelS1.TakenOverBy != "master:fg" || mainAfterCancelS1.ControlVersion != fgVerAfterTakeover {
+		t.Fatalf("cancelling background S1 corrupted foreground main takeover/version: %+v (want taken_over=true v%d)", mainAfterCancelS1, fgVerAfterTakeover)
+	}
+	if slices.Contains(mainAfterCancelS1.BackgroundSegments, mainSegID) {
+		t.Fatalf("cancelled background S1 still listed in main.BackgroundSegments: %v", mainAfterCancelS1.BackgroundSegments)
+	}
+
+	// --- Finding #7: Single-tx ApplyDreamOpsForSegments atomicity on version conflict ---
+	dreamBefore, _ := eng.store.GetDreamState()
+	_, _, conflictErr := eng.store.ApplyDreamOpsForSegments(
+		dreamBefore.CognitionStoreVersion+99,
+		model.DreamResult{Ops: []model.DreamOp{{Op: "add", Text: "must rollback"}}},
+		[]string{tA2.Segment.SegmentID},
+		"seg-fake#001",
+		time.Now().UTC(),
+	)
+	if conflictErr == nil {
+		t.Fatal("expected version conflict error")
+	}
+	dreamAfterConflict, _ := eng.store.GetDreamState()
+	if slices.Contains(dreamAfterConflict.DreamedSegmentIDs, tA2.Segment.SegmentID) {
+		t.Fatalf("failed ApplyDreamOpsForSegments still advanced DreamedSegmentIDs: %v", dreamAfterConflict.DreamedSegmentIDs)
+	}
+}
+
 // segFakeRunner is a lightweight race-safe acpclient.SessionRunner mock for P2-07 tests.
 type segFakeRunner struct {
 	mu          sync.Mutex

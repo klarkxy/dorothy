@@ -309,10 +309,12 @@ func (e *Engine) ExecuteSegmentTurn(ctx context.Context, segmentID, prompt strin
 		client = newClient
 		sessID = newSessID
 
-		node.ACPSessionID = newSessID
-		if saved, sErr := e.store.SaveSegmentNode(node); sErr == nil {
-			node = saved
+		saved, sErr := e.store.SetSegmentACPSessionAtomic(node.SegmentID, newSessID)
+		if sErr != nil {
+			_ = e.closeSegmentSlot(node.SegmentID)
+			return model.HistoryMessage{}, sErr
 		}
+		node = saved
 	}
 
 	turnCtx, turnCancel := context.WithCancel(ctx)
@@ -337,10 +339,17 @@ func (e *Engine) ExecuteSegmentTurn(ctx context.Context, segmentID, prompt strin
 	var replyRunes int
 	var toolsRun []string
 
+	// Re-read latest SteerQueue immediately before prompt dispatch and capture the exact
+	// steer IDs injected into effectivePrompt so any steer arriving mid-turn remains pending (D164).
+	if freshNode, okFresh, fErr := e.store.GetSegmentNode(node.SegmentID); fErr == nil && okFresh {
+		node = freshNode
+	}
 	var pendingSteerLines []string
+	var injectedSteerIDs []string
 	for _, st := range node.SteerQueue {
 		if st.Status == model.SteerStatusPending {
 			pendingSteerLines = append(pendingSteerLines, fmt.Sprintf("[%s steer %s]: %s", st.Mode, st.ID, st.Text))
+			injectedSteerIDs = append(injectedSteerIDs, st.ID)
 		}
 	}
 	effectivePrompt := prompt
@@ -430,8 +439,10 @@ func (e *Engine) ExecuteSegmentTurn(ctx context.Context, segmentID, prompt strin
 	if _, uErr := e.store.RecordSegmentMessageMetaAtomic(latestNode.SegmentID, msg.ID, true, tokens, ""); uErr != nil {
 		return msg, uErr
 	}
-	if len(pendingSteerLines) > 0 {
-		_, _, _ = e.store.ConsumeSegmentSteersAtomic(latestNode.SegmentID)
+	if len(injectedSteerIDs) > 0 {
+		if _, _, cErr := e.store.ConsumeSegmentSteerIDsAtomic(latestNode.SegmentID, injectedSteerIDs); cErr != nil {
+			return msg, cErr
+		}
 	}
 
 	e.broadcast(model.Event{
@@ -843,13 +854,15 @@ func (e *Engine) ListSegmentsForCaller(caller model.CallerIdentity, includeTree 
 
 	visBranches := make([]model.BranchRefState, 0, len(branches))
 	for _, br := range branches {
-		if br.WorkspaceID != "" && !e.callerAllowsWorkspace(caller, br.WorkspaceID) {
-			continue
-		}
 		if caller.Kind == model.CallerSegmentAttempt && caller.Scope.Role == model.SegmentRoleDream {
 			if br.Ref != "main" && br.Ref != "dream" {
 				continue
 			}
+			visBranches = append(visBranches, br)
+			continue
+		}
+		if !e.callerAllowsWorkspace(caller, br.WorkspaceID) {
+			continue
 		}
 		visBranches = append(visBranches, br)
 	}
@@ -949,7 +962,9 @@ func (e *Engine) ForkSegmentWithGrant(
 			Message: "cannot fork from read-only dream segment",
 		}
 	}
-	if parentBr.TakenOver && caller.Kind == model.CallerSegmentAttempt {
+	isMaster := caller.Kind == model.CallerOwnerClient || (!e.standalone && caller.Kind == model.CallerLocalCLI)
+	parentTakenOver, _ := segmentTakenOverState(parentBr, parentNode)
+	if parentTakenOver && !isMaster {
 		return model.SegmentForkResponse{}, SegmentAttemptGrant{}, &ActionExecError{
 			Status:  http.StatusConflict,
 			Code:    "takeover_active",
@@ -958,12 +973,13 @@ func (e *Engine) ForkSegmentWithGrant(
 	}
 
 	// Determine effective parent scope ceiling: intersect parent node scope with caller scope
-	// so a restricted segment attempt can NEVER escalate by referencing main as parent (V2-69).
+	// so a restricted segment attempt or view/reflex can NEVER escalate by referencing main (V2-69).
 	effectiveParentScope := parentNode.Scope
 	if effectiveParentScope.Role == "" {
 		effectiveParentScope = model.DefaultSegmentScope(parentNode.Role, parentNode.WorkspaceID, parentNode.TaskID)
 	}
-	if caller.Kind == model.CallerSegmentAttempt {
+	switch caller.Kind {
+	case model.CallerSegmentAttempt:
 		if !caller.Scope.AllowFork {
 			return model.SegmentForkResponse{}, SegmentAttemptGrant{}, &ActionExecError{
 				Status:  http.StatusForbidden,
@@ -971,10 +987,33 @@ func (e *Engine) ForkSegmentWithGrant(
 				Message: fmt.Sprintf("segment %q is not permitted to fork child segments", caller.SegmentID),
 			}
 		}
+		if caller.Scope.IsProjectRestricted() && parentNode.WorkspaceID != "" && !caller.Scope.AllowsProject(parentNode.WorkspaceID) {
+			return model.SegmentForkResponse{}, SegmentAttemptGrant{}, &ActionExecError{
+				Status:  http.StatusForbidden,
+				Code:    "workspace_out_of_scope",
+				Message: fmt.Sprintf("parent segment %q workspace %q is outside caller scope", parentNode.SegmentID, parentNode.WorkspaceID),
+			}
+		}
 		effectiveParentScope = model.AttenuateSegmentScope(caller.Scope, effectiveParentScope, caller.SegmentID)
+		if model.SegmentRoleRank(effectiveParentScope.Role) > model.SegmentRoleRank(caller.Scope.Role) {
+			effectiveParentScope.Role = caller.Scope.Role
+		}
+	case model.CallerAppView, model.CallerReflexRule:
+		if ws := strings.TrimSpace(caller.Workspace); ws != "" {
+			if !e.callerAllowsWorkspace(caller, parentNode.WorkspaceID) {
+				return model.SegmentForkResponse{}, SegmentAttemptGrant{}, &ActionExecError{
+					Status:  http.StatusForbidden,
+					Code:    "workspace_out_of_scope",
+					Message: fmt.Sprintf("parent segment %q workspace %q is outside caller workspace %q", parentNode.SegmentID, parentNode.WorkspaceID, ws),
+				}
+			}
+			callerCeiling := model.DefaultSegmentScope(model.SegmentRoleBranch, ws, "")
+			effectiveParentScope = model.AttenuateSegmentScope(callerCeiling, effectiveParentScope, parentNode.SegmentID)
+		}
 	}
 
-	// Determine target role & workspace.
+	// Determine target role & reject role escalation (active forks may never mint main or dream,
+	// nor exceed the effective parent role rank) (D159, V2-69).
 	role := req.Role
 	if role == "" {
 		if strings.TrimSpace(req.TaskID) != "" {
@@ -992,12 +1031,55 @@ func (e *Engine) ForkSegmentWithGrant(
 			Message: "dream segments are managed exclusively by Core scheduler",
 		}
 	}
+	if role == model.SegmentRoleMain {
+		return model.SegmentForkResponse{}, SegmentAttemptGrant{}, &ActionExecError{
+			Status:  http.StatusForbidden,
+			Code:    "role_escalation_forbidden",
+			Message: "active fork cannot create a main-role segment; use branch or task role",
+		}
+	}
+	if caller.Kind == model.CallerSegmentAttempt && model.SegmentRoleRank(role) > model.SegmentRoleRank(effectiveParentScope.Role) {
+		return model.SegmentForkResponse{}, SegmentAttemptGrant{}, &ActionExecError{
+			Status:  http.StatusForbidden,
+			Code:    "role_escalation_forbidden",
+			Message: fmt.Sprintf("%s segment cannot fork higher-privilege %s segment", effectiveParentScope.Role, role),
+		}
+	}
 
 	wsID := strings.TrimSpace(req.WorkspaceID)
 	wsDir := strings.TrimSpace(req.WorkspaceDir)
-	if wsID == "" && strings.TrimSpace(req.TaskID) != "" {
-		if task, found, tErr := e.loadTaskAuthoritative(req.TaskID); tErr == nil && found {
-			if task.Workspace != "" {
+	taskID := strings.TrimSpace(req.TaskID)
+
+	// Always load and authorize req.TaskID whenever provided so a caller can never hijack
+	// another workspace's or another task's binding by supplying a matching req.WorkspaceID!
+	if taskID != "" {
+		if caller.Kind == model.CallerSegmentAttempt && caller.Scope.TaskID != "" && taskID != caller.Scope.TaskID {
+			return model.SegmentForkResponse{}, SegmentAttemptGrant{}, &ActionExecError{
+				Status:  http.StatusForbidden,
+				Code:    "task_out_of_scope",
+				Message: fmt.Sprintf("caller bound to task %q cannot fork for task %q", caller.Scope.TaskID, taskID),
+			}
+		}
+		task, found, tErr := e.loadTaskAuthoritative(taskID)
+		if tErr != nil {
+			return model.SegmentForkResponse{}, SegmentAttemptGrant{}, translateStorageError(tErr)
+		}
+		if found {
+			if !e.callerAllowsWorkspace(caller, task.Workspace) {
+				return model.SegmentForkResponse{}, SegmentAttemptGrant{}, &ActionExecError{
+					Status:  http.StatusForbidden,
+					Code:    "workspace_out_of_scope",
+					Message: fmt.Sprintf("task %q belongs to workspace %q outside caller scope", taskID, task.Workspace),
+				}
+			}
+			if wsID != "" && task.Workspace != "" && wsID != task.Workspace {
+				return model.SegmentForkResponse{}, SegmentAttemptGrant{}, &ActionExecError{
+					Status:  http.StatusForbidden,
+					Code:    "workspace_out_of_scope",
+					Message: fmt.Sprintf("task %q belongs to workspace %q, not %q", taskID, task.Workspace, wsID),
+				}
+			}
+			if wsID == "" && task.Workspace != "" {
 				wsID = task.Workspace
 			}
 			if wsDir == "" && task.WorktreePath != "" {
@@ -1005,8 +1087,12 @@ func (e *Engine) ForkSegmentWithGrant(
 			}
 		}
 	}
+
 	if wsID == "" {
 		wsID = strings.TrimSpace(parentNode.WorkspaceID)
+	}
+	if wsID == "" {
+		wsID = strings.TrimSpace(caller.Workspace)
 	}
 	if wsDir == "" && wsID != "" {
 		if ws, found, wErr := e.store.GetWorkspace(wsID); wErr == nil && found {
@@ -1017,20 +1103,19 @@ func (e *Engine) ForkSegmentWithGrant(
 		wsDir = parentNode.WorkspaceDir
 	}
 
-	// Reject explicit cross-project workspace escape from restricted parent/caller (V2-69).
-	if wsID != "" && effectiveParentScope.IsProjectRestricted() && !effectiveParentScope.AllowsProject(wsID) {
+	// Enforce workspace boundaries for BOTH segment attempts and non-segment restricted callers (V2-69).
+	if !e.callerAllowsWorkspace(caller, wsID) {
+		return model.SegmentForkResponse{}, SegmentAttemptGrant{}, &ActionExecError{
+			Status:  http.StatusForbidden,
+			Code:    "workspace_out_of_scope",
+			Message: fmt.Sprintf("cannot fork into workspace %q outside caller scope", wsID),
+		}
+	}
+	if effectiveParentScope.IsProjectRestricted() && !effectiveParentScope.AllowsProject(wsID) {
 		return model.SegmentForkResponse{}, SegmentAttemptGrant{}, &ActionExecError{
 			Status:  http.StatusForbidden,
 			Code:    "workspace_out_of_scope",
 			Message: fmt.Sprintf("cannot fork into workspace %q outside parent scope %v", wsID, effectiveParentScope.AllowedProjects),
-		}
-	}
-	if req.RequestedScope != nil && len(req.RequestedScope.AllowedProjects) > 0 && effectiveParentScope.IsProjectRestricted() {
-		for _, p := range req.RequestedScope.AllowedProjects {
-			if !effectiveParentScope.AllowsProject(p) {
-				// NarrowChildScope clamps this, but if the intersection becomes empty while requesting an unauthorized project, keep it strictly empty/clamped.
-				break
-			}
 		}
 	}
 
@@ -1040,12 +1125,13 @@ func (e *Engine) ForkSegmentWithGrant(
 		parentNode.SegmentID,
 		role,
 		wsID,
-		strings.TrimSpace(req.TaskID),
+		taskID,
 		req.RequestedScope,
 		delegateFork,
 	)
 
-	// Build target ref. Active fork NEVER moves refs/heads/main!
+	// Build target ref. Active fork NEVER moves refs/heads/main and NEVER hijacks an existing
+	// unauthorized or master-taken-over branch ref!
 	targetRef := strings.TrimSpace(req.BranchRef)
 	if targetRef != "" {
 		targetRef = model.NormalizeBranchRef(targetRef)
@@ -1061,6 +1147,36 @@ func (e *Engine) ForkSegmentWithGrant(
 				Status:  http.StatusForbidden,
 				Code:    "dream_readonly",
 				Message: "cannot fork onto read-only refs/dream",
+			}
+		}
+		if existingBr, exists, bErr := e.store.GetBranch(targetRef); bErr == nil && exists {
+			if existingBr.ReadOnly {
+				return model.SegmentForkResponse{}, SegmentAttemptGrant{}, &ActionExecError{
+					Status:  http.StatusForbidden,
+					Code:    "dream_readonly",
+					Message: fmt.Sprintf("branch %q is read-only", targetRef),
+				}
+			}
+			if existingBr.TakenOver && !isMaster {
+				return model.SegmentForkResponse{}, SegmentAttemptGrant{}, &ActionExecError{
+					Status:  http.StatusConflict,
+					Code:    "takeover_active",
+					Message: fmt.Sprintf("branch %q is currently taken over by master and cannot be overwritten by fork", targetRef),
+				}
+			}
+			if !e.callerAllowsWorkspace(caller, existingBr.WorkspaceID) {
+				return model.SegmentForkResponse{}, SegmentAttemptGrant{}, &ActionExecError{
+					Status:  http.StatusForbidden,
+					Code:    "workspace_out_of_scope",
+					Message: fmt.Sprintf("existing branch %q workspace %q is outside caller scope", targetRef, existingBr.WorkspaceID),
+				}
+			}
+			if existingBr.HeadSegmentID != "" {
+				if existingHead, okHead, hErr := e.store.GetSegmentNode(existingBr.HeadSegmentID); hErr == nil && okHead {
+					if mutErr := e.callerCanMutateSegment(caller, existingHead, existingBr); mutErr != nil {
+						return model.SegmentForkResponse{}, SegmentAttemptGrant{}, mutErr
+					}
+				}
 			}
 		}
 	}
@@ -1227,12 +1343,15 @@ func (e *Engine) SendSegmentMessage(
 	}
 
 	isMaster := caller.Kind == model.CallerOwnerClient || (!e.standalone && caller.Kind == model.CallerLocalCLI)
-	curVer := br.EffectiveControlVersion()
-	if nv := node.EffectiveControlVersion(); nv > curVer {
-		curVer = nv
-	}
+	curVer := segmentControlVersion(br, node)
+	takenOver, takenBy := segmentTakenOverState(br, node)
+	activeCtrl := segmentController(br, node)
 
 	if req.ExpectedVersion != nil && *req.ExpectedVersion != curVer {
+		var curObj any = node
+		if segmentOnBranchHead(br, node) {
+			curObj = br
+		}
 		return model.SegmentMessageResponse{}, &ActionExecError{
 			Status:  http.StatusConflict,
 			Code:    "version_conflict",
@@ -1242,22 +1361,22 @@ func (e *Engine) SendSegmentMessage(
 				TargetID:        node.SegmentID,
 				ExpectedVersion: *req.ExpectedVersion,
 				CurrentVersion:  curVer,
-				Current:         br,
+				Current:         curObj,
 			},
 		}
 	}
-	if (br.TakenOver || node.TakenOver) && !isMaster {
+	if takenOver && !isMaster {
 		return model.SegmentMessageResponse{}, &ActionExecError{
 			Status:  http.StatusConflict,
 			Code:    "takeover_active",
-			Message: fmt.Sprintf("branch %q is currently taken over by %s (control v%d); parent/agent dispatch rejected", br.Ref, br.TakenOverBy, curVer),
+			Message: fmt.Sprintf("segment %q is currently taken over by %s (control v%d); parent/agent dispatch rejected", node.SegmentID, takenBy, curVer),
 		}
 	}
-	if ctrl := strings.TrimSpace(req.Controller); ctrl != "" && br.Controller != "" && ctrl != br.Controller {
+	if ctrl := strings.TrimSpace(req.Controller); ctrl != "" && activeCtrl != "" && ctrl != activeCtrl {
 		return model.SegmentMessageResponse{}, &ActionExecError{
 			Status:  http.StatusConflict,
 			Code:    "control_conflict",
-			Message: fmt.Sprintf("controller %q does not match active controller %q on %q", ctrl, br.Controller, br.Ref),
+			Message: fmt.Sprintf("controller %q does not match active controller %q on %q", ctrl, activeCtrl, node.SegmentID),
 		}
 	}
 
@@ -1466,18 +1585,20 @@ func (e *Engine) SteerSegment(
 	}
 
 	// Verify takeover exclusion and expected_version BEFORE cancelling any in-flight turn (V2-61).
-	if (targetBr.TakenOver || targetNode.TakenOver) && !isMaster {
+	takenOver, takenBy := segmentTakenOverState(targetBr, targetNode)
+	if takenOver && !isMaster {
 		return model.SegmentSteerResponse{}, &ActionExecError{
 			Status:  http.StatusConflict,
 			Code:    "takeover_active",
-			Message: fmt.Sprintf("segment %q is currently taken over by %s; inter-segment steer rejected", targetNode.SegmentID, targetBr.TakenOverBy),
+			Message: fmt.Sprintf("segment %q is currently taken over by %s; inter-segment steer rejected", targetNode.SegmentID, takenBy),
 		}
 	}
-	curVer := targetBr.EffectiveControlVersion()
-	if nv := targetNode.EffectiveControlVersion(); nv > curVer {
-		curVer = nv
-	}
+	curVer := segmentControlVersion(targetBr, targetNode)
 	if req.ExpectedVersion != nil && *req.ExpectedVersion != curVer {
+		var curObj any = targetNode
+		if segmentOnBranchHead(targetBr, targetNode) {
+			curObj = targetBr
+		}
 		return model.SegmentSteerResponse{}, &ActionExecError{
 			Status:  http.StatusConflict,
 			Code:    "version_conflict",
@@ -1487,7 +1608,7 @@ func (e *Engine) SteerSegment(
 				TargetID:        targetNode.SegmentID,
 				ExpectedVersion: *req.ExpectedVersion,
 				CurrentVersion:  curVer,
-				Current:         targetBr,
+				Current:         curObj,
 			},
 		}
 	}
@@ -1965,8 +2086,25 @@ func (e *Engine) MergeSegment(caller model.CallerIdentity, req model.SegmentMerg
 		return model.SegmentMergeResponse{}, mutErr
 	}
 
+	dstNode, dstBr, err := e.store.ResolveSegmentOrRef(targetRef)
+	if err != nil {
+		return model.SegmentMergeResponse{}, translateStorageError(err)
+	}
+	if mutErr := e.callerCanMutateSegment(caller, dstNode, dstBr); mutErr != nil {
+		return model.SegmentMergeResponse{}, mutErr
+	}
+	if !e.callerAllowsWorkspace(caller, dstNode.WorkspaceID) {
+		return model.SegmentMergeResponse{}, &ActionExecError{
+			Status:  http.StatusForbidden,
+			Code:    "workspace_out_of_scope",
+			Message: fmt.Sprintf("target branch %q workspace %q is outside caller scope", targetRef, dstNode.WorkspaceID),
+		}
+	}
+
+	isMaster := caller.Kind == model.CallerOwnerClient || (!e.standalone && caller.Kind == model.CallerLocalCLI)
+
 	// Validate & commit merge edges atomically in bbolt FIRST so conflicts never write orphan merge records.
-	updatedSrc, updatedDst, updatedBr, err := e.store.RecordSegmentMergeAtomic(srcNode.SegmentID, targetRef, req.ExpectedVersion, "")
+	updatedSrc, updatedDst, updatedBr, err := e.store.RecordSegmentMergeAtomic(srcNode.SegmentID, targetRef, req.ExpectedVersion, isMaster, "")
 	if err != nil {
 		return model.SegmentMergeResponse{}, translateStorageError(err)
 	}
@@ -2025,6 +2163,39 @@ func (e *Engine) MergeSegment(caller model.CallerIdentity, req model.SegmentMerg
 		Branch:       updatedBr,
 		MergeMessage: mergeMsg,
 	}, nil
+}
+
+func segmentOnBranchHead(br model.BranchRefState, node model.SegmentNode) bool {
+	return br.Ref != "" && br.HeadSegmentID == node.SegmentID
+}
+
+func segmentControlVersion(br model.BranchRefState, node model.SegmentNode) int64 {
+	if segmentOnBranchHead(br, node) {
+		v := br.EffectiveControlVersion()
+		if nv := node.EffectiveControlVersion(); nv > v {
+			return nv
+		}
+		return v
+	}
+	return node.EffectiveControlVersion()
+}
+
+func segmentTakenOverState(br model.BranchRefState, node model.SegmentNode) (bool, string) {
+	if segmentOnBranchHead(br, node) {
+		by := br.TakenOverBy
+		if by == "" {
+			by = node.TakenOverBy
+		}
+		return br.TakenOver || node.TakenOver, by
+	}
+	return node.TakenOver, node.TakenOverBy
+}
+
+func segmentController(br model.BranchRefState, node model.SegmentNode) string {
+	if segmentOnBranchHead(br, node) && strings.TrimSpace(br.Controller) != "" {
+		return br.Controller
+	}
+	return node.Controller
 }
 
 // callerCanMutateSegment enforces strict workspace, role, and lineage boundaries on
@@ -2118,15 +2289,12 @@ func (e *Engine) callerCanReadSegment(caller model.CallerIdentity, seg model.Seg
 	case model.CallerSegmentAttempt:
 		switch caller.Scope.Role {
 		case model.SegmentRoleMain:
-			if seg.WorkspaceID != "" && !e.callerAllowsWorkspace(caller, seg.WorkspaceID) {
+			if caller.Scope.IsProjectRestricted() && !caller.Scope.AllowsProject(seg.WorkspaceID) {
 				return false
 			}
 			return true
 		case model.SegmentRoleBranch:
-			if seg.WorkspaceID != "" && !e.callerAllowsWorkspace(caller, seg.WorkspaceID) {
-				return false
-			}
-			if seg.WorkspaceID == "" && seg.Role != model.SegmentRoleMain && caller.Scope.IsProjectRestricted() {
+			if caller.Scope.IsProjectRestricted() && !caller.Scope.AllowsProject(seg.WorkspaceID) {
 				return false
 			}
 			return true
@@ -2134,8 +2302,8 @@ func (e *Engine) callerCanReadSegment(caller model.CallerIdentity, seg model.Seg
 			if seg.SegmentID == caller.SegmentID {
 				return true
 			}
-			// Task segments can only inspect their own ancestor chain within allowed workspace.
-			if seg.WorkspaceID != "" && !e.callerAllowsWorkspace(caller, seg.WorkspaceID) {
+			// Project-restricted task segments must NEVER read unbound main or unrelated projects (V2-48, V2-69).
+			if caller.Scope.IsProjectRestricted() && !caller.Scope.AllowsProject(seg.WorkspaceID) {
 				return false
 			}
 			return e.isSegmentAncestor(seg.SegmentID, caller.SegmentID)
@@ -2149,10 +2317,8 @@ func (e *Engine) callerCanReadSegment(caller model.CallerIdentity, seg model.Seg
 			return false
 		}
 	default:
-		if seg.WorkspaceID != "" && !e.callerAllowsWorkspace(caller, seg.WorkspaceID) {
-			return false
-		}
-		return true
+		// Workspace-restricted AppView/ReflexRule callers cannot read unbound main or other workspaces.
+		return e.callerAllowsWorkspace(caller, seg.WorkspaceID)
 	}
 }
 

@@ -104,4 +104,20 @@ func TestSegmentDocStoreSandwichSealedReadOnlyAndRebuild(t *testing.T) {
 	if rebuilt.LastMessageID == "" || !slices.Equal(rebuilt.Scope.AllowedActions, mainNode.Scope.AllowedActions) {
 		t.Fatalf("rebuilt segment lost message/scope metadata: %+v", rebuilt)
 	}
+
+	// Finding #6 regression: bucketBranches ref must be restored and keySeqSegment must advance past seg-0001.
+	rebuiltMainBr, hasMainBr, err := st2.GetBranch("main")
+	if err != nil || !hasMainBr || rebuiltMainBr.HeadSegmentID != mainNode.SegmentID {
+		t.Fatalf("expected main branch ref restored to %q, got has=%v br=%+v err=%v", mainNode.SegmentID, hasMainBr, rebuiltMainBr, err)
+	}
+	nextFork, _, err := st2.CreateForkSegment(model.SegmentNode{
+		Ref:  "task/after-rebuild",
+		Role: model.SegmentRoleTask,
+	}, "main", false)
+	if err != nil {
+		t.Fatalf("CreateForkSegment after rebuild: %v", err)
+	}
+	if nextFork.SegmentID == mainNode.SegmentID {
+		t.Fatalf("new segment after rebuild collided with restored %q!", mainNode.SegmentID)
+	}
 }
