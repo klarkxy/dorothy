@@ -7,6 +7,7 @@ import (
 	"math"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"dorothy/internal/acpclient"
 	"dorothy/internal/model"
@@ -16,8 +17,9 @@ import (
 const (
 	handoffTimeout      = 45 * time.Second
 	cancelCallTimeout   = 5 * time.Second
-	maxSummaryLength    = 160
-	wakeupCognitionCap  = 30
+	maxSummaryLength          = 160
+	wakeupCognitionCap        = 30
+	turnDebounceRuneThreshold = 256
 )
 
 // needsRotationBeforeDelivery evaluates D40 pre-delivery rotation conditions:
@@ -65,13 +67,22 @@ func needsRotationBeforeDelivery(seg model.SegmentState, cfg model.AppConfig, no
 
 // deliverTurn executes a single master message or proactive reminder turn on
 // the hidden continuous ACP session, rotating or restoring per D39/D40.
-func (e *Engine) deliverTurn(ctx context.Context, triggerKind, msgID, text string) error {
+func (e *Engine) deliverTurn(ctx context.Context, triggerKind, msgID, text string, queueSeq uint64) error {
+	if queueSeq != 0 && e.isQueueItemCancelled(queueSeq) {
+		return errQueueItemCancelled
+	}
+
 	e.acpMu.Lock()
 	defer e.acpMu.Unlock()
+
+	if queueSeq != 0 && e.isQueueItemCancelled(queueSeq) {
+		return errQueueItemCancelled
+	}
 
 	e.setBusyState(true)
 	defer e.setBusyState(false)
 
+	turnEpoch := e.driverEpoch.Load()
 	cfg := e.getConfig()
 	seg, err := e.store.GetSegmentState()
 	if err != nil {
@@ -89,6 +100,9 @@ func (e *Engine) deliverTurn(ctx context.Context, triggerKind, msgID, text strin
 			client, startErr := e.startACPClientLocked(ctx, cfg, seg.SegmentID)
 			if startErr != nil {
 				e.emitError(fmt.Sprintf("start agent: %v", startErr))
+				if !errors.Is(startErr, ErrStandaloneInference) {
+					return fmt.Errorf("%w: %v", ErrDriverUnavailable, startErr)
+				}
 				return startErr
 			}
 			_, restoreErr := client.RestoreSession(ctx, seg.ACPSessionID, cfg.WorkspaceDir, cfg.Harness.Model, cfg.Harness.Effort)
@@ -138,6 +152,9 @@ func (e *Engine) deliverTurn(ctx context.Context, triggerKind, msgID, text strin
 		client, startErr := e.startACPClientLocked(ctx, cfg, newSegID)
 		if startErr != nil {
 			e.emitError(fmt.Sprintf("start agent for rotation (%s): %v", reason, startErr))
+			if !errors.Is(startErr, ErrStandaloneInference) {
+				return fmt.Errorf("%w: %v", ErrDriverUnavailable, startErr)
+			}
 			return startErr
 		}
 
@@ -235,10 +252,36 @@ func (e *Engine) deliverTurn(ctx context.Context, triggerKind, msgID, text strin
 		promptText = persona.FormatMasterTurn(msgID, text)
 	}
 
+	if queueSeq != 0 && e.isQueueItemCancelled(queueSeq) {
+		return errQueueItemCancelled
+	}
+	if e.driverEpoch.Load() != turnEpoch {
+		_ = e.closeACPClientLocked()
+		return ErrStaleTurnEpoch
+	}
+
+	intentKey := ""
+	if msgID != "" && e.store != nil {
+		rec, iErr := e.store.BeginWriteIntent(model.WriteIntentRecord{
+			SegmentID: seg.SegmentID,
+			AttemptID: fmt.Sprintf("epoch-%d", turnEpoch),
+			OpID:      "turn:" + msgID,
+			TargetID:  msgID,
+			Action:    "turn_reply",
+			Status:    model.WorkIntentPendingDispatch,
+		})
+		if iErr == nil {
+			intentKey = rec.Key
+			_ = e.store.MarkWriteIntentDispatched(intentKey)
+		}
+	}
+
 	turnCtx, turnCancel := context.WithCancel(ctx)
-	e.setActiveTurn(seg.ACPSessionID, turnCancel)
+	e.setActiveTurn(seg.ACPSessionID, msgID, turnCancel)
+	e.setTurnPhase(model.TurnPhaseStreamingDebounce)
 	defer func() {
 		turnCancel()
+		e.setTurnPhase(model.TurnPhaseIdle)
 		e.clearActiveTurn()
 	}()
 
@@ -299,11 +342,17 @@ func (e *Engine) deliverTurn(ctx context.Context, triggerKind, msgID, text strin
 	}
 
 	stopReason, promptErr := client.Prompt(turnCtx, seg.ACPSessionID, promptText, func(ev model.TurnEvent) {
+		if e.driverEpoch.Load() != turnEpoch {
+			return
+		}
 		evCopy := ev
 		nowUTC := e.now().UTC()
 		switch ev.Type {
 		case model.TurnEventTextDelta:
 			replyBuf.WriteString(ev.Text)
+			if e.TurnPhase() == model.TurnPhaseStreamingDebounce && utf8.RuneCountInString(replyBuf.String()) >= turnDebounceRuneThreshold {
+				e.setTurnPhase(model.TurnPhaseConstructing)
+			}
 			e.broadcast(model.Event{
 				Kind:      model.EventTurnDelta,
 				Timestamp: nowUTC,
@@ -321,6 +370,9 @@ func (e *Engine) deliverTurn(ctx context.Context, triggerKind, msgID, text strin
 				Turn:      &evCopy,
 			})
 		case model.TurnEventToolStart, model.TurnEventToolUpdate:
+			if ev.Type == model.TurnEventToolStart {
+				e.setTurnPhase(model.TurnPhaseConstructing)
+			}
 			label := ev.ToolTitle
 			if label == "" {
 				label = ev.ToolKind
@@ -333,6 +385,7 @@ func (e *Engine) deliverTurn(ctx context.Context, triggerKind, msgID, text strin
 				Turn:      &evCopy,
 			})
 		case model.TurnEventPermissionAutoAllowed:
+			e.setTurnPhase(model.TurnPhaseConstructing)
 			label := ev.ToolTitle
 			if label == "" {
 				label = ev.ToolKind
@@ -353,6 +406,21 @@ func (e *Engine) deliverTurn(ctx context.Context, triggerKind, msgID, text strin
 			e.emitError(ev.Text)
 		}
 	})
+
+	if e.driverEpoch.Load() != turnEpoch {
+		if intentKey != "" && e.store != nil {
+			_ = e.store.CancelWriteIntent(intentKey, "stale_driver_epoch")
+		}
+		_ = e.closeACPClientLocked()
+		return ErrStaleTurnEpoch
+	}
+
+	if queueSeq != 0 && e.isQueueItemCancelled(queueSeq) {
+		if intentKey != "" && e.store != nil {
+			_ = e.store.CancelWriteIntent(intentKey, "withdrawn_by_master")
+		}
+		return errQueueItemCancelled
+	}
 
 	if promptErr != nil {
 		if errors.Is(promptErr, context.Canceled) && ctx.Err() == nil {
@@ -400,6 +468,7 @@ func (e *Engine) deliverTurn(ctx context.Context, triggerKind, msgID, text strin
 	thoughtSeconds := computeThoughtSeconds(thoughtText, thoughtStart, thoughtEnd)
 	steps := finalizeToolSteps(toolOrder, toolSteps, doneTime)
 
+	e.setTurnPhase(model.TurnPhaseConfirming)
 	var dotMsg model.HistoryMessage
 	if replyText != "" {
 		dotMsg, err = e.history.AppendMessage(model.HistoryMessage{
@@ -435,13 +504,21 @@ func (e *Engine) deliverTurn(ctx context.Context, triggerKind, msgID, text strin
 	if lastMsgID == "" {
 		lastMsgID = msgID
 	}
+	if intentKey != "" && e.store != nil {
+		_ = e.store.ConfirmWriteIntent(intentKey, lastMsgID)
+	}
 
 	_, err = e.updateSegmentState(func(st *model.SegmentState) {
+		if st.DriverEpoch > turnEpoch {
+			return
+		}
 		st.TurnCount++
 		st.EstimatedTokens += turnTokens
 		st.LastReplyAt = replyTime
+		st.TurnPhase = model.TurnPhaseIdle
 		if lastMsgID != "" {
 			st.LastHistoryMsgID = lastMsgID
+			st.LastConfirmedMsgID = lastMsgID
 		}
 		if cfg.Rotation.MaxTokens > 0 && st.EstimatedTokens >= cfg.Rotation.MaxTokens {
 			st.NeedsRotation = true
@@ -528,16 +605,16 @@ func (e *Engine) RotateNow(ctx context.Context, reason string, force bool) (mode
 }
 
 func (e *Engine) handleSwitchHarness(reason string) error {
-	e.acpMu.Lock()
-	defer e.acpMu.Unlock()
-
-	if seg, segErr := e.store.GetSegmentState(); segErr == nil && seg.SegmentID != "" && e.auth != nil {
-		e.auth.SealSegment(seg.SegmentID)
-	}
-	_ = e.closeACPClientLocked()
-
 	if reason == "" {
 		reason = "harness_switched"
+	}
+	e.cancelCurrentTurn()
+	if e.acpMu.TryLock() {
+		if seg, segErr := e.store.GetSegmentState(); segErr == nil && seg.SegmentID != "" && e.auth != nil {
+			e.auth.SealSegment(seg.SegmentID)
+		}
+		_ = e.closeACPClientLocked()
+		e.acpMu.Unlock()
 	}
 	_, err := e.updateSegmentState(func(st *model.SegmentState) {
 		st.ACPSessionID = ""
@@ -657,9 +734,10 @@ func (e *Engine) setAgentStarting(starting bool) {
 	e.emitStatusChanged()
 }
 
-func (e *Engine) setActiveTurn(sessionID string, cancel context.CancelFunc) {
+func (e *Engine) setActiveTurn(sessionID, msgID string, cancel context.CancelFunc) {
 	e.turnMu.Lock()
 	e.activeSessionID = sessionID
+	e.activeMsgID = msgID
 	e.turnCancel = cancel
 	e.turnMu.Unlock()
 }
@@ -667,8 +745,24 @@ func (e *Engine) setActiveTurn(sessionID string, cancel context.CancelFunc) {
 func (e *Engine) clearActiveTurn() {
 	e.turnMu.Lock()
 	e.activeSessionID = ""
+	e.activeMsgID = ""
 	e.turnCancel = nil
 	e.turnMu.Unlock()
+}
+
+func (e *Engine) setTurnPhase(phase model.TurnPhase) {
+	e.turnMu.Lock()
+	changed := e.turnPhase != phase
+	e.turnPhase = phase
+	e.turnMu.Unlock()
+	if changed {
+		if e.store != nil {
+			_, _ = e.updateSegmentState(func(st *model.SegmentState) {
+				st.TurnPhase = phase
+			})
+		}
+		e.emitStatusChanged()
+	}
 }
 
 func (e *Engine) recentMessagesExcluding(limit int, excludeMsgID string) []model.HistoryMessage {
@@ -679,9 +773,16 @@ func (e *Engine) recentMessagesExcluding(limit int, excludeMsgID string) []model
 	if err != nil || len(msgs) == 0 {
 		return nil
 	}
+	var cancelledRefs map[string]struct{}
+	if e.store != nil {
+		cancelledRefs, _ = e.store.CancelledRefIDs()
+	}
 	filtered := make([]model.HistoryMessage, 0, len(msgs))
 	for _, m := range msgs {
 		if excludeMsgID != "" && m.ID == excludeMsgID {
+			continue
+		}
+		if _, isCancelled := cancelledRefs[m.ID]; isCancelled {
 			continue
 		}
 		if m.Kind == model.MessageKindSegment || m.Kind == model.MessageKindError {
