@@ -73,10 +73,18 @@ func (s *Store) EnsureMainSegmentGraph(
 		}
 
 		// 2. Determine or allocate head segment ID for main.
+		// Reconcile crash drift where keySegmentCurrent advanced ahead of bucketBranches["main"] (P2-06 V2-47).
 		segID := strings.TrimSpace(br.HeadSegmentID)
-		if segID == "" {
-			if legacySeg, okLegacy, lErr := getJSON[model.SegmentState](bSeg, keySegmentCurrent); lErr == nil && okLegacy && strings.TrimSpace(legacySeg.SegmentID) != "" {
-				segID = strings.TrimSpace(legacySeg.SegmentID)
+		if legacySeg, okLegacy, lErr := getJSON[model.SegmentState](bSeg, keySegmentCurrent); lErr == nil && okLegacy {
+			if legID := strings.TrimSpace(legacySeg.SegmentID); legID != "" {
+				if segID == "" {
+					segID = legID
+				} else if segID != legID {
+					if legNode, hasLeg, _ := getJSON[model.SegmentNode](bs, []byte(legID)); !hasLeg || !legNode.IsTerminal() {
+						segID = legID
+						br.RefVersion++
+					}
+				}
 			}
 		}
 		if segID == "" {
@@ -1964,6 +1972,9 @@ func (d *SegmentDocStore) WriteSegmentHandoffAndSeal(node model.SegmentNode, han
 
 	var existingBody string
 	if raw, err := os.ReadFile(path); err == nil {
+		if parsedExisting, _, _, pErr := parseSegmentMarkdown(string(raw)); pErr == nil && parsedExisting.IsTerminal() {
+			return "", ErrSegmentSealed
+		}
 		content := normalizeNewlines(string(raw))
 		if strings.HasPrefix(content, "---\n") {
 			if idx := strings.Index(content[4:], "\n---\n"); idx >= 0 {
