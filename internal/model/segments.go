@@ -195,9 +195,26 @@ func (s SegmentNode) IsTerminal() bool {
 	return s.Status == SegmentStatusSealed || s.Status == SegmentStatusCancelled
 }
 
+// SegmentRoleRank orders D159 segment roles from broadest (main=3) to narrowest (dream=0)
+// so derived segments can never escalate role authority beyond their parent (D159, V2-69).
+func SegmentRoleRank(role SegmentRole) int {
+	switch role {
+	case SegmentRoleMain:
+		return 3
+	case SegmentRoleBranch:
+		return 2
+	case SegmentRoleTask:
+		return 1
+	case SegmentRoleDream:
+		return 0
+	default:
+		return 0
+	}
+}
+
 // NarrowChildScope computes a strictly monotonic-narrowed SegmentScope for a child segment
 // derived from parentScope targeting childRole (D133, D159, V2-69).
-// Even if requested specifies wider memory, config writes, projects, or actions,
+// Even if requested specifies wider memory, config writes, projects, role, or actions,
 // the result is always <= parentScope and <= target role template ceiling.
 func NarrowChildScope(
 	parentScope SegmentScope,
@@ -208,6 +225,9 @@ func NarrowChildScope(
 	requested *SegmentScope,
 	delegateFork bool,
 ) SegmentScope {
+	if parentScope.Role != "" && SegmentRoleRank(childRole) > SegmentRoleRank(parentScope.Role) {
+		childRole = parentScope.Role
+	}
 	ws := strings.TrimSpace(workspace)
 	if ws == "" {
 		ws = strings.TrimSpace(parentScope.Workspace)

@@ -586,6 +586,16 @@ func (s *Store) SaveDreamState(state model.DreamState) error {
 // updates DreamState metadata, and increments CognitionStoreVersion if any
 // cognition changed.
 func (s *Store) ApplyDreamOps(baseVersion int64, res model.DreamResult, lastHistoryMsgID string, now time.Time) (bool, model.DreamState, error) {
+	return s.applyDreamOpsAtomic(baseVersion, res, nil, lastHistoryMsgID, now)
+}
+
+func (s *Store) applyDreamOpsAtomic(
+	baseVersion int64,
+	res model.DreamResult,
+	dreamedSegIDs []string,
+	lastHistoryMsgID string,
+	now time.Time,
+) (bool, model.DreamState, error) {
 	var changed bool
 	var outState model.DreamState
 
@@ -701,6 +711,22 @@ func (s *Store) ApplyDreamOps(baseVersion int64, res model.DreamResult, lastHist
 		state.LastDreamAt = nowUTC
 		if lastHistoryMsgID != "" {
 			state.LastDreamHistoryMsgID = lastHistoryMsgID
+		}
+		for _, segID := range dreamedSegIDs {
+			segID = strings.TrimSpace(segID)
+			if segID == "" {
+				continue
+			}
+			exists := false
+			for _, existing := range state.DreamedSegmentIDs {
+				if existing == segID {
+					exists = true
+					break
+				}
+			}
+			if !exists {
+				state.DreamedSegmentIDs = append(state.DreamedSegmentIDs, segID)
+			}
 		}
 		state.PendingAgreementNotes = strings.TrimSpace(res.AgreementNotes)
 		if changed {

@@ -1,6 +1,7 @@
 package storage
 
 import (
+	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -585,6 +586,8 @@ func (s *Store) PreemptForegroundSegmentAtomic(
 
 // TakeoverSegmentAtomic atomically switches branch/segment control to master with
 // optimistic ControlVersion fencing, pausing automatic parent dispatch and early merge (V2-61).
+// For demoted background segments, takeover is tracked on the SegmentNode alone without
+// mutating the foreground branch head's control state.
 func (s *Store) TakeoverSegmentAtomic(idOrRef string, expectedVersion int64, controller string) (model.BranchRefState, model.SegmentNode, error) {
 	controller = strings.TrimSpace(controller)
 	if controller == "" {
@@ -604,38 +607,43 @@ func (s *Store) TakeoverSegmentAtomic(idOrRef string, expectedVersion int64, con
 		if node.IsTerminal() {
 			return ErrSegmentSealed
 		}
-		curVer := effectivePairVersion(br, node)
+		onHead := isBranchHead(br, node)
+		curVer := effectiveControlVersionForSegment(br, node)
 		if expectedVersion <= 0 || curVer != expectedVersion {
-			brCopy := br
+			var curObj any = node
+			if onHead {
+				curObj = br
+			}
 			return &VersionConflictError{
 				Object:          "segment_control",
 				TargetID:        node.SegmentID,
 				ExpectedVersion: expectedVersion,
 				CurrentVersion:  curVer,
-				Current:         brCopy,
+				Current:         curObj,
 			}
 		}
 
 		now := time.Now().UTC()
 		nextVer := curVer + 1
-		br.ControlVersion = nextVer
-		br.Controller = controller
-		br.TakenOver = true
-		br.TakenOverBy = controller
-		br.ParentPaused = true
-		br.UpdatedAt = now
-
 		node.ControlVersion = nextVer
 		node.Controller = controller
 		node.TakenOver = true
 		node.TakenOverBy = controller
 		node.UpdatedAt = now
 
-		if err := putJSON(tx.Bucket(bucketBranches), []byte(br.Ref), br); err != nil {
-			return err
-		}
 		if err := putJSON(tx.Bucket(bucketSegments), []byte(node.SegmentID), node); err != nil {
 			return err
+		}
+		if onHead {
+			br.ControlVersion = nextVer
+			br.Controller = controller
+			br.TakenOver = true
+			br.TakenOverBy = controller
+			br.ParentPaused = true
+			br.UpdatedAt = now
+			if err := putJSON(tx.Bucket(bucketBranches), []byte(br.Ref), br); err != nil {
+				return err
+			}
 		}
 		outBranch = br
 		outNode = node
@@ -647,6 +655,8 @@ func (s *Store) TakeoverSegmentAtomic(idOrRef string, expectedVersion int64, con
 // ReleaseSegmentAtomic atomically hands back a taken-over branch/segment to automated control,
 // bumps ControlVersion, and updates any bound ManagedTask in the same transaction so the parent
 // sees the latest requirements & task version before resuming (V2-61).
+// For demoted background segments, release updates only the SegmentNode without touching
+// the foreground branch head.
 func (s *Store) ReleaseSegmentAtomic(
 	idOrRef string,
 	expectedVersion int64,
@@ -670,45 +680,51 @@ func (s *Store) ReleaseSegmentAtomic(
 		if node.IsTerminal() {
 			return ErrSegmentSealed
 		}
-		curVer := effectivePairVersion(br, node)
+		onHead := isBranchHead(br, node)
+		curVer := effectiveControlVersionForSegment(br, node)
 		if expectedVersion <= 0 || curVer != expectedVersion {
-			brCopy := br
+			var curObj any = node
+			if onHead {
+				curObj = br
+			}
 			return &VersionConflictError{
 				Object:          "segment_control",
 				TargetID:        node.SegmentID,
 				ExpectedVersion: expectedVersion,
 				CurrentVersion:  curVer,
-				Current:         brCopy,
+				Current:         curObj,
 			}
 		}
-		if !br.TakenOver && !node.TakenOver {
+		takenOver, _ := isSegmentTakenOver(br, node)
+		if !takenOver {
 			return fmt.Errorf("%w: segment %q is not currently taken over", ErrControlConflict, node.SegmentID)
 		}
 
 		now := time.Now().UTC()
 		nextVer := curVer + 1
-		br.ControlVersion = nextVer
-		br.Controller = restoredController
-		br.TakenOver = false
-		br.TakenOverBy = ""
-		br.ParentPaused = false
-		br.UpdatedAt = now
-
 		node.ControlVersion = nextVer
 		node.Controller = restoredController
 		node.TakenOver = false
 		node.TakenOverBy = ""
 		node.UpdatedAt = now
 
-		if err := putJSON(tx.Bucket(bucketBranches), []byte(br.Ref), br); err != nil {
-			return err
-		}
 		if err := putJSON(tx.Bucket(bucketSegments), []byte(node.SegmentID), node); err != nil {
 			return err
 		}
+		if onHead {
+			br.ControlVersion = nextVer
+			br.Controller = restoredController
+			br.TakenOver = false
+			br.TakenOverBy = ""
+			br.ParentPaused = false
+			br.UpdatedAt = now
+			if err := putJSON(tx.Bucket(bucketBranches), []byte(br.Ref), br); err != nil {
+				return err
+			}
+		}
 
 		taskID := strings.TrimSpace(node.TaskID)
-		if taskID == "" {
+		if taskID == "" && onHead {
 			taskID = strings.TrimSpace(br.TaskID)
 		}
 		if taskID != "" {
@@ -739,6 +755,7 @@ func (s *Store) ReleaseSegmentAtomic(
 
 // SetSegmentStatusAtomic transitions a segment between active, paused, or cancelled
 // with optimistic ControlVersion verification (V2-60, V2-61).
+// Never mutates the foreground branch head's takeover/version when operating on a demoted background segment.
 func (s *Store) SetSegmentStatusAtomic(
 	idOrRef string,
 	expectedVersion *int64,
@@ -756,7 +773,8 @@ func (s *Store) SetSegmentStatusAtomic(
 		if node.IsTerminal() {
 			return ErrSegmentSealed
 		}
-		curVer := effectivePairVersion(br, node)
+		onHead := isBranchHead(br, node)
+		curVer := effectiveControlVersionForSegment(br, node)
 		if expectedVersion != nil && curVer != *expectedVersion {
 			nodeCopy := node
 			return &VersionConflictError{
@@ -767,6 +785,9 @@ func (s *Store) SetSegmentStatusAtomic(
 				Current:         nodeCopy,
 			}
 		}
+
+		now := time.Now().UTC()
+		branchDirty := false
 		switch nextStatus {
 		case model.SegmentStatusPaused:
 			if node.Status != model.SegmentStatusActive {
@@ -781,29 +802,36 @@ func (s *Store) SetSegmentStatusAtomic(
 		case model.SegmentStatusCancelled:
 			node.CancelReason = strings.TrimSpace(reason)
 			node.WriteLeaseHeld = false
-			br.TakenOver = false
-			br.TakenOverBy = ""
-			br.ParentPaused = false
 			node.TakenOver = false
 			node.TakenOverBy = ""
+			if onHead {
+				br.TakenOver = false
+				br.TakenOverBy = ""
+				br.ParentPaused = false
+				branchDirty = true
+			} else if idx := slices.Index(br.BackgroundSegments, node.SegmentID); idx >= 0 {
+				br.BackgroundSegments = slices.Delete(br.BackgroundSegments, idx, idx+1)
+				br.UpdatedAt = now
+				branchDirty = true
+			}
 		default:
 			return fmt.Errorf("storage: unsupported status transition %q", nextStatus)
 		}
 
-		now := time.Now().UTC()
 		nextVer := curVer + 1
 		node.Status = nextStatus
 		node.ControlVersion = nextVer
 		node.UpdatedAt = now
-		if br.HeadSegmentID == node.SegmentID {
+		if onHead {
 			br.ControlVersion = nextVer
 			br.UpdatedAt = now
+			branchDirty = true
 		}
 
 		if err := putJSON(tx.Bucket(bucketSegments), []byte(node.SegmentID), node); err != nil {
 			return err
 		}
-		if br.Ref != "" {
+		if branchDirty && br.Ref != "" {
 			if err := putJSON(tx.Bucket(bucketBranches), []byte(br.Ref), br); err != nil {
 				return err
 			}
@@ -841,11 +869,12 @@ func (s *Store) EnqueueSegmentSteerAtomic(
 		if node.Status == model.SegmentStatusPaused {
 			return fmt.Errorf("%w: cannot steer paused segment %q", ErrControlConflict, node.SegmentID)
 		}
+		curVer := effectiveControlVersionForSegment(br, node)
+		takenOver, takenBy := isSegmentTakenOver(br, node)
 		// Critical V2-61 invariant: active master takeover blocks non-master steering (soft or interrupt).
-		if (br.TakenOver || node.TakenOver) && !callerIsMaster {
-			return fmt.Errorf("%w: segment %q is taken over by %s (control v%d)", ErrTakeoverActive, node.SegmentID, br.TakenOverBy, effectivePairVersion(br, node))
+		if takenOver && !callerIsMaster {
+			return fmt.Errorf("%w: segment %q is taken over by %s (control v%d)", ErrTakeoverActive, node.SegmentID, takenBy, curVer)
 		}
-		curVer := effectivePairVersion(br, node)
 		if expectedVersion != nil && curVer != *expectedVersion {
 			nodeCopy := node
 			return &VersionConflictError{
@@ -894,9 +923,26 @@ func (s *Store) EnqueueSegmentSteerAtomic(
 // ConsumeSegmentSteersAtomic marks all pending steering entries on segID as consumed
 // at a turn/tool safe boundary so the segment may subsequently seal (D164, V2-61).
 func (s *Store) ConsumeSegmentSteersAtomic(segID string) (model.SegmentNode, []model.SteerEntry, error) {
+	return s.ConsumeSegmentSteerIDsAtomic(segID, nil)
+}
+
+// ConsumeSegmentSteerIDsAtomic marks either all pending steers (when steerIDs == nil)
+// or strictly the listed steerIDs (injected before a prompt turn) as consumed, recomputing
+// PendingSteers from any remaining pending entries so mid-turn steers keep the seal fence active (D164).
+func (s *Store) ConsumeSegmentSteerIDsAtomic(segID string, steerIDs []string) (model.SegmentNode, []model.SteerEntry, error) {
 	segID = strings.TrimSpace(segID)
 	var outNode model.SegmentNode
 	var consumed []model.SteerEntry
+
+	var allow map[string]bool
+	if steerIDs != nil {
+		allow = make(map[string]bool, len(steerIDs))
+		for _, id := range steerIDs {
+			if s := strings.TrimSpace(id); s != "" {
+				allow[s] = true
+			}
+		}
+	}
 
 	err := s.db.Update(func(tx *bbolt.Tx) error {
 		bs := tx.Bucket(bucketSegments)
@@ -911,14 +957,20 @@ func (s *Store) ConsumeSegmentSteersAtomic(segID string) (model.SegmentNode, []m
 			return ErrSegmentSealed
 		}
 		now := time.Now().UTC()
+		remaining := 0
 		for i := range node.SteerQueue {
-			if node.SteerQueue[i].Status == model.SteerStatusPending {
+			if node.SteerQueue[i].Status != model.SteerStatusPending {
+				continue
+			}
+			if allow == nil || allow[node.SteerQueue[i].ID] {
 				node.SteerQueue[i].Status = model.SteerStatusConsumed
 				node.SteerQueue[i].ConsumedAt = now
 				consumed = append(consumed, node.SteerQueue[i])
+			} else {
+				remaining++
 			}
 		}
-		node.PendingSteers = 0
+		node.PendingSteers = remaining
 		node.UpdatedAt = now
 		if err := putJSON(bs, []byte(node.SegmentID), node); err != nil {
 			return err
@@ -929,8 +981,37 @@ func (s *Store) ConsumeSegmentSteersAtomic(segID string) (model.SegmentNode, []m
 	return outNode, consumed, err
 }
 
+// SetSegmentACPSessionAtomic updates ONLY ACPSessionID on a live (non-terminal) SegmentNode
+// inside a single bbolt transaction so concurrent takeover/steer/pause/seal mutations are never clobbered.
+func (s *Store) SetSegmentACPSessionAtomic(segID, acpSessionID string) (model.SegmentNode, error) {
+	segID = strings.TrimSpace(segID)
+	var out model.SegmentNode
+	err := s.db.Update(func(tx *bbolt.Tx) error {
+		bs := tx.Bucket(bucketSegments)
+		node, ok, err := getJSON[model.SegmentNode](bs, []byte(segID))
+		if err != nil {
+			return err
+		}
+		if !ok {
+			return ErrNotFound
+		}
+		if node.IsTerminal() {
+			return ErrSegmentSealed
+		}
+		node.ACPSessionID = strings.TrimSpace(acpSessionID)
+		node.UpdatedAt = time.Now().UTC()
+		if err := putJSON(bs, []byte(node.SegmentID), node); err != nil {
+			return err
+		}
+		out = node
+		return nil
+	})
+	return out, err
+}
+
 // SealSegmentAtomic transitions a segment to permanently sealed read-only status with its
 // handoff block, rejecting premature sealing while PendingSteers > 0 unless force=true (D160, D164, V2-61).
+// Never clobbers the foreground branch head's takeover/control version when sealing a background segment.
 func (s *Store) SealSegmentAtomic(
 	segID string,
 	expectedVersion *int64,
@@ -948,7 +1029,8 @@ func (s *Store) SealSegmentAtomic(
 		if node.IsTerminal() {
 			return ErrSegmentSealed
 		}
-		curVer := effectivePairVersion(br, node)
+		onHead := isBranchHead(br, node)
+		curVer := effectiveControlVersionForSegment(br, node)
 		if expectedVersion != nil && curVer != *expectedVersion {
 			nodeCopy := node
 			return &VersionConflictError{
@@ -978,21 +1060,20 @@ func (s *Store) SealSegmentAtomic(
 		node.SealedAt = now
 		node.Handoff = &handoff
 		node.ControlVersion = nextVer
+		node.TakenOver = false
+		node.TakenOverBy = ""
 		node.WriteLeaseHeld = false
 		node.UpdatedAt = now
 
-		if br.HeadSegmentID == node.SegmentID {
+		if err := putJSON(tx.Bucket(bucketSegments), []byte(node.SegmentID), node); err != nil {
+			return err
+		}
+		if onHead && br.Ref != "" {
 			br.ControlVersion = nextVer
 			br.TakenOver = false
 			br.TakenOverBy = ""
 			br.ParentPaused = false
 			br.UpdatedAt = now
-		}
-
-		if err := putJSON(tx.Bucket(bucketSegments), []byte(node.SegmentID), node); err != nil {
-			return err
-		}
-		if br.Ref != "" {
 			if err := putJSON(tx.Bucket(bucketBranches), []byte(br.Ref), br); err != nil {
 				return err
 			}
@@ -1006,10 +1087,12 @@ func (s *Store) SealSegmentAtomic(
 
 // RecordSegmentMergeAtomic records a D161/D164 merge of a sealed source segment into
 // the dynamically resolved latest head segment of targetRef (default "main").
+// Enforces source/target takeover checks, non-self-merge, sealed source, and expected target version.
 func (s *Store) RecordSegmentMergeAtomic(
 	sourceSegID string,
 	targetRef string,
 	expectedTargetVersion *int64,
+	callerIsMaster bool,
 	mergeMsgID string,
 ) (source model.SegmentNode, target model.SegmentNode, br model.BranchRefState, err error) {
 	targetRef = model.NormalizeBranchRef(targetRef)
@@ -1024,7 +1107,8 @@ func (s *Store) RecordSegmentMergeAtomic(
 		if rErr != nil {
 			return rErr
 		}
-		if srcBr.TakenOver || srcBr.ParentPaused {
+		srcTakenOver, _ := isSegmentTakenOver(srcBr, srcNode)
+		if srcTakenOver || (isBranchHead(srcBr, srcNode) && srcBr.ParentPaused) {
 			return ErrTakeoverActive
 		}
 		if srcNode.Status != model.SegmentStatusSealed {
@@ -1038,10 +1122,17 @@ func (s *Store) RecordSegmentMergeAtomic(
 		if dErr != nil {
 			return dErr
 		}
+		if srcNode.SegmentID == dstNode.SegmentID {
+			return fmt.Errorf("%w: cannot merge segment %q into itself", ErrControlConflict, srcNode.SegmentID)
+		}
 		if dstNode.IsTerminal() {
 			return ErrSegmentSealed
 		}
-		curDstVer := effectivePairVersion(dstBr, dstNode)
+		dstTakenOver, _ := isSegmentTakenOver(dstBr, dstNode)
+		if dstTakenOver && !callerIsMaster {
+			return ErrTakeoverActive
+		}
+		curDstVer := effectiveControlVersionForSegment(dstBr, dstNode)
 		if expectedTargetVersion != nil && curDstVer != *expectedTargetVersion {
 			brCopy := dstBr
 			return &VersionConflictError{
@@ -1247,7 +1338,8 @@ func (s *Store) MainReachableSealedSegments() ([]model.SegmentNode, error) {
 }
 
 // ApplyDreamOpsForSegments atomically verifies baseVersion, applies dream ops, and
-// advances DreamState.DreamedSegmentIDs ONLY when the transaction commits (D162, V2-60).
+// advances DreamState.DreamedSegmentIDs in a SINGLE bbolt transaction so a crash can
+// never leave cognitions committed without advancing the segment cursor (D162, V2-60).
 func (s *Store) ApplyDreamOpsForSegments(
 	baseVersion int64,
 	res model.DreamResult,
@@ -1255,35 +1347,13 @@ func (s *Store) ApplyDreamOpsForSegments(
 	lastHistoryMsgID string,
 	now time.Time,
 ) (bool, model.DreamState, error) {
-	changed, st, err := s.ApplyDreamOps(baseVersion, res, lastHistoryMsgID, now)
-	if err != nil {
-		return changed, st, err
-	}
-	if len(segIDs) == 0 {
-		return changed, st, nil
-	}
-	err = s.db.Update(func(tx *bbolt.Tx) error {
-		cur, lErr := loadDreamStateTx(tx)
-		if lErr != nil {
-			return lErr
-		}
-		for _, id := range segIDs {
-			id = strings.TrimSpace(id)
-			if id != "" && !slices.Contains(cur.DreamedSegmentIDs, id) {
-				cur.DreamedSegmentIDs = append(cur.DreamedSegmentIDs, id)
-			}
-		}
-		if err := saveDreamStateTx(tx, cur); err != nil {
-			return err
-		}
-		st = cur
-		return nil
-	})
-	return changed, st, err
+	return s.applyDreamOpsAtomic(baseVersion, res, segIDs, lastHistoryMsgID, now)
 }
 
-// RebuildSegmentIndexFromDocs scans all per-segment Markdown files under history/segments/
-// and restores any missing SegmentNode entries in bbolt (D162).
+// RebuildSegmentIndexFromDocs scans all per-segment Markdown files under history/segments/,
+// restores missing SegmentNode entries and missing BranchRefState refs in bbolt, and
+// advances keySeqSegment past the highest restored seg-NNNN ID so subsequent allocations
+// never collide with or overwrite restored segments (D162).
 func (s *Store) RebuildSegmentIndexFromDocs(docs *SegmentDocStore) (int, error) {
 	if docs == nil {
 		return 0, nil
@@ -1295,9 +1365,27 @@ func (s *Store) RebuildSegmentIndexFromDocs(docs *SegmentDocStore) (int, error) 
 	restored := 0
 	err = s.db.Update(func(tx *bbolt.Tx) error {
 		bs := tx.Bucket(bucketSegments)
+		bb := tx.Bucket(bucketBranches)
+		meta := tx.Bucket(bucketMeta)
+
+		var maxSeq uint64
+		if raw := meta.Get(keySeqSegment); len(raw) == 8 {
+			maxSeq = binary.BigEndian.Uint64(raw)
+		}
+
+		byRef := make(map[string][]model.SegmentNode)
 		for _, node := range scanned {
 			if node.SegmentID == "" {
 				continue
+			}
+			if n, ok := parsePrefixedSeq(node.SegmentID, "seg-"); ok && n > maxSeq {
+				maxSeq = n
+			}
+			if node.Ref != "" {
+				normRef := model.NormalizeBranchRef(node.Ref)
+				node.Ref = normRef
+				node.FullRef = model.FullBranchRef(normRef)
+				byRef[normRef] = append(byRef[normRef], node)
 			}
 			if _, ok, gErr := getJSON[model.SegmentNode](bs, []byte(node.SegmentID)); gErr != nil {
 				return gErr
@@ -1308,9 +1396,85 @@ func (s *Store) RebuildSegmentIndexFromDocs(docs *SegmentDocStore) (int, error) 
 				restored++
 			}
 		}
+
+		if maxSeq > 0 {
+			var buf [8]byte
+			binary.BigEndian.PutUint64(buf[:], maxSeq)
+			if err := meta.Put(keySeqSegment, buf[:]); err != nil {
+				return fmt.Errorf("storage: advance segment counter during rebuild: %w", err)
+			}
+		}
+
+		for ref, nodes := range byRef {
+			if _, ok, gErr := getJSON[model.BranchRefState](bb, []byte(ref)); gErr != nil {
+				return gErr
+			} else if ok {
+				continue
+			}
+			sort.Slice(nodes, func(i, j int) bool {
+				return comparePrefixedID(nodes[i].SegmentID, nodes[j].SegmentID, "seg-") < 0
+			})
+			head := nodes[len(nodes)-1]
+			var bg []string
+			for _, n := range nodes {
+				if n.SegmentID != head.SegmentID && n.Background && !n.IsTerminal() {
+					bg = append(bg, n.SegmentID)
+				}
+			}
+			ctrl := head.Controller
+			if ctrl == "" {
+				if head.Role == model.SegmentRoleDream {
+					ctrl = "core"
+				} else {
+					ctrl = "dot"
+				}
+			}
+			br := model.BranchRefState{
+				Ref:                ref,
+				FullRef:            model.FullBranchRef(ref),
+				Role:               head.Role,
+				HeadSegmentID:      head.SegmentID,
+				RefVersion:         1,
+				ControlVersion:     head.EffectiveControlVersion(),
+				WorkspaceID:        head.WorkspaceID,
+				TaskID:             head.TaskID,
+				Controller:         ctrl,
+				ReadOnly:           head.Role == model.SegmentRoleDream,
+				BackgroundSegments: bg,
+				UpdatedAt:          head.UpdatedAt,
+			}
+			if br.UpdatedAt.IsZero() {
+				br.UpdatedAt = time.Now().UTC()
+			}
+			if err := putJSON(bb, []byte(ref), br); err != nil {
+				return err
+			}
+		}
 		return nil
 	})
 	return restored, err
+}
+
+func isBranchHead(br model.BranchRefState, node model.SegmentNode) bool {
+	return br.Ref != "" && br.HeadSegmentID == node.SegmentID
+}
+
+func effectiveControlVersionForSegment(br model.BranchRefState, node model.SegmentNode) int64 {
+	if isBranchHead(br, node) {
+		return effectivePairVersion(br, node)
+	}
+	return node.EffectiveControlVersion()
+}
+
+func isSegmentTakenOver(br model.BranchRefState, node model.SegmentNode) (bool, string) {
+	if isBranchHead(br, node) {
+		by := br.TakenOverBy
+		if by == "" {
+			by = node.TakenOverBy
+		}
+		return br.TakenOver || node.TakenOver, by
+	}
+	return node.TakenOver, node.TakenOverBy
 }
 
 func effectivePairVersion(br model.BranchRefState, node model.SegmentNode) int64 {
