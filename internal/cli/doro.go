@@ -73,12 +73,10 @@ Commands:
   doro segment rotate [--reason <r>] [--force]
   doro dream trigger
 
-  doro app list [--all]
-  doro app register (--json-stdin | --file <path>)
-  doro app probe <connection>
-  doro app revoke <connection> <operation> [--reason <r>]
-  doro app remove <connection>
-  doro app <connection> <operation> [--object <ref>] [--revision <rev>] [--stdin | --json-stdin | --file <path>] [-- <args...>]
+  doro batch (--file <path> | --json-stdin | --stdin) [--request-id <id>] [--continue-independent] [--dry-run]
+  doro reflex run (--file <path> | --json-stdin | --stdin) [--request-id <id>] [--continue-independent] [--dry-run]
+  doro reflex status --request-id <id>
+  doro task list [--workspace <ws>] [--status <s>] [--page <n>] [--page-size <n>]
 `
 
 type parsedFlags struct {
@@ -350,8 +348,12 @@ func dispatch(ctx context.Context, cmd string, args []string, global ClientConfi
 		return handleSegment(ctx, args, global, stdout, stderr)
 	case "dream":
 		return handleDream(ctx, args, global, stdout, stderr)
-	case "app":
-		return handleApp(ctx, args, global, stdin, stdout, stderr)
+	case "batch":
+		return handleBatch(ctx, args, global, stdin, stdout, stderr)
+	case "reflex":
+		return handleReflex(ctx, args, global, stdin, stdout, stderr)
+	case "task":
+		return handleTask(ctx, args, global, stdout, stderr)
 	default:
 		fmt.Fprintf(stderr, "doro: unknown command %q (run `doro --help` for usage)\n", cmd)
 		return 2
