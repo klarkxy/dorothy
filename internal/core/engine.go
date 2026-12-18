@@ -124,7 +124,8 @@ type Engine struct {
 
 	// driverEpoch increments monotonically on every harness/workspace switch so
 	// stale late callbacks from an old driver can never overwrite new state (V2-37).
-	driverEpoch atomic.Uint64
+	driverEpoch    atomic.Uint64
+	mergeIntentSeq atomic.Uint64
 
 	// turnMu stores fast-read status and cancellation hooks for the active turn
 	// without contending with long-running ACP prompts held under acpMu.
