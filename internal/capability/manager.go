@@ -15,6 +15,7 @@ import (
 	"regexp"
 	"slices"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -189,6 +190,14 @@ func (m *Manager) Restore(conns []model.CapabilityConnectionConfig, waits []mode
 	for _, w := range waits {
 		cp := cloneWaitRecord(w)
 		m.waits[cp.ID] = &cp
+		if seq, ok := parseWaitSeq(cp.ID); ok {
+			for {
+				cur := m.nextWaitSeq.Load()
+				if seq <= cur || m.nextWaitSeq.CompareAndSwap(cur, seq) {
+					break
+				}
+			}
+		}
 		if cp.NotifiedCount > 0 && cp.NotificationKey != "" {
 			m.notifiedKeys[cp.NotificationKey] = true
 		}
@@ -708,7 +717,44 @@ func (m *Manager) invokeInternal(ctx context.Context, req model.CapabilityInvoke
 		}
 	}
 
-	if err := validateOperationInputBoundary(*op, req.Input); err != nil {
+	if strings.TrimSpace(req.FilePath) != "" {
+		return model.CapabilityInvokeResult{}, &Error{
+			Status:  http.StatusBadRequest,
+			Code:    "file_path_not_allowed",
+			Message: "server-side file_path is forbidden; read files client-side and pass via stdin or input",
+		}
+	}
+
+	effectiveInput := req.Input
+	if cfg.Kind == model.CapabilityKindMCP && len(effectiveInput) == 0 && strings.TrimSpace(req.Stdin) != "" {
+		var parsed map[string]any
+		if err := json.Unmarshal([]byte(req.Stdin), &parsed); err != nil || parsed == nil {
+			errObj := &Error{
+				Status:  http.StatusBadRequest,
+				Code:    "invalid_params",
+				Message: "MCP stdin payload must be a valid JSON object",
+			}
+			return model.CapabilityInvokeResult{
+				State:        model.CapabilityStateFailed,
+				Confirmation: model.ConfirmationRefreshFailed,
+				Trackable:    true,
+				Source:       fmt.Sprintf("app:%s/%s", cKey, oKey),
+				Connection:   cKey,
+				Operation:    oKey,
+				Kind:         cfg.Kind,
+				Account:      cfg.Account,
+				ObjectRef:    strings.TrimSpace(req.ObjectRef),
+				Summary:      errObj.Message,
+				ErrorCode:    errObj.Code,
+				Error:        errObj.Message,
+				CheckedAt:    m.nowFn().UTC(),
+				WokeModel:    false,
+			}, errObj
+		}
+		effectiveInput = parsed
+	}
+
+	if err := validateOperationInputBoundary(*op, effectiveInput); err != nil {
 		now := m.nowFn().UTC()
 		return model.CapabilityInvokeResult{
 			State:        model.CapabilityStateFailed,
@@ -745,7 +791,6 @@ func (m *Manager) invokeInternal(ctx context.Context, req model.CapabilityInvoke
 			Kind:            cfg.Kind,
 			Account:         cfg.Account,
 			ObjectRef:       strings.TrimSpace(req.ObjectRef),
-			TargetRevision:  strings.TrimSpace(req.ExpectedRevision),
 			Summary:         "External page is unobservable; state cannot be automatically confirmed.",
 			KnownEvidence:   evidence,
 			ManualCheckHint: fmt.Sprintf("Verify status directly in the original service: %s", cfg.Endpoint),
@@ -1320,4 +1365,15 @@ func isEmptyValue(v any) bool {
 	default:
 		return false
 	}
+}
+
+func parseWaitSeq(id string) (uint64, bool) {
+	if !strings.HasPrefix(id, "wait-") {
+		return 0, false
+	}
+	n, err := strconv.ParseUint(strings.TrimPrefix(id, "wait-"), 10, 64)
+	if err != nil {
+		return 0, false
+	}
+	return n, true
 }

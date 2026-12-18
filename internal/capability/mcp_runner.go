@@ -185,16 +185,30 @@ func (m *Manager) invokeMCP(
 		return baseResult
 	}
 
-	// Validate inputs against upstream MCP tool InputSchema (never guess missing required args).
+	// Validate inputs against both op boundary (RequiredArgs/AllowedArgs) and upstream MCP tool InputSchema.
 	args := make(map[string]any, len(req.Input))
 	for k, v := range req.Input {
 		args[k] = v
 	}
 	if len(args) == 0 && strings.TrimSpace(req.Stdin) != "" {
 		var parsed map[string]any
-		if json.Unmarshal([]byte(req.Stdin), &parsed) == nil && parsed != nil {
-			args = parsed
+		if err := json.Unmarshal([]byte(req.Stdin), &parsed); err != nil || parsed == nil {
+			baseResult.State = model.CapabilityStateFailed
+			baseResult.Confirmation = model.ConfirmationRefreshFailed
+			baseResult.ErrorCode = "invalid_params"
+			baseResult.Error = "MCP stdin payload must be a valid JSON object"
+			baseResult.Summary = baseResult.Error
+			return baseResult
 		}
+		args = parsed
+	}
+	if boundErr := validateOperationInputBoundary(op, args); boundErr != nil {
+		baseResult.State = model.CapabilityStateFailed
+		baseResult.Confirmation = model.ConfirmationRefreshFailed
+		baseResult.ErrorCode = boundErr.Code
+		baseResult.Error = boundErr.Message
+		baseResult.Summary = boundErr.Message
+		return baseResult
 	}
 	if errMsg := validateAgainstMCPToolSchema(toolInfo, args); errMsg != "" {
 		baseResult.State = model.CapabilityStateFailed
@@ -371,7 +385,7 @@ func (m *Manager) ensureMCPSessionOpLocked(ctx context.Context, mc *managedConne
 	case "sse":
 		transport = &mcp.SSEClientTransport{
 			Endpoint:   cfg.Endpoint,
-			HTTPClient: &http.Client{Timeout: resolveOperationTimeout(cfg, model.CapabilityOperationSpec{}, model.CapabilityInvokeRequest{})},
+			HTTPClient: &http.Client{},
 		}
 
 	default:

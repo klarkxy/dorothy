@@ -127,12 +127,18 @@ func TestAppCLICommandsEndToEnd(t *testing.T) {
 		t.Fatalf("unexpected object/rev in invoke request: %+v", lastInvoke)
 	}
 
-	// 5. `doro app github-cli pr-view --file <json-file>` (D42 file channel)
+	// 5. `doro app github-cli pr-view --file <json-file>` and plain text `--file` (client-side read, never FilePath)
 	jsonFile := filepath.Join(t.TempDir(), "input.json")
 	_ = os.WriteFile(jsonFile, []byte(`{"repo":"klarkxy/dorothy","pr":15}`), 0o600)
 	code, _, errOut = runCLI(t, "", "app", "github-cli", "pr-view", "--file", jsonFile)
-	if code != 0 || lastInvoke.Input["repo"] != "klarkxy/dorothy" {
-		t.Fatalf("app invoke --file failed: code=%d err=%s input=%#v", code, errOut, lastInvoke.Input)
+	if code != 0 || lastInvoke.Input["repo"] != "klarkxy/dorothy" || lastInvoke.FilePath != "" {
+		t.Fatalf("app invoke --file json failed: code=%d err=%s req=%+v", code, errOut, lastInvoke)
+	}
+	textFile := filepath.Join(t.TempDir(), "note.txt")
+	_ = os.WriteFile(textFile, []byte("plain text with \"quotes\" & spaces"), 0o600)
+	code, _, errOut = runCLI(t, "", "app", "github-cli", "pr-view", "--file", textFile)
+	if code != 0 || lastInvoke.Stdin != `plain text with "quotes" & spaces` || lastInvoke.FilePath != "" {
+		t.Fatalf("app invoke --file text must send Stdin and empty FilePath: code=%d err=%s req=%+v", code, errOut, lastInvoke)
 	}
 
 	// 6. `doro app refresh github-cli pr-view --view view-1`

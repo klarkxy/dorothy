@@ -1135,3 +1135,219 @@ func (d *droppableTransport) Connect(ctx context.Context) (mcp.Connection, error
 	}
 	return conn, nil
 }
+
+// TestP213VerifierRegressions covers all 5 security & correctness findings from verifier #46:
+// 1) Server-side req.FilePath rejected, 2) unverified revision never echoed as confirmed,
+// 3) MCP AllowedArgs enforced on req.Stdin, 4) Restore advances nextWaitSeq & rejects duplicate wait IDs,
+// 5) EvaluateWaitPoll persists blocked state when op becomes incompatible/disabled.
+func TestP213VerifierRegressions(t *testing.T) {
+	var savedWaitsMu sync.Mutex
+	savedWaits := make(map[string]model.CapabilityWaitRecord)
+
+	mgr := capability.NewManager(capability.ManagerOptions{
+		Persistence: capability.PersistenceHooks{
+			SaveWait: func(rec model.CapabilityWaitRecord) error {
+				savedWaitsMu.Lock()
+				savedWaits[rec.ID] = rec
+				savedWaitsMu.Unlock()
+				return nil
+			},
+		},
+	})
+	defer mgr.Close()
+
+	// MCP server that returns APPROVED without head_sha/revision.
+	noRevSrv := mcp.NewServer(&mcp.Implementation{Name: "norev-mcp", Version: "1.0.0"}, nil)
+	noRevSrv.AddTool(&mcp.Tool{
+		Name:        "check_pr",
+		Description: "Returns approval without commit SHA",
+		InputSchema: map[string]any{"type": "object"},
+	}, func(ctx context.Context, req *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+		return &mcp.CallToolResult{
+			Content: []mcp.Content{&mcp.TextContent{Text: `{"object_ref":"klarkxy/dorothy#15","reviewDecision":"APPROVED","checks_passed":true}`}},
+		}, nil
+	})
+	mgr.RegisterInMemoryTransport("norev-mcp", func(ctx context.Context) (mcp.Transport, error) {
+		cTr, sTr := mcp.NewInMemoryTransports()
+		if _, err := noRevSrv.Connect(ctx, sTr, nil); err != nil {
+			return nil, err
+		}
+		return cTr, nil
+	})
+
+	_, regErr := mgr.RegisterConnection(model.CapabilityConnectionConfig{
+		Name:      "norev-mcp",
+		Kind:      model.CapabilityKindMCP,
+		Transport: "in_memory",
+		Ownership: model.OwnershipExternal,
+		Enabled:   true,
+		Operations: []model.CapabilityOperationSpec{
+			{
+				Name:        "check-pr",
+				ToolName:    "check_pr",
+				AllowedArgs: []string{"repo", "pr"},
+				Exposure:    model.ExposureAlways,
+			},
+		},
+	})
+	if regErr != nil {
+		t.Fatalf("register norev-mcp: %v", regErr)
+	}
+
+	// Finding #1: server-side FilePath is forbidden.
+	secretFile := filepath.Join(t.TempDir(), "secret.txt")
+	_ = os.WriteFile(secretFile, []byte("top-secret"), 0o600)
+	if _, err := mgr.Invoke(context.Background(), model.CapabilityInvokeRequest{
+		Connection: "norev-mcp",
+		Operation:  "check-pr",
+		FilePath:   secretFile,
+	}); err == nil || err.Code != "file_path_not_allowed" {
+		t.Fatalf("expected file_path_not_allowed, got %v", err)
+	}
+
+	// Finding #3: MCP AllowedArgs enforced when payload comes via req.Stdin.
+	if _, err := mgr.Invoke(context.Background(), model.CapabilityInvokeRequest{
+		Connection: "norev-mcp",
+		Operation:  "check-pr",
+		Stdin:      `{"repo":"klarkxy/dorothy","pr":15,"sneaky_extra":true}`,
+	}); err == nil || err.Code != "unknown_arg" {
+		t.Fatalf("expected unknown_arg for extra key in MCP req.Stdin, got %v", err)
+	}
+	if _, err := mgr.Invoke(context.Background(), model.CapabilityInvokeRequest{
+		Connection: "norev-mcp",
+		Operation:  "check-pr",
+		Stdin:      `not-json`,
+	}); err == nil || err.Code != "invalid_params" {
+		t.Fatalf("expected invalid_params for malformed MCP req.Stdin, got %v", err)
+	}
+
+	// Finding #2: unverified revision is NEVER echoed from ExpectedRevision and NEVER satisfies pinned wait.
+	res, err := mgr.Invoke(context.Background(), model.CapabilityInvokeRequest{
+		Connection:       "norev-mcp",
+		Operation:        "check-pr",
+		ExpectedRevision: "sha-pinned-9",
+	})
+	if err != nil {
+		t.Fatalf("invoke norev-mcp: %v", err)
+	}
+	if res.TargetRevision != "" {
+		t.Fatalf("expected empty TargetRevision when remote tool omits SHA, got %q", res.TargetRevision)
+	}
+
+	pinnedWait, wErr := mgr.RegisterWait(model.CapabilityWaitSpec{
+		Connection:     "norev-mcp",
+		Operation:      "check-pr",
+		ObjectRef:      "klarkxy/dorothy#15",
+		TargetRevision: "sha-pinned-9",
+		Condition:      model.CapabilityWaitCondition{ReviewDecision: "APPROVED", RequiredChecksPassed: true},
+	})
+	if wErr != nil {
+		t.Fatalf("RegisterWait pinned: %v", wErr)
+	}
+	outs, evErr := mgr.HandleExternalEvent(context.Background(), model.CapabilityExternalEvent{
+		EventID:    "ev-norev-1",
+		Kind:       "review_event",
+		Connection: "norev-mcp",
+		ObjectRef:  "klarkxy/dorothy#15",
+		Revision:   "sha-pinned-9",
+	})
+	if evErr != nil || len(outs) != 1 || outs[0].Action != "wait_still_pending" || outs[0].Notified || !strings.Contains(outs[0].Reason, "revision_unconfirmed") {
+		t.Fatalf("expected wait_still_pending (revision_unconfirmed) when remote omits SHA, got %+v err=%v", outs, evErr)
+	}
+	stillWatching, _ := mgr.GetWait(pinnedWait.ID)
+	if stillWatching.Status != "watching" || stillWatching.NotifiedCount != 0 {
+		t.Fatalf("wait must stay watching with 0 notifications when revision unconfirmed: %+v", stillWatching)
+	}
+
+	// Finding #5: EvaluateWaitPoll persists blocked state when underlying op becomes unavailable/incompatible.
+	// Remove upstream tool and re-probe so check-pr becomes incompatible without revoking wait directly first,
+	// or restore a watching wait against an already-revoked op and poll it.
+	noRevSrv.RemoveTools("check_pr")
+	// Re-create a fresh manager restoring a watching wait while connection is disabled so EvaluateWaitPoll hits capability_disabled.
+	mgr2 := capability.NewManager(capability.ManagerOptions{
+		Persistence: capability.PersistenceHooks{
+			SaveWait: func(rec model.CapabilityWaitRecord) error {
+				savedWaitsMu.Lock()
+				savedWaits[rec.ID] = rec
+				savedWaitsMu.Unlock()
+				return nil
+			},
+		},
+	})
+	defer mgr2.Close()
+
+	// Finding #4: Restore advances nextWaitSeq past wait-0005 and rejects duplicate explicit wait IDs.
+	mgr2.Restore(
+		[]model.CapabilityConnectionConfig{{
+			Name:      "norev-mcp",
+			Kind:      model.CapabilityKindMCP,
+			Transport: "in_memory",
+			Ownership: model.OwnershipExternal,
+			Enabled:   false,
+			Operations: []model.CapabilityOperationSpec{{
+				Name:     "check-pr",
+				ToolName: "check_pr",
+				Exposure: model.ExposureAlways,
+			}},
+		}},
+		[]model.CapabilityWaitRecord{
+			{ID: "wait-0001", Connection: "norev-mcp", Operation: "check-pr", ObjectRef: "pr#1", TargetRevision: "sha-1", Status: "satisfied", NotifiedCount: 1, NotificationKey: "k1", Trackable: true},
+			{ID: "wait-0005", Connection: "norev-mcp", Operation: "check-pr", ObjectRef: "pr#5", TargetRevision: "sha-5", Status: "watching", PollMaxAttempts: 3, Trackable: true},
+		},
+	)
+
+	// Poll watching wait-0005 against disabled connection -> must persist blocked state!
+	pollOut, pollErr := mgr2.EvaluateWaitPoll(context.Background(), "wait-0005")
+	if pollErr != nil || pollOut.Action != "wait_blocked" {
+		t.Fatalf("expected wait_blocked from EvaluateWaitPoll, got %+v err=%v", pollOut, pollErr)
+	}
+	w5, _ := mgr2.GetWait("wait-0005")
+	if w5.Status != "blocked" {
+		t.Fatalf("expected wait-0005 status=blocked in memory, got %+v", w5)
+	}
+	savedWaitsMu.Lock()
+	persistedW5 := savedWaits["wait-0005"]
+	savedWaitsMu.Unlock()
+	if persistedW5.Status != "blocked" {
+		t.Fatalf("expected wait-0005 status=blocked persisted via SaveWait, got %+v", persistedW5)
+	}
+
+	// Re-enable connection and register a new auto-ID wait -> MUST be wait-0006, preserving wait-0001!
+	_, _ = mgr2.RegisterConnection(model.CapabilityConnectionConfig{
+		Name:      "norev-mcp",
+		Kind:      model.CapabilityKindMCP,
+		Transport: "in_memory",
+		Ownership: model.OwnershipExternal,
+		Enabled:   true,
+		Operations: []model.CapabilityOperationSpec{{
+			Name:     "check-pr",
+			ToolName: "check_pr",
+			Exposure: model.ExposureAlways,
+		}},
+	})
+	newWait, nwErr := mgr2.RegisterWait(model.CapabilityWaitSpec{
+		Connection:     "norev-mcp",
+		Operation:      "check-pr",
+		ObjectRef:      "pr#6",
+		TargetRevision: "sha-6",
+	})
+	if nwErr != nil {
+		t.Fatalf("RegisterWait after restore: %v", nwErr)
+	}
+	if newWait.ID != "wait-0006" {
+		t.Fatalf("expected auto-generated ID wait-0006 after restoring wait-0005, got %q", newWait.ID)
+	}
+	origWait1, exists := mgr2.GetWait("wait-0001")
+	if !exists || origWait1.Status != "satisfied" || origWait1.NotifiedCount != 1 {
+		t.Fatalf("restored wait-0001 was clobbered: %+v", origWait1)
+	}
+	if _, dupErr := mgr2.RegisterWait(model.CapabilityWaitSpec{
+		ID:             "wait-0001",
+		Connection:     "norev-mcp",
+		Operation:      "check-pr",
+		ObjectRef:      "pr#dup",
+		TargetRevision: "sha-dup",
+	}); dupErr == nil || dupErr.Code != "wait_already_exists" {
+		t.Fatalf("expected 409 wait_already_exists on duplicate explicit ID, got %v", dupErr)
+	}
+}

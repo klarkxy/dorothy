@@ -170,15 +170,11 @@ func (m *Manager) invokeCLI(
 }
 
 func resolveCLIStdin(req model.CapabilityInvokeRequest) ([]byte, error) {
+	if strings.TrimSpace(req.FilePath) != "" {
+		return nil, errors.New("server-side file_path is forbidden; read files client-side and pass via stdin or input")
+	}
 	if req.Stdin != "" {
 		return []byte(req.Stdin), nil
-	}
-	if strings.TrimSpace(req.FilePath) != "" {
-		data, err := os.ReadFile(req.FilePath)
-		if err != nil {
-			return nil, fmt.Errorf("read input file %q: %w", req.FilePath, err)
-		}
-		return data, nil
 	}
 	if len(req.Input) > 0 {
 		data, err := json.Marshal(req.Input)
@@ -343,9 +339,8 @@ func (m *Manager) classifyCapabilityPayload(
 	if res.ObjectRef == "" {
 		res.ObjectRef = strings.TrimSpace(req.ObjectRef)
 	}
-	if res.TargetRevision == "" {
-		res.TargetRevision = strings.TrimSpace(req.ExpectedRevision)
-	}
+	// Never echo req.ExpectedRevision into res.TargetRevision: TargetRevision must
+	// come strictly from confirmed remote output (V2-11).
 
 	// Accepted / async receipt detection (must NOT be misrepresented as completed).
 	if res.Structured != nil && isAcceptedReceipt(res.Structured) {

@@ -609,3 +609,111 @@ func TestP213_StandaloneOwnerAuthForCapabilityMutations(t *testing.T) {
 		t.Fatalf("owner revoke in standalone mode failed: status=%d", resp.StatusCode)
 	}
 }
+
+// TestP213_VerifierRegressions_FilePathAndWatchWorkspaceScope verifies verifier #46 finding #1:
+// 1) HTTP IPC rejects server-side file_path reads, and
+// 2) ActionAppWatchList enforces workspace/project scope isolation for segments and views.
+func TestP213_VerifierRegressions_FilePathAndWatchWorkspaceScope(t *testing.T) {
+	dir := t.TempDir()
+	cfg := model.DefaultConfig(dir)
+	cfg.Dream.Enabled = false
+
+	eng, err := NewEngine(EngineOptions{
+		Config:         cfg,
+		NewACPClient:   newFakeACPFactory().New,
+		Browser:        &fakeBrowser{},
+		DiscoverAgents: func([]model.CustomAgentConfig) []model.DiscoveredAgent { return nil },
+	})
+	if err != nil {
+		t.Fatalf("NewEngine: %v", err)
+	}
+	if err := eng.Start(context.Background()); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	defer eng.Close()
+
+	info := eng.IPCInfo()
+	exe := coreHelperBin(t)
+
+	for _, pair := range []struct {
+		name string
+		ws   string
+		ref  string
+	}{
+		{name: "conn-a", ws: "proj-a", ref: "proj-a#1"},
+		{name: "conn-b", ws: "proj-b", ref: "proj-b#2"},
+	} {
+		resp, body := ipcDoWithToken(t, info.Addr, info.Token, http.MethodPost, "/v1/apps/register", model.CapabilityConnectionConfig{
+			Name:      pair.name,
+			Kind:      model.CapabilityKindCLI,
+			Workspace: pair.ws,
+			Command:   exe,
+			BaseArgs:  []string{"-test.run=^TestCoreCapabilityHelperProcess$", "--", "core-pr-cli"},
+			Enabled:   true,
+			Operations: []model.CapabilityOperationSpec{
+				{Name: "pr-view", Exposure: model.ExposureAlways},
+			},
+		}, nil)
+		if resp.StatusCode != http.StatusCreated {
+			t.Fatalf("register %s: status=%d body=%s", pair.name, resp.StatusCode, string(body))
+		}
+		resp, body = ipcDoWithToken(t, info.Addr, info.Token, http.MethodPost, "/v1/apps/watches", model.CapabilityWaitSpec{
+			Connection:     pair.name,
+			Operation:      "pr-view",
+			ObjectRef:      pair.ref,
+			TargetRevision: "sha-core-2",
+		}, nil)
+		if resp.StatusCode != http.StatusCreated {
+			t.Fatalf("watch %s: status=%d body=%s", pair.name, resp.StatusCode, string(body))
+		}
+	}
+
+	// 1. Server-side file_path in invoke or refresh MUST be rejected with 400 file_path_not_allowed.
+	ipcJSONPath := filepath.Join(dir, "ipc.json")
+	resp, body := ipcDoWithToken(t, info.Addr, info.Token, http.MethodPost, "/v1/apps/conn-a/ops/pr-view/invoke", model.CapabilityInvokeRequest{
+		FilePath: ipcJSONPath,
+	}, nil)
+	if resp.StatusCode != http.StatusBadRequest || !strings.Contains(string(body), "file_path_not_allowed") {
+		t.Fatalf("expected 400 file_path_not_allowed on invoke with file_path: status=%d body=%s", resp.StatusCode, string(body))
+	}
+	resp, body = ipcDoWithToken(t, info.Addr, info.Token, http.MethodPost, "/v1/apps/conn-a/ops/pr-view/refresh", model.CapabilityInvokeRequest{
+		FilePath: ipcJSONPath,
+	}, nil)
+	if resp.StatusCode != http.StatusBadRequest || !strings.Contains(string(body), "file_path_not_allowed") {
+		t.Fatalf("expected 400 file_path_not_allowed on refresh with file_path: status=%d body=%s", resp.StatusCode, string(body))
+	}
+
+	// 2. Branch segment scoped to proj-a sees ONLY conn-a's wait, and ?connection=conn-b is 403 forbidden.
+	branchA, gErr := eng.Auth().IssueSegmentAttempt("seg-branch-a", "att-1", model.DefaultSegmentScope(model.SegmentRoleBranch, "proj-a", ""))
+	if gErr != nil {
+		t.Fatalf("IssueSegmentAttempt branch-a: %v", gErr)
+	}
+	resp, body = ipcDoWithToken(t, info.Addr, branchA.Token, http.MethodGet, "/v1/apps/watches", nil, nil)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("branch-a watch list failed: status=%d body=%s", resp.StatusCode, string(body))
+	}
+	var branchWaits []model.CapabilityWaitRecord
+	_ = json.Unmarshal(body, &branchWaits)
+	if len(branchWaits) != 1 || branchWaits[0].Connection != "conn-a" {
+		t.Fatalf("branch-a leaked cross-workspace waits: %+v", branchWaits)
+	}
+	resp, _ = ipcDoWithToken(t, info.Addr, branchA.Token, http.MethodGet, "/v1/apps/watches?connection=conn-b", nil, nil)
+	if resp.StatusCode != http.StatusForbidden {
+		t.Fatalf("expected 403 for branch-a querying conn-b watches, got %d", resp.StatusCode)
+	}
+
+	// 3. AppView scoped to proj-a sees ONLY proj-a waits (even with empty AllowedObjects).
+	viewA, vErr := eng.Auth().IssueViewGrant("view-a", "proj-a", []model.ActionName{model.ActionAppWatchList}, nil)
+	if vErr != nil {
+		t.Fatalf("IssueViewGrant view-a: %v", vErr)
+	}
+	resp, body = ipcDoWithToken(t, info.Addr, viewA.Token, http.MethodGet, "/v1/apps/watches", nil, nil)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("view-a watch list failed: status=%d body=%s", resp.StatusCode, string(body))
+	}
+	var viewWaits []model.CapabilityWaitRecord
+	_ = json.Unmarshal(body, &viewWaits)
+	if len(viewWaits) != 1 || viewWaits[0].Connection != "conn-a" {
+		t.Fatalf("view-a leaked cross-workspace waits: %+v", viewWaits)
+	}
+}
