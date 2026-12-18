@@ -214,10 +214,11 @@ func (s *State) Hydrate(snap model.StateSnapshot) {
 }
 
 func (s *State) applySnapshotLocked(snap model.StateSnapshot) {
+	instanceChanged := snap.InstanceID != "" && s.instanceID != "" && snap.InstanceID != s.instanceID
 	if snap.InstanceID != "" {
 		s.instanceID = snap.InstanceID
 	}
-	if snap.LastEventSeq > 0 {
+	if instanceChanged || snap.LastEventSeq > s.lastEventSeq {
 		s.lastEventSeq = snap.LastEventSeq
 	}
 	s.coreOffline = false

@@ -226,6 +226,15 @@ func (e *Engine) callerAllowsWorkspace(caller model.CallerIdentity, workspaceID 
 	}
 }
 
+func isValidTaskStatus(status string) bool {
+	switch strings.TrimSpace(status) {
+	case "pending", "in_progress", "blocked", "needs_verification", "completed", "cancelled":
+		return true
+	default:
+		return false
+	}
+}
+
 func translateStorageError(err error) *ActionExecError {
 	if err == nil {
 		return nil
@@ -256,6 +265,12 @@ func translateStorageError(err error) *ActionExecError {
 	}
 	if errors.Is(err, storage.ErrNotFound) {
 		return &ActionExecError{Status: http.StatusNotFound, Code: "not_found", Message: err.Error()}
+	}
+	if errors.Is(err, storage.ErrAlreadyExists) {
+		return &ActionExecError{Status: http.StatusConflict, Code: "already_exists", Message: err.Error()}
+	}
+	if errors.Is(err, storage.ErrTaskNeedsVerification) {
+		return &ActionExecError{Status: http.StatusConflict, Code: "task_needs_verification", Message: err.Error()}
 	}
 	if errors.Is(err, storage.ErrRequestIDConflict) {
 		return &ActionExecError{Status: http.StatusConflict, Code: "request_id_conflict", Message: err.Error()}

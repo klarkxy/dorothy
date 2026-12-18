@@ -25,10 +25,11 @@ func waitCond(t *testing.T, timeout time.Duration, desc string, cond func() bool
 
 func TestRemoteBridgeAttachStreamDetachAndDraftIsolation(t *testing.T) {
 	dir := t.TempDir()
+	ownerTok := strings.Repeat("a", 64)
 	eng, _, err := core.StartLocal(t.Context(), core.LocalOptions{
 		DataDir:    dir,
 		Standalone: true,
-		OwnerToken: strings.Repeat("a", 64),
+		OwnerToken: ownerTok,
 	})
 	if err != nil {
 		t.Fatalf("StartLocal: %v", err)
@@ -37,6 +38,8 @@ func TestRemoteBridgeAttachStreamDetachAndDraftIsolation(t *testing.T) {
 
 	rbA, err := ui.NewRemoteBridge(t.Context(), ui.RemoteBridgeOptions{
 		DataDir:  dir,
+		Addr:     eng.IPCInfo().Addr,
+		Token:    ownerTok,
 		ClientID: "desktop-A",
 		Kind:     model.ClientKindDesktop,
 	})
@@ -47,6 +50,8 @@ func TestRemoteBridgeAttachStreamDetachAndDraftIsolation(t *testing.T) {
 
 	rbB, err := ui.NewRemoteBridge(t.Context(), ui.RemoteBridgeOptions{
 		DataDir:  dir,
+		Addr:     eng.IPCInfo().Addr,
+		Token:    ownerTok,
 		ClientID: "desktop-B",
 		Kind:     model.ClientKindDesktop,
 	})
@@ -133,9 +138,14 @@ func TestRemoteBridgeAttachStreamDetachAndDraftIsolation(t *testing.T) {
 		t.Fatalf("duplicate messages observed: A=%d B=%d", len(stA.Messages()), len(stB.Messages()))
 	}
 
-	// Closing RemoteBridge A detaches ONLY desktop-A; Core and desktop-B keep running!
+	// Closing RemoteBridge A detaches ONLY desktop-A (zero ghost client left behind); Core and desktop-B keep running!
 	if err := rbA.Close(); err != nil {
 		t.Fatalf("Close rbA: %v", err)
+	}
+	for _, cl := range eng.ListClients() {
+		if cl.ClientID == "desktop-A" {
+			t.Fatalf("desktop-A left a ghost entry after Close(): %+v", cl)
+		}
 	}
 	select {
 	case <-eng.Done():
@@ -159,14 +169,18 @@ func TestRemoteBridgeAttachStreamDetachAndDraftIsolation(t *testing.T) {
 func TestRemoteBridgeCoreStopOfflineAndRestartReconnect(t *testing.T) {
 	dir := t.TempDir()
 	eng1, _, err := core.StartLocal(context.Background(), core.LocalOptions{
-		DataDir:    dir,
-		Standalone: true,
-		OwnerToken: strings.Repeat("1", 64),
+		DataDir: dir,
 	})
 	if err != nil {
 		t.Fatalf("StartLocal 1: %v", err)
 	}
 	firstInstance := eng1.InstanceID()
+
+	// Advance eng1's event cursor well beyond eng2's starting cursor to verify
+	// cursor resets downwards on Core restart (Fix 5 regression).
+	for i := 0; i < 15; i++ {
+		_ = eng1.Send(model.Command{Kind: model.CmdRequestSnapshot})
+	}
 
 	rb, err := ui.NewRemoteBridge(t.Context(), ui.RemoteBridgeOptions{
 		DataDir:           dir,
@@ -182,6 +196,9 @@ func TestRemoteBridgeCoreStopOfflineAndRestartReconnect(t *testing.T) {
 
 	st := ui.NewState(rb)
 	st.SetChatDraft("preserve me across core restart")
+	if rb.LastEventSeq() < 15 || st.LastEventSeq() < 15 {
+		t.Fatalf("expected high initial cursor >= 15, got bridge=%d state=%d", rb.LastEventSeq(), st.LastEventSeq())
+	}
 
 	evCh, unsub := rb.Subscribe()
 	defer unsub()
@@ -204,11 +221,10 @@ func TestRemoteBridgeCoreStopOfflineAndRestartReconnect(t *testing.T) {
 		t.Fatalf("draft lost during Core offline: %q", st.ChatDraft())
 	}
 
-	// Restart Core on the same data directory -> bridge rediscovers new port & new InstanceID.
+	// Restart Core on the same data directory -> bridge rediscovers new port & new InstanceID
+	// and resets its cursor downwards so low-seq events from eng2 are NOT dropped.
 	eng2, _, err := core.StartLocal(context.Background(), core.LocalOptions{
-		DataDir:    dir,
-		Standalone: true,
-		OwnerToken: strings.Repeat("2", 64),
+		DataDir: dir,
 	})
 	if err != nil {
 		t.Fatalf("StartLocal 2: %v", err)
@@ -219,6 +235,13 @@ func TestRemoteBridgeCoreStopOfflineAndRestartReconnect(t *testing.T) {
 		return rb.Connected() && rb.InstanceID() == eng2.InstanceID() && rb.InstanceID() != firstInstance
 	})
 
+	// Explicit Snapshot() call after restart must also reset cursor downwards properly.
+	snap2 := rb.Snapshot()
+	st.Hydrate(snap2)
+	if rb.LastEventSeq() >= 15 || st.LastEventSeq() >= 15 {
+		t.Fatalf("expected cursor reset downwards after restart, got bridge=%d state=%d", rb.LastEventSeq(), st.LastEventSeq())
+	}
+
 	if err := rb.Send(model.Command{
 		ClientID:  "desktop-reconnect",
 		RequestID: "after-restart-1",
@@ -227,7 +250,7 @@ func TestRemoteBridgeCoreStopOfflineAndRestartReconnect(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("Send after Core restart: %v", err)
 	}
-	waitCond(t, 3*time.Second, "client receives message after reconnect", func() bool {
+	waitCond(t, 3*time.Second, "client receives low-seq message after reconnect", func() bool {
 		for _, m := range st.Messages() {
 			if m.Text == "Message after Core restart" {
 				return true

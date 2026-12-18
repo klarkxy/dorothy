@@ -47,6 +47,12 @@ var (
 
 	// ErrWorktreeLeaseConflict is returned when a local working copy is already held by another segment or needs verification (D164, V2-49).
 	ErrWorktreeLeaseConflict = errors.New("storage: worktree write lease conflict")
+
+	// ErrAlreadyExists is returned when CreateTask is called with an ID that already exists.
+	ErrAlreadyExists = errors.New("storage: entity already exists")
+
+	// ErrTaskNeedsVerification is returned when a task requiring worktree verification is advanced before verification completes (V2-49).
+	ErrTaskNeedsVerification = errors.New("storage: task requires verification before status transition")
 )
 
 var (

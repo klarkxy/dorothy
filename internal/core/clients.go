@@ -2,6 +2,7 @@ package core
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"sort"
@@ -121,18 +122,63 @@ func (e *Engine) ListClients() []model.ClientSession {
 	return out
 }
 
-func (e *Engine) countNotifiableClientsMerged(streamClientIDs map[string]struct{}) int {
+func (e *Engine) markClientStreamOpened(clientID string, notifiable bool) {
+	cid := strings.TrimSpace(clientID)
+	if cid == "" {
+		return
+	}
+	e.clientsMu.Lock()
+	if e.clientStreams == nil {
+		e.clientStreams = make(map[string]int)
+	}
+	e.clientStreams[cid]++
+	if sess, ok := e.clients[cid]; ok {
+		sess.LastSeenAt = e.now().UTC()
+		if notifiable {
+			sess.Notifiable = true
+		}
+	}
+	e.clientsMu.Unlock()
+}
+
+// markClientStreamClosed drops a streaming client's Notifiable reachability when
+// its last live SSE stream disconnects (e.g. abrupt process crash without /detach)
+// so zero-client pending-view notification detection remains accurate (V2-46).
+func (e *Engine) markClientStreamClosed(clientID string) {
+	cid := strings.TrimSpace(clientID)
+	if cid == "" {
+		return
+	}
+	e.clientsMu.Lock()
+	if e.clientStreams != nil {
+		if n := e.clientStreams[cid]; n <= 1 {
+			delete(e.clientStreams, cid)
+			if sess, ok := e.clients[cid]; ok {
+				sess.Notifiable = false
+			}
+		} else {
+			e.clientStreams[cid] = n - 1
+		}
+	}
+	e.clientsMu.Unlock()
+}
+
+func (e *Engine) countNotifiableClientsMerged(deliveredStreamClients, undeliveredStreamClients map[string]struct{}) int {
 	e.clientsMu.RLock()
 	defer e.clientsMu.RUnlock()
 
-	seen := make(map[string]struct{}, len(streamClientIDs)+len(e.clients))
-	for cid := range streamClientIDs {
+	seen := make(map[string]struct{}, len(deliveredStreamClients)+len(e.clients))
+	for cid := range deliveredStreamClients {
 		seen[cid] = struct{}{}
 	}
 	for cid, sess := range e.clients {
-		if sess.Notifiable {
-			seen[cid] = struct{}{}
+		if !sess.Notifiable {
+			continue
 		}
+		if _, excluded := undeliveredStreamClients[cid]; excluded {
+			continue
+		}
+		seen[cid] = struct{}{}
 	}
 	return len(seen)
 }
@@ -283,12 +329,11 @@ func (e *Engine) registerClientAndSyncRoutes(mux *http.ServeMux) {
 			}
 		}
 
-		// Preserve P2-03 standalone config write protection: modifying global config
-		// in standalone mode requires DORO_OWNER_TOKEN (CallerOwnerClient).
-		if e.standalone && caller.Kind != model.CallerOwnerClient &&
-			(cmd.Kind == model.CmdUpdateConfig || cmd.Kind == model.CmdSwitchHarness ||
-				cmd.Kind == model.CmdAddCustomAgent || cmd.Kind == model.CmdRemoveCustomAgent) {
-			writeIPCError(w, http.StatusForbidden, "owner_capability_required", "modifying global config in standalone mode requires DORO_OWNER_TOKEN")
+		// Preserve P2-02/P2-03 standalone owner boundary: mutating commands in
+		// standalone mode require DORO_OWNER_TOKEN (CallerOwnerClient) so the
+		// discovery ipc.json token can never bypass /v1/local/* or auth.go guards.
+		if e.standalone && caller.Kind != model.CallerOwnerClient && cmd.Kind != model.CmdRequestSnapshot {
+			writeIPCError(w, http.StatusForbidden, "owner_capability_required", "mutating commands in standalone mode require DORO_OWNER_TOKEN")
 			return
 		}
 
@@ -302,7 +347,11 @@ func (e *Engine) registerClientAndSyncRoutes(mux *http.ServeMux) {
 			cmd.ExpectedVersion,
 			rawCmd,
 			func() (any, int, *ActionExecError) {
-				if err := e.sendDirect(cmd); err != nil {
+				if err := e.sendDirectWithCaller(caller, cmd); err != nil {
+					var aErr *ActionExecError
+					if errors.As(err, &aErr) {
+						return nil, aErr.Status, aErr
+					}
 					return nil, http.StatusBadRequest, &ActionExecError{
 						Status:  http.StatusBadRequest,
 						Code:    "command_failed",
@@ -382,6 +431,8 @@ func (e *Engine) registerClientAndSyncRoutes(mux *http.ServeMux) {
 
 		replay, snapshotRequired, ch, unsub := e.SubscribeFrom(afterSeq, expectedInstance, clientID, notifiable, filter)
 		defer unsub()
+		e.markClientStreamOpened(clientID, notifiable)
+		defer e.markClientStreamClosed(clientID)
 
 		w.Header().Set("Content-Type", "text/event-stream; charset=utf-8")
 		w.Header().Set("Cache-Control", "no-cache")

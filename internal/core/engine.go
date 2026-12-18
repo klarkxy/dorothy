@@ -145,9 +145,10 @@ type Engine struct {
 	idempMu  sync.Mutex
 	inFlight map[string]*inFlightRequest
 
-	clientsMu    sync.RWMutex
-	nextClientID uint64
-	clients      map[string]*model.ClientSession
+	clientsMu     sync.RWMutex
+	nextClientID  uint64
+	clients       map[string]*model.ClientSession
+	clientStreams map[string]int
 
 	subMu       sync.RWMutex
 	subsClosed  bool
@@ -257,6 +258,7 @@ func NewEngine(opts EngineOptions) (*Engine, error) {
 		msgWorkspaces:     make(map[string]string),
 		inFlight:          make(map[string]*inFlightRequest),
 		clients:           make(map[string]*model.ClientSession),
+		clientStreams:     make(map[string]int),
 		wakeQueue:         make(chan struct{}, 1),
 		wakeTurn:          make(chan struct{}, 1),
 		subscribers:       make(map[uint64]*eventSubscriber),
@@ -641,6 +643,10 @@ func (e *Engine) Send(cmd model.Command) error {
 }
 
 func (e *Engine) sendDirect(cmd model.Command) error {
+	return e.sendDirectWithCaller(model.CallerIdentity{Kind: model.CallerOwnerClient, ID: "ui"}, cmd)
+}
+
+func (e *Engine) sendDirectWithCaller(caller model.CallerIdentity, cmd model.Command) error {
 	switch cmd.Kind {
 	case model.CmdSendMessage:
 		text := strings.TrimSpace(cmd.Text)
@@ -740,11 +746,11 @@ func (e *Engine) sendDirect(cmd model.Command) error {
 		return nil
 
 	case model.CmdRemoveAgreement:
-		_, execErr := e.ExecuteAction(context.Background(), model.CallerIdentity{Kind: model.CallerOwnerClient, ID: "ui"}, model.ActionInvokeRequest{
+		_, execErr := e.ExecuteAction(context.Background(), caller, model.ActionInvokeRequest{
 			Action: model.ActionAgreementRemove, TargetID: cmd.TargetID,
 		})
 		if execErr != nil {
-			return errors.New(execErr.Message)
+			return execErr
 		}
 		return nil
 
@@ -761,30 +767,30 @@ func (e *Engine) sendDirect(cmd model.Command) error {
 	case model.CmdAddCognition:
 		pinned := cmd.Pinned != nil && *cmd.Pinned
 		raw, _ := json.Marshal(model.CognitionAddRequest{Text: cmd.Text, Reason: cmd.Reason, Pinned: pinned})
-		_, execErr := e.ExecuteAction(context.Background(), model.CallerIdentity{Kind: model.CallerOwnerClient, ID: "ui"}, model.ActionInvokeRequest{
+		_, execErr := e.ExecuteAction(context.Background(), caller, model.ActionInvokeRequest{
 			Action: model.ActionCognitionAdd, Params: raw,
 		})
 		if execErr != nil {
-			return errors.New(execErr.Message)
+			return execErr
 		}
 		return nil
 
 	case model.CmdUpdateCognition:
 		raw, _ := json.Marshal(model.CognitionUpdateRequest{Text: cmd.Text, Reason: cmd.Reason, Pinned: cmd.Pinned})
-		_, execErr := e.ExecuteAction(context.Background(), model.CallerIdentity{Kind: model.CallerOwnerClient, ID: "ui"}, model.ActionInvokeRequest{
+		_, execErr := e.ExecuteAction(context.Background(), caller, model.ActionInvokeRequest{
 			Action: model.ActionCognitionUpdate, TargetID: cmd.TargetID, Params: raw,
 		})
 		if execErr != nil {
-			return errors.New(execErr.Message)
+			return execErr
 		}
 		return nil
 
 	case model.CmdRemoveCognition:
-		_, execErr := e.ExecuteAction(context.Background(), model.CallerIdentity{Kind: model.CallerOwnerClient, ID: "ui"}, model.ActionInvokeRequest{
+		_, execErr := e.ExecuteAction(context.Background(), caller, model.ActionInvokeRequest{
 			Action: model.ActionCognitionRemove, TargetID: cmd.TargetID,
 		})
 		if execErr != nil {
-			return errors.New(execErr.Message)
+			return execErr
 		}
 		return nil
 
@@ -802,7 +808,7 @@ func (e *Engine) sendDirect(cmd model.Command) error {
 			}
 			targetPinned = !existing.Pinned
 		}
-		if _, err := e.store.UpdateCognition(cmd.TargetID, "", cmd.Reason, "ui", &targetPinned); err != nil {
+		if _, err := e.store.UpdateCognition(cmd.TargetID, "", cmd.Reason, cognitionSourceForCaller(caller), &targetPinned); err != nil {
 			return err
 		}
 		if _, err := e.markNeedsRotation("memory_updated"); err != nil {
@@ -824,29 +830,29 @@ func (e *Engine) sendDirect(cmd model.Command) error {
 		return nil
 
 	case model.CmdPauseReminder:
-		_, execErr := e.ExecuteAction(context.Background(), model.CallerIdentity{Kind: model.CallerOwnerClient, ID: "ui"}, model.ActionInvokeRequest{
+		_, execErr := e.ExecuteAction(context.Background(), caller, model.ActionInvokeRequest{
 			Action: model.ActionReminderPause, TargetID: cmd.TargetID,
 		})
 		if execErr != nil {
-			return errors.New(execErr.Message)
+			return execErr
 		}
 		return nil
 
 	case model.CmdResumeReminder:
-		_, execErr := e.ExecuteAction(context.Background(), model.CallerIdentity{Kind: model.CallerOwnerClient, ID: "ui"}, model.ActionInvokeRequest{
+		_, execErr := e.ExecuteAction(context.Background(), caller, model.ActionInvokeRequest{
 			Action: model.ActionReminderResume, TargetID: cmd.TargetID,
 		})
 		if execErr != nil {
-			return errors.New(execErr.Message)
+			return execErr
 		}
 		return nil
 
 	case model.CmdDeleteReminder:
-		_, execErr := e.ExecuteAction(context.Background(), model.CallerIdentity{Kind: model.CallerOwnerClient, ID: "ui"}, model.ActionInvokeRequest{
+		_, execErr := e.ExecuteAction(context.Background(), caller, model.ActionInvokeRequest{
 			Action: model.ActionReminderDelete, TargetID: cmd.TargetID,
 		})
 		if execErr != nil {
-			return errors.New(execErr.Message)
+			return execErr
 		}
 		return nil
 
