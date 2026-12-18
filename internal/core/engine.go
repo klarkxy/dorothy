@@ -38,6 +38,11 @@ var (
 	ErrEngineNotStarted = errors.New("core: engine is not started")
 	// ErrEngineClosed is returned when operations are invoked after Close.
 	ErrEngineClosed = errors.New("core: engine is closed")
+	// ErrDriverUnavailable indicates no ACP driver could be started for an inference turn (V2-36).
+	ErrDriverUnavailable = errors.New("core: acp driver unavailable")
+	// ErrStaleTurnEpoch indicates a turn or dream completed after a newer driver/harness switch (V2-37).
+	ErrStaleTurnEpoch     = errors.New("core: stale driver epoch")
+	errQueueItemCancelled = errors.New("core: queue item cancelled")
 )
 
 // EngineOptions configures a Dorothy Core Engine instance.
@@ -98,13 +103,19 @@ type Engine struct {
 	acpMu     sync.Mutex
 	acpClient acpclient.SessionRunner
 
+	// driverEpoch increments monotonically on every harness/workspace switch so
+	// stale late callbacks from an old driver can never overwrite new state (V2-37).
+	driverEpoch atomic.Uint64
+
 	// turnMu stores fast-read status and cancellation hooks for the active turn
 	// without contending with long-running ACP prompts held under acpMu.
 	turnMu          sync.RWMutex
 	busy            bool
 	agentStarting   bool
+	turnPhase       model.TurnPhase
 	activeClient    acpclient.SessionRunner
 	activeSessionID string
+	activeMsgID     string
 	turnCancel      context.CancelFunc
 	lastError       string
 
@@ -114,6 +125,7 @@ type Engine struct {
 	dreamQueued atomic.Bool
 
 	wakeQueue chan struct{}
+	wakeTurn  chan struct{}
 
 	taskMu          sync.RWMutex
 	tasks           map[string]model.ManagedTask
@@ -203,7 +215,7 @@ func NewEngine(opts EngineOptions) (*Engine, error) {
 		probeFn = acpclient.ProbeAgent
 	}
 
-	return &Engine{
+	eng := &Engine{
 		doroBinDir:        strings.TrimSpace(opts.DoroBinDir),
 		newACPClient:      newClient,
 		browser:           br,
@@ -214,12 +226,16 @@ func NewEngine(opts EngineOptions) (*Engine, error) {
 		cfg:               cloneAppConfig(cfg),
 		configPath:        cfgPath,
 		auth:              newAuthRegistry(false, ""),
+		turnPhase:         model.TurnPhaseIdle,
 		probing:           make(map[string]bool),
 		tasks:             make(map[string]model.ManagedTask),
 		msgWorkspaces:     make(map[string]string),
 		wakeQueue:         make(chan struct{}, 1),
+		wakeTurn:          make(chan struct{}, 1),
 		subscribers:       make(map[uint64]chan model.Event),
-	}, nil
+	}
+	eng.driverEpoch.Store(1)
+	return eng, nil
 }
 
 // Start opens persistence, syncs workspace persona files, recovers stranded
@@ -273,10 +289,30 @@ func (e *Engine) start(ctx context.Context, store *storage.Store) error {
 		return fmt.Errorf("core: sync workspace files: %w", err)
 	}
 
-	if _, err := store.RecoverProcessing(); err != nil {
+	if _, err := store.RecoverProcessingWithEvidence(func(item model.QueueItem) (bool, string) {
+		if item.Kind != model.QueueMasterMessage || strings.TrimSpace(item.RefID) == "" || history == nil {
+			return false, ""
+		}
+		msgs, err := history.Since(item.RefID, 10)
+		if err != nil {
+			return false, ""
+		}
+		for _, m := range msgs {
+			if m.Speaker == model.SpeakerDot {
+				return true, m.ID
+			}
+			if m.Speaker == model.SpeakerMaster && m.ID != item.RefID {
+				break
+			}
+		}
+		return false, ""
+	}); err != nil {
 		_ = store.Close()
 		e.lifeMu.Unlock()
 		return fmt.Errorf("core: recover processing queue items: %w", err)
+	}
+	if seg, segErr := store.GetSegmentState(); segErr == nil && seg.DriverEpoch > e.driverEpoch.Load() {
+		e.driverEpoch.Store(seg.DriverEpoch)
 	}
 
 	e.store = store
@@ -301,10 +337,14 @@ func (e *Engine) start(ctx context.Context, store *storage.Store) error {
 	e.started = true
 
 	if !e.standalone {
-		e.wg.Add(1)
+		e.wg.Add(2)
 		go func() {
 			defer e.wg.Done()
 			e.queueLoop(runCtx)
+		}()
+		go func() {
+			defer e.wg.Done()
+			e.turnWorkerLoop(runCtx)
 		}()
 	}
 	e.wg.Add(1)
@@ -316,9 +356,9 @@ func (e *Engine) start(ctx context.Context, store *storage.Store) error {
 	e.lifeMu.Unlock()
 
 	if !e.standalone {
-		// Discover ACP and wake the queue only in the desktop/runtime mode.
+		// Discover ACP and wake both control and turn queues only in desktop/runtime mode.
 		e.emitAgentsUpdated(e.refreshAgents())
-		e.signalQueue()
+		e.signalAllQueues()
 	}
 	e.emitStatusChanged()
 	return nil
@@ -495,6 +535,9 @@ func (e *Engine) Send(cmd model.Command) error {
 		}
 		e.emitStatusChanged()
 		return nil
+
+	case model.CmdWithdrawMessage:
+		return e.WithdrawPendingMessage(cmd.TargetID)
 
 	case model.CmdCancelTurn:
 		e.cancelCurrentTurn()
@@ -719,20 +762,27 @@ func (e *Engine) applyConfigUpdate(next model.AppConfig, reason string) error {
 		if oldCfg.Harness.Kind != next.Harness.Kind {
 			rotReason = "harness_switched"
 		}
+		newEpoch := e.driverEpoch.Add(1)
 		if _, err := e.updateSegmentState(func(st *model.SegmentState) {
 			st.NeedsRotation = true
 			st.RotationReason = rotReason
+			st.DriverEpoch = newEpoch
 		}); err != nil {
 			return err
 		}
-		// If the main session is idle, close the old ACP process immediately;
-		// also enqueue a switch_harness barrier so any in-flight turn cleans up
-		// the old process before the next prompt is delivered.
+		// Cancel any in-flight turn from the superseded driver epoch immediately
+		// without blocking config acknowledgement (V2-37).
+		e.cancelCurrentTurn()
 		if e.acpMu.TryLock() {
 			_ = e.closeACPClientLocked()
 			e.acpMu.Unlock()
 		} else {
 			_ = e.enqueueSwitchHarness(rotReason)
+		}
+		if e.store != nil {
+			if resumed, rErr := e.store.ResumeWaitingQueueItems(); rErr == nil && resumed > 0 {
+				e.signalTurn()
+			}
 		}
 	}
 
@@ -802,9 +852,13 @@ func (e *Engine) runtimeStatus() model.RuntimeStatus {
 	e.turnMu.RLock()
 	busy := e.busy
 	agentStarting := e.agentStarting
+	turnPhase := e.turnPhase
 	activeClient := e.activeClient
 	lastErr := e.lastError
 	e.turnMu.RUnlock()
+	if turnPhase == "" {
+		turnPhase = model.TurnPhaseIdle
+	}
 
 	agentConnected := activeClient != nil && activeClient.Alive()
 	browserConnected := e.browser != nil && e.browser.Connected()
@@ -816,6 +870,7 @@ func (e *Engine) runtimeStatus() model.RuntimeStatus {
 		BrowserConnected: browserConnected,
 		Harness:          cfg.Harness.Kind,
 		Model:            cfg.Harness.Model,
+		TurnPhase:        turnPhase,
 		IPCAddr:          e.IPCInfo().Addr,
 		LastError:        lastErr,
 	}
@@ -832,6 +887,9 @@ func (e *Engine) runtimeStatus() model.RuntimeStatus {
 		}
 		if pending, err := e.store.PendingQueueCount(); err == nil {
 			status.PendingQueue = pending
+		}
+		if waiting, err := e.store.WaitingQueueCount(); err == nil {
+			status.WaitingQueue = waiting
 		}
 	}
 	return status
@@ -917,6 +975,118 @@ func (e *Engine) emitError(errMsg string) {
 		Timestamp: e.now().UTC(),
 		Error:     errMsg,
 	})
+}
+
+// DriverEpoch returns the current monotonic harness/driver generation (V2-37).
+func (e *Engine) DriverEpoch() uint64 {
+	return e.driverEpoch.Load()
+}
+
+// TurnPhase returns the current foreground turn phase without contending on acpMu (D163).
+func (e *Engine) TurnPhase() model.TurnPhase {
+	e.turnMu.RLock()
+	defer e.turnMu.RUnlock()
+	if e.turnPhase == "" {
+		return model.TurnPhaseIdle
+	}
+	return e.turnPhase
+}
+
+// CanPreemptActiveTurn reports whether a wakeup event with the given role is
+// eligible to preempt the active foreground turn (D163). Non-human events
+// (reminders, dreams, background notifications) always return false, and even
+// master events only preempt during streaming_debounce before construction begins.
+func (e *Engine) CanPreemptActiveTurn(role model.WakeupRole) bool {
+	if !role.CanPreemptForeground() {
+		return false
+	}
+	return e.TurnPhase() == model.TurnPhaseStreamingDebounce
+}
+
+// WithdrawPendingMessage cancels a queued or waiting master message by its
+// msg_id without blocking on any active model turn (V2-36). If the active turn
+// is currently processing msgID, it is cancelled immediately.
+func (e *Engine) WithdrawPendingMessage(msgID string) error {
+	if err := e.ensureRunning(); err != nil {
+		return err
+	}
+	msgID = strings.TrimSpace(msgID)
+	if msgID == "" {
+		return errors.New("core: target_id (msg_id) is required")
+	}
+	if _, err := e.store.CancelQueueItemByRef(msgID, "withdrawn_by_master"); err != nil {
+		return err
+	}
+	e.turnMu.RLock()
+	matchesActive := e.activeMsgID == msgID
+	e.turnMu.RUnlock()
+	if matchesActive {
+		e.cancelCurrentTurn()
+	}
+	e.emitStatusChanged()
+	return nil
+}
+
+// NotifyDriverAvailable resumes all queue items parked in waiting_driver state
+// in their original FIFO order without resurrecting cancelled items (V2-36).
+func (e *Engine) NotifyDriverAvailable() (int, error) {
+	if err := e.ensureRunning(); err != nil {
+		return 0, err
+	}
+	resumed, err := e.store.ResumeWaitingQueueItems()
+	if err != nil {
+		return 0, err
+	}
+	if resumed > 0 {
+		e.signalTurn()
+		e.emitStatusChanged()
+	}
+	return resumed, nil
+}
+
+// BeginWriteIntent records a durable write intent before dispatch and advances
+// an active streaming_debounce turn into constructing phase (V2-12, D163).
+func (e *Engine) BeginWriteIntent(rec model.WriteIntentRecord) (model.WriteIntentRecord, error) {
+	if err := e.ensureRunning(); err != nil {
+		return model.WriteIntentRecord{}, err
+	}
+	if e.TurnPhase() == model.TurnPhaseStreamingDebounce {
+		e.setTurnPhase(model.TurnPhaseConstructing)
+	}
+	return e.store.BeginWriteIntent(rec)
+}
+
+// MarkWriteIntentDispatched transitions a pending write intent to dispatched_unverified.
+func (e *Engine) MarkWriteIntentDispatched(key string) error {
+	if err := e.ensureRunning(); err != nil {
+		return err
+	}
+	return e.store.MarkWriteIntentDispatched(key)
+}
+
+// ConfirmWriteIntent records receipt evidence and marks a write intent confirmed.
+func (e *Engine) ConfirmWriteIntent(key, evidence string) error {
+	if err := e.ensureRunning(); err != nil {
+		return err
+	}
+	return e.store.ConfirmWriteIntent(key, evidence)
+}
+
+// CancelWriteIntent marks an unconfirmed write intent cancelled.
+func (e *Engine) CancelWriteIntent(key, reason string) error {
+	if err := e.ensureRunning(); err != nil {
+		return err
+	}
+	return e.store.CancelWriteIntent(key, reason)
+}
+
+// CheckUnverifiedIntent reports whether a dispatched_unverified intent blocks
+// duplicate writes to the given (action, targetID) pair.
+func (e *Engine) CheckUnverifiedIntent(action, targetID string) (model.WriteIntentRecord, bool, error) {
+	if err := e.ensureRunning(); err != nil {
+		return model.WriteIntentRecord{}, false, err
+	}
+	return e.store.HasUnverifiedIntentForTarget(action, targetID)
 }
 
 func cloneAppConfig(in model.AppConfig) model.AppConfig {
