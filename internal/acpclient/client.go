@@ -215,6 +215,7 @@ func (c *Client) Start(ctx context.Context, opts StartOptions) error {
 	if err != nil {
 		return err
 	}
+	rawExe := exe
 	exe, args = UnwrapLaunchCommand(exe, args)
 
 	cmd := exec.Command(exe, args...)
@@ -259,7 +260,7 @@ func (c *Client) Start(ctx context.Context, opts StartOptions) error {
 	conn := newACPConn(adapter, stdin, stdout)
 
 	waitDone := make(chan struct{})
-	loginFP := ComputeLoginEnvFingerprint(exe, envSliceToMap(childEnv))
+	loginFP := ComputeLoginEnvFingerprint(rawExe, envSliceToMap(childEnv))
 	c.mu.Lock()
 	c.profile = profile
 	c.cwd = absCWD
@@ -482,6 +483,10 @@ func (c *Client) SetEffort(ctx context.Context, sessionID, effort string) error 
 	}
 	if len(resp.ConfigOptions) > 0 {
 		c.handleConfigOptionUpdate(resp.ConfigOptions)
+	} else {
+		c.metaMu.Lock()
+		c.sessionMeta.CurrentEffort = e
+		c.metaMu.Unlock()
 	}
 	return nil
 }
@@ -804,47 +809,59 @@ func (c *Client) applySessionOptions(
 	// 2. Apply model using discovered modelOptionID, with fallback to legacy session/set_model.
 	// Skip when modelID is empty or "default" so the CLI keeps its own default model.
 	var modelApplyErr error
-	if m := strings.TrimSpace(modelID); m != "" && !strings.EqualFold(m, DefaultModelID) && ctx.Err() == nil {
-		hasModelConfig := meta.ModelOptionID != ""
-		legacyOnly := !hasModelConfig && len(meta.Models) > 0
-
-		if legacyOnly {
-			actualLegacy, legacyErr := conn.SetSessionModelLegacy(ctx, sid, m)
-			if legacyErr != nil {
-				modelApplyErr = fmt.Errorf("%w (%s): %v", ErrModelApplyFailed, m, legacyErr)
-			} else if actualLegacy != "" {
-				c.metaMu.Lock()
-				c.sessionMeta.CurrentModel = actualLegacy
-				c.metaMu.Unlock()
-			}
+	if m := strings.TrimSpace(modelID); m != "" && !strings.EqualFold(m, DefaultModelID) {
+		if ctx.Err() != nil {
+			modelApplyErr = fmt.Errorf("%w (%s): %v", ErrModelApplyFailed, m, ctx.Err())
 		} else {
-			optID := meta.ModelOptionID
-			if optID == "" {
-				optID = profile.ModelOptionID
-			}
-			if optID == "" {
-				optID = "model"
-			}
-			resp, err := conn.SetSessionConfigOption(ctx, acp.SetSessionConfigOptionRequest{
-				ValueId: &acp.SetSessionConfigOptionValueId{
-					SessionId: sid,
-					ConfigId:  acp.SessionConfigId(optID),
-					Value:     acp.SessionConfigValueId(m),
-				},
-			})
-			if err == nil {
-				if len(resp.ConfigOptions) > 0 {
-					c.handleConfigOptionUpdate(resp.ConfigOptions)
-				}
-			} else if ctx.Err() == nil {
-				// Legacy ACP agents from before configOptions take model via session/set_model.
+			hasModelConfig := meta.ModelOptionID != ""
+			legacyOnly := !hasModelConfig && len(meta.Models) > 0
+
+			if legacyOnly {
 				actualLegacy, legacyErr := conn.SetSessionModelLegacy(ctx, sid, m)
 				if legacyErr != nil {
-					modelApplyErr = fmt.Errorf("%w (%s): config_option=%v; legacy_set_model=%v", ErrModelApplyFailed, m, err, legacyErr)
+					modelApplyErr = fmt.Errorf("%w (%s): %v", ErrModelApplyFailed, m, legacyErr)
 				} else if actualLegacy != "" {
 					c.metaMu.Lock()
 					c.sessionMeta.CurrentModel = actualLegacy
 					c.metaMu.Unlock()
+				} else {
+					c.recordAppliedModelFallback(m)
+				}
+			} else {
+				optID := meta.ModelOptionID
+				if optID == "" {
+					optID = profile.ModelOptionID
+				}
+				if optID == "" {
+					optID = "model"
+				}
+				resp, err := conn.SetSessionConfigOption(ctx, acp.SetSessionConfigOptionRequest{
+					ValueId: &acp.SetSessionConfigOptionValueId{
+						SessionId: sid,
+						ConfigId:  acp.SessionConfigId(optID),
+						Value:     acp.SessionConfigValueId(m),
+					},
+				})
+				if err == nil {
+					if len(resp.ConfigOptions) > 0 {
+						c.handleConfigOptionUpdate(resp.ConfigOptions)
+					} else {
+						c.recordAppliedModelFallback(m)
+					}
+				} else if ctx.Err() != nil {
+					modelApplyErr = fmt.Errorf("%w (%s): %v", ErrModelApplyFailed, m, err)
+				} else {
+					// Legacy ACP agents from before configOptions take model via session/set_model.
+					actualLegacy, legacyErr := conn.SetSessionModelLegacy(ctx, sid, m)
+					if legacyErr != nil {
+						modelApplyErr = fmt.Errorf("%w (%s): config_option=%v; legacy_set_model=%v", ErrModelApplyFailed, m, err, legacyErr)
+					} else if actualLegacy != "" {
+						c.metaMu.Lock()
+						c.sessionMeta.CurrentModel = actualLegacy
+						c.metaMu.Unlock()
+					} else {
+						c.recordAppliedModelFallback(m)
+					}
 				}
 			}
 		}
@@ -865,8 +882,14 @@ func (c *Client) applySessionOptions(
 				ConfigId:  acp.SessionConfigId(optID),
 				Value:     acp.SessionConfigValueId(e),
 			},
-		}); err == nil && len(resp.ConfigOptions) > 0 {
-			c.handleConfigOptionUpdate(resp.ConfigOptions)
+		}); err == nil {
+			if len(resp.ConfigOptions) > 0 {
+				c.handleConfigOptionUpdate(resp.ConfigOptions)
+			} else {
+				c.metaMu.Lock()
+				c.sessionMeta.CurrentEffort = e
+				c.metaMu.Unlock()
+			}
 		}
 	}
 
@@ -877,6 +900,26 @@ func (c *Client) applySessionOptions(
 		return modelApplyErr
 	}
 	return nil
+}
+
+// recordAppliedModelFallback updates CurrentModel when an agent acknowledges
+// model selection with an empty response payload. If the agent advertised a
+// model catalog and m is not in it, clear CurrentModel so restrictive policy
+// treats it as unverified rather than keeping a stale default model.
+func (c *Client) recordAppliedModelFallback(m string) {
+	c.metaMu.Lock()
+	defer c.metaMu.Unlock()
+	if len(c.sessionMeta.Models) == 0 {
+		c.sessionMeta.CurrentModel = m
+		return
+	}
+	for _, opt := range c.sessionMeta.Models {
+		if strings.TrimSpace(opt.ID) == m {
+			c.sessionMeta.CurrentModel = m
+			return
+		}
+	}
+	c.sessionMeta.CurrentModel = ""
 }
 
 // --- Thin JSON-RPC ACP connection wrapper ---

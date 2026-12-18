@@ -133,11 +133,17 @@ func (e *Engine) TriggerDream(ctx context.Context, force bool) (model.DreamTrigg
 	if dreamCtx == nil {
 		dreamCtx = context.Background()
 	}
-	var cancel context.CancelFunc
+	var timeoutCancel context.CancelFunc
 	if _, hasDeadline := dreamCtx.Deadline(); !hasDeadline {
-		dreamCtx, cancel = context.WithTimeout(dreamCtx, defaultDreamTimeout)
-		defer cancel()
+		dreamCtx, timeoutCancel = context.WithTimeout(dreamCtx, defaultDreamTimeout)
+		defer timeoutCancel()
 	}
+	dreamCtx, dreamCancel := context.WithCancel(dreamCtx)
+	e.setDreamCancel(dreamCancel)
+	defer func() {
+		e.setDreamCancel(nil)
+		dreamCancel()
+	}()
 
 	// Start an isolated short-lived ACP runner WITHOUT DORO_ADDR/DORO_TOKEN/DORO_HOME/DoroBinDir
 	// so the dream pass physically cannot invoke doro write tools (D37).
@@ -200,6 +206,15 @@ func (e *Engine) TriggerDream(ctx context.Context, force bool) (model.DreamTrigg
 		}, nil
 	}
 
+	effectiveDreamModel := firstNonEmptyString(actualModel, cfg.Harness.Model)
+	if prePromptDec := e.EvaluateModelInvocation(string(cfg.Harness.Kind), effectiveDreamModel, model.CallPurposeDream, nil, "", "", nil); !prePromptDec.Allowed {
+		return model.DreamTriggerResponse{
+			Triggered:     false,
+			SkippedReason: "policy_revoked: " + prePromptDec.Reason,
+			State:         dreamState,
+		}, nil
+	}
+
 	var output strings.Builder
 	if _, err := runner.Prompt(dreamCtx, sessionID, prompt, func(ev model.TurnEvent) {
 		if ev.Type == model.TurnEventTextDelta {
@@ -218,6 +233,14 @@ func (e *Engine) TriggerDream(ctx context.Context, force bool) (model.DreamTrigg
 		return model.DreamTriggerResponse{
 			Triggered:     true,
 			SkippedReason: "stale_driver_epoch",
+			Result:        &res,
+			State:         dreamState,
+		}, nil
+	}
+	if preCommitDec := e.EvaluateModelInvocation(string(cfg.Harness.Kind), effectiveDreamModel, model.CallPurposeDream, nil, "", "", nil); !preCommitDec.Allowed {
+		return model.DreamTriggerResponse{
+			Triggered:     true,
+			SkippedReason: "policy_revoked: " + preCommitDec.Reason,
 			Result:        &res,
 			State:         dreamState,
 		}, nil
