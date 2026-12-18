@@ -1,0 +1,368 @@
+package browser
+
+import (
+	"context"
+	"errors"
+	"path/filepath"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+
+	"dorothy/internal/model"
+	"github.com/modelcontextprotocol/go-sdk/mcp"
+)
+
+type stubMCPSession struct {
+	mu         sync.Mutex
+	calls      []recordedCall
+	closeCount atomic.Int32
+	onCall     func(name string, args map[string]any) (*mcp.CallToolResult, error)
+}
+
+func (s *stubMCPSession) CallTool(_ context.Context, params *mcp.CallToolParams) (*mcp.CallToolResult, error) {
+	args, _ := params.Arguments.(map[string]any)
+	s.mu.Lock()
+	s.calls = append(s.calls, recordedCall{Name: params.Name, Args: args})
+	fn := s.onCall
+	s.mu.Unlock()
+	if fn != nil {
+		return fn(params.Name, args)
+	}
+	return &mcp.CallToolResult{
+		Content: []mcp.Content{&mcp.TextContent{Text: "- Page URL: https://work.example/form\n- Page Title: Work Form"}},
+	}, nil
+}
+
+func (s *stubMCPSession) ListTools(_ context.Context, _ *mcp.ListToolsParams) (*mcp.ListToolsResult, error) {
+	return &mcp.ListToolsResult{}, nil
+}
+
+func (s *stubMCPSession) Close() error {
+	s.closeCount.Add(1)
+	return nil
+}
+
+func (s *stubMCPSession) callCount(toolName string) int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	n := 0
+	for _, c := range s.calls {
+		if toolName == "" || c.Name == toolName {
+			n++
+		}
+	}
+	return n
+}
+
+// TestP404_V404_MasterTakeoverAndTabSwitchRejectOldDotActions verifies that when master takes over
+// input or switches tabs, stale Dot automation actions carrying old ControlVersion/TabID/Origin are
+// immediately rejected and never land on the new tab (V4-04).
+func TestP404_V404_MasterTakeoverAndTabSwitchRejectOldDotActions(t *testing.T) {
+	stub := &stubMCPSession{}
+	mgr := NewManager(ManagerOptions{DataDir: t.TempDir()})
+	mgr.connectFn = func(_ context.Context) (mcpSession, error) { return stub, nil }
+	defer mgr.Close()
+
+	// 1. Dot navigates tab-0 to https://work.example/form.
+	navResp, err := mgr.Execute(context.Background(), model.BrowserActionRequest{
+		Action: "navigate",
+		URL:    "https://work.example/form",
+	})
+	if err != nil || !navResp.OK {
+		t.Fatalf("navigate failed: resp=%+v err=%v", navResp, err)
+	}
+	if navResp.TabID != "tab-0" || navResp.Origin != "https://work.example" || navResp.Controller != string(ControllerDot) {
+		t.Fatalf("unexpected nav tab metadata: %+v", navResp)
+	}
+	vBefore := navResp.ControlVersion
+
+	// 2. Master takes over input on tab-0 -> ControlVersion increments & Dot clicks are immediately blocked.
+	takenTab, err := mgr.TakeoverControl("tab-0", "master editing form")
+	if err != nil {
+		t.Fatalf("TakeoverControl: %v", err)
+	}
+	if takenTab.Controller != ControllerMaster || takenTab.ControlVersion != vBefore+1 {
+		t.Fatalf("unexpected takeover state: %+v", takenTab)
+	}
+
+	// Old Dot click carrying old version fails with ErrControlVersionConflict (0 browser_click calls).
+	resp, err := mgr.Execute(context.Background(), model.BrowserActionRequest{
+		Action:          "click",
+		Target:          "btn-submit",
+		TabID:           "tab-0",
+		ExpectedVersion: vBefore,
+		ExpectedOrigin:  "https://work.example",
+	})
+	if !errors.Is(err, ErrControlVersionConflict) || resp.ErrorCode != "control_version_conflict" {
+		t.Fatalf("expected ErrControlVersionConflict, got resp=%+v err=%v", resp, err)
+	}
+	// Even without ExpectedVersion, Dot is blocked while master holds control.
+	resp, err = mgr.Execute(context.Background(), model.BrowserActionRequest{
+		Action: "type",
+		Target: "input#comment",
+		Text:   "stale dot text",
+		Submit: true,
+	})
+	if !errors.Is(err, ErrMasterInControl) || resp.ErrorCode != "master_in_control" {
+		t.Fatalf("expected ErrMasterInControl, got resp=%+v err=%v", resp, err)
+	}
+	if stub.callCount("browser_click") != 0 || stub.callCount("browser_type") != 0 {
+		t.Fatalf("stale Dot actions reached Playwright during master takeover: calls=%+v", stub.calls)
+	}
+
+	// 3. Master switches to tab-1 (different site). Stale Dot action targeting tab-0 or old origin MUST NOT land on tab-1!
+	tab1, err := mgr.SwitchActiveTab("tab-1", "https://bank.example/transfer", "Bank Transfer")
+	if err != nil {
+		t.Fatalf("SwitchActiveTab: %v", err)
+	}
+	if tab1.TabID != "tab-1" || tab1.Origin != "https://bank.example" {
+		t.Fatalf("unexpected tab-1 state: %+v", tab1)
+	}
+	resp, err = mgr.Execute(context.Background(), model.BrowserActionRequest{
+		Action: "click",
+		Target: "btn-confirm",
+		TabID:  "tab-0",
+	})
+	if !errors.Is(err, ErrTabMismatch) || resp.ErrorCode != "tab_mismatch" {
+		t.Fatalf("expected ErrTabMismatch when tab switched, got resp=%+v err=%v", resp, err)
+	}
+	resp, err = mgr.Execute(context.Background(), model.BrowserActionRequest{
+		Action:         "click",
+		Target:         "btn-confirm",
+		TabID:          "tab-1",
+		ExpectedOrigin: "https://work.example",
+	})
+	if !errors.Is(err, ErrOriginMismatch) || resp.ErrorCode != "origin_mismatch" {
+		t.Fatalf("expected ErrOriginMismatch when origin changed, got resp=%+v err=%v", resp, err)
+	}
+	if stub.callCount("browser_click") != 0 {
+		t.Fatalf("stale Dot click landed on tab-1!")
+	}
+
+	// 4. Master hands back tab-1 with snapshot readback -> ControlVersion & NavEpoch advance, Dot can act on tab-1.
+	stub.mu.Lock()
+	stub.onCall = func(name string, args map[string]any) (*mcp.CallToolResult, error) {
+		return &mcp.CallToolResult{
+			Content: []mcp.Content{&mcp.TextContent{Text: "- Page URL: https://bank.example/transfer\n- Page Title: Bank Transfer\n- Safe readback"}},
+		}, nil
+	}
+	stub.mu.Unlock()
+
+	released, snap, err := mgr.ReleaseControl(context.Background(), "tab-1", true)
+	if err != nil {
+		t.Fatalf("ReleaseControl: %v", err)
+	}
+	if released.Controller != ControllerDot || released.ControlVersion <= tab1.ControlVersion || released.NavEpoch <= tab1.NavEpoch {
+		t.Fatalf("expected ControlVersion & NavEpoch advance on ReleaseControl: before=%+v after=%+v", tab1, released)
+	}
+	if !strings.Contains(snap, `trust="untrusted"`) {
+		t.Fatalf("expected D41 untrusted fence on ReleaseControl snapshot, got %q", snap)
+	}
+	okResp, err := mgr.Execute(context.Background(), model.BrowserActionRequest{
+		Action:          "click",
+		Target:          "btn-view-details",
+		TabID:           "tab-1",
+		ExpectedVersion: released.ControlVersion,
+		ExpectedOrigin:  "https://bank.example",
+	})
+	if err != nil || !okResp.OK {
+		t.Fatalf("expected Dot click to succeed after handback: resp=%+v err=%v", okResp, err)
+	}
+
+	// 5. Mid-connect takeover race check: master takes over during connectFn -> pre-dispatch check blocks CallTool!
+	mgr2 := NewManager(ManagerOptions{DataDir: t.TempDir()})
+	stub2 := &stubMCPSession{}
+	mgr2.connectFn = func(_ context.Context) (mcpSession, error) {
+		_, _ = mgr2.TakeoverControl("tab-0", "mid-connect master takeover")
+		return stub2, nil
+	}
+	defer mgr2.Close()
+	raceResp, raceErr := mgr2.Execute(context.Background(), model.BrowserActionRequest{
+		Action: "click",
+		Target: "btn-race",
+	})
+	if !errors.Is(raceErr, ErrMasterInControl) || raceResp.ErrorCode != "master_in_control" || stub2.callCount("browser_click") != 0 {
+		t.Fatalf("expected late pre-dispatch takeover rejection with 0 clicks, got resp=%+v err=%v calls=%d", raceResp, raceErr, stub2.callCount("browser_click"))
+	}
+}
+
+// TestP404_V404_DisconnectNeverReplaysFormSubmitAndRequiresReadback verifies V4-04:
+// a mid-flight disconnect on `type(submit=true)` marks the request `outcome_unknown_needs_readback`,
+// forbids automatic or explicit replay after reconnect, blocks further writes until readback,
+// and unblocks cleanly once a read-only `snapshot` verifies page state.
+func TestP404_V404_DisconnectNeverReplaysFormSubmitAndRequiresReadback(t *testing.T) {
+	var submitWireCalls atomic.Int32
+	var dropFirstSubmit atomic.Bool
+	dropFirstSubmit.Store(true)
+
+	newStub := func() *stubMCPSession {
+		return &stubMCPSession{
+			onCall: func(name string, args map[string]any) (*mcp.CallToolResult, error) {
+				switch name {
+				case "browser_type":
+					submitWireCalls.Add(1)
+					if dropFirstSubmit.Swap(false) {
+						return nil, mcp.ErrConnectionClosed
+					}
+					return &mcp.CallToolResult{
+						Content: []mcp.Content{&mcp.TextContent{Text: "- Page URL: https://work.example/done\n- Page Title: Submitted"}},
+					}, nil
+				case "browser_snapshot":
+					return &mcp.CallToolResult{
+						Content: []mcp.Content{&mcp.TextContent{Text: "- Page URL: https://work.example/done\n- Page Title: Submitted\n- Status: Order #42 created"}},
+					}, nil
+				default:
+					return &mcp.CallToolResult{
+						Content: []mcp.Content{&mcp.TextContent{Text: "- Page URL: https://work.example/form\n- Page Title: Work Form"}},
+					}, nil
+				}
+			},
+		}
+	}
+
+	mgr := NewManager(ManagerOptions{DataDir: t.TempDir()})
+	var connects atomic.Int32
+	mgr.connectFn = func(_ context.Context) (mcpSession, error) {
+		connects.Add(1)
+		return newStub(), nil
+	}
+	defer mgr.Close()
+
+	// 1. Submit form -> Playwright disconnects mid-call!
+	submitReq := model.BrowserActionRequest{
+		Action:    "type",
+		Target:    "input#order",
+		Text:      "confirm-order-42",
+		Submit:    true,
+		RequestID: "req-submit-42",
+	}
+	resp, err := mgr.Execute(context.Background(), submitReq)
+	if !errors.Is(err, ErrActionOutcomeUnknown) || !resp.OutcomeUnknown || !resp.NeedsReadback || resp.ErrorCode != "outcome_unknown_needs_readback" {
+		t.Fatalf("expected OutcomeUnknown+NeedsReadback on mid-submit disconnect, got resp=%+v err=%v", resp, err)
+	}
+	if mgr.Connected() {
+		t.Fatalf("broken MCP session should be marked disconnected after ErrConnectionClosed")
+	}
+	rec, ok := mgr.SideEffectRecord("req-submit-42")
+	if !ok || rec.Status != SideEffectOutcomeUnknown || !rec.Submit {
+		t.Fatalf("expected durable SideEffectOutcomeUnknown record, got %+v ok=%v", rec, ok)
+	}
+
+	// 2. Retrying the SAME RequestID after disconnect MUST be rejected (ZERO form replay!).
+	retryResp, retryErr := mgr.Execute(context.Background(), submitReq)
+	if !errors.Is(retryErr, ErrActionOutcomeUnknown) || !retryResp.OutcomeUnknown || !retryResp.NeedsReadback {
+		t.Fatalf("expected replay of unknown RequestID to be rejected, got resp=%+v err=%v", retryResp, retryErr)
+	}
+
+	// 3. Issuing a NEW mutating click before readback MUST be rejected with ErrReadbackRequired!
+	newWriteResp, newWriteErr := mgr.Execute(context.Background(), model.BrowserActionRequest{
+		Action:    "click",
+		Target:    "btn-next",
+		RequestID: "req-click-after-drop",
+	})
+	if !errors.Is(newWriteErr, ErrReadbackRequired) || !newWriteResp.NeedsReadback || newWriteResp.ErrorCode != "readback_required" {
+		t.Fatalf("expected ErrReadbackRequired before snapshot readback, got resp=%+v err=%v", newWriteResp, newWriteErr)
+	}
+	if submitWireCalls.Load() != 1 {
+		t.Fatalf("form submit was replayed! wire calls=%d want 1", submitWireCalls.Load())
+	}
+
+	// 4. Read-only `snapshot` reconnects cleanly, confirms page state, and clears PendingUnknownRequestID!
+	snapResp, snapErr := mgr.Execute(context.Background(), model.BrowserActionRequest{Action: "snapshot"})
+	if snapErr != nil || !snapResp.OK || !snapResp.Wrapped || !strings.Contains(snapResp.Content, "Order #42 created") {
+		t.Fatalf("post-disconnect snapshot readback failed: resp=%+v err=%v", snapResp, snapErr)
+	}
+	if connects.Load() != 2 {
+		t.Fatalf("expected clean reconnect on snapshot readback, connects=%d", connects.Load())
+	}
+
+	// Even after readback, replaying old `req-submit-42` is STILL forbidden (never replays unknown submit!).
+	if _, againErr := mgr.Execute(context.Background(), submitReq); !errors.Is(againErr, ErrActionOutcomeUnknown) {
+		t.Fatalf("expected old unknown RequestID to remain non-replayable, got %v", againErr)
+	}
+	if submitWireCalls.Load() != 1 {
+		t.Fatalf("form submit wire call count must stay 1, got %d", submitWireCalls.Load())
+	}
+
+	// A brand-new verified action now succeeds, and replaying its confirmed RequestID is rejected with ErrDuplicateSideEffect.
+	clickReq := model.BrowserActionRequest{Action: "click", Target: "btn-ok", RequestID: "req-post-verify-1"}
+	okResp, okErr := mgr.Execute(context.Background(), clickReq)
+	if okErr != nil || !okResp.OK {
+		t.Fatalf("expected new click after readback to succeed: resp=%+v err=%v", okResp, okErr)
+	}
+	if dupResp, dupErr := mgr.Execute(context.Background(), clickReq); !errors.Is(dupErr, ErrDuplicateSideEffect) || dupResp.ErrorCode != "duplicate_request_id" {
+		t.Fatalf("expected ErrDuplicateSideEffect on confirmed RequestID replay, got resp=%+v err=%v", dupResp, dupErr)
+	}
+}
+
+// TestP404_V404_UnbindSideViewLeavesManagedBrowserAliveAndProfileIsolated verifies that unbinding
+// a sidebar Browser App view never closes the managed Playwright browser session or touches user
+// browsers, rejects stale ViewIDs, enforces profile isolation, and uses fail-closed D41 nonces.
+func TestP404_V404_UnbindSideViewLeavesManagedBrowserAliveAndProfileIsolated(t *testing.T) {
+	dataDir := t.TempDir()
+	stub := &stubMCPSession{}
+	mgr := NewManager(ManagerOptions{DataDir: dataDir})
+	mgr.connectFn = func(_ context.Context) (mcpSession, error) { return stub, nil }
+	defer mgr.Close()
+
+	// Connect Playwright session and parse multi-tab output.
+	stub.onCall = func(name string, args map[string]any) (*mcp.CallToolResult, error) {
+		if name == "browser_tabs" {
+			return &mcp.CallToolResult{
+				Content: []mcp.Content{&mcp.TextContent{Text: "- 0: (current) [Docs](https://docs.example/p4)\n- 1: [Board](https://board.example/tasks)"}},
+			}, nil
+		}
+		return &mcp.CallToolResult{
+			Content: []mcp.Content{&mcp.TextContent{Text: "- Page URL: https://docs.example/p4\n- Page Title: Docs"}},
+		}, nil
+	}
+	if _, err := mgr.Execute(context.Background(), model.BrowserActionRequest{Action: "tabs"}); err != nil {
+		t.Fatalf("tabs failed: %v", err)
+	}
+	if tabs := mgr.ListManagedTabs(); len(tabs) != 2 {
+		t.Fatalf("expected 2 parsed managed tabs, got %+v", tabs)
+	}
+
+	// Bind sidebar view-1 to tab-0.
+	bound, err := mgr.BindSideView("tab-0", "view-1")
+	if err != nil || bound.BoundViewID != "view-1" {
+		t.Fatalf("BindSideView failed: %+v err=%v", bound, err)
+	}
+
+	// Unbinding view-1 (when sidebar Browser App closes) MUST NOT close the managed Playwright browser!
+	if n := mgr.UnbindSideView("view-1"); n != 1 {
+		t.Fatalf("expected 1 tab unbound, got %d", n)
+	}
+	if !mgr.Connected() || stub.closeCount.Load() != 0 {
+		t.Fatalf("UnbindSideView must not close Playwright browser! connected=%v closes=%d", mgr.Connected(), stub.closeCount.Load())
+	}
+
+	// Stale closed ViewID MUST be rejected by precheck!
+	if resp, err := mgr.Execute(context.Background(), model.BrowserActionRequest{
+		Action: "snapshot",
+		TabID:  "tab-0",
+		ViewID: "view-1",
+	}); !errors.Is(err, ErrViewUnbound) || resp.ErrorCode != "view_unbound" {
+		t.Fatalf("expected ErrViewUnbound for stale view-1, got resp=%+v err=%v", resp, err)
+	}
+
+	// Profile isolation report certifies separation from WebView store and personal browser profiles.
+	iso := mgr.ProfileIsolationReport(filepath.Join(dataDir, "mygo-userdata"))
+	if !iso.IsolatedFromUserBrowser || !iso.IsolatedFromWebViewStore || iso.SharedCredentialsAllowed || iso.UserBrowserTouched {
+		t.Fatalf("unexpected profile isolation report: %+v", iso)
+	}
+
+	// Overlapping WebView user-data dir is detected as NOT isolated!
+	badIso := mgr.ProfileIsolationReport(mgr.ProfileDir())
+	if badIso.IsolatedFromWebViewStore {
+		t.Fatalf("expected overlapping chrome-profile / webview dir to fail isolation check: %+v", badIso)
+	}
+
+	// DefaultWrapExternal delegates to persona.WrapExternalContent with fresh random nonces.
+	w1 := DefaultWrapExternal("browser:snapshot", "hello")
+	w2 := DefaultWrapExternal("browser:snapshot", "hello")
+	if w1 == w2 || !strings.Contains(w1, `trust="untrusted"`) {
+		t.Fatalf("expected distinct D41 nonce tags, got w1=%q w2=%q", w1, w2)
+	}
+}

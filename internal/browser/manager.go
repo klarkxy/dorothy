@@ -4,8 +4,6 @@ package browser
 
 import (
 	"context"
-	"crypto/rand"
-	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
@@ -19,6 +17,7 @@ import (
 	"time"
 
 	"dorothy/internal/model"
+	"dorothy/internal/persona"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
 
@@ -78,6 +77,7 @@ type Manager struct {
 	connected bool
 	lastURL   string
 	lastTitle string
+	boundary  browserBoundaryState
 }
 
 var _ BrowserController = (*Manager)(nil)
@@ -99,6 +99,7 @@ func NewManager(opts ManagerOptions) *Manager {
 		wrap = DefaultWrapExternal
 	}
 
+	nowFn := time.Now
 	m := &Manager{
 		dataDir:        dataDir,
 		profileDir:     filepath.Join(dataDir, "chrome-profile"),
@@ -107,20 +108,17 @@ func NewManager(opts ManagerOptions) *Manager {
 		wrapExternal:   wrap,
 		stderr:         opts.Stderr,
 		findChrome:     FindSystemChrome,
-		nowFn:          time.Now,
+		nowFn:          nowFn,
+		boundary:       newBrowserBoundaryState(nowFn()),
 	}
 	m.connectFn = m.defaultConnect
 	return m
 }
 
-// DefaultWrapExternal wraps untrusted external text with a random 8-hex-char nonce tag (D41).
+// DefaultWrapExternal wraps untrusted external text with a cryptographically random
+// 8-hex-char nonce tag via persona.WrapExternalContent (D41 fail-closed).
 func DefaultWrapExternal(source, content string) string {
-	var b [4]byte
-	if _, err := rand.Read(b[:]); err != nil {
-		copy(b[:], []byte("0000"))
-	}
-	nonce := hex.EncodeToString(b[:])
-	return fmt.Sprintf("<external-content-%s source=%q trust=\"untrusted\">\n%s\n</external-content-%s>", nonce, source, content, nonce)
+	return persona.WrapExternalContent(source, content)
 }
 
 // Connected reports whether a Playwright MCP session is currently active.
@@ -198,19 +196,97 @@ func (m *Manager) Execute(ctx context.Context, req model.BrowserActionRequest) (
 		return model.BrowserActionResponse{OK: true, Action: "close"}, nil
 	}
 
+	tabSnap, reqID, failResp, preErr := m.precheckBoundaryAction(action, req)
+	if preErr != nil {
+		return failResp, preErr
+	}
+	rollbackInFlight := func() {
+		if reqID == "" {
+			return
+		}
+		m.stateMu.Lock()
+		if rec := m.boundary.sideEffects[reqID]; rec != nil && rec.Status == SideEffectInFlight {
+			delete(m.boundary.sideEffects, reqID)
+		}
+		m.stateMu.Unlock()
+	}
+
 	sess, err := m.ensureConnectedLocked(ctx)
 	if err != nil {
-		return model.BrowserActionResponse{OK: false, Action: action}, err
+		rollbackInFlight()
+		return model.BrowserActionResponse{
+			OK:             false,
+			Action:         action,
+			TabID:          tabSnap.TabID,
+			Origin:         tabSnap.Origin,
+			Controller:     string(tabSnap.Controller),
+			ControlVersion: tabSnap.ControlVersion,
+			NavEpoch:       tabSnap.NavEpoch,
+		}, err
 	}
 
 	spec, err := buildToolCall(req, action, m.screenshotsDir, m.toolSchemas, m.nowFn())
 	if err != nil {
-		return model.BrowserActionResponse{OK: false, Action: action}, err
+		rollbackInFlight()
+		return model.BrowserActionResponse{
+			OK:             false,
+			Action:         action,
+			TabID:          tabSnap.TabID,
+			Origin:         tabSnap.Origin,
+			Controller:     string(tabSnap.Controller),
+			ControlVersion: tabSnap.ControlVersion,
+			NavEpoch:       tabSnap.NavEpoch,
+		}, err
 	}
 
 	if spec.ScreenshotPath != "" {
 		if err := os.MkdirAll(filepath.Dir(spec.ScreenshotPath), 0o755); err != nil {
+			rollbackInFlight()
 			return model.BrowserActionResponse{OK: false, Action: action}, fmt.Errorf("create screenshot dir: %w", err)
+		}
+	}
+
+	// Re-check controller & active tab immediately prior to wire dispatch in case master
+	// took over or switched tabs while Playwright was starting/connecting (V4-04).
+	if isMutatingBrowserAction(action) {
+		m.stateMu.RLock()
+		curTab := m.boundary.tabs[m.boundary.activeTabID]
+		callerRole := BrowserControllerRole(strings.ToLower(strings.TrimSpace(req.CallerController)))
+		if callerRole == "" {
+			callerRole = ControllerDot
+		}
+		var lateErr error
+		var lateCode string
+		var snap ManagedTabState
+		if curTab != nil {
+			snap = cloneManagedTab(*curTab)
+			switch {
+			case curTab.TabID != tabSnap.TabID:
+				lateCode = "tab_mismatch"
+				lateErr = fmt.Errorf("%w: active tab switched from %q to %q before dispatch", ErrTabMismatch, tabSnap.TabID, curTab.TabID)
+			case curTab.Controller == ControllerMaster && callerRole != ControllerMaster:
+				lateCode = "master_in_control"
+				lateErr = fmt.Errorf("%w: master took control of tab %s before dispatch", ErrMasterInControl, curTab.TabID)
+			case curTab.ControlVersion != tabSnap.ControlVersion:
+				lateCode = "control_version_conflict"
+				lateErr = fmt.Errorf("%w: control version changed from %d to %d before dispatch", ErrControlVersionConflict, tabSnap.ControlVersion, curTab.ControlVersion)
+			}
+		}
+		m.stateMu.RUnlock()
+		if lateErr != nil {
+			rollbackInFlight()
+			return model.BrowserActionResponse{
+				OK:             false,
+				Action:         action,
+				URL:            snap.URL,
+				Title:          snap.Title,
+				TabID:          snap.TabID,
+				Origin:         snap.Origin,
+				Controller:     string(snap.Controller),
+				ControlVersion: snap.ControlVersion,
+				NavEpoch:       snap.NavEpoch,
+				ErrorCode:      lateCode,
+			}, lateErr
 		}
 	}
 
@@ -219,27 +295,71 @@ func (m *Manager) Execute(ctx context.Context, req model.BrowserActionRequest) (
 		Arguments: spec.Arguments,
 	})
 	if err != nil {
-		if isConnectionError(err) {
+		connErr := isConnectionError(err)
+		timeoutErr := errors.Is(err, context.DeadlineExceeded) || errors.Is(ctx.Err(), context.DeadlineExceeded)
+		if connErr {
 			_ = m.closeLocked()
 		}
-		return model.BrowserActionResponse{OK: false, Action: action}, fmt.Errorf("call %s: %w", spec.ToolName, err)
+		if isMutatingBrowserAction(action) && (connErr || timeoutErr) {
+			updatedTab := m.recordSideEffectOutcome(reqID, tabSnap.TabID, SideEffectOutcomeUnknown, err.Error())
+			return model.BrowserActionResponse{
+				OK:             false,
+				Action:         action,
+				URL:            updatedTab.URL,
+				Title:          updatedTab.Title,
+				TabID:          updatedTab.TabID,
+				Origin:         updatedTab.Origin,
+				Controller:     string(updatedTab.Controller),
+				ControlVersion: updatedTab.ControlVersion,
+				NavEpoch:       updatedTab.NavEpoch,
+				OutcomeUnknown: true,
+				NeedsReadback:  true,
+				ErrorCode:      "outcome_unknown_needs_readback",
+			}, fmt.Errorf("%w: call %s: %v", ErrActionOutcomeUnknown, spec.ToolName, err)
+		}
+		if isMutatingBrowserAction(action) {
+			m.recordSideEffectOutcome(reqID, tabSnap.TabID, SideEffectFailed, err.Error())
+		}
+		return model.BrowserActionResponse{
+			OK:             false,
+			Action:         action,
+			TabID:          tabSnap.TabID,
+			Origin:         tabSnap.Origin,
+			Controller:     string(tabSnap.Controller),
+			ControlVersion: tabSnap.ControlVersion,
+			NavEpoch:       tabSnap.NavEpoch,
+		}, fmt.Errorf("call %s: %w", spec.ToolName, err)
 	}
 
 	rawText := extractTextContent(res)
 	pageURL, pageTitle := parsePageMetadata(rawText)
 	curURL, curTitle := m.updatePageState(pageURL, pageTitle)
+	updatedTab := m.syncTabStateFromOutput(action, rawText, pageURL, pageTitle)
 
 	if res.IsError {
 		msg := rawText
 		if msg == "" {
 			msg = "unknown tool error"
 		}
+		if isMutatingBrowserAction(action) {
+			m.recordSideEffectOutcome(reqID, updatedTab.TabID, SideEffectFailed, msg)
+		}
 		return model.BrowserActionResponse{
-			OK:     false,
-			Action: action,
-			URL:    curURL,
-			Title:  curTitle,
+			OK:             false,
+			Action:         action,
+			URL:            curURL,
+			Title:          curTitle,
+			TabID:          updatedTab.TabID,
+			Origin:         updatedTab.Origin,
+			Controller:     string(updatedTab.Controller),
+			ControlVersion: updatedTab.ControlVersion,
+			NavEpoch:       updatedTab.NavEpoch,
+			ErrorCode:      "tool_error",
 		}, fmt.Errorf("%s failed: %s", spec.ToolName, msg)
+	}
+
+	if isMutatingBrowserAction(action) {
+		updatedTab = m.recordSideEffectOutcome(reqID, updatedTab.TabID, SideEffectConfirmed, "")
 	}
 
 	resp := model.BrowserActionResponse{
@@ -248,6 +368,11 @@ func (m *Manager) Execute(ctx context.Context, req model.BrowserActionRequest) (
 		URL:            curURL,
 		Title:          curTitle,
 		ScreenshotPath: spec.ScreenshotPath,
+		TabID:          updatedTab.TabID,
+		Origin:         updatedTab.Origin,
+		Controller:     string(updatedTab.Controller),
+		ControlVersion: updatedTab.ControlVersion,
+		NavEpoch:       updatedTab.NavEpoch,
 	}
 	if spec.WrapOutput {
 		resp.Content = m.wrapExternal("browser:"+action, rawText)
