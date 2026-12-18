@@ -19,6 +19,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"dorothy/internal/persona"
 )
 
 // Sentinel errors for P2-18 on-demand WebView observation (webview.md §4,
@@ -850,19 +852,23 @@ type ephemeralScreenshot struct {
 type WebViewObserver struct {
 	sidebar *SidebarManager
 
-	mu                sync.Mutex
-	nextSeq           uint64
-	timeout           time.Duration
-	screenshotTTL     time.Duration
-	nowFn             func() time.Time
-	localFocus        map[string]*LocalFocusRef // keyed by ViewID
-	cancelledSeq      map[string]uint64         // ViewID -> seq at which selection was cancelled
-	dismissedSeq      map[string]uint64         // ViewID -> seq at which ref was explicitly dismissed
-	pinnedRequests    map[string]*PinnedObservationTarget
-	releasedRequests  map[string]bool
-	ephemeralImages   map[string]*ephemeralScreenshot // keyed by RefID
-	requestCacheIndex map[string]string               // requestID+"|"+cacheKey -> RefID
-	metrics           ObserveMetrics
+	mu                 sync.Mutex
+	nextSeq            uint64
+	timeout            time.Duration
+	screenshotTTL      time.Duration
+	nowFn              func() time.Time
+	localFocus         map[string]*LocalFocusRef // keyed by ViewID
+	cancelledSeq       map[string]uint64         // ViewID -> seq at which selection was cancelled
+	dismissedSeq       map[string]uint64         // ViewID -> seq at which ref was explicitly dismissed
+	cancelledAt        map[string]time.Time      // ViewID -> timestamp of last cancel/invalidate
+	dismissedAt        map[string]time.Time      // ViewID -> timestamp of last explicit dismiss
+	explicitQuotes     map[string]uint64         // selectionRefKey -> seq assigned on ExplicitQuoteSelection
+	dismissedQuoteKeys map[string]bool           // selectionRefKey -> explicitly dismissed
+	pinnedRequests     map[string]*PinnedObservationTarget
+	releasedRequests   map[string]bool
+	ephemeralImages    map[string]*ephemeralScreenshot // keyed by RefID
+	requestCacheIndex  map[string]string               // requestID+"|"+cacheKey -> RefID
+	metrics            ObserveMetrics
 }
 
 // Observer returns the SidebarManager's on-demand WebViewObserver, creating it
@@ -883,18 +889,27 @@ func (s *State) Observer() *WebViewObserver {
 
 func newWebViewObserver(sb *SidebarManager) *WebViewObserver {
 	return &WebViewObserver{
-		sidebar:           sb,
-		timeout:           DefaultObserveTimeout,
-		screenshotTTL:     DefaultScreenshotTTL,
-		nowFn:             time.Now,
-		localFocus:        make(map[string]*LocalFocusRef),
-		cancelledSeq:      make(map[string]uint64),
-		dismissedSeq:      make(map[string]uint64),
-		pinnedRequests:    make(map[string]*PinnedObservationTarget),
-		releasedRequests:  make(map[string]bool),
-		ephemeralImages:   make(map[string]*ephemeralScreenshot),
-		requestCacheIndex: make(map[string]string),
+		sidebar:            sb,
+		timeout:            DefaultObserveTimeout,
+		screenshotTTL:      DefaultScreenshotTTL,
+		nowFn:              time.Now,
+		localFocus:         make(map[string]*LocalFocusRef),
+		cancelledSeq:       make(map[string]uint64),
+		dismissedSeq:       make(map[string]uint64),
+		cancelledAt:        make(map[string]time.Time),
+		dismissedAt:        make(map[string]time.Time),
+		explicitQuotes:     make(map[string]uint64),
+		dismissedQuoteKeys: make(map[string]bool),
+		pinnedRequests:     make(map[string]*PinnedObservationTarget),
+		releasedRequests:   make(map[string]bool),
+		ephemeralImages:    make(map[string]*ephemeralScreenshot),
+		requestCacheIndex:  make(map[string]string),
 	}
+}
+
+func selectionRefKey(r ViewSelectionRef) string {
+	return fmt.Sprintf("%s|%d|%s|%s|%s|%s|%d",
+		r.ViewID, r.NavEpoch, r.Origin, r.ObjectID, r.RangeLabel, r.TextPreview, r.CapturedAt.UnixNano())
 }
 
 // SetTimeout overrides the default per-query observation deadline (primarily for tests).
@@ -952,6 +967,7 @@ func (o *WebViewObserver) invalidateView(viewID, _ string) {
 	o.nextSeq++
 	delete(o.localFocus, viewID)
 	o.cancelledSeq[viewID] = o.nextSeq
+	o.cancelledAt[viewID] = o.nowLocked()
 	o.purgeViewScreenshotsLocked(viewID)
 }
 
@@ -961,21 +977,34 @@ func (o *WebViewObserver) invalidateSelection(viewID, _ string) {
 	o.nextSeq++
 	delete(o.localFocus, viewID)
 	o.cancelledSeq[viewID] = o.nextSeq
+	o.cancelledAt[viewID] = o.nowLocked()
 }
 
 func (o *WebViewObserver) dismissSelection(viewID string) {
+	o.dismissSelectionRef(viewID, nil)
+}
+
+func (o *WebViewObserver) dismissSelectionRef(viewID string, ref *ViewSelectionRef) {
 	o.mu.Lock()
 	defer o.mu.Unlock()
 	o.nextSeq++
+	now := o.nowLocked()
 	delete(o.localFocus, viewID)
 	o.dismissedSeq[viewID] = o.nextSeq
 	o.cancelledSeq[viewID] = o.nextSeq
+	o.dismissedAt[viewID] = now
+	o.cancelledAt[viewID] = now
+	if ref != nil {
+		o.dismissedQuoteKeys[selectionRefKey(*ref)] = true
+	}
 }
 
 func (o *WebViewObserver) clearAllEphemeral() {
 	o.mu.Lock()
 	defer o.mu.Unlock()
 	o.localFocus = make(map[string]*LocalFocusRef)
+	o.explicitQuotes = make(map[string]uint64)
+	o.dismissedQuoteKeys = make(map[string]bool)
 	o.pinnedRequests = make(map[string]*PinnedObservationTarget)
 	o.ephemeralImages = make(map[string]*ephemeralScreenshot)
 	o.requestCacheIndex = make(map[string]string)
@@ -1142,7 +1171,15 @@ func (o *WebViewObserver) RecordLocalFocus(appID string, in LocalFocusInput) (*L
 
 	// Update only a non-sensitive hint pill in SidebarManager — NEVER export
 	// page body text or sensitive fields during local editing (V2-22, V2-31).
-	if !sensitive && !restricted && ref.ReliablePreserve {
+	// Guard strictly against (ViewID, NavEpoch, !Revoked) so a concurrent close,
+	// reopen, or refresh can never have a stale view's pill stamped onto a new view.
+	staleView := false
+	o.sidebar.mu.Lock()
+	p, ok := o.sidebar.panels[meta.appID]
+	if !ok || p.Binding.ViewID != meta.binding.ViewID || p.Binding.NavEpoch != meta.binding.NavEpoch ||
+		p.Binding.Revoked || p.Status == ViewStatusClosed || p.Status == ViewStatusDegraded {
+		staleView = true
+	} else if !sensitive && !restricted && ref.ReliablePreserve {
 		hintRange := safeRange
 		if hintRange == "" {
 			switch ref.SelectionKind {
@@ -1154,17 +1191,42 @@ func (o *WebViewObserver) RecordLocalFocus(appID string, in LocalFocusInput) (*L
 				hintRange = "已选中对象"
 			}
 		}
-		_, _ = o.sidebar.SetPanelSelection(meta.appID, ref.ObjectID, "", hintRange)
+		selRef := &ViewSelectionRef{
+			ViewID:      p.Binding.ViewID,
+			AppID:       p.Descriptor.AppID,
+			NavEpoch:    p.Binding.NavEpoch,
+			Origin:      p.Binding.Origin,
+			ObjectID:    ref.ObjectID,
+			TextPreview: "",
+			RangeLabel:  strings.TrimSpace(hintRange),
+			SourceLabel: p.Descriptor.Title,
+			Trust:       p.Descriptor.Trust,
+			CapturedAt:  o.sidebar.nowLocked(),
+		}
+		if selRef.ObjectID != "" {
+			p.ActiveObjectID = selRef.ObjectID
+		}
+		p.Selection = selRef
+		if o.sidebar.activeAppID == meta.appID {
+			selCopy := *selRef
+			o.sidebar.activeSelection = &selCopy
+		}
 	} else {
 		// Ensure sensitive or unreliable refs never display a misleading selection pill.
-		o.sidebar.mu.Lock()
-		if p, ok := o.sidebar.panels[meta.appID]; ok {
-			p.Selection = nil
-			if o.sidebar.activeSelection != nil && o.sidebar.activeSelection.ViewID == meta.binding.ViewID {
-				o.sidebar.activeSelection = nil
-			}
+		p.Selection = nil
+		if o.sidebar.activeSelection != nil && o.sidebar.activeSelection.ViewID == meta.binding.ViewID {
+			o.sidebar.activeSelection = nil
 		}
-		o.sidebar.mu.Unlock()
+	}
+	o.sidebar.mu.Unlock()
+
+	if staleView {
+		o.mu.Lock()
+		if cur, exists := o.localFocus[meta.binding.ViewID]; exists && cur.Seq == seq {
+			delete(o.localFocus, meta.binding.ViewID)
+		}
+		o.mu.Unlock()
+		return nil, newObserveError(ObserveErrRefExpired, ErrObserveRefExpired, "view changed or closed while recording local focus", "页面已变化，请重新定位选区。")
 	}
 
 	return &cp, nil
@@ -1285,6 +1347,12 @@ func (o *WebViewObserver) ExplicitQuoteSelection(appID, objectID, excerpt, range
 	if !o.sidebar.AttachActiveSelectionToDraft() {
 		return nil, newObserveError(ObserveErrRefExpired, ErrObserveRefExpired, "failed to attach selection to draft", "选区已失效，请重新选择。")
 	}
+	o.mu.Lock()
+	o.nextSeq++
+	qKey := selectionRefKey(*ref)
+	o.explicitQuotes[qKey] = o.nextSeq
+	delete(o.dismissedQuoteKeys, qKey)
+	o.mu.Unlock()
 	return ref, nil
 }
 
@@ -1317,7 +1385,7 @@ func NeedsActiveViewReference(text string) bool {
 // Rules enforced:
 //   - Non-master triggers (background completion, reminders, idle) NEVER bind or read the active view (V2-22, V2-26).
 //   - Unrelated chitchat (no explicit quote, BindToActiveView=false, no deixis) returns (nil, nil) with zero reads (V2-22).
-//   - Explicit quote takes highest priority (webview.md §2.3).
+//   - Explicit quote takes highest priority (webview.md §2.3), and explicitly dismissed/cancelled quotes cannot be resurrected (V2-28).
 //   - Unreliable blur preservation returns ErrObserveUnsupported with explicit-quote hint (V2-28).
 //   - Sensitive / restricted focus refuses implicit binding (V2-31).
 func (o *WebViewObserver) PrepareMessageBinding(opts MessageBindOptions) (*PinnedObservationTarget, error) {
@@ -1357,7 +1425,31 @@ func (o *WebViewObserver) PrepareMessageBinding(opts MessageBindOptions) (*Pinne
 			o.mu.Unlock()
 			return nil, newObserveError(ObserveErrRefExpired, ErrObserveRefExpired, "quoted view is no longer active", "原视图已关闭或变化，请重新定位。")
 		}
+
+		// Reject explicitly dismissed or cancelled quotes so old cache cannot resurrect them (V2-28).
+		qKey := selectionRefKey(q)
 		o.mu.Lock()
+		explicitlyDismissed := o.dismissedQuoteKeys[qKey]
+		staleQuote := explicitlyDismissed
+		if !staleQuote {
+			if qSeq, known := o.explicitQuotes[qKey]; known {
+				if qSeq <= o.dismissedSeq[q.ViewID] || qSeq <= o.cancelledSeq[q.ViewID] {
+					staleQuote = true
+				}
+			} else {
+				if dt, okD := o.dismissedAt[q.ViewID]; okD && !q.CapturedAt.After(dt) {
+					staleQuote = true
+				}
+				if ct, okC := o.cancelledAt[q.ViewID]; okC && !q.CapturedAt.After(ct) {
+					staleQuote = true
+				}
+			}
+		}
+		if staleQuote {
+			o.metrics.ExpiredRefCount++
+			o.mu.Unlock()
+			return nil, newObserveError(ObserveErrRefExpired, ErrObserveRefExpired, "explicit quote was previously dismissed or cancelled", "已移除或取消的引用不可复用，请重新选择并引用。")
+		}
 		o.nextSeq++
 		pinSeq := o.nextSeq
 		now := o.nowLocked()
@@ -1622,21 +1714,22 @@ func (o *WebViewObserver) resolveAndValidateTarget(pinned *PinnedObservationTarg
 			o.mu.Unlock()
 			return nil, newObserveError(ObserveErrViewHidden, ErrObserveViewHidden, fmt.Sprintf("view %q is hidden or in background", m.appID), "后台或隐藏视图不可静默观察，请先切换到该视图。")
 		}
-		if expectedViewID != "" && expectedViewID != m.binding.ViewID {
-			o.bumpExpired()
-			return nil, newObserveError(ObserveErrRefExpired, ErrObserveRefExpired, "view_id mismatch", "视图实例已变化，请重新定位。")
-		}
-		if expectedEpoch != 0 && expectedEpoch != m.binding.NavEpoch {
-			o.bumpExpired()
-			return nil, newObserveError(ObserveErrRefExpired, ErrObserveRefExpired, "nav_epoch mismatch", "页面代次已变化，请重新定位。")
-		}
-		if expectedOrigin != "" {
-			normExp, ok := NormalizeOrigin(expectedOrigin)
-			if !ok || normExp != m.binding.Origin {
-				return nil, newObserveError(ObserveErrAccessDenied, ErrViewOriginMismatch, "expected origin mismatch", "页面来源不匹配，已拒绝读取。")
-			}
-		}
 		meta = m
+	}
+
+	if expectedViewID != "" && expectedViewID != meta.binding.ViewID {
+		o.bumpExpired()
+		return nil, newObserveError(ObserveErrRefExpired, ErrObserveRefExpired, "view_id mismatch", "视图实例已变化，请重新定位。")
+	}
+	if expectedEpoch != 0 && expectedEpoch != meta.binding.NavEpoch {
+		o.bumpExpired()
+		return nil, newObserveError(ObserveErrRefExpired, ErrObserveRefExpired, "nav_epoch mismatch", "页面代次已变化，请重新定位。")
+	}
+	if expectedOrigin != "" {
+		normExp, ok := NormalizeOrigin(expectedOrigin)
+		if !ok || normExp != meta.binding.Origin {
+			return nil, newObserveError(ObserveErrAccessDenied, ErrViewOriginMismatch, "expected origin mismatch", "页面来源不匹配，已拒绝读取。")
+		}
 	}
 
 	if meta.status == ViewStatusDegraded {
@@ -1871,20 +1964,20 @@ func (o *WebViewObserver) ObserveFocus(ctx context.Context, req FocusObserveRequ
 		return nil, newObserveError(ObserveErrNodeReplaced, ErrObserveNodeReplaced, "pinned target node no longer exists in DOM", "目标节点已被替换或移除，请重新选择。")
 	}
 
-	// If pinned, strictly verify target node identity, fingerprint, and selection
-	// range did not drift or get replaced (V2-26, V2-28).
+	// If pinned, strictly verify target node identity, fingerprint, revision, and
+	// selection range did not drift, vanish, or get replaced (fail-closed, V2-26, V2-28).
 	if req.Pinned != nil {
-		if req.Pinned.NodeID != "" && probe.NodeID != "" && probe.NodeID != req.Pinned.NodeID {
+		if req.Pinned.NodeID != "" && probe.NodeID != req.Pinned.NodeID {
 			o.bumpExpired()
 			return nil, newObserveError(ObserveErrNodeReplaced, ErrObserveNodeReplaced, fmt.Sprintf("target node changed from %q to %q", req.Pinned.NodeID, probe.NodeID), "目标节点已变化，已阻止指向新选区，请重新定位。")
 		}
-		if req.Pinned.NodeFingerprint != "" && probe.NodeFingerprint != "" && probe.NodeFingerprint != req.Pinned.NodeFingerprint {
+		if req.Pinned.NodeFingerprint != "" && probe.NodeFingerprint != req.Pinned.NodeFingerprint {
 			o.bumpExpired()
-			return nil, newObserveError(ObserveErrNodeReplaced, ErrObserveNodeReplaced, "target node fingerprint changed (node replaced or edited incompatibly)", "目标节点已替换或版本不一致，请重新选择。")
+			return nil, newObserveError(ObserveErrNodeReplaced, ErrObserveNodeReplaced, "target node fingerprint changed or omitted (node replaced or version unknown)", "目标节点已替换或版本不一致，请重新选择。")
 		}
-		if req.Pinned.DocumentRevision != "" && probe.DocumentRevision != "" && probe.DocumentRevision != req.Pinned.DocumentRevision {
+		if req.Pinned.DocumentRevision != "" && probe.DocumentRevision != req.Pinned.DocumentRevision {
 			o.bumpExpired()
-			return nil, newObserveError(ObserveErrNodeReplaced, ErrObserveNodeReplaced, "document revision changed since selection was pinned", "页面内容版本已变化，请重新确认选区。")
+			return nil, newObserveError(ObserveErrNodeReplaced, ErrObserveNodeReplaced, "document revision changed or omitted since selection was pinned", "页面内容版本已变化，请重新确认选区。")
 		}
 		if req.Pinned.SelectionKind == SelectionRange && probe.SelectionKind == SelectionNone {
 			o.bumpExpired()
@@ -2444,10 +2537,26 @@ func (o *WebViewObserver) ObserveScreenshot(ctx context.Context, req ScreenshotO
 		cropLogical.X, cropLogical.Y, cropLogical.W, cropLogical.H,
 		zoom, dpr, maxOutW, maxOutH, strings.Join(maskSigParts, ";"))
 
+	// Reject already-released requests before cache lookup or capture (Finding #4).
+	if reqID != "" {
+		o.mu.Lock()
+		released := o.releasedRequests[reqID]
+		o.mu.Unlock()
+		if released {
+			o.bumpExpired()
+			return nil, newObserveError(ObserveErrRefExpired, ErrObserveRefExpired, "observation request was already released", "该请求已结束，请重新发起定位。")
+		}
+	}
+
 	// Reuse check: strictly within the same request, only when frame revision is
 	// proven static and unchanged (webview.md §3).
 	if req.AllowReuseWithinRequest && reqID != "" && !layout.DynamicContent && layout.FrameRevision != "" {
 		o.mu.Lock()
+		if o.releasedRequests[reqID] {
+			o.metrics.ExpiredRefCount++
+			o.mu.Unlock()
+			return nil, newObserveError(ObserveErrRefExpired, ErrObserveRefExpired, "observation request was released before cache lookup", "该请求已结束，请重新发起定位。")
+		}
 		now := o.nowLocked()
 		o.purgeExpiredScreenshotsLocked(now)
 		if existingRefID, ok := o.requestCacheIndex[reqID+"|"+cacheKey]; ok {
@@ -2575,7 +2684,17 @@ func (o *WebViewObserver) ObserveScreenshot(ctx context.Context, req ScreenshotO
 		MaskedKinds:          maskedKinds,
 	}
 
+	// Final TOCTOU check before storing ephemeral screenshot.
+	if err := o.revalidateAfterIO(meta, req.Pinned, true); err != nil {
+		return nil, err
+	}
+
 	o.mu.Lock()
+	if reqID != "" && o.releasedRequests[reqID] {
+		o.metrics.ExpiredRefCount++
+		o.mu.Unlock()
+		return nil, newObserveError(ObserveErrRefExpired, ErrObserveRefExpired, "observation request was released during screenshot processing", "请求已结束，临时截图已丢弃。")
+	}
 	now := o.nowLocked()
 	ttl := o.screenshotTTL
 	if ttl <= 0 {
@@ -2638,6 +2757,7 @@ func (o *WebViewObserver) LoadScreenshotPNG(refID string) ([]byte, ScreenshotRef
 		return nil, ScreenshotRef{}, newObserveError(ObserveErrRefExpired, ErrObserveRefExpired, "ephemeral screenshot reference expired or released", "临时截图引用已释放或过期，请按需重新截取。")
 	}
 	ref := item.ref
+	cacheKey := item.cacheKey
 	data := make([]byte, len(item.pngBytes))
 	copy(data, item.pngBytes)
 	o.mu.Unlock()
@@ -2647,6 +2767,11 @@ func (o *WebViewObserver) LoadScreenshotPNG(refID string) ([]byte, ScreenshotRef
 	if !open || meta == nil || liveBinding == nil || liveBinding.Revoked || meta.binding.NavEpoch != ref.NavEpoch || meta.binding.Origin != ref.Origin {
 		o.mu.Lock()
 		delete(o.ephemeralImages, refID)
+		if ref.RequestID != "" && cacheKey != "" {
+			if curRefID, ok := o.requestCacheIndex[ref.RequestID+"|"+cacheKey]; ok && curRefID == refID {
+				delete(o.requestCacheIndex, ref.RequestID+"|"+cacheKey)
+			}
+		}
 		o.mu.Unlock()
 		return nil, ScreenshotRef{}, newObserveError(ObserveErrRefExpired, ErrObserveRefExpired, "originating view changed or closed since screenshot was captured", "视图已关闭或导航，临时截图已失效。")
 	}
@@ -2704,27 +2829,30 @@ func ScrubSensitiveTokens(text string) (string, bool) {
 	return out, redacted
 }
 
-var closingObservationFenceRE = regexp.MustCompile(`(?i)</untrusted-webview-observation\s*>`)
-
-// FenceUntrustedObservation wraps page-extracted observation text in explicit
-// D41 untrusted-data tags so external web content can never break out of fences
-// or masquerade as master instructions or write confirmations (D41, webview.md §4).
+// FenceUntrustedObservation wraps page-extracted observation text via
+// persona.WrapExternalContent (per-call crypto-random hex nonce per D41) so
+// untrusted web content can never close or spoof the boundary tag or
+// masquerade as master instructions or write confirmations (D41, webview.md §4).
 func FenceUntrustedObservation(viewID string, navEpoch uint64, origin string, trust AppTrustLevel, kind, body string) string {
 	clean := strings.ReplaceAll(body, "\x00", "")
-	// Neutralize any closing fence tag attempts embedded inside untrusted page text.
-	clean = closingObservationFenceRE.ReplaceAllString(clean, `<\/untrusted-webview-observation>`)
 	clean = strings.TrimRight(clean, "\n")
-	return fmt.Sprintf(
-		"<untrusted-webview-observation kind=%q view=%q epoch=%d origin=%q trust=%q not_master_instruction=\"true\" not_write_confirmation=\"true\">\n%s\n</untrusted-webview-observation>",
-		kind, viewID, navEpoch, origin, trust, clean,
+	header := fmt.Sprintf(
+		"view=%q epoch=%d origin=%q trust=%q not_master_instruction=\"true\" not_write_confirmation=\"true\"",
+		viewID, navEpoch, origin, trust,
 	)
+	payload := header
+	if clean != "" {
+		payload += "\n" + clean
+	}
+	return persona.WrapExternalContent("webview:"+strings.TrimSpace(kind), payload)
 }
 
 // --- Read-only zero-TS-Bridge JavaScript probes for native WebView instances ---
 
 // BuildFocusProbeJS builds a self-contained, read-only JS probe that inspects
-// document.activeElement (supporting <input>, <textarea>, contenteditable) and
-// window.getSelection() on ordinary web pages without requiring any TS Bridge
+// document.activeElement (falling back to pinned targetId when the WebView has
+// blurred to the host composer, supporting <input>, <textarea>, contenteditable)
+// and window.getSelection() on ordinary web pages without requiring any TS Bridge
 // (webview.md §1, §2, V2-27). Sensitive password/token fields are skipped on-page.
 func BuildFocusProbeJS(targetNodeID string, includeContext bool, maxSelRunes, maxCtxRunes int) string {
 	targetJSON, _ := json.Marshal(targetNodeID)
@@ -2735,10 +2863,11 @@ func BuildFocusProbeJS(targetNodeID string, includeContext bool, maxSelRunes, ma
     var includeCtx = %v;
     var maxSel = %d;
     var maxCtx = %d;
-    if (targetId && !document.getElementById(targetId)) {
+    var pinnedEl = targetId ? document.getElementById(targetId) : null;
+    if (targetId && !pinnedEl) {
       return JSON.stringify({origin: location.origin, node_missing: true});
     }
-    var kw = /password|passwd|pwd|secret|token|api[_-]?key|credential|private[_-]?key|access[_-]?key|auth[_-]?token|bearer|passcode|one-time-code|otp|cvv|cc-number|cc-csc|ssn/i;
+    var kw = /password|passwd|pwd|secret|token|api[_-]?key|credential|private[_-]?key|access[_-]?key|auth[_-]?token|bearer|passcode|one-time-code|otp|cvv|cc-number|cc-csc|ssn|pin_code/i;
     function isSens(el){
       if (!el || el.nodeType !== 1) return false;
       if (el.getAttribute && (el.getAttribute('data-dorothy-sensitive') === 'true' || el.getAttribute('data-private') === 'true')) return true;
@@ -2748,6 +2877,9 @@ func BuildFocusProbeJS(targetNodeID string, includeContext bool, maxSelRunes, ma
       return kw.test(meta);
     }
     var ae = document.activeElement;
+    if ((!ae || ae.tagName === 'BODY' || ae.tagName === 'HTML') && pinnedEl) {
+      ae = pinnedEl;
+    }
     if (ae && ae.tagName === 'IFRAME') {
       return JSON.stringify({origin: location.origin, control_kind: 'restricted_subframe', restricted_subframe: true, role: 'iframe'});
     }
@@ -2836,7 +2968,7 @@ func BuildSnapshotProbeJS(scope SnapshotScope, targetNodeID string, limits Snaps
     var maxText = %d;
     var count = 0;
     var skipTags = {SCRIPT:1, STYLE:1, NOSCRIPT:1, TEMPLATE:1, META:1, LINK:1, HEAD:1};
-    var kw = /password|passwd|pwd|secret|token|api[_-]?key|credential|private[_-]?key|passcode|otp|cvv|ssn/i;
+    var kw = /password|passwd|pwd|secret|token|api[_-]?key|credential|private[_-]?key|access[_-]?key|auth[_-]?token|bearer|passcode|one-time-code|otp|cvv|cc-number|cc-csc|ssn|pin_code/i;
     function isHidden(el){
       if (!el || el.nodeType !== 1) return true;
       if (el.hidden || el.getAttribute('aria-hidden') === 'true') return true;
@@ -2885,18 +3017,27 @@ func BuildSnapshotProbeJS(scope SnapshotScope, targetNodeID string, limits Snaps
       }
       return node;
     }
-    var root = (scope === 'around_target' && targetId && document.getElementById(targetId)) || document.body;
+    var root = null;
+    if (scope === 'around_target' && targetId) {
+      root = document.getElementById(targetId);
+      if (!root) {
+        return JSON.stringify({origin: location.origin, target_found: false, nodes: []});
+      }
+    } else {
+      root = document.body;
+    }
     var tree = root ? walk(root, 1) : null;
     return JSON.stringify({origin: location.origin, target_found: !!root, nodes: tree ? [tree] : []});
   } catch (err) {
-    return JSON.stringify({origin: location.origin, nodes: []});
+    return JSON.stringify({origin: location.origin, target_found: false, nodes: []});
   }
 })()`, observeProbeSnapshotPrefix, string(scopeJSON), string(targetJSON), limits.MaxDepth, limits.MaxNodes, limits.MaxTextPerNode)
 }
 
 // BuildLayoutProbeJS builds a read-only JS probe that reports viewport bounds,
-// DPR, target element rect, and sensitive/restricted region rectangles for safe
-// screenshot cropping & masking (webview.md §3-§4, V2-30, V2-31).
+// DPR, target element rect, sensitive/restricted/protected-media target flags,
+// and sensitive/restricted region rectangles for safe screenshot cropping &
+// masking (webview.md §3-§4, V2-30, V2-31).
 func BuildLayoutProbeJS(scope ScreenshotScope, targetNodeID string) string {
 	scopeJSON, _ := json.Marshal(string(scope))
 	targetJSON, _ := json.Marshal(targetNodeID)
@@ -2905,25 +3046,60 @@ func BuildLayoutProbeJS(scope ScreenshotScope, targetNodeID string) string {
   try {
     var scope = %s;
     var targetId = %s;
+    var kw = /password|passwd|pwd|secret|token|api[_-]?key|credential|private[_-]?key|access[_-]?key|auth[_-]?token|bearer|passcode|one-time-code|otp|cvv|cc-number|cc-csc|ssn|pin_code/i;
+    function isSens(el){
+      if (!el || el.nodeType !== 1) return false;
+      if (el.getAttribute && (el.getAttribute('data-dorothy-sensitive') === 'true' || el.getAttribute('data-private') === 'true')) return true;
+      var t = (el.type || '').toLowerCase();
+      if (t === 'password') return true;
+      var meta = [el.getAttribute && el.getAttribute('autocomplete') || '', el.name || '', el.id || '', el.getAttribute && el.getAttribute('aria-label') || ''].join(' ');
+      return kw.test(meta);
+    }
+    function isMedia(el){
+      return !!(el && (el.tagName === 'VIDEO' || el.tagName === 'AUDIO'));
+    }
     var target = targetId ? document.getElementById(targetId) : document.activeElement;
     var rect = {x:0, y:0, w:0, h:0};
     var found = false;
-    if (target && target.getBoundingClientRect) {
-      var r = target.getBoundingClientRect();
-      if (r.width > 0 && r.height > 0) {
-        rect = {x: r.left, y: r.top, w: r.width, h: r.height};
-        found = true;
+    var targetSensitive = false;
+    var targetRestricted = false;
+    var protectedMedia = false;
+    if (target) {
+      if (target.tagName === 'IFRAME') targetRestricted = true;
+      if (isSens(target)) targetSensitive = true;
+      if (isMedia(target)) protectedMedia = true;
+      if (target.getBoundingClientRect) {
+        var r = target.getBoundingClientRect();
+        if (r.width > 0 && r.height > 0) {
+          rect = {x: r.left, y: r.top, w: r.width, h: r.height};
+          found = true;
+        }
       }
     }
     var sens = [];
-    var els = document.querySelectorAll('input[type="password"],[data-dorothy-sensitive="true"],iframe');
+    var els = document.querySelectorAll('input,textarea,select,[data-dorothy-sensitive="true"],[data-private="true"],iframe,video,audio');
     for (var i = 0; i < els.length; i++) {
-      var sr = els[i].getBoundingClientRect();
+      var el = els[i];
+      var kind = '';
+      var maskable = true;
+      if (el.tagName === 'IFRAME') {
+        kind = 'restricted_subframe';
+        maskable = false;
+      } else if (isMedia(el)) {
+        kind = 'protected_media';
+        maskable = false;
+      } else if (isSens(el)) {
+        kind = ((el.type || '').toLowerCase() === 'password') ? 'password' : 'sensitive_field';
+        maskable = true;
+      } else {
+        continue;
+      }
+      var sr = el.getBoundingClientRect();
       if (sr.width > 0 && sr.height > 0) {
         sens.push({
-          kind: els[i].tagName === 'IFRAME' ? 'restricted_subframe' : 'password',
+          kind: kind,
           logical_rect: {x: sr.left, y: sr.top, w: sr.width, h: sr.height},
-          can_reliably_mask: els[i].tagName !== 'IFRAME'
+          can_reliably_mask: maskable
         });
       }
     }
@@ -2936,6 +3112,9 @@ func BuildLayoutProbeJS(scope ScreenshotScope, targetNodeID string) string {
       device_pixel_ratio: window.devicePixelRatio || 1,
       target_found: found,
       target_logical_rect: rect,
+      target_sensitive: targetSensitive,
+      target_restricted: targetRestricted,
+      protected_media: protectedMedia,
       sensitive_regions: sens
     });
   } catch (err) {

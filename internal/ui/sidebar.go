@@ -1091,13 +1091,14 @@ func (m *SidebarManager) DismissActiveSelection() {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if m.activeSelection != nil {
-		viewID := m.activeSelection.ViewID
+		dismissed := *m.activeSelection
+		viewID := dismissed.ViewID
 		if panel := m.findPanelByViewIDLocked(viewID); panel != nil {
 			panel.Selection = nil
 		}
 		m.activeSelection = nil
 		if m.observer != nil {
-			m.observer.dismissSelection(viewID)
+			m.observer.dismissSelectionRef(viewID, &dismissed)
 		}
 	}
 }
@@ -1125,10 +1126,11 @@ func (m *SidebarManager) ClearPendingDraftQuote() {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if m.pendingDraftQuote != nil {
-		viewID := m.pendingDraftQuote.ViewID
+		dismissed := *m.pendingDraftQuote
+		viewID := dismissed.ViewID
 		m.pendingDraftQuote = nil
 		if m.observer != nil {
-			m.observer.dismissSelection(viewID)
+			m.observer.dismissSelectionRef(viewID, &dismissed)
 		}
 	}
 }
