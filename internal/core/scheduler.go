@@ -138,8 +138,8 @@ func (e *Engine) reconcilePendingReminderTriggersLocked(ctx context.Context, now
 }
 
 func (e *Engine) finalizeReminderTriggerLocked(ctx context.Context, tr model.ReminderTrigger, rem model.Reminder, now time.Time) {
-	// Re-verify live reminder status before writing history, notifying, or
-	// enqueuing any follow-up so pause/cancel immediately blocks downstream steps.
+	// Re-verify live reminder and trigger status before writing history,
+	// executing external side effects, notifying, or enqueuing follow-ups.
 	curRem, found, err := e.store.GetReminder(tr.ReminderID)
 	if err != nil {
 		e.emitError(fmt.Sprintf("recheck reminder %s: %v", tr.ReminderID, err))
@@ -151,6 +151,12 @@ func (e *Engine) finalizeReminderTriggerLocked(ctx context.Context, tr model.Rem
 			e.emitReminderChangedWithTrigger(&remCopy, &skipped)
 		}
 		return
+	}
+	if latestTr, trFound, trErr := e.store.GetReminderTrigger(tr.ID); trErr == nil && trFound {
+		if latestTr.Status != model.ReminderTriggerRecorded {
+			return
+		}
+		tr = latestTr
 	}
 
 	// Idempotent history write: verify by TriggerID before appending so a crash
@@ -192,20 +198,40 @@ func (e *Engine) finalizeReminderTriggerLocked(ctx context.Context, tr model.Rem
 		})
 	}
 
-	// Deliver notification to reachable client subscribers. When zero clients
-	// are reachable, record pending_view explicitly instead of claiming read (V2-46).
 	remCopy := curRem
 	trSnapshot := tr
 	trSnapshot.HistoryMsgID = historyMsgID
-	reachable := e.broadcastDeliverCount(model.Event{
-		Kind:      model.EventReminderNotification,
-		Timestamp: now.UTC(),
-		Reminder:  &remCopy,
-		Trigger:   &trSnapshot,
-	})
-	delivery := model.ReminderDeliveryPendingView
-	if reachable > 0 {
-		delivery = model.ReminderDeliveryDelivered
+
+	markUnverified := func(intentKey, detail string, emitNotif bool) {
+		unverified, uErr := e.store.MarkReminderTriggerUnverified(
+			tr.ID,
+			historyMsgID,
+			model.ReminderDeliveryPendingView,
+			0,
+			intentKey,
+			detail,
+		)
+		if uErr != nil {
+			if !errors.Is(uErr, storage.ErrReminderTriggerSkipped) {
+				e.emitError(fmt.Sprintf("mark reminder trigger unverified %s: %v", tr.ID, uErr))
+			}
+			return
+		}
+		if emitNotif {
+			trCopy := unverified
+			if reachable := e.broadcastDeliverCount(model.Event{
+				Kind:      model.EventReminderNotification,
+				Timestamp: now.UTC(),
+				Reminder:  &remCopy,
+				Trigger:   &trCopy,
+			}); reachable > 0 {
+				if updated, dErr := e.store.RecordReminderTriggerDelivered(tr.ID, reachable); dErr == nil {
+					unverified = updated
+				}
+			}
+		}
+		e.emitReminderChangedWithTrigger(&remCopy, &unverified)
+		e.emitStatusChanged()
 	}
 
 	// Optional external side-effect path guarded by the 4-state WriteIntent ledger
@@ -220,18 +246,11 @@ func (e *Engine) finalizeReminderTriggerLocked(ctx context.Context, tr model.Rem
 		return
 	}
 	if hasIntent && existingIntent.Status == model.WorkIntentDispatchedUnverified {
-		unverified, uErr := e.store.MarkReminderTriggerUnverified(
-			tr.ID,
-			historyMsgID,
-			delivery,
-			reachable,
+		markUnverified(
 			existingIntent.Key,
 			"external_side_effect_unverified: dispatched without confirmation before restart",
+			false,
 		)
-		if uErr == nil {
-			e.emitReminderChangedWithTrigger(&remCopy, &unverified)
-			e.emitStatusChanged()
-		}
 		return
 	}
 	if hasIntent && existingIntent.Status == model.WorkIntentConfirmed {
@@ -248,18 +267,11 @@ func (e *Engine) finalizeReminderTriggerLocked(ctx context.Context, tr model.Rem
 				if prior, ok, _ := e.store.HasUnverifiedIntentForTarget("reminder.external_notify", tr.ReminderID); ok {
 					blockingKey = prior.Key
 				}
-				unverified, uErr := e.store.MarkReminderTriggerUnverified(
-					tr.ID,
-					historyMsgID,
-					delivery,
-					reachable,
+				markUnverified(
 					blockingKey,
 					"external_side_effect_unverified: blocked by prior unverified intent",
+					true,
 				)
-				if uErr == nil {
-					e.emitReminderChangedWithTrigger(&remCopy, &unverified)
-					e.emitStatusChanged()
-				}
 				return
 			}
 			e.emitError(fmt.Sprintf("begin reminder write intent %s: %v", tr.ID, bErr))
@@ -276,18 +288,11 @@ func (e *Engine) finalizeReminderTriggerLocked(ctx context.Context, tr model.Rem
 		}
 		evidence, extErr := e.reminderExternalNotifier(notifyCtx, trSnapshot)
 		if extErr != nil {
-			unverified, uErr := e.store.MarkReminderTriggerUnverified(
-				tr.ID,
-				historyMsgID,
-				delivery,
-				reachable,
+			markUnverified(
 				rec.Key,
 				fmt.Sprintf("external_side_effect_unverified: %v", extErr),
+				true,
 			)
-			if uErr == nil {
-				e.emitReminderChangedWithTrigger(&remCopy, &unverified)
-				e.emitStatusChanged()
-			}
 			return
 		}
 		_ = e.store.ConfirmWriteIntent(rec.Key, evidence)
@@ -295,34 +300,67 @@ func (e *Engine) finalizeReminderTriggerLocked(ctx context.Context, tr model.Rem
 
 	// Deterministic fixed reminders default to NeedsInference=false and NEVER
 	// enqueue QueueReminderFired or wake ACP (V2-33, V2-34). Only reminders that
-	// explicitly opt into semantic follow-up register an async follow-up item.
+	// explicitly opt into semantic follow-up atomically deduplicate & register
+	// an async follow-up item.
 	followUpQueueID := strings.TrimSpace(tr.FollowUpQueueID)
-	if curRem.NeedsInference && !e.standalone && followUpQueueID == "" {
-		// Re-check status one final time before queuing an inference follow-up.
-		if latest, ok, gErr := e.store.GetReminder(tr.ReminderID); gErr == nil && ok &&
-			latest.Status != model.ReminderPaused && latest.Status != model.ReminderCancelled {
-			qItem, qErr := e.enqueueReminderFired(tr.ReminderID, tr.ID, tr.ReminderText, tr.ScheduledAt)
-			if qErr != nil {
-				e.emitError(fmt.Sprintf("enqueue reminder follow-up %s: %v", tr.ID, qErr))
-			} else {
-				followUpQueueID = qItem.ID
+	if curRem.NeedsInference && !e.standalone {
+		qItem, newlyEnqueued, qErr := e.store.EnqueueReminderFollowUpIdempotent(
+			tr.ReminderID,
+			tr.ID,
+			reminderFiredPayload{
+				ReminderID:  tr.ReminderID,
+				TriggerID:   tr.ID,
+				ScheduledAt: tr.ScheduledAt.UTC(),
+				Text:        tr.ReminderText,
+			},
+			e.currentSegmentID(),
+			e.driverEpoch.Load(),
+		)
+		if qErr != nil {
+			if errors.Is(qErr, storage.ErrReminderTriggerSkipped) {
+				return
 			}
+			// Leave trigger unconfirmed so a transient queue error never silently drops follow-up.
+			e.emitError(fmt.Sprintf("enqueue reminder follow-up %s: %v", tr.ID, qErr))
+			return
+		}
+		followUpQueueID = qItem.ID
+		if newlyEnqueued {
+			e.signalTurn()
 		}
 	}
 
+	// Commit confirmed state FIRST (guarded against concurrent pause/delete skip),
+	// then broadcast EventReminderNotification carrying the final confirmed trigger
+	// and upgrade delivery to "delivered" only if >=1 client actually received it (V2-46).
 	confirmed, confirmErr := e.store.ConfirmReminderTrigger(
 		tr.ID,
 		historyMsgID,
-		delivery,
-		reachable,
+		model.ReminderDeliveryPendingView,
+		0,
 		followUpQueueID,
 		writeIntentKey,
 		tr.Detail,
 	)
 	if confirmErr != nil {
-		e.emitError(fmt.Sprintf("confirm reminder trigger %s: %v", tr.ID, confirmErr))
+		if !errors.Is(confirmErr, storage.ErrReminderTriggerSkipped) {
+			e.emitError(fmt.Sprintf("confirm reminder trigger %s: %v", tr.ID, confirmErr))
+		}
 		return
 	}
+
+	notifTrig := confirmed
+	if reachable := e.broadcastDeliverCount(model.Event{
+		Kind:      model.EventReminderNotification,
+		Timestamp: now.UTC(),
+		Reminder:  &remCopy,
+		Trigger:   &notifTrig,
+	}); reachable > 0 {
+		if delivered, dErr := e.store.RecordReminderTriggerDelivered(tr.ID, reachable); dErr == nil {
+			confirmed = delivered
+		}
+	}
+
 	e.emitReminderChangedWithTrigger(&remCopy, &confirmed)
 	e.emitStatusChanged()
 }
