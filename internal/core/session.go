@@ -86,16 +86,26 @@ func (e *Engine) deliverTurn(ctx context.Context, triggerKind, msgID, text strin
 	// Branch 1: Attempt to reuse or D39-restore the existing ACP session.
 	if !shouldRotate && strings.TrimSpace(seg.ACPSessionID) != "" {
 		if e.acpClient == nil || !e.acpClient.Alive() {
-			client, startErr := e.startACPClientLocked(ctx, cfg)
+			client, startErr := e.startACPClientLocked(ctx, cfg, seg.SegmentID)
 			if startErr != nil {
 				e.emitError(fmt.Sprintf("start agent: %v", startErr))
 				return startErr
 			}
 			_, restoreErr := client.RestoreSession(ctx, seg.ACPSessionID, cfg.WorkspaceDir, cfg.Harness.Model, cfg.Harness.Effort)
 			if restoreErr != nil {
-				// Restore failed: close the fresh process (it has no warm session to hand off)
-				// and fall back cleanly to segment rotation.
+				// Restore failed: revoke the attempt minted for prevSegID, persist NeedsRotation
+				// so transient rotation failures never re-enter restore on a dead session, and rotate.
+				if seg.SegmentID != "" && e.auth != nil {
+					e.auth.RevokeAttempt(seg.SegmentID, "")
+				}
 				_ = e.closeACPClientLocked()
+				if updated, uErr := e.updateSegmentState(func(st *model.SegmentState) {
+					st.ACPSessionID = ""
+					st.NeedsRotation = true
+					st.RotationReason = "restore_failed"
+				}); uErr == nil {
+					seg = updated
+				}
 				shouldRotate = true
 				reason = "restore_failed"
 			}
@@ -112,10 +122,20 @@ func (e *Engine) deliverTurn(ctx context.Context, triggerKind, msgID, text strin
 			}
 		}
 
-		// Close old ACP process only; keep managed browser alive across rotations (D33).
+		// Revoke active attempt credentials on prevSegID before closing the old process,
+		// deferring irreversible SealSegment until newSegID is durably committed.
+		if prevSegID != "" && e.auth != nil {
+			e.auth.RevokeAttempt(prevSegID, "")
+		}
 		_ = e.closeACPClientLocked()
 
-		client, startErr := e.startACPClientLocked(ctx, cfg)
+		newSegID, idErr := e.store.NextSegmentID()
+		if idErr != nil {
+			e.emitError(fmt.Sprintf("allocate segment id: %v", idErr))
+			return idErr
+		}
+
+		client, startErr := e.startACPClientLocked(ctx, cfg, newSegID)
 		if startErr != nil {
 			e.emitError(fmt.Sprintf("start agent for rotation (%s): %v", reason, startErr))
 			return startErr
@@ -123,16 +143,12 @@ func (e *Engine) deliverTurn(ctx context.Context, triggerKind, msgID, text strin
 
 		newSessionID, sessErr := client.NewSession(ctx, cfg.WorkspaceDir, cfg.Harness.Model, cfg.Harness.Effort)
 		if sessErr != nil {
+			if e.auth != nil {
+				e.auth.RevokeAttempt(newSegID, "")
+			}
 			_ = e.closeACPClientLocked()
 			e.emitError(fmt.Sprintf("create new session: %v", sessErr))
 			return sessErr
-		}
-
-		newSegID, idErr := e.store.NextSegmentID()
-		if idErr != nil {
-			_ = e.closeACPClientLocked()
-			e.emitError(fmt.Sprintf("allocate segment id: %v", idErr))
-			return idErr
 		}
 
 		seg, err = e.updateSegmentState(func(st *model.SegmentState) {
@@ -148,8 +164,15 @@ func (e *Engine) deliverTurn(ctx context.Context, triggerKind, msgID, text strin
 			st.RotationReason = ""
 		})
 		if err != nil {
+			if e.auth != nil {
+				e.auth.RevokeAttempt(newSegID, "")
+			}
+			_ = e.closeACPClientLocked()
 			e.emitError(fmt.Sprintf("save rotated segment state: %v", err))
 			return err
+		}
+		if prevSegID != "" && prevSegID != newSegID && e.auth != nil {
+			e.auth.SealSegment(prevSegID)
 		}
 		isFreshSegment = true
 
@@ -482,6 +505,9 @@ func (e *Engine) RotateNow(ctx context.Context, reason string, force bool) (mode
 		}
 	}
 
+	if seg.SegmentID != "" && e.auth != nil {
+		e.auth.SealSegment(seg.SegmentID)
+	}
 	// Close old ACP runner; never close managed browser.
 	_ = e.closeACPClientLocked()
 
@@ -505,6 +531,9 @@ func (e *Engine) handleSwitchHarness(reason string) error {
 	e.acpMu.Lock()
 	defer e.acpMu.Unlock()
 
+	if seg, segErr := e.store.GetSegmentState(); segErr == nil && seg.SegmentID != "" && e.auth != nil {
+		e.auth.SealSegment(seg.SegmentID)
+	}
 	_ = e.closeACPClientLocked()
 
 	if reason == "" {
@@ -539,7 +568,7 @@ func (e *Engine) generateHandoffLocked(ctx context.Context, sessionID string) (s
 	return strings.TrimSpace(buf.String()), nil
 }
 
-func (e *Engine) startACPClientLocked(ctx context.Context, cfg model.AppConfig) (acpclient.SessionRunner, error) {
+func (e *Engine) startACPClientLocked(ctx context.Context, cfg model.AppConfig, segmentID string) (acpclient.SessionRunner, error) {
 	if e.standalone {
 		return nil, ErrStandaloneInference
 	}
@@ -551,15 +580,23 @@ func (e *Engine) startACPClientLocked(ctx context.Context, cfg model.AppConfig) 
 	defer e.setAgentStarting(false)
 
 	ipc := e.IPCInfo()
+	doroToken := ipc.Token
+	if e.auth != nil {
+		grant, gErr := e.auth.IssueSegmentAttempt(segmentID, "", model.DefaultSegmentScope(model.SegmentRoleMain, cfg.WorkspaceDir, ""))
+		if gErr != nil {
+			return nil, gErr
+		}
+		doroToken = grant.Token
+	}
 	client := e.newACPClient()
 	err := client.Start(ctx, acpclient.StartOptions{
-		CWD:          cfg.WorkspaceDir,
-		Config:       cfg.Harness,
-		CustomAgents: cfg.CustomAgents,
-		DoroAddr:     ipc.Addr,
-		DoroToken:    ipc.Token,
-		DoroHome:     cfg.DataDir,
-		DoroBinDir:   e.doroBinDir,
+		CWD:            cfg.WorkspaceDir,
+		Config:         cfg.Harness,
+		CustomAgents:   cfg.CustomAgents,
+		DoroAddr:       ipc.Addr,
+		DoroToken:      doroToken,
+		DoroBinDir:     e.doroBinDir,
+		DoroRestricted: true,
 	})
 	if err != nil {
 		_ = client.Close()

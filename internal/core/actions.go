@@ -1,0 +1,808 @@
+package core
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net/http"
+	"reflect"
+	"strings"
+
+	"dorothy/internal/model"
+	"dorothy/internal/storage"
+)
+
+type ActionExecError struct {
+	Status  int
+	Code    string
+	Message string
+}
+
+func (e *ActionExecError) Error() string {
+	return fmt.Sprintf("%s (%d): %s", e.Code, e.Status, e.Message)
+}
+
+func fromAuthError(err *AuthError) *ActionExecError {
+	return &ActionExecError{
+		Status:  err.Status,
+		Code:    err.Code,
+		Message: err.Message,
+	}
+}
+
+// ListPermittedActions filters the single builtin ActionSpec catalog down to the
+// exact actions permitted for caller right now (D132, D135, V2-69).
+func (e *Engine) ListPermittedActions(caller model.CallerIdentity) model.ActionCatalogResponse {
+	all := model.BuiltinActionSpecs()
+	permitted := make([]model.ActionSpec, 0, len(all))
+	for _, spec := range all {
+		if e.standalone && (spec.Name == model.ActionBrowserAction || spec.Name == model.ActionSegmentRotate || spec.Name == model.ActionDreamTrigger) {
+			continue
+		}
+		if e.auth.AuthorizeAction(caller, spec, "", "", "", "") == nil {
+			permitted = append(permitted, spec)
+		}
+	}
+	return model.ActionCatalogResponse{
+		Caller:              caller,
+		Actions:             permitted,
+		SameAccountBoundary: InspectSameAccountBoundary(e.ipcPath),
+	}
+}
+
+// RegisterTask seeds or updates an in-Core managed task record for scope-bound
+// verification and reporting before full task persistence lands in P2-10 (#12).
+func (e *Engine) RegisterTask(task model.ManagedTask) model.ManagedTask {
+	e.taskMu.Lock()
+	defer e.taskMu.Unlock()
+	task.ID = strings.TrimSpace(task.ID)
+	task.Workspace = strings.TrimSpace(task.Workspace)
+	if task.Status == "" {
+		task.Status = "in_progress"
+	}
+	if task.Version <= 0 {
+		task.Version = 1
+	}
+	task.UpdatedAt = e.now().UTC()
+	e.tasks[task.ID] = task
+	return task
+}
+
+// TagMessageWorkspace associates a message ID with a project/workspace tag so
+// segment-scoped history queries isolate cross-project records (V2-69).
+func (e *Engine) TagMessageWorkspace(msgID, workspace string) {
+	e.taskMu.Lock()
+	defer e.taskMu.Unlock()
+	if strings.TrimSpace(msgID) != "" && strings.TrimSpace(workspace) != "" {
+		e.msgWorkspaces[strings.TrimSpace(msgID)] = strings.TrimSpace(workspace)
+	}
+}
+
+func (e *Engine) messageAllowedForCaller(caller model.CallerIdentity, msgID, requestedWorkspace string) bool {
+	e.taskMu.RLock()
+	msgWS := strings.TrimSpace(e.msgWorkspaces[msgID])
+	e.taskMu.RUnlock()
+
+	if reqWS := strings.TrimSpace(requestedWorkspace); reqWS != "" && msgWS != reqWS {
+		return false
+	}
+	switch caller.Kind {
+	case model.CallerSegmentAttempt:
+		if caller.Scope.IsProjectRestricted() {
+			return caller.Scope.AllowsProject(msgWS)
+		}
+	case model.CallerAppView, model.CallerReflexRule:
+		if ws := strings.TrimSpace(caller.Workspace); ws != "" {
+			return msgWS != "" && ws == msgWS
+		}
+	}
+	return true
+}
+
+// ExecuteAction is the single domain gateway for CLI, HTTP IPC, App views,
+// Batch/PTC steps, and enabled reflex rules (D102, D135, V2-69, V2-70, V2-72).
+func (e *Engine) ExecuteAction(ctx context.Context, caller model.CallerIdentity, req model.ActionInvokeRequest) (model.ActionInvokeResponse, *ActionExecError) {
+	if err := e.ensureRunning(); err != nil {
+		return model.ActionInvokeResponse{}, &ActionExecError{Status: http.StatusServiceUnavailable, Code: "engine_unavailable", Message: err.Error()}
+	}
+	spec, ok := model.LookupActionSpec(req.Action)
+	if !ok {
+		return model.ActionInvokeResponse{}, &ActionExecError{
+			Status:  http.StatusBadRequest,
+			Code:    "unknown_action",
+			Message: fmt.Sprintf("unknown doro action %q", req.Action),
+		}
+	}
+
+	targetID := strings.TrimSpace(req.TargetID)
+	targetWS := strings.TrimSpace(req.Workspace)
+
+	if spec.Object == "task" && targetID != "" {
+		e.taskMu.RLock()
+		t, exists := e.tasks[targetID]
+		e.taskMu.RUnlock()
+		if exists {
+			authWS := strings.TrimSpace(t.Workspace)
+			if targetWS != "" && targetWS != authWS {
+				return model.ActionInvokeResponse{}, &ActionExecError{
+					Status:  http.StatusForbidden,
+					Code:    "workspace_out_of_scope",
+					Message: fmt.Sprintf("task %q belongs to workspace %q, not %q", targetID, authWS, targetWS),
+				}
+			}
+			if authWS == "" && ((caller.Kind == model.CallerSegmentAttempt && caller.Scope.IsProjectRestricted()) ||
+				((caller.Kind == model.CallerAppView || caller.Kind == model.CallerReflexRule) && strings.TrimSpace(caller.Workspace) != "")) {
+				return model.ActionInvokeResponse{}, &ActionExecError{
+					Status:  http.StatusForbidden,
+					Code:    "workspace_out_of_scope",
+					Message: fmt.Sprintf("unbound task %q is outside caller workspace scope", targetID),
+				}
+			}
+			targetWS = authWS
+		}
+	}
+
+	if authErr := e.auth.AuthorizeAction(caller, spec, targetWS, targetID, req.ClaimedCaller, req.ClaimedSegment); authErr != nil {
+		return model.ActionInvokeResponse{}, fromAuthError(authErr)
+	}
+
+	source := caller.SourceLabel()
+	isExternalCaller := caller.Kind != model.CallerSegmentAttempt
+
+	switch req.Action {
+	case model.ActionList:
+		cat := e.ListPermittedActions(caller)
+		return model.ActionInvokeResponse{ID: req.ID, Action: req.Action, Source: source, Data: cat}, nil
+
+	case model.ActionStatusGet:
+		return model.ActionInvokeResponse{ID: req.ID, Action: req.Action, Source: source, Data: e.buildStatusResponse()}, nil
+
+	case model.ActionAgentList:
+		items := e.listAgents()
+		if items == nil {
+			items = []model.DiscoveredAgent{}
+		}
+		return model.ActionInvokeResponse{ID: req.ID, Action: req.Action, Source: source, Data: items}, nil
+
+	case model.ActionConfigGet:
+		cfg := e.getConfig()
+		seg, _ := e.store.GetSegmentState()
+		view := model.RedactConfigView(cfg, e.standalone, e.isConfiguredHarnessAvailable(cfg), seg.NeedsRotation)
+		return model.ActionInvokeResponse{ID: req.ID, Action: req.Action, Source: source, Data: view}, nil
+
+	case model.ActionConfigSet:
+		var patch model.ConfigSetRequest
+		if err := decodeRawParams(req.Params, &patch, true); err != nil {
+			return model.ActionInvokeResponse{}, err
+		}
+		current := e.getConfig()
+		next, effective, execErr := mergeConfigPatch(current, patch)
+		if execErr != nil {
+			return model.ActionInvokeResponse{}, execErr
+		}
+		if reflect.DeepEqual(current, next) {
+			seg, _ := e.store.GetSegmentState()
+			view := model.RedactConfigView(current, e.standalone, e.isConfiguredHarnessAvailable(current), seg.NeedsRotation)
+			return model.ActionInvokeResponse{
+				ID: req.ID, Action: req.Action, Source: source, Changed: false, Effective: "unchanged", Data: view,
+			}, nil
+		}
+		if err := e.applyConfigUpdate(next, "config_updated"); err != nil {
+			return model.ActionInvokeResponse{}, &ActionExecError{Status: http.StatusInternalServerError, Code: "config_error", Message: err.Error()}
+		}
+		updatedCfg := e.getConfig()
+		seg, _ := e.store.GetSegmentState()
+		view := model.RedactConfigView(updatedCfg, e.standalone, e.isConfiguredHarnessAvailable(updatedCfg), seg.NeedsRotation)
+		return model.ActionInvokeResponse{
+			ID: req.ID, Action: req.Action, Source: source, Changed: true, Effective: effective, Data: view,
+		}, nil
+
+	case model.ActionHistoryRecent:
+		var p struct {
+			Limit int `json:"limit"`
+		}
+		_ = decodeRawParams(req.Params, &p, false)
+		limit := p.Limit
+		if limit <= 0 {
+			limit = defaultHistoryLimit
+		}
+		if spec.ResultLimit > 0 && limit > spec.ResultLimit {
+			limit = spec.ResultLimit
+		}
+		msgs, err := e.history.Recent(limit * 2)
+		if err != nil {
+			return model.ActionInvokeResponse{}, &ActionExecError{Status: http.StatusInternalServerError, Code: "history_error", Message: err.Error()}
+		}
+		filtered := make([]model.HistoryMessage, 0, len(msgs))
+		for _, m := range msgs {
+			if e.messageAllowedForCaller(caller, m.ID, targetWS) {
+				filtered = append(filtered, m)
+			}
+		}
+		if len(filtered) > limit {
+			filtered = filtered[len(filtered)-limit:]
+		}
+		return model.ActionInvokeResponse{ID: req.ID, Action: req.Action, Source: source, Data: filtered}, nil
+
+	case model.ActionHistorySearch:
+		var p struct {
+			Query string `json:"query"`
+			Limit int    `json:"limit"`
+		}
+		if err := decodeRawParams(req.Params, &p, true); err != nil {
+			return model.ActionInvokeResponse{}, err
+		}
+		limit := p.Limit
+		if limit <= 0 {
+			limit = defaultHistoryLimit
+		}
+		if spec.ResultLimit > 0 && limit > spec.ResultLimit {
+			limit = spec.ResultLimit
+		}
+		hits, err := e.history.Search(p.Query, limit*2)
+		if err != nil {
+			return model.ActionInvokeResponse{}, &ActionExecError{Status: http.StatusInternalServerError, Code: "history_error", Message: err.Error()}
+		}
+		filtered := make([]model.HistorySearchHit, 0, len(hits))
+		for _, h := range hits {
+			if e.messageAllowedForCaller(caller, h.MsgID, targetWS) {
+				filtered = append(filtered, h)
+				if len(filtered) >= limit {
+					break
+				}
+			}
+		}
+		return model.ActionInvokeResponse{ID: req.ID, Action: req.Action, Source: source, Data: filtered}, nil
+
+	case model.ActionHistoryGet:
+		if targetID == "" {
+			return model.ActionInvokeResponse{}, &ActionExecError{Status: http.StatusBadRequest, Code: "invalid_request", Message: "message id is required"}
+		}
+		if !e.messageAllowedForCaller(caller, targetID, targetWS) {
+			return model.ActionInvokeResponse{}, &ActionExecError{Status: http.StatusForbidden, Code: "workspace_out_of_scope", Message: "history message belongs to an unauthorized workspace"}
+		}
+		msg, found, err := e.history.GetByID(targetID)
+		if err != nil {
+			return model.ActionInvokeResponse{}, &ActionExecError{Status: http.StatusInternalServerError, Code: "history_error", Message: err.Error()}
+		}
+		if !found {
+			return model.ActionInvokeResponse{}, &ActionExecError{Status: http.StatusNotFound, Code: "not_found", Message: "history message not found"}
+		}
+		return model.ActionInvokeResponse{ID: req.ID, Action: req.Action, Source: source, Data: msg}, nil
+
+	case model.ActionAgreementList:
+		var p struct {
+			All bool `json:"all"`
+		}
+		_ = decodeRawParams(req.Params, &p, false)
+		items, err := e.store.ListAgreements(p.All)
+		if err != nil {
+			return model.ActionInvokeResponse{}, &ActionExecError{Status: http.StatusInternalServerError, Code: "storage_error", Message: err.Error()}
+		}
+		if items == nil {
+			items = []model.Agreement{}
+		}
+		return model.ActionInvokeResponse{ID: req.ID, Action: req.Action, Source: source, Data: items}, nil
+
+	case model.ActionAgreementAdd:
+		var in model.AgreementAddRequest
+		if err := decodeRawParams(req.Params, &in, true); err != nil {
+			return model.ActionInvokeResponse{}, err
+		}
+		if strings.TrimSpace(in.Text) == "" {
+			return model.ActionInvokeResponse{}, &ActionExecError{Status: http.StatusBadRequest, Code: "invalid_request", Message: "agreement text is required"}
+		}
+		sourceID := strings.TrimSpace(in.SourceMsgID)
+		if sourceID == "" {
+			return model.ActionInvokeResponse{}, &ActionExecError{Status: http.StatusBadRequest, Code: "invalid_source_msg", Message: "source_msg_id is required"}
+		}
+		srcMsg, err := e.history.VerifyMasterMessage(sourceID)
+		if err != nil {
+			if errors.Is(err, storage.ErrInvalidSourceMessage) {
+				return model.ActionInvokeResponse{}, &ActionExecError{Status: http.StatusBadRequest, Code: "invalid_source_msg", Message: "source_msg_id must reference an existing master message"}
+			}
+			return model.ActionInvokeResponse{}, &ActionExecError{Status: http.StatusInternalServerError, Code: "history_error", Message: err.Error()}
+		}
+		quote := strings.TrimSpace(in.SourceQuote)
+		if quote == "" {
+			quote = srcMsg.Text
+		}
+		created, err := e.store.AddAgreement(in.Text, srcMsg.ID, quote)
+		if err != nil {
+			return model.ActionInvokeResponse{}, &ActionExecError{Status: http.StatusInternalServerError, Code: "storage_error", Message: err.Error()}
+		}
+		if isExternalCaller && caller.Kind != model.CallerLocalCLI {
+			_, _ = e.markNeedsRotation("memory_updated")
+		}
+		e.emitMemoryChanged()
+		return model.ActionInvokeResponse{ID: req.ID, Action: req.Action, Source: source, Changed: true, Data: created}, nil
+
+	case model.ActionAgreementRemove:
+		if targetID == "" {
+			return model.ActionInvokeResponse{}, &ActionExecError{Status: http.StatusBadRequest, Code: "invalid_request", Message: "agreement id is required"}
+		}
+		updated, err := e.store.RemoveAgreement(targetID)
+		if err != nil {
+			if errors.Is(err, storage.ErrNotFound) {
+				return model.ActionInvokeResponse{}, &ActionExecError{Status: http.StatusNotFound, Code: "not_found", Message: "agreement not found"}
+			}
+			return model.ActionInvokeResponse{}, &ActionExecError{Status: http.StatusInternalServerError, Code: "storage_error", Message: err.Error()}
+		}
+		if isExternalCaller && caller.Kind != model.CallerLocalCLI {
+			_, _ = e.markNeedsRotation("memory_updated")
+		}
+		e.emitMemoryChanged()
+		return model.ActionInvokeResponse{ID: req.ID, Action: req.Action, Source: source, Changed: true, Data: updated}, nil
+
+	case model.ActionCognitionList:
+		var p struct {
+			All bool `json:"all"`
+		}
+		_ = decodeRawParams(req.Params, &p, false)
+		items, err := e.store.ListCognitions(p.All)
+		if err != nil {
+			return model.ActionInvokeResponse{}, &ActionExecError{Status: http.StatusInternalServerError, Code: "storage_error", Message: err.Error()}
+		}
+		if items == nil {
+			items = []model.Cognition{}
+		}
+		return model.ActionInvokeResponse{ID: req.ID, Action: req.Action, Source: source, Data: items}, nil
+
+	case model.ActionCognitionHistory:
+		if targetID == "" {
+			return model.ActionInvokeResponse{}, &ActionExecError{Status: http.StatusBadRequest, Code: "invalid_request", Message: "cognition id is required"}
+		}
+		cog, found, err := e.store.GetCognition(targetID)
+		if err != nil {
+			return model.ActionInvokeResponse{}, &ActionExecError{Status: http.StatusInternalServerError, Code: "storage_error", Message: err.Error()}
+		}
+		if !found {
+			return model.ActionInvokeResponse{}, &ActionExecError{Status: http.StatusNotFound, Code: "not_found", Message: "cognition not found"}
+		}
+		hist := cog.History
+		if hist == nil {
+			hist = []model.CognitionVersion{}
+		}
+		return model.ActionInvokeResponse{ID: req.ID, Action: req.Action, Source: source, Data: hist}, nil
+
+	case model.ActionCognitionAdd:
+		var in model.CognitionAddRequest
+		if err := decodeRawParams(req.Params, &in, true); err != nil {
+			return model.ActionInvokeResponse{}, err
+		}
+		if strings.TrimSpace(in.Text) == "" {
+			return model.ActionInvokeResponse{}, &ActionExecError{Status: http.StatusBadRequest, Code: "invalid_request", Message: "cognition text is required"}
+		}
+		// Never trust body-supplied Source over authenticated caller identity (D134).
+		created, err := e.store.AddCognition(in.Text, in.Reason, cognitionSourceForCaller(caller), in.Pinned)
+		if err != nil {
+			return model.ActionInvokeResponse{}, &ActionExecError{Status: http.StatusInternalServerError, Code: "storage_error", Message: err.Error()}
+		}
+		if isExternalCaller && caller.Kind != model.CallerLocalCLI {
+			_, _ = e.markNeedsRotation("memory_updated")
+		}
+		e.emitMemoryChanged()
+		return model.ActionInvokeResponse{ID: req.ID, Action: req.Action, Source: source, Changed: true, Data: created}, nil
+
+	case model.ActionCognitionUpdate:
+		if targetID == "" {
+			return model.ActionInvokeResponse{}, &ActionExecError{Status: http.StatusBadRequest, Code: "invalid_request", Message: "cognition id is required"}
+		}
+		var in model.CognitionUpdateRequest
+		if err := decodeRawParams(req.Params, &in, true); err != nil {
+			return model.ActionInvokeResponse{}, err
+		}
+		if strings.TrimSpace(in.Text) == "" && in.Pinned == nil {
+			return model.ActionInvokeResponse{}, &ActionExecError{Status: http.StatusBadRequest, Code: "invalid_request", Message: "text or pinned is required"}
+		}
+		updated, err := e.store.UpdateCognition(targetID, in.Text, in.Reason, cognitionSourceForCaller(caller), in.Pinned)
+		if err != nil {
+			if errors.Is(err, storage.ErrNotFound) {
+				return model.ActionInvokeResponse{}, &ActionExecError{Status: http.StatusNotFound, Code: "not_found", Message: "cognition not found"}
+			}
+			return model.ActionInvokeResponse{}, &ActionExecError{Status: http.StatusInternalServerError, Code: "storage_error", Message: err.Error()}
+		}
+		if isExternalCaller && caller.Kind != model.CallerLocalCLI {
+			_, _ = e.markNeedsRotation("memory_updated")
+		}
+		e.emitMemoryChanged()
+		return model.ActionInvokeResponse{ID: req.ID, Action: req.Action, Source: source, Changed: true, Data: updated}, nil
+
+	case model.ActionCognitionRemove:
+		if targetID == "" {
+			return model.ActionInvokeResponse{}, &ActionExecError{Status: http.StatusBadRequest, Code: "invalid_request", Message: "cognition id is required"}
+		}
+		updated, err := e.store.RemoveCognition(targetID)
+		if err != nil {
+			if errors.Is(err, storage.ErrNotFound) {
+				return model.ActionInvokeResponse{}, &ActionExecError{Status: http.StatusNotFound, Code: "not_found", Message: "cognition not found"}
+			}
+			return model.ActionInvokeResponse{}, &ActionExecError{Status: http.StatusInternalServerError, Code: "storage_error", Message: err.Error()}
+		}
+		if isExternalCaller && caller.Kind != model.CallerLocalCLI {
+			_, _ = e.markNeedsRotation("memory_updated")
+		}
+		e.emitMemoryChanged()
+		return model.ActionInvokeResponse{ID: req.ID, Action: req.Action, Source: source, Changed: true, Data: updated}, nil
+
+	case model.ActionReminderList:
+		var p struct {
+			All bool `json:"all"`
+		}
+		_ = decodeRawParams(req.Params, &p, false)
+		items, err := e.store.ListReminders(p.All)
+		if err != nil {
+			return model.ActionInvokeResponse{}, &ActionExecError{Status: http.StatusInternalServerError, Code: "storage_error", Message: err.Error()}
+		}
+		if items == nil {
+			items = []model.Reminder{}
+		}
+		return model.ActionInvokeResponse{ID: req.ID, Action: req.Action, Source: source, Data: items}, nil
+
+	case model.ActionReminderAdd:
+		var in model.ReminderAddRequest
+		if err := decodeRawParams(req.Params, &in, true); err != nil {
+			return model.ActionInvokeResponse{}, err
+		}
+		if strings.TrimSpace(in.Text) == "" {
+			return model.ActionInvokeResponse{}, &ActionExecError{Status: http.StatusBadRequest, Code: "invalid_request", Message: "reminder text is required"}
+		}
+		fireAt, err := e.resolveReminderSchedule(in.FireAt, in.When, in.CronExpr)
+		if err != nil {
+			return model.ActionInvokeResponse{}, &ActionExecError{Status: http.StatusBadRequest, Code: "invalid_schedule", Message: err.Error()}
+		}
+		created, err := e.store.AddReminder(in.Text, fireAt, in.CronExpr)
+		if err != nil {
+			return model.ActionInvokeResponse{}, &ActionExecError{Status: http.StatusInternalServerError, Code: "storage_error", Message: err.Error()}
+		}
+		e.emitReminderChanged(&created)
+		return model.ActionInvokeResponse{ID: req.ID, Action: req.Action, Source: source, Changed: true, Data: created}, nil
+
+	case model.ActionReminderPause:
+		if targetID == "" {
+			return model.ActionInvokeResponse{}, &ActionExecError{Status: http.StatusBadRequest, Code: "invalid_request", Message: "reminder id is required"}
+		}
+		before, found, err := e.store.GetReminder(targetID)
+		if err != nil {
+			return model.ActionInvokeResponse{}, &ActionExecError{Status: http.StatusInternalServerError, Code: "storage_error", Message: err.Error()}
+		}
+		if !found {
+			return model.ActionInvokeResponse{}, &ActionExecError{Status: http.StatusNotFound, Code: "not_found", Message: "reminder not found"}
+		}
+		if before.Status == model.ReminderPaused {
+			return model.ActionInvokeResponse{ID: req.ID, Action: req.Action, Source: source, Changed: false, Data: before}, nil
+		}
+		updated, err := e.store.SetReminderStatus(targetID, model.ReminderPaused)
+		if err != nil {
+			if errors.Is(err, storage.ErrNotFound) {
+				return model.ActionInvokeResponse{}, &ActionExecError{Status: http.StatusNotFound, Code: "not_found", Message: "reminder not found"}
+			}
+			return model.ActionInvokeResponse{}, &ActionExecError{Status: http.StatusInternalServerError, Code: "storage_error", Message: err.Error()}
+		}
+		e.emitReminderChanged(&updated)
+		return model.ActionInvokeResponse{ID: req.ID, Action: req.Action, Source: source, Changed: true, Data: updated}, nil
+
+	case model.ActionReminderResume:
+		if targetID == "" {
+			return model.ActionInvokeResponse{}, &ActionExecError{Status: http.StatusBadRequest, Code: "invalid_request", Message: "reminder id is required"}
+		}
+		updated, err := e.resumeReminder(targetID)
+		if err != nil {
+			if errors.Is(err, storage.ErrNotFound) {
+				return model.ActionInvokeResponse{}, &ActionExecError{Status: http.StatusNotFound, Code: "not_found", Message: "reminder not found"}
+			}
+			return model.ActionInvokeResponse{}, &ActionExecError{Status: http.StatusBadRequest, Code: "invalid_schedule", Message: err.Error()}
+		}
+		e.emitReminderChanged(&updated)
+		return model.ActionInvokeResponse{ID: req.ID, Action: req.Action, Source: source, Changed: true, Data: updated}, nil
+
+	case model.ActionReminderDelete:
+		if targetID == "" {
+			return model.ActionInvokeResponse{}, &ActionExecError{Status: http.StatusBadRequest, Code: "invalid_request", Message: "reminder id is required"}
+		}
+		updated, err := e.store.SetReminderStatus(targetID, model.ReminderCancelled)
+		if err != nil {
+			if errors.Is(err, storage.ErrNotFound) {
+				return model.ActionInvokeResponse{}, &ActionExecError{Status: http.StatusNotFound, Code: "not_found", Message: "reminder not found"}
+			}
+			return model.ActionInvokeResponse{}, &ActionExecError{Status: http.StatusInternalServerError, Code: "storage_error", Message: err.Error()}
+		}
+		e.emitReminderChanged(&updated)
+		return model.ActionInvokeResponse{ID: req.ID, Action: req.Action, Source: source, Changed: true, Data: updated}, nil
+
+	case model.ActionTaskGet:
+		e.taskMu.RLock()
+		t, found := e.tasks[targetID]
+		e.taskMu.RUnlock()
+		if !found {
+			return model.ActionInvokeResponse{}, &ActionExecError{Status: http.StatusNotFound, Code: "not_found", Message: "task not found"}
+		}
+		return model.ActionInvokeResponse{ID: req.ID, Action: req.Action, Source: source, Data: t}, nil
+
+	case model.ActionTaskReport:
+		var in model.TaskReportRequest
+		if err := decodeRawParams(req.Params, &in, true); err != nil {
+			return model.ActionInvokeResponse{}, err
+		}
+		e.taskMu.Lock()
+		t, found := e.tasks[targetID]
+		if !found {
+			e.taskMu.Unlock()
+			return model.ActionInvokeResponse{}, &ActionExecError{Status: http.StatusNotFound, Code: "not_found", Message: "task not found"}
+		}
+		t.ProgressNote = strings.TrimSpace(in.ProgressNote)
+		t.Evidence = strings.TrimSpace(in.Evidence)
+		t.UpdatedBy = source
+		t.Version++
+		t.UpdatedAt = e.now().UTC()
+		e.tasks[targetID] = t
+		e.taskMu.Unlock()
+		return model.ActionInvokeResponse{ID: req.ID, Action: req.Action, Source: source, Changed: true, Data: t}, nil
+
+	case model.ActionTaskComplete:
+		e.taskMu.Lock()
+		t, found := e.tasks[targetID]
+		if !found {
+			e.taskMu.Unlock()
+			return model.ActionInvokeResponse{}, &ActionExecError{Status: http.StatusNotFound, Code: "not_found", Message: "task not found"}
+		}
+		t.Status = "completed"
+		t.UpdatedBy = source
+		t.Version++
+		t.UpdatedAt = e.now().UTC()
+		e.tasks[targetID] = t
+		e.taskMu.Unlock()
+		return model.ActionInvokeResponse{ID: req.ID, Action: req.Action, Source: source, Changed: true, Data: t}, nil
+
+	case model.ActionBrowserAction:
+		if e.standalone {
+			return model.ActionInvokeResponse{}, &ActionExecError{Status: http.StatusNotFound, Code: "unavailable_in_standalone", Message: "browser actions are unavailable in standalone mode"}
+		}
+		var in model.BrowserActionRequest
+		if err := decodeRawParams(req.Params, &in, true); err != nil {
+			return model.ActionInvokeResponse{}, err
+		}
+		if strings.TrimSpace(in.Action) == "" {
+			return model.ActionInvokeResponse{}, &ActionExecError{Status: http.StatusBadRequest, Code: "invalid_request", Message: "browser action is required"}
+		}
+		if e.browser == nil {
+			return model.ActionInvokeResponse{}, &ActionExecError{Status: http.StatusServiceUnavailable, Code: "browser_unavailable", Message: "browser controller is not configured"}
+		}
+		resp, err := e.browser.Execute(ctx, in)
+		e.emitStatusChanged()
+		if err != nil {
+			return model.ActionInvokeResponse{}, &ActionExecError{Status: http.StatusBadRequest, Code: "browser_error", Message: err.Error()}
+		}
+		return model.ActionInvokeResponse{ID: req.ID, Action: req.Action, Source: source, Changed: true, Data: resp}, nil
+
+	case model.ActionSegmentRotate:
+		if e.standalone {
+			return model.ActionInvokeResponse{}, &ActionExecError{Status: http.StatusNotFound, Code: "unavailable_in_standalone", Message: "segment rotation is unavailable in standalone mode"}
+		}
+		var in model.RotateRequest
+		_ = decodeRawParams(req.Params, &in, false)
+		seg, err := e.RotateNow(ctx, in.Reason, in.Force)
+		if err != nil {
+			return model.ActionInvokeResponse{}, &ActionExecError{Status: http.StatusInternalServerError, Code: "rotate_error", Message: err.Error()}
+		}
+		return model.ActionInvokeResponse{ID: req.ID, Action: req.Action, Source: source, Changed: true, Data: seg}, nil
+
+	case model.ActionDreamTrigger:
+		if e.standalone {
+			return model.ActionInvokeResponse{}, &ActionExecError{Status: http.StatusNotFound, Code: "unavailable_in_standalone", Message: ErrStandaloneInference.Error()}
+		}
+		resp, err := e.TriggerDream(ctx, true)
+		if err != nil {
+			return model.ActionInvokeResponse{}, &ActionExecError{Status: http.StatusInternalServerError, Code: "dream_error", Message: err.Error()}
+		}
+		return model.ActionInvokeResponse{ID: req.ID, Action: req.Action, Source: source, Changed: resp.Triggered, Data: resp}, nil
+
+	case model.ActionDreamCandidate:
+		var in model.DreamCandidateRequest
+		if err := decodeRawParams(req.Params, &in, true); err != nil {
+			return model.ActionInvokeResponse{}, err
+		}
+		if strings.TrimSpace(in.Text) == "" {
+			return model.ActionInvokeResponse{}, &ActionExecError{Status: http.StatusBadRequest, Code: "invalid_request", Message: "candidate text is required"}
+		}
+		e.taskMu.Lock()
+		cand := map[string]any{
+			"kind":         strings.TrimSpace(in.Kind),
+			"text":         strings.TrimSpace(in.Text),
+			"reason":       strings.TrimSpace(in.Reason),
+			"submitted_by": source,
+			"active":       false,
+		}
+		e.dreamCandidates = append(e.dreamCandidates, cand)
+		e.taskMu.Unlock()
+		return model.ActionInvokeResponse{ID: req.ID, Action: req.Action, Source: source, Changed: true, Data: cand}, nil
+
+	default:
+		return model.ActionInvokeResponse{}, &ActionExecError{Status: http.StatusBadRequest, Code: "unknown_action", Message: string(req.Action)}
+	}
+}
+
+// ExecuteActionSteps runs a bounded sequence of actions (used by Batch and PTC paths)
+// while re-verifying caller authority on every step so composite calls never widen scope
+// or survive mid-run revocation (D134, D136, D137, V2-72).
+func (e *Engine) ExecuteActionSteps(ctx context.Context, caller model.CallerIdentity, steps []model.ActionInvokeRequest, continueOnError bool) []model.ActionStepResult {
+	results := make([]model.ActionStepResult, 0, len(steps))
+	halted := false
+	for _, step := range steps {
+		if halted {
+			results = append(results, model.ActionStepResult{
+				ID:      step.ID,
+				Action:  step.Action,
+				OK:      false,
+				Skipped: true,
+			})
+			continue
+		}
+		resp, execErr := e.ExecuteAction(ctx, caller, step)
+		if execErr != nil {
+			results = append(results, model.ActionStepResult{
+				ID:        step.ID,
+				Action:    step.Action,
+				OK:        false,
+				ErrorCode: execErr.Code,
+				Error:     execErr.Message,
+			})
+			if !continueOnError || execErr.Status == http.StatusForbidden || execErr.Status == http.StatusUnauthorized {
+				halted = true
+			}
+			continue
+		}
+		results = append(results, model.ActionStepResult{
+			ID:      step.ID,
+			Action:  step.Action,
+			OK:      true,
+			Source:  resp.Source,
+			Changed: resp.Changed,
+			Data:    resp.Data,
+		})
+	}
+	return results
+}
+
+func (e *Engine) buildStatusResponse() model.StatusResponse {
+	seg, _ := e.store.GetSegmentState()
+	dream, _ := e.store.GetDreamState()
+	ags, _ := e.store.ListAgreements(false)
+	cogs, _ := e.store.ListCognitions(false)
+	rems, _ := e.store.ListReminders(false)
+	activeReminders := 0
+	for _, rem := range rems {
+		if rem.Status == model.ReminderActive {
+			activeReminders++
+		}
+	}
+	return model.StatusResponse{
+		Status:           e.runtimeStatus(),
+		Segment:          seg,
+		Dream:            dream,
+		ActiveAgreements: len(ags),
+		ActiveCognitions: len(cogs),
+		ActiveReminders:  activeReminders,
+	}
+}
+
+func (e *Engine) isConfiguredHarnessAvailable(cfg model.AppConfig) bool {
+	if e.standalone {
+		return false
+	}
+	if e.runtimeStatus().AgentConnected {
+		return true
+	}
+	if cfg.Harness.Kind == model.HarnessCustom && len(cfg.Harness.Command) > 0 {
+		return true
+	}
+	for _, ag := range e.listAgents() {
+		if ag.ID == string(cfg.Harness.Kind) && ag.Installed {
+			return true
+		}
+	}
+	return false
+}
+
+func cognitionSourceForCaller(caller model.CallerIdentity) string {
+	switch caller.Kind {
+	case model.CallerOwnerClient:
+		if caller.ID == "ui" {
+			return "ui"
+		}
+		return caller.SourceLabel()
+	case model.CallerLocalCLI:
+		return "cli"
+	case model.CallerSegmentAttempt:
+		if caller.Scope.Role == model.SegmentRoleMain {
+			return "dot"
+		}
+		return caller.SourceLabel()
+	default:
+		return caller.SourceLabel()
+	}
+}
+
+func decodeRawParams(raw json.RawMessage, dst any, required bool) *ActionExecError {
+	trimmed := strings.TrimSpace(string(raw))
+	if trimmed == "" || trimmed == "null" {
+		if required {
+			return &ActionExecError{Status: http.StatusBadRequest, Code: "invalid_json", Message: "request body is empty"}
+		}
+		return nil
+	}
+	if err := json.Unmarshal(raw, dst); err != nil {
+		return &ActionExecError{Status: http.StatusBadRequest, Code: "invalid_json", Message: fmt.Sprintf("parse json: %v", err)}
+	}
+	return nil
+}
+
+func mergeConfigPatch(base model.AppConfig, patch model.ConfigSetRequest) (model.AppConfig, string, *ActionExecError) {
+	next := cloneAppConfig(base)
+	effective := "immediate"
+
+	if patch.Theme != nil {
+		t := strings.TrimSpace(*patch.Theme)
+		if t != "system" && t != "light" && t != "dark" {
+			return model.AppConfig{}, "", &ActionExecError{Status: http.StatusBadRequest, Code: "invalid_config", Message: "theme must be system, light, or dark"}
+		}
+		next.Theme = t
+	}
+	if patch.Address != nil {
+		next.Address = model.NormalizeAddress(*patch.Address)
+	}
+	if patch.Persona != nil {
+		next.Persona = model.NormalizePersona(*patch.Persona)
+		effective = "next_segment"
+	}
+	if patch.FontSize != nil {
+		if *patch.FontSize < model.MinFontSize || *patch.FontSize > model.MaxFontSize {
+			return model.AppConfig{}, "", &ActionExecError{
+				Status:  http.StatusBadRequest,
+				Code:    "invalid_config",
+				Message: fmt.Sprintf("font_size must be between %d and %d", model.MinFontSize, model.MaxFontSize),
+			}
+		}
+		next.FontSize = model.ClampFontSize(*patch.FontSize)
+	}
+	if patch.FontFamily != nil {
+		next.FontFamily = strings.TrimSpace(*patch.FontFamily)
+	}
+	if patch.ShowThought != nil {
+		next.ShowThought = *patch.ShowThought
+	}
+	if patch.SystemNotifications != nil {
+		next.SystemNotifications = *patch.SystemNotifications
+	}
+	if patch.EnableDeepUI != nil {
+		next.EnableDeepUI = *patch.EnableDeepUI
+	}
+	if patch.Harness != nil {
+		h := model.HarnessKind(strings.TrimSpace(string(*patch.Harness)))
+		if h == "" {
+			return model.AppConfig{}, "", &ActionExecError{Status: http.StatusBadRequest, Code: "invalid_config", Message: "harness cannot be empty"}
+		}
+		next.Harness.Kind = h
+		effective = "next_segment"
+	}
+	if patch.Model != nil {
+		next.Harness.Model = strings.TrimSpace(*patch.Model)
+		effective = "next_segment"
+	}
+	if patch.Effort != nil {
+		next.Harness.Effort = strings.TrimSpace(*patch.Effort)
+		if effective == "immediate" {
+			effective = "next_turn"
+		}
+	}
+	if patch.WorkspaceDir != nil {
+		ws := strings.TrimSpace(*patch.WorkspaceDir)
+		if ws == "" {
+			return model.AppConfig{}, "", &ActionExecError{Status: http.StatusBadRequest, Code: "invalid_config", Message: "workspace_dir cannot be empty"}
+		}
+		next.WorkspaceDir = ws
+		effective = "next_segment"
+	}
+	return next, effective, nil
+}

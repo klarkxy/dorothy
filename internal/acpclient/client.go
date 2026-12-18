@@ -65,8 +65,9 @@ type StartOptions struct {
 	CustomAgents []model.CustomAgentConfig
 	DoroAddr     string
 	DoroToken    string
-	DoroHome     string
-	DoroBinDir   string
+	DoroHome       string
+	DoroBinDir     string
+	DoroRestricted bool
 	ExtraEnv     map[string]string
 	Stderr       io.Writer
 }
@@ -174,8 +175,11 @@ func (c *Client) Start(ctx context.Context, opts StartOptions) error {
 	if opts.DoroToken != "" {
 		mergedOverrides["DORO_TOKEN"] = opts.DoroToken
 	}
-	if opts.DoroHome != "" {
+	if opts.DoroHome != "" && !opts.DoroRestricted {
 		mergedOverrides["DORO_HOME"] = opts.DoroHome
+	}
+	if opts.DoroRestricted {
+		mergedOverrides[model.RestrictedCallerEnv] = "1"
 	}
 
 	childEnv := SanitizeChildEnv(
@@ -195,7 +199,11 @@ func (c *Client) Start(ctx context.Context, opts StartOptions) error {
 
 	cmd := exec.Command(exe, args...)
 	cmd.Dir = absCWD
-	cmd.Env = model.WithoutLocalOwnerToken(childEnv)
+	if opts.DoroRestricted {
+		cmd.Env = model.WithoutRestrictedEnv(childEnv)
+	} else {
+		cmd.Env = model.WithoutLocalOwnerToken(childEnv)
+	}
 	configureProcessCmd(cmd)
 
 	stdin, err := cmd.StdinPipe()
