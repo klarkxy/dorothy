@@ -6,6 +6,8 @@ Dorothy（命令行 `doro`）是一个运行在桌面端的 personal agent：一
 - 她用你本机已登录的 ACP agent（Claude Code、Codex、Gemini CLI 等）作为大脑，能力不做阉割。
 - 她记得过去（历史）、掌握现在（正在运行的定时与任务）、维护未来（约定与认知），会主动提醒和自己醒来。
 
+[Dorothy 的设计哲学](PHILOSOPHY.md)从一句「检查都过了叫我一声，先别合」讲起。换了模型，为什么还是同一个 Dot？
+
 ## 状态
 
 阶段 1（单个 bot 形态）可运行原型已完成并通过实机验收（AC-1 ～ AC-8 全通过）。设计与验收记录见 [plan/](plan/README.md) 与 [plan/p1-single-bot/progress.md](plan/p1-single-bot/progress.md)。
