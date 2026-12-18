@@ -225,11 +225,12 @@ func NewEngine(opts EngineOptions) (*Engine, error) {
 // Start opens persistence, syncs workspace persona files, recovers stranded
 // queue work, starts the local HTTP IPC server, and launches background loops.
 func (e *Engine) Start(ctx context.Context) error {
-	return e.start(ctx, nil)
+	return e.startLifeLoop(ctx, nil)
 }
 
-// start takes ownership of a pre-opened store (when supplied by StartLocal).
-func (e *Engine) start(ctx context.Context, store *storage.Store) error {
+// startLifeLoop starts Dorothy's Life Loop in both desktop and standalone modes.
+// It takes ownership of the pre-opened store when called by StartLocal.
+func (e *Engine) startLifeLoop(ctx context.Context, store *storage.Store) error {
 	e.lifeMu.Lock()
 
 	if e.closed {

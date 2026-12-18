@@ -405,7 +405,7 @@ while alive:
 
 ## 一个属于她自己的 Loop
 
-在 Dorothy 的设计中，我将这个最外层的生命循环命名为 Core Loop。
+在 Dorothy 的设计中，我将这个最外层的生命循环命名为 Life Loop。
 
 整个 Dorothy 的架构，都是从这个概念出发进行设计的。
 
