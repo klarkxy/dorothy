@@ -42,6 +42,7 @@ type SideAppDescriptor struct {
 	AllowedActions map[ViewAction]bool
 	GrantedObjects map[string]bool
 	DetailSummary  string // populated for read-only history/deepui detail cards
+	CustomHTML     string // optional host-sanitized HTML for standard MCP Apps views
 }
 
 func (d SideAppDescriptor) clone() SideAppDescriptor {
@@ -223,9 +224,10 @@ type SidebarManager struct {
 	preExpandHeight   int
 	refreshCount      int
 	wakeCount         int
-	auditLog          []ViewAuditEntry
-	onInvalidate      func()
-	nowFn             func() time.Time
+	auditLog           []ViewAuditEntry
+	onInvalidate       func()
+	lifecycleListeners []func(event, viewID, appID string, epoch uint64)
+	nowFn              func() time.Time
 }
 
 // NewSidebarManager creates a SidebarManager initialized with the built-in
@@ -280,6 +282,72 @@ func (m *SidebarManager) SetInvalidateHook(fn func()) {
 	m.mu.Lock()
 	m.onInvalidate = fn
 	m.mu.Unlock()
+}
+
+// AddLifecycleListener registers a callback invoked (without holding m.mu) when a
+// view refreshes, navigates, crashes, or closes so host bridges and view-scoped
+// polling can revoke immediately (P2-17, V2-07, V2-19, V2-24).
+func (m *SidebarManager) AddLifecycleListener(fn func(event, viewID, appID string, epoch uint64)) {
+	if fn == nil {
+		return
+	}
+	m.mu.Lock()
+	m.lifecycleListeners = append(m.lifecycleListeners, fn)
+	m.mu.Unlock()
+}
+
+func (m *SidebarManager) emitLifecycle(event, viewID, appID string, epoch uint64) {
+	m.mu.Lock()
+	listeners := make([]func(string, string, string, uint64), len(m.lifecycleListeners))
+	copy(listeners, m.lifecycleListeners)
+	m.mu.Unlock()
+	for _, fn := range listeners {
+		fn(event, viewID, appID, epoch)
+	}
+}
+
+// BindingForViewID returns a copy of the host ViewBinding for viewID (including
+// revoked bindings so callers can distinguish stale/revoked from unknown).
+func (m *SidebarManager) BindingForViewID(viewID string) (ViewBinding, bool) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	b, ok := m.bindings[strings.TrimSpace(viewID)]
+	if !ok || b == nil {
+		return ViewBinding{}, false
+	}
+	return b.Clone(), true
+}
+
+// PanelForViewID returns a snapshot of an open panel by its ViewID.
+func (m *SidebarManager) PanelForViewID(viewID string) (SideAppSnapshot, bool) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	panel := m.findPanelByViewIDLocked(strings.TrimSpace(viewID))
+	if panel == nil {
+		return SideAppSnapshot{}, false
+	}
+	return m.panelSnapshotLocked(panel), true
+}
+
+// UpdateExternalHTML updates the host-sanitized HTML document of an external
+// (e.g. MCP Apps) catalog entry and open panel before a refresh.
+func (m *SidebarManager) UpdateExternalHTML(appID, customHTML string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if desc, ok := m.catalog[appID]; ok {
+		if desc.Trust == AppTrustSystem {
+			return ErrUntrustedSystemClaim
+		}
+		desc.CustomHTML = customHTML
+		m.catalog[appID] = desc
+	}
+	if panel, ok := m.panels[appID]; ok {
+		if panel.Descriptor.Trust == AppTrustSystem {
+			return ErrUntrustedSystemClaim
+		}
+		panel.Descriptor.CustomHTML = customHTML
+	}
+	return nil
 }
 
 func (m *SidebarManager) notifyInvalidate() {
@@ -361,6 +429,7 @@ func (m *SidebarManager) OpenExternalApp(desc SideAppDescriptor, proj ViewSnapsh
 		ReadOnly:       desc.ReadOnly,
 		AllowedActions: make(map[ViewAction]bool),
 		GrantedObjects: make(map[string]bool),
+		CustomHTML:     desc.CustomHTML,
 	}
 	if sanitized.Title == "" {
 		sanitized.Title = normOrigin
@@ -548,7 +617,11 @@ func (m *SidebarManager) OpenApp(appID string, proj ViewSnapshotProjection, dark
 
 	htmlDoc := ""
 	if !urlBacked {
-		htmlDoc = RenderSampleHTML(appID, proj, dark)
+		if desc.CustomHTML != "" {
+			htmlDoc = desc.CustomHTML
+		} else {
+			htmlDoc = RenderSampleHTML(appID, proj, dark)
+		}
 	}
 	bg := "#FAF7F4"
 	if dark {
@@ -779,7 +852,11 @@ func (m *SidebarManager) RefreshApp(appID string, proj ViewSnapshotProjection, d
 
 	htmlDoc := ""
 	if !urlBacked {
-		htmlDoc = RenderSampleHTML(appID, proj, dark)
+		if desc.CustomHTML != "" {
+			htmlDoc = desc.CustomHTML
+		} else {
+			htmlDoc = RenderSampleHTML(appID, proj, dark)
+		}
 	}
 
 	if inst != nil && !inst.IsDestroyed() {
@@ -844,6 +921,7 @@ func (m *SidebarManager) RefreshApp(appID string, proj ViewSnapshotProjection, d
 			if newInst != nil {
 				newInst.Destroy()
 			}
+			m.emitLifecycle("refresh", viewID, appID, snap.NavEpoch)
 			m.notifyInvalidate()
 			return &snap, nil
 		} else {
@@ -867,6 +945,7 @@ func (m *SidebarManager) RefreshApp(appID string, proj ViewSnapshotProjection, d
 		m.mu.Unlock()
 	}
 
+	m.emitLifecycle("refresh", viewID, appID, snap.NavEpoch)
 	m.notifyInvalidate()
 	return &snap, nil
 }
@@ -908,6 +987,7 @@ func (m *SidebarManager) CloseApp(appID string) bool {
 
 	viewID := panel.Binding.ViewID
 	m.revokeBindingLocked(panel)
+	epoch := panel.Binding.NavEpoch
 	panel.Status = ViewStatusClosed
 	inst := panel.instance
 	panel.instance = nil
@@ -939,6 +1019,7 @@ func (m *SidebarManager) CloseApp(appID string) bool {
 	if inst != nil {
 		inst.Destroy()
 	}
+	m.emitLifecycle("close", viewID, appID, epoch)
 	m.notifyInvalidate()
 	return true
 }
@@ -946,10 +1027,21 @@ func (m *SidebarManager) CloseApp(appID string) bool {
 // CloseAll revokes all open view channels and destroys every mounted WebView.
 // Called during desktop window/app shutdown to prevent resource leaks.
 func (m *SidebarManager) CloseAll() {
+	type closedRec struct {
+		viewID string
+		appID  string
+		epoch  uint64
+	}
 	m.mu.Lock()
 	var instances []WebViewInstance
+	var closed []closedRec
 	for _, panel := range m.panels {
 		m.revokeBindingLocked(panel)
+		closed = append(closed, closedRec{
+			viewID: panel.Binding.ViewID,
+			appID:  panel.Descriptor.AppID,
+			epoch:  panel.Binding.NavEpoch,
+		})
 		panel.Status = ViewStatusClosed
 		if panel.instance != nil {
 			instances = append(instances, panel.instance)
@@ -967,6 +1059,9 @@ func (m *SidebarManager) CloseAll() {
 
 	for _, inst := range instances {
 		inst.Destroy()
+	}
+	for _, rec := range closed {
+		m.emitLifecycle("close", rec.viewID, rec.appID, rec.epoch)
 	}
 }
 
@@ -1363,24 +1458,34 @@ func (m *SidebarManager) handleDidNavigate(viewID, currentURL string) {
 	}
 	prevURL := strings.TrimSpace(panel.CurrentURL)
 	panel.CurrentURL = currentURL
+	appID := panel.Descriptor.AppID
 	norm, ok := NormalizeOrigin(currentURL)
 	if !ok {
 		// Navigated to an opaque origin (e.g. about:blank / data:) -> revoke channel!
 		m.bumpEpochAndClearSelectionLocked(panel, "", true)
+		epoch := panel.Binding.NavEpoch
 		m.mu.Unlock()
+		m.emitLifecycle("origin_changed", viewID, appID, epoch)
 		m.notifyInvalidate()
 		return
 	}
+	lifecycleEv := ""
 	if norm != panel.Binding.Origin {
 		// Origin changed! Immediately increment NavEpoch, revoke old token &
 		// selection, and strip previously granted actions/objects (V2-07).
 		m.bumpEpochAndClearSelectionLocked(panel, norm, true)
+		lifecycleEv = "origin_changed"
 	} else if panel.Status != ViewStatusMounting && trimmedURL != "" && trimmedURL != prevURL {
 		// Same-origin post-mount navigation invalidates prior selections and rotates
 		// the channel epoch while preserving same-origin grants (webview.md §2.4).
 		m.bumpEpochAndClearSelectionLocked(panel, norm, false)
+		lifecycleEv = "navigate"
 	}
+	epoch := panel.Binding.NavEpoch
 	m.mu.Unlock()
+	if lifecycleEv != "" {
+		m.emitLifecycle(lifecycleEv, viewID, appID, epoch)
+	}
 	m.notifyInvalidate()
 }
 
@@ -1412,7 +1517,9 @@ func (m *SidebarManager) handleRenderProcessGone(viewID, reason string) {
 		m.mu.Unlock()
 		return
 	}
+	appID := panel.Descriptor.AppID
 	m.bumpEpochAndClearSelectionLocked(panel, panel.Binding.Origin, true)
+	epoch := panel.Binding.NavEpoch
 	panel.Status = ViewStatusDegraded
 	if strings.TrimSpace(reason) == "" {
 		reason = "WebView 渲染进程异常退出"
@@ -1425,6 +1532,7 @@ func (m *SidebarManager) handleRenderProcessGone(viewID, reason string) {
 	if inst != nil {
 		inst.Destroy()
 	}
+	m.emitLifecycle("crash", viewID, appID, epoch)
 	m.notifyInvalidate()
 }
 
