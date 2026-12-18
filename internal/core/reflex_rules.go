@@ -282,12 +282,43 @@ func (e *Engine) CreateReflexGrant(caller model.CallerIdentity, req model.Reflex
 	return g, nil
 }
 
+func (e *Engine) authorizeReflexAction(caller model.CallerIdentity, act model.ActionName, targetWS, targetID string) *ActionExecError {
+	spec, ok := model.LookupActionSpec(act)
+	if !ok {
+		return &ActionExecError{Status: http.StatusInternalServerError, Code: "unknown_action", Message: string(act)}
+	}
+	if authErr := e.auth.AuthorizeAction(caller, spec, targetWS, targetID, "", ""); authErr != nil {
+		return fromAuthError(authErr)
+	}
+	return nil
+}
+
+func callerAllowsReflexWorkspace(caller model.CallerIdentity, ws string) bool {
+	ws = strings.TrimSpace(ws)
+	switch caller.Kind {
+	case model.CallerOwnerClient, model.CallerLocalCLI:
+		return true
+	case model.CallerSegmentAttempt:
+		if caller.Scope.IsProjectRestricted() {
+			return caller.Scope.AllowsProject(ws)
+		}
+		return true
+	case model.CallerAppView, model.CallerReflexRule:
+		if cws := strings.TrimSpace(caller.Workspace); cws != "" {
+			return ws != "" && ws == cws
+		}
+		return true
+	default:
+		return false
+	}
+}
+
 func (e *Engine) ListReflexGrants(caller model.CallerIdentity) ([]model.ReflexAuthGrant, *ActionExecError) {
 	if err := e.ensureRunning(); err != nil {
 		return nil, &ActionExecError{Status: http.StatusServiceUnavailable, Code: "engine_unavailable", Message: err.Error()}
 	}
-	if authErr := e.auth.ReverifyCaller(caller); authErr != nil {
-		return nil, fromAuthError(authErr)
+	if authErr := e.requireReflexOwner(caller, "reflex.grant.list"); authErr != nil {
+		return nil, authErr
 	}
 	items, err := e.store.ListReflexGrants()
 	if err != nil {
@@ -409,14 +440,20 @@ func (e *Engine) ListReflexCandidates(caller model.CallerIdentity, includeAll bo
 	if err := e.ensureRunning(); err != nil {
 		return nil, &ActionExecError{Status: http.StatusServiceUnavailable, Code: "engine_unavailable", Message: err.Error()}
 	}
-	if authErr := e.auth.ReverifyCaller(caller); authErr != nil {
-		return nil, fromAuthError(authErr)
+	if authErr := e.authorizeReflexAction(caller, model.ActionReflexCandidateList, "", ""); authErr != nil {
+		return nil, authErr
 	}
 	items, err := e.store.ListReflexCandidates(includeAll)
 	if err != nil {
 		return nil, &ActionExecError{Status: http.StatusInternalServerError, Code: "storage_error", Message: err.Error()}
 	}
-	return items, nil
+	filtered := make([]model.ReflexCandidate, 0, len(items))
+	for _, item := range items {
+		if callerAllowsReflexWorkspace(caller, item.Scope.Workspace) {
+			filtered = append(filtered, item)
+		}
+	}
+	return filtered, nil
 }
 
 func (e *Engine) PromoteReflexCandidate(caller model.CallerIdentity, candID string, req model.ReflexCandidatePromoteRequest) (model.ReflexRule, *ActionExecError) {
@@ -607,8 +644,8 @@ func (e *Engine) GetReflexRule(caller model.CallerIdentity, ruleID string) (mode
 	if err := e.ensureRunning(); err != nil {
 		return model.ReflexRule{}, &ActionExecError{Status: http.StatusServiceUnavailable, Code: "engine_unavailable", Message: err.Error()}
 	}
-	if authErr := e.auth.ReverifyCaller(caller); authErr != nil {
-		return model.ReflexRule{}, fromAuthError(authErr)
+	if authErr := e.authorizeReflexAction(caller, model.ActionReflexList, "", ruleID); authErr != nil {
+		return model.ReflexRule{}, authErr
 	}
 	rule, found, err := e.store.GetReflexRule(ruleID)
 	if err != nil {
@@ -617,6 +654,13 @@ func (e *Engine) GetReflexRule(caller model.CallerIdentity, ruleID string) (mode
 	if !found {
 		return model.ReflexRule{}, &ActionExecError{Status: http.StatusNotFound, Code: "not_found", Message: "reflex rule not found"}
 	}
+	if !callerAllowsReflexWorkspace(caller, rule.Scope.Workspace) {
+		return model.ReflexRule{}, &ActionExecError{
+			Status:  http.StatusForbidden,
+			Code:    "workspace_out_of_scope",
+			Message: fmt.Sprintf("reflex rule %q workspace %q is outside caller scope", rule.ID, rule.Scope.Workspace),
+		}
+	}
 	return rule, nil
 }
 
@@ -624,14 +668,20 @@ func (e *Engine) ListReflexRules(caller model.CallerIdentity, includeAll bool) (
 	if err := e.ensureRunning(); err != nil {
 		return nil, &ActionExecError{Status: http.StatusServiceUnavailable, Code: "engine_unavailable", Message: err.Error()}
 	}
-	if authErr := e.auth.ReverifyCaller(caller); authErr != nil {
-		return nil, fromAuthError(authErr)
+	if authErr := e.authorizeReflexAction(caller, model.ActionReflexList, "", ""); authErr != nil {
+		return nil, authErr
 	}
 	items, err := e.store.ListReflexRules(includeAll)
 	if err != nil {
 		return nil, &ActionExecError{Status: http.StatusInternalServerError, Code: "storage_error", Message: err.Error()}
 	}
-	return items, nil
+	filtered := make([]model.ReflexRule, 0, len(items))
+	for _, item := range items {
+		if callerAllowsReflexWorkspace(caller, item.Scope.Workspace) {
+			filtered = append(filtered, item)
+		}
+	}
+	return filtered, nil
 }
 
 func (e *Engine) EnableReflexRule(caller model.CallerIdentity, ruleID string, req model.ReflexRuleEnableRequest) (model.ReflexRule, *ActionExecError) {
@@ -1030,6 +1080,17 @@ func (e *Engine) RollbackReflexRule(caller model.CallerIdentity, ruleID string, 
 	candidate.Scope = target.Scope
 	candidate.Plan = target.Plan
 	candidate.Condition = cloneConditionSpec(target.Condition)
+	if candidate.Condition != nil && candidate.Condition.Kind == model.ReflexConditionPRReady {
+		candidate.WaitState = &model.ReflexWaitState{
+			Repo:           strings.TrimSpace(candidate.Condition.Repo),
+			PRNumber:       candidate.Condition.PRNumber,
+			CurrentHeadSHA: strings.TrimSpace(candidate.Condition.CurrentHeadSHA),
+			Approvals:      make(map[string]string),
+			Checks:         make(map[string]string),
+		}
+	} else {
+		candidate.WaitState = nil
+	}
 	candidate.Notification = cloneNotificationSpec(target.Notification)
 	candidate.GrantID = target.GrantID
 	candidate.ExitCondition = target.ExitCondition
@@ -1096,6 +1157,9 @@ func (e *Engine) RollbackReflexRule(caller model.CallerIdentity, ruleID string, 
 	if err := e.store.SaveReflexRule(candidate); err != nil {
 		return model.ReflexRule{}, &ActionExecError{Status: http.StatusInternalServerError, Code: "storage_error", Message: err.Error()}
 	}
+	if rule.Trigger.Kind != candidate.Trigger.Kind {
+		_, _ = e.store.CancelReflexRuleFollowUps(candidate.ID, "rollback_trigger_switched")
+	}
 	e.emitReflexRuleChanged(&candidate, nil)
 	return candidate, nil
 }
@@ -1106,8 +1170,8 @@ func (e *Engine) TestRunReflexCandidate(ctx context.Context, caller model.Caller
 	if err := e.ensureRunning(); err != nil {
 		return model.ReflexTrialReport{}, &ActionExecError{Status: http.StatusServiceUnavailable, Code: "engine_unavailable", Message: err.Error()}
 	}
-	if authErr := e.auth.ReverifyCaller(caller); authErr != nil {
-		return model.ReflexTrialReport{}, fromAuthError(authErr)
+	if authErr := e.authorizeReflexAction(caller, model.ActionReflexTestRun, "", candID); authErr != nil {
+		return model.ReflexTrialReport{}, authErr
 	}
 	cand, found, err := e.store.GetReflexCandidate(candID)
 	if err != nil {
@@ -1115,6 +1179,13 @@ func (e *Engine) TestRunReflexCandidate(ctx context.Context, caller model.Caller
 	}
 	if !found {
 		return model.ReflexTrialReport{}, &ActionExecError{Status: http.StatusNotFound, Code: "not_found", Message: "reflex candidate not found"}
+	}
+	if !callerAllowsReflexWorkspace(caller, cand.Scope.Workspace) {
+		return model.ReflexTrialReport{}, &ActionExecError{
+			Status:  http.StatusForbidden,
+			Code:    "workspace_out_of_scope",
+			Message: fmt.Sprintf("candidate %q workspace %q is outside caller scope", cand.ID, cand.Scope.Workspace),
+		}
 	}
 
 	samples := make([]model.ReflexTrialSample, 0, len(cand.Samples)+len(req.Samples))
@@ -1150,8 +1221,8 @@ func (e *Engine) TestRunReflexRule(ctx context.Context, caller model.CallerIdent
 	if err := e.ensureRunning(); err != nil {
 		return model.ReflexTrialReport{}, &ActionExecError{Status: http.StatusServiceUnavailable, Code: "engine_unavailable", Message: err.Error()}
 	}
-	if authErr := e.auth.ReverifyCaller(caller); authErr != nil {
-		return model.ReflexTrialReport{}, fromAuthError(authErr)
+	if authErr := e.authorizeReflexAction(caller, model.ActionReflexTestRun, "", ruleID); authErr != nil {
+		return model.ReflexTrialReport{}, authErr
 	}
 	rule, found, err := e.store.GetReflexRule(ruleID)
 	if err != nil {
@@ -1159,6 +1230,13 @@ func (e *Engine) TestRunReflexRule(ctx context.Context, caller model.CallerIdent
 	}
 	if !found {
 		return model.ReflexTrialReport{}, &ActionExecError{Status: http.StatusNotFound, Code: "not_found", Message: "reflex rule not found"}
+	}
+	if !callerAllowsReflexWorkspace(caller, rule.Scope.Workspace) {
+		return model.ReflexTrialReport{}, &ActionExecError{
+			Status:  http.StatusForbidden,
+			Code:    "workspace_out_of_scope",
+			Message: fmt.Sprintf("reflex rule %q workspace %q is outside caller scope", rule.ID, rule.Scope.Workspace),
+		}
 	}
 	report := e.evaluateDryRun(ctx, caller, rule, "", req.GrantID, req.Samples)
 	return report, nil
@@ -1570,11 +1648,24 @@ func planReflexRuleScheduleFire(rule model.ReflexRule, now time.Time) (storage.R
 	}
 
 	runs := make([]model.ReflexRuleRun, 0, len(remPlan.Triggers))
+	remainingFires := -1
+	if rule.ExitCondition.MaxFires > 0 {
+		remainingFires = rule.ExitCondition.MaxFires - rule.FireCount
+		if remainingFires <= 0 {
+			return storage.ReflexRuleFirePlan{}, nil
+		}
+	}
+	plannedActive := 0
 	for _, tr := range remPlan.Triggers {
 		slot := tr.ScheduledAt.UTC()
 		status := model.ReflexRuleRunRecorded
 		if tr.Status == model.ReminderTriggerSkipped {
 			status = model.ReflexRuleRunSkipped
+		} else if remainingFires >= 0 {
+			if plannedActive >= remainingFires {
+				break
+			}
+			plannedActive++
 		}
 		runs = append(runs, model.ReflexRuleRun{
 			ID:          storage.ReflexRuleScheduleRunID(rule.ID, slot),
@@ -1587,6 +1678,9 @@ func planReflexRuleScheduleFire(rule model.ReflexRule, now time.Time) (storage.R
 			Reason:      tr.Detail,
 			ModelCalls:  0,
 		})
+	}
+	if remainingFires >= 0 && plannedActive >= remainingFires {
+		nextStatus = model.ReflexRuleExpired
 	}
 
 	return storage.ReflexRuleFirePlan{
@@ -1629,8 +1723,8 @@ func (e *Engine) DispatchReflexEvent(ctx context.Context, caller model.CallerIde
 	if err := e.ensureRunning(); err != nil {
 		return model.ReflexEventDispatchResult{}, &ActionExecError{Status: http.StatusServiceUnavailable, Code: "engine_unavailable", Message: err.Error()}
 	}
-	if authErr := e.auth.ReverifyCaller(caller); authErr != nil {
-		return model.ReflexEventDispatchResult{}, fromAuthError(authErr)
+	if authErr := e.requireReflexOwner(caller, "reflex.event.dispatch"); authErr != nil {
+		return model.ReflexEventDispatchResult{}, authErr
 	}
 	if strings.TrimSpace(event.Kind) == "" {
 		return model.ReflexEventDispatchResult{}, &ActionExecError{Status: http.StatusBadRequest, Code: "invalid_request", Message: "event kind is required"}
@@ -1963,6 +2057,38 @@ func (e *Engine) recordNonExecutingRun(
 	}
 }
 
+func canonicalJSONParams(raw json.RawMessage) string {
+	trimmed := strings.TrimSpace(string(raw))
+	if trimmed == "" {
+		return ""
+	}
+	var parsed any
+	if err := json.Unmarshal(raw, &parsed); err != nil {
+		return trimmed
+	}
+	encoded, err := json.Marshal(parsed)
+	if err != nil {
+		return trimmed
+	}
+	return string(encoded)
+}
+
+func intersectGrantAndRuleTargets(grantTargets, ruleTargets []string) []string {
+	if len(grantTargets) == 0 {
+		return slices.Clone(ruleTargets)
+	}
+	if len(ruleTargets) == 0 {
+		return slices.Clone(grantTargets)
+	}
+	out := make([]string, 0, len(ruleTargets))
+	for _, t := range ruleTargets {
+		if slices.Contains(grantTargets, t) && !slices.Contains(out, t) {
+			out = append(out, t)
+		}
+	}
+	return out
+}
+
 func collectMutatingTargets(rule model.ReflexRule) []mutatingTargetOp {
 	var out []mutatingTargetOp
 	for _, st := range rule.Plan.Steps {
@@ -1985,7 +2111,7 @@ func collectMutatingTargets(rule model.ReflexRule) []mutatingTargetOp {
 		out = append(out, mutatingTargetOp{
 			targetID:   tgt,
 			action:     op,
-			paramsHash: strings.TrimSpace(string(st.Params)),
+			paramsHash: canonicalJSONParams(st.Params),
 		})
 	}
 	return out
@@ -2034,13 +2160,26 @@ func (e *Engine) finalizeReflexRuleRunLocked(
 	event *model.ReflexEvent,
 	now time.Time,
 ) (model.ReflexRuleRun, *model.ReflexEvent) {
-	// 1. Re-load latest live rule state to guard against concurrent pause/revoke/version change.
+	// 1. Re-load latest live rule state to guard against concurrent pause/revoke/version change/max_fires.
 	latestRule, found, rErr := e.store.GetReflexRule(rule.ID)
 	if rErr != nil || !found || latestRule.Status == model.ReflexRulePaused || latestRule.Status == model.ReflexRuleRevoked || latestRule.Status == model.ReflexRuleDraft || latestRule.Status == model.ReflexRuleSuperseded {
 		run.Status = model.ReflexRuleRunCancelled
 		run.Reason = "rule_paused_or_revoked"
 		if updated, uErr := e.store.UpdateReflexRuleRun(run); uErr == nil {
 			run = updated
+		}
+		return run, nil
+	}
+	if latestRule.ExitCondition.MaxFires > 0 && latestRule.FireCount >= latestRule.ExitCondition.MaxFires {
+		run.Status = model.ReflexRuleRunCancelled
+		run.Reason = "max_fires_reached"
+		if updated, uErr := e.store.UpdateReflexRuleRun(run); uErr == nil {
+			run = updated
+		}
+		if latestRule.Status != model.ReflexRuleExpired {
+			latestRule.Status = model.ReflexRuleExpired
+			latestRule.NextFireAt = time.Time{}
+			_ = e.store.SaveReflexRule(latestRule)
 		}
 		return run, nil
 	}
@@ -2066,7 +2205,16 @@ func (e *Engine) finalizeReflexRuleRunLocked(
 	// a freshly minted scoped CallerReflexRule capability derived from the live grant.
 	// Sealing the originating segment NEVER invalidates this durable owner grant (V2-77).
 	if len(rule.Plan.Steps) > 0 {
-		scopedGrant, issueErr := e.auth.IssueReflexGrant(rule.ID, rule.Scope.Workspace, effectiveActions, rule.Scope.TargetObjects)
+		effectiveWorkspace := strings.TrimSpace(rule.Scope.Workspace)
+		if effectiveWorkspace == "" {
+			if gws := strings.TrimSpace(grant.Workspace); gws != "" {
+				effectiveWorkspace = gws
+			} else if len(grant.AllowedWorkspaces) == 1 {
+				effectiveWorkspace = strings.TrimSpace(grant.AllowedWorkspaces[0])
+			}
+		}
+		effectiveTargets := intersectGrantAndRuleTargets(grant.AllowedTargets, rule.Scope.TargetObjects)
+		scopedGrant, issueErr := e.auth.IssueReflexGrant(rule.ID, effectiveWorkspace, effectiveActions, effectiveTargets)
 		if issueErr != nil {
 			run.Status = model.ReflexRuleRunFailed
 			run.Reason = fmt.Sprintf("issue reflex capability: %v", issueErr)
@@ -2388,15 +2536,16 @@ func evaluatePRReadyCondition(cond *model.ReflexConditionSpec, ev model.ReflexEv
 		return false, "head_sha_advanced", false, ""
 	}
 
+	// Require explicit commit SHA on review/check events so missing head_sha never slips past as current.
+	if evSHA == "" {
+		return false, "missing_head_sha", false, ""
+	}
 	// Reject stale commit evidence (never treat old commit approval as valid for current head_sha!).
-	if ws.CurrentHeadSHA != "" && evSHA != "" && evSHA != ws.CurrentHeadSHA {
+	if ws.CurrentHeadSHA != "" && evSHA != ws.CurrentHeadSHA {
 		return false, "stale_commit_sha", false, ""
 	}
-	if ws.CurrentHeadSHA == "" && evSHA != "" {
-		ws.CurrentHeadSHA = evSHA
-	}
 	if ws.CurrentHeadSHA == "" {
-		return false, "missing_head_sha", false, ""
+		ws.CurrentHeadSHA = evSHA
 	}
 
 	// Record structured review state or check status for CurrentHeadSHA.
@@ -2510,35 +2659,101 @@ func (e *Engine) ListReflexRuleRuns(caller model.CallerIdentity, ruleID string) 
 	if err := e.ensureRunning(); err != nil {
 		return nil, &ActionExecError{Status: http.StatusServiceUnavailable, Code: "engine_unavailable", Message: err.Error()}
 	}
-	if authErr := e.auth.ReverifyCaller(caller); authErr != nil {
-		return nil, fromAuthError(authErr)
+	if authErr := e.authorizeReflexAction(caller, model.ActionReflexRuns, "", ruleID); authErr != nil {
+		return nil, authErr
+	}
+	if rid := strings.TrimSpace(ruleID); rid != "" {
+		if rule, found, err := e.store.GetReflexRule(rid); err == nil && found && !callerAllowsReflexWorkspace(caller, rule.Scope.Workspace) {
+			return nil, &ActionExecError{
+				Status:  http.StatusForbidden,
+				Code:    "workspace_out_of_scope",
+				Message: fmt.Sprintf("reflex rule %q workspace %q is outside caller scope", rule.ID, rule.Scope.Workspace),
+			}
+		}
 	}
 	items, err := e.store.ListReflexRuleRuns(ruleID)
 	if err != nil {
 		return nil, &ActionExecError{Status: http.StatusInternalServerError, Code: "storage_error", Message: err.Error()}
 	}
-	return items, nil
+	return e.filterReflexRunsByWorkspace(caller, items), nil
 }
 
 func (e *Engine) ListReflexPendingJudgments(caller model.CallerIdentity, ruleID string) ([]model.ReflexPendingJudgment, *ActionExecError) {
 	if err := e.ensureRunning(); err != nil {
 		return nil, &ActionExecError{Status: http.StatusServiceUnavailable, Code: "engine_unavailable", Message: err.Error()}
 	}
-	if authErr := e.auth.ReverifyCaller(caller); authErr != nil {
-		return nil, fromAuthError(authErr)
+	if authErr := e.authorizeReflexAction(caller, model.ActionReflexRuns, "", ruleID); authErr != nil {
+		return nil, authErr
+	}
+	if rid := strings.TrimSpace(ruleID); rid != "" {
+		if rule, found, err := e.store.GetReflexRule(rid); err == nil && found && !callerAllowsReflexWorkspace(caller, rule.Scope.Workspace) {
+			return nil, &ActionExecError{
+				Status:  http.StatusForbidden,
+				Code:    "workspace_out_of_scope",
+				Message: fmt.Sprintf("reflex rule %q workspace %q is outside caller scope", rule.ID, rule.Scope.Workspace),
+			}
+		}
 	}
 	items, err := e.store.ListReflexPendingJudgments(ruleID)
 	if err != nil {
 		return nil, &ActionExecError{Status: http.StatusInternalServerError, Code: "storage_error", Message: err.Error()}
 	}
-	return items, nil
+	return e.filterReflexJudgmentsByWorkspace(caller, items), nil
+}
+
+func (e *Engine) filterReflexRunsByWorkspace(caller model.CallerIdentity, items []model.ReflexRuleRun) []model.ReflexRuleRun {
+	if caller.Kind == model.CallerOwnerClient || caller.Kind == model.CallerLocalCLI {
+		return items
+	}
+	ruleWS := make(map[string]string)
+	if rules, err := e.store.ListReflexRules(true); err == nil {
+		for _, r := range rules {
+			ruleWS[r.ID] = r.Scope.Workspace
+		}
+	}
+	filtered := make([]model.ReflexRuleRun, 0, len(items))
+	for _, item := range items {
+		if callerAllowsReflexWorkspace(caller, ruleWS[item.RuleID]) {
+			filtered = append(filtered, item)
+		}
+	}
+	return filtered
+}
+
+func (e *Engine) filterReflexJudgmentsByWorkspace(caller model.CallerIdentity, items []model.ReflexPendingJudgment) []model.ReflexPendingJudgment {
+	if caller.Kind == model.CallerOwnerClient || caller.Kind == model.CallerLocalCLI {
+		return items
+	}
+	ruleWS := make(map[string]string)
+	if rules, err := e.store.ListReflexRules(true); err == nil {
+		for _, r := range rules {
+			ruleWS[r.ID] = r.Scope.Workspace
+		}
+	}
+	filtered := make([]model.ReflexPendingJudgment, 0, len(items))
+	for _, item := range items {
+		if callerAllowsReflexWorkspace(caller, ruleWS[item.RuleID]) {
+			filtered = append(filtered, item)
+		}
+	}
+	return filtered
 }
 
 // --- IPC Route Registration ---
 
+func (e *Engine) withReflexCallerAuth(next authedIPCHandler) http.HandlerFunc {
+	return e.withCallerAuth(func(w http.ResponseWriter, r *http.Request, caller model.CallerIdentity) {
+		if spoofErr := e.auth.VerifyIdentityClaims(caller, r.Header.Get("X-Doro-Caller"), r.Header.Get("X-Doro-Segment")); spoofErr != nil {
+			writeIPCError(w, spoofErr.Status, spoofErr.Code, spoofErr.Message)
+			return
+		}
+		next(w, r, caller)
+	})
+}
+
 func (e *Engine) registerReflexRuleRoutes(mux *http.ServeMux) {
 	// Durable authorization grants
-	mux.HandleFunc("GET /v1/reflex/grants", e.withCallerAuth(func(w http.ResponseWriter, r *http.Request, caller model.CallerIdentity) {
+	mux.HandleFunc("GET /v1/reflex/grants", e.withReflexCallerAuth(func(w http.ResponseWriter, r *http.Request, caller model.CallerIdentity) {
 		items, execErr := e.ListReflexGrants(caller)
 		if execErr != nil {
 			writeIPCError(w, execErr.Status, execErr.Code, execErr.Message)
@@ -2546,7 +2761,7 @@ func (e *Engine) registerReflexRuleRoutes(mux *http.ServeMux) {
 		}
 		writeIPCJSON(w, http.StatusOK, items)
 	}))
-	mux.HandleFunc("POST /v1/reflex/grants", e.withCallerAuth(func(w http.ResponseWriter, r *http.Request, caller model.CallerIdentity) {
+	mux.HandleFunc("POST /v1/reflex/grants", e.withReflexCallerAuth(func(w http.ResponseWriter, r *http.Request, caller model.CallerIdentity) {
 		var req model.ReflexGrantCreateRequest
 		if err := decodeIPCJSON(r, &req); err != nil {
 			writeIPCError(w, http.StatusBadRequest, "invalid_json", err.Error())
@@ -2559,7 +2774,7 @@ func (e *Engine) registerReflexRuleRoutes(mux *http.ServeMux) {
 		}
 		writeIPCJSON(w, http.StatusCreated, g)
 	}))
-	mux.HandleFunc("POST /v1/reflex/grants/{id}/revoke", e.withCallerAuth(func(w http.ResponseWriter, r *http.Request, caller model.CallerIdentity) {
+	mux.HandleFunc("POST /v1/reflex/grants/{id}/revoke", e.withReflexCallerAuth(func(w http.ResponseWriter, r *http.Request, caller model.CallerIdentity) {
 		var req model.ReflexRuleReasonRequest
 		_ = decodeIPCJSONOptional(r, &req)
 		g, execErr := e.RevokeReflexGrant(caller, r.PathValue("id"), req.Reason)
@@ -2569,7 +2784,7 @@ func (e *Engine) registerReflexRuleRoutes(mux *http.ServeMux) {
 		}
 		writeIPCJSON(w, http.StatusOK, g)
 	}))
-	mux.HandleFunc("POST /v1/reflex/grants/{id}/narrow", e.withCallerAuth(func(w http.ResponseWriter, r *http.Request, caller model.CallerIdentity) {
+	mux.HandleFunc("POST /v1/reflex/grants/{id}/narrow", e.withReflexCallerAuth(func(w http.ResponseWriter, r *http.Request, caller model.CallerIdentity) {
 		var req model.ReflexGrantNarrowRequest
 		if err := decodeIPCJSON(r, &req); err != nil {
 			writeIPCError(w, http.StatusBadRequest, "invalid_json", err.Error())
@@ -2584,7 +2799,7 @@ func (e *Engine) registerReflexRuleRoutes(mux *http.ServeMux) {
 	}))
 
 	// Isolated reflex candidates
-	mux.HandleFunc("GET /v1/reflex/candidates", e.withCallerAuth(func(w http.ResponseWriter, r *http.Request, caller model.CallerIdentity) {
+	mux.HandleFunc("GET /v1/reflex/candidates", e.withReflexCallerAuth(func(w http.ResponseWriter, r *http.Request, caller model.CallerIdentity) {
 		items, execErr := e.ListReflexCandidates(caller, parseBoolQuery(r, "all"))
 		if execErr != nil {
 			writeIPCError(w, execErr.Status, execErr.Code, execErr.Message)
@@ -2592,7 +2807,7 @@ func (e *Engine) registerReflexRuleRoutes(mux *http.ServeMux) {
 		}
 		writeIPCJSON(w, http.StatusOK, items)
 	}))
-	mux.HandleFunc("POST /v1/reflex/candidates", e.withCallerAuth(func(w http.ResponseWriter, r *http.Request, caller model.CallerIdentity) {
+	mux.HandleFunc("POST /v1/reflex/candidates", e.withReflexCallerAuth(func(w http.ResponseWriter, r *http.Request, caller model.CallerIdentity) {
 		var req model.ReflexCandidateCreateRequest
 		if err := decodeIPCJSON(r, &req); err != nil {
 			writeIPCError(w, http.StatusBadRequest, "invalid_json", err.Error())
@@ -2605,7 +2820,7 @@ func (e *Engine) registerReflexRuleRoutes(mux *http.ServeMux) {
 		}
 		writeIPCJSON(w, http.StatusCreated, cand)
 	}))
-	mux.HandleFunc("POST /v1/reflex/candidates/{id}/test-run", e.withCallerAuth(func(w http.ResponseWriter, r *http.Request, caller model.CallerIdentity) {
+	mux.HandleFunc("POST /v1/reflex/candidates/{id}/test-run", e.withReflexCallerAuth(func(w http.ResponseWriter, r *http.Request, caller model.CallerIdentity) {
 		var req model.ReflexTrialRequest
 		_ = decodeIPCJSONOptional(r, &req)
 		rep, execErr := e.TestRunReflexCandidate(r.Context(), caller, r.PathValue("id"), req)
@@ -2615,7 +2830,7 @@ func (e *Engine) registerReflexRuleRoutes(mux *http.ServeMux) {
 		}
 		writeIPCJSON(w, http.StatusOK, rep)
 	}))
-	mux.HandleFunc("POST /v1/reflex/candidates/{id}/promote", e.withCallerAuth(func(w http.ResponseWriter, r *http.Request, caller model.CallerIdentity) {
+	mux.HandleFunc("POST /v1/reflex/candidates/{id}/promote", e.withReflexCallerAuth(func(w http.ResponseWriter, r *http.Request, caller model.CallerIdentity) {
 		var req model.ReflexCandidatePromoteRequest
 		_ = decodeIPCJSONOptional(r, &req)
 		rule, execErr := e.PromoteReflexCandidate(caller, r.PathValue("id"), req)
@@ -2627,7 +2842,7 @@ func (e *Engine) registerReflexRuleRoutes(mux *http.ServeMux) {
 	}))
 
 	// Persistent versioned reflex rules
-	mux.HandleFunc("GET /v1/reflex/rules", e.withCallerAuth(func(w http.ResponseWriter, r *http.Request, caller model.CallerIdentity) {
+	mux.HandleFunc("GET /v1/reflex/rules", e.withReflexCallerAuth(func(w http.ResponseWriter, r *http.Request, caller model.CallerIdentity) {
 		items, execErr := e.ListReflexRules(caller, parseBoolQuery(r, "all"))
 		if execErr != nil {
 			writeIPCError(w, execErr.Status, execErr.Code, execErr.Message)
@@ -2635,7 +2850,7 @@ func (e *Engine) registerReflexRuleRoutes(mux *http.ServeMux) {
 		}
 		writeIPCJSON(w, http.StatusOK, items)
 	}))
-	mux.HandleFunc("POST /v1/reflex/rules", e.withCallerAuth(func(w http.ResponseWriter, r *http.Request, caller model.CallerIdentity) {
+	mux.HandleFunc("POST /v1/reflex/rules", e.withReflexCallerAuth(func(w http.ResponseWriter, r *http.Request, caller model.CallerIdentity) {
 		var req model.ReflexRuleCreateRequest
 		if err := decodeIPCJSON(r, &req); err != nil {
 			writeIPCError(w, http.StatusBadRequest, "invalid_json", err.Error())
@@ -2648,7 +2863,7 @@ func (e *Engine) registerReflexRuleRoutes(mux *http.ServeMux) {
 		}
 		writeIPCJSON(w, http.StatusCreated, rule)
 	}))
-	mux.HandleFunc("GET /v1/reflex/rules/{id}", e.withCallerAuth(func(w http.ResponseWriter, r *http.Request, caller model.CallerIdentity) {
+	mux.HandleFunc("GET /v1/reflex/rules/{id}", e.withReflexCallerAuth(func(w http.ResponseWriter, r *http.Request, caller model.CallerIdentity) {
 		rule, execErr := e.GetReflexRule(caller, r.PathValue("id"))
 		if execErr != nil {
 			writeIPCError(w, execErr.Status, execErr.Code, execErr.Message)
@@ -2656,7 +2871,7 @@ func (e *Engine) registerReflexRuleRoutes(mux *http.ServeMux) {
 		}
 		writeIPCJSON(w, http.StatusOK, rule)
 	}))
-	mux.HandleFunc("POST /v1/reflex/rules/{id}/test-run", e.withCallerAuth(func(w http.ResponseWriter, r *http.Request, caller model.CallerIdentity) {
+	mux.HandleFunc("POST /v1/reflex/rules/{id}/test-run", e.withReflexCallerAuth(func(w http.ResponseWriter, r *http.Request, caller model.CallerIdentity) {
 		var req model.ReflexTrialRequest
 		_ = decodeIPCJSONOptional(r, &req)
 		rep, execErr := e.TestRunReflexRule(r.Context(), caller, r.PathValue("id"), req)
@@ -2666,7 +2881,7 @@ func (e *Engine) registerReflexRuleRoutes(mux *http.ServeMux) {
 		}
 		writeIPCJSON(w, http.StatusOK, rep)
 	}))
-	mux.HandleFunc("POST /v1/reflex/rules/{id}/enable", e.withCallerAuth(func(w http.ResponseWriter, r *http.Request, caller model.CallerIdentity) {
+	mux.HandleFunc("POST /v1/reflex/rules/{id}/enable", e.withReflexCallerAuth(func(w http.ResponseWriter, r *http.Request, caller model.CallerIdentity) {
 		var req model.ReflexRuleEnableRequest
 		_ = decodeIPCJSONOptional(r, &req)
 		rule, execErr := e.EnableReflexRule(caller, r.PathValue("id"), req)
@@ -2676,7 +2891,7 @@ func (e *Engine) registerReflexRuleRoutes(mux *http.ServeMux) {
 		}
 		writeIPCJSON(w, http.StatusOK, rule)
 	}))
-	mux.HandleFunc("POST /v1/reflex/rules/{id}/update", e.withCallerAuth(func(w http.ResponseWriter, r *http.Request, caller model.CallerIdentity) {
+	mux.HandleFunc("POST /v1/reflex/rules/{id}/update", e.withReflexCallerAuth(func(w http.ResponseWriter, r *http.Request, caller model.CallerIdentity) {
 		var req model.ReflexRuleUpdateRequest
 		if err := decodeIPCJSON(r, &req); err != nil {
 			writeIPCError(w, http.StatusBadRequest, "invalid_json", err.Error())
@@ -2689,7 +2904,7 @@ func (e *Engine) registerReflexRuleRoutes(mux *http.ServeMux) {
 		}
 		writeIPCJSON(w, http.StatusOK, rule)
 	}))
-	mux.HandleFunc("POST /v1/reflex/rules/{id}/pause", e.withCallerAuth(func(w http.ResponseWriter, r *http.Request, caller model.CallerIdentity) {
+	mux.HandleFunc("POST /v1/reflex/rules/{id}/pause", e.withReflexCallerAuth(func(w http.ResponseWriter, r *http.Request, caller model.CallerIdentity) {
 		var req model.ReflexRuleReasonRequest
 		_ = decodeIPCJSONOptional(r, &req)
 		rule, execErr := e.PauseReflexRule(caller, r.PathValue("id"), req.Reason)
@@ -2699,7 +2914,7 @@ func (e *Engine) registerReflexRuleRoutes(mux *http.ServeMux) {
 		}
 		writeIPCJSON(w, http.StatusOK, rule)
 	}))
-	mux.HandleFunc("POST /v1/reflex/rules/{id}/resume", e.withCallerAuth(func(w http.ResponseWriter, r *http.Request, caller model.CallerIdentity) {
+	mux.HandleFunc("POST /v1/reflex/rules/{id}/resume", e.withReflexCallerAuth(func(w http.ResponseWriter, r *http.Request, caller model.CallerIdentity) {
 		var req model.ReflexRuleReasonRequest
 		_ = decodeIPCJSONOptional(r, &req)
 		rule, execErr := e.ResumeReflexRule(caller, r.PathValue("id"), req.Reason)
@@ -2709,7 +2924,7 @@ func (e *Engine) registerReflexRuleRoutes(mux *http.ServeMux) {
 		}
 		writeIPCJSON(w, http.StatusOK, rule)
 	}))
-	mux.HandleFunc("POST /v1/reflex/rules/{id}/rollback", e.withCallerAuth(func(w http.ResponseWriter, r *http.Request, caller model.CallerIdentity) {
+	mux.HandleFunc("POST /v1/reflex/rules/{id}/rollback", e.withReflexCallerAuth(func(w http.ResponseWriter, r *http.Request, caller model.CallerIdentity) {
 		var req model.ReflexRuleRollbackRequest
 		if err := decodeIPCJSON(r, &req); err != nil {
 			writeIPCError(w, http.StatusBadRequest, "invalid_json", err.Error())
@@ -2722,7 +2937,7 @@ func (e *Engine) registerReflexRuleRoutes(mux *http.ServeMux) {
 		}
 		writeIPCJSON(w, http.StatusOK, rule)
 	}))
-	mux.HandleFunc("POST /v1/reflex/rules/{id}/revoke", e.withCallerAuth(func(w http.ResponseWriter, r *http.Request, caller model.CallerIdentity) {
+	mux.HandleFunc("POST /v1/reflex/rules/{id}/revoke", e.withReflexCallerAuth(func(w http.ResponseWriter, r *http.Request, caller model.CallerIdentity) {
 		var req model.ReflexRuleReasonRequest
 		_ = decodeIPCJSONOptional(r, &req)
 		rule, execErr := e.RevokeReflexRule(caller, r.PathValue("id"), req.Reason)
@@ -2732,7 +2947,7 @@ func (e *Engine) registerReflexRuleRoutes(mux *http.ServeMux) {
 		}
 		writeIPCJSON(w, http.StatusOK, rule)
 	}))
-	mux.HandleFunc("GET /v1/reflex/rules/{id}/runs", e.withCallerAuth(func(w http.ResponseWriter, r *http.Request, caller model.CallerIdentity) {
+	mux.HandleFunc("GET /v1/reflex/rules/{id}/runs", e.withReflexCallerAuth(func(w http.ResponseWriter, r *http.Request, caller model.CallerIdentity) {
 		items, execErr := e.ListReflexRuleRuns(caller, r.PathValue("id"))
 		if execErr != nil {
 			writeIPCError(w, execErr.Status, execErr.Code, execErr.Message)
@@ -2742,7 +2957,7 @@ func (e *Engine) registerReflexRuleRoutes(mux *http.ServeMux) {
 	}))
 
 	// Persistent rule run ledger, events, and pending judgments
-	mux.HandleFunc("GET /v1/reflex/runs", e.withCallerAuth(func(w http.ResponseWriter, r *http.Request, caller model.CallerIdentity) {
+	mux.HandleFunc("GET /v1/reflex/runs", e.withReflexCallerAuth(func(w http.ResponseWriter, r *http.Request, caller model.CallerIdentity) {
 		items, execErr := e.ListReflexRuleRuns(caller, strings.TrimSpace(r.URL.Query().Get("rule_id")))
 		if execErr != nil {
 			writeIPCError(w, execErr.Status, execErr.Code, execErr.Message)
@@ -2750,7 +2965,7 @@ func (e *Engine) registerReflexRuleRoutes(mux *http.ServeMux) {
 		}
 		writeIPCJSON(w, http.StatusOK, items)
 	}))
-	mux.HandleFunc("POST /v1/reflex/events", e.withCallerAuth(func(w http.ResponseWriter, r *http.Request, caller model.CallerIdentity) {
+	mux.HandleFunc("POST /v1/reflex/events", e.withReflexCallerAuth(func(w http.ResponseWriter, r *http.Request, caller model.CallerIdentity) {
 		var ev model.ReflexEvent
 		if err := decodeIPCJSON(r, &ev); err != nil {
 			writeIPCError(w, http.StatusBadRequest, "invalid_json", err.Error())
@@ -2763,7 +2978,7 @@ func (e *Engine) registerReflexRuleRoutes(mux *http.ServeMux) {
 		}
 		writeIPCJSON(w, http.StatusOK, res)
 	}))
-	mux.HandleFunc("GET /v1/reflex/judgments", e.withCallerAuth(func(w http.ResponseWriter, r *http.Request, caller model.CallerIdentity) {
+	mux.HandleFunc("GET /v1/reflex/judgments", e.withReflexCallerAuth(func(w http.ResponseWriter, r *http.Request, caller model.CallerIdentity) {
 		items, execErr := e.ListReflexPendingJudgments(caller, strings.TrimSpace(r.URL.Query().Get("rule_id")))
 		if execErr != nil {
 			writeIPCError(w, execErr.Status, execErr.Code, execErr.Message)

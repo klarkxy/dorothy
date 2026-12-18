@@ -181,25 +181,45 @@ func (s *Store) NarrowReflexGrant(id string, req model.ReflexGrantNarrowRequest)
 			g.AllowedActions = slices.Clone(req.AllowedActions)
 		}
 		if req.AllowedWorkspaces != nil {
+			wasRestricted := strings.TrimSpace(g.Workspace) != "" || len(g.AllowedWorkspaces) > 0
+			cleaned := make([]string, 0, len(req.AllowedWorkspaces))
 			for _, ws := range req.AllowedWorkspaces {
+				ws = strings.TrimSpace(ws)
+				if ws == "" {
+					continue
+				}
 				if !g.AllowsWorkspace(ws) {
 					return fmt.Errorf("%w: workspace %q was not in original grant", ErrGrantWideningRejected, ws)
 				}
+				cleaned = append(cleaned, ws)
 			}
-			g.AllowedWorkspaces = slices.Clone(req.AllowedWorkspaces)
-			if len(g.AllowedWorkspaces) == 1 {
-				g.Workspace = g.AllowedWorkspaces[0]
+			if len(cleaned) == 0 && wasRestricted {
+				return fmt.Errorf("%w: cannot clear workspace restriction to unrestricted", ErrGrantWideningRejected)
+			}
+			g.AllowedWorkspaces = cleaned
+			if len(cleaned) == 1 {
+				g.Workspace = cleaned[0]
 			} else {
 				g.Workspace = ""
 			}
 		}
 		if req.AllowedTargets != nil {
+			wasRestricted := len(g.AllowedTargets) > 0
+			cleaned := make([]string, 0, len(req.AllowedTargets))
 			for _, tgt := range req.AllowedTargets {
+				tgt = strings.TrimSpace(tgt)
+				if tgt == "" {
+					continue
+				}
 				if !g.AllowsTarget(tgt) {
 					return fmt.Errorf("%w: target %q was not in original grant", ErrGrantWideningRejected, tgt)
 				}
+				cleaned = append(cleaned, tgt)
 			}
-			g.AllowedTargets = slices.Clone(req.AllowedTargets)
+			if len(cleaned) == 0 && wasRestricted {
+				return fmt.Errorf("%w: cannot clear target restriction to unrestricted", ErrGrantWideningRejected)
+			}
+			g.AllowedTargets = cleaned
 		}
 		g.UpdatedAt = s.now()
 		if err := putJSON(b, key, g); err != nil {
