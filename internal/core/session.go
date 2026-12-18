@@ -163,6 +163,7 @@ func (e *Engine) deliverTurn(ctx context.Context, triggerKind, msgID, text strin
 	// Branch 2: Rotate into a fresh ACP segment with 3-tense wakeup and D165 Summary Spine.
 	if shouldRotate {
 		prevSegID := strings.TrimSpace(seg.SegmentID)
+		adoptingEmptyHead := prevSegID != "" && strings.TrimSpace(seg.ACPSessionID) == "" && seg.TurnCount == 0 && !seg.NeedsRotation
 		handoff := seg.HandoffSummary
 		handoffSource := "core-checkpoint"
 		if e.acpClient != nil && e.acpClient.Alive() && seg.ACPSessionID != "" && seg.TurnCount > 0 {
@@ -180,7 +181,7 @@ func (e *Engine) deliverTurn(ctx context.Context, triggerKind, msgID, text strin
 				handoffSource = "core-checkpoint"
 			}
 		}
-		if prevSegID != "" && strings.TrimSpace(handoff) == "" {
+		if prevSegID != "" && !adoptingEmptyHead && strings.TrimSpace(handoff) == "" {
 			handoff = BuildCoreCheckpointSummary(seg, nil, reason)
 			handoffSource = "core-checkpoint"
 		}
@@ -199,7 +200,11 @@ func (e *Engine) deliverTurn(ctx context.Context, triggerKind, msgID, text strin
 		// On the very first turn of an empty workspace, adopt the root main head segment ID
 		// allocated by EnsureMainSegmentGraph when available so refs/heads/main stays unified.
 		var newSegID string
-		if prevSegID == "" {
+		if adoptingEmptyHead {
+			// Already-allocated active head awaiting its initial ACP session (e.g. a rotate_merge join head):
+			// bind the newly started ACP session directly onto prevSegID without double-rotating or sealing it.
+			newSegID = prevSegID
+		} else if prevSegID == "" {
 			if mainBr, okMain, bErr := e.store.GetBranch("main"); bErr == nil && okMain && strings.TrimSpace(mainBr.HeadSegmentID) != "" {
 				newSegID = strings.TrimSpace(mainBr.HeadSegmentID)
 			}
@@ -357,7 +362,7 @@ func (e *Engine) deliverTurn(ctx context.Context, triggerKind, msgID, text strin
 		isFreshSegment = true
 
 		// Record a segment divider only when rotating after at least one prior segment.
-		if prevSegID != "" && e.history != nil {
+		if prevSegID != "" && prevSegID != newSegID && e.history != nil {
 			if rotMsg, appendErr := e.history.AppendMessage(model.HistoryMessage{
 				Speaker:        model.SpeakerSystem,
 				Kind:           model.MessageKindSegment,
