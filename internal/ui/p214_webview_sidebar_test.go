@@ -954,6 +954,271 @@ func TestP214_ConcurrentLifecycleRaceSafety(t *testing.T) {
 	}
 }
 
+func TestP214_Verifier2Regressions(t *testing.T) {
+	snap := sampleSnapshot()
+	proj := BuildSanitizedViewSnapshot(snap.Config, snap.Status, snap.Reminders, snap.Tasks, false, time.Now())
+
+	t.Run("distinct_system_origins_same_origin_nav_and_crash_recovery", func(t *testing.T) {
+		fakeWV := NewFakeWebViewBackend()
+		sb := NewSidebarManager(fakeWV)
+		defer sb.CloseAll()
+
+		setSnap, err := sb.OpenApp(SampleAppSettingsID, proj, false)
+		if err != nil {
+			t.Fatalf("OpenApp settings: %v", err)
+		}
+		boardSnap, err := sb.OpenApp(SampleAppBoardID, proj, false)
+		if err != nil {
+			t.Fatalf("OpenApp board: %v", err)
+		}
+		detailSnap, err := sb.OpenReadOnlyDetail("card-9", "详情", "摘要", proj, false)
+		if err != nil {
+			t.Fatalf("OpenReadOnlyDetail: %v", err)
+		}
+
+		// All three system views must have distinct canonical origins matching NormalizeOrigin.
+		origins := []string{setSnap.Origin, boardSnap.Origin, detailSnap.Origin}
+		seen := make(map[string]bool)
+		for _, o := range origins {
+			norm, ok := NormalizeOrigin(o)
+			if !ok || norm != o {
+				t.Fatalf("system origin %q is not canonical (norm=%q ok=%v)", o, norm, ok)
+			}
+			if seen[o] {
+				t.Fatalf("duplicate system origin %q across %v", o, origins)
+			}
+			seen[o] = true
+		}
+
+		// Cross-app navigation between two system views is blocked; same-origin navigation succeeds
+		// and expires the prior selection while bumping NavEpoch strictly once.
+		sel, err := sb.SetPanelSelection(SampleAppSettingsID, "settings:appearance", "主题配置", "section-1")
+		if err != nil {
+			t.Fatalf("SetPanelSelection: %v", err)
+		}
+		if err := sb.NavigateView(setSnap.ViewID, "dorothy-app://sample-board/tasks"); !errors.Is(err, ErrViewOriginMismatch) {
+			t.Fatalf("expected cross-system-app navigation blocked, got %v", err)
+		}
+		bBefore, _ := sb.BindingFor(SampleAppSettingsID)
+		if err := sb.NavigateView(setSnap.ViewID, "dorothy-app://sample-settings/section-2"); err != nil {
+			t.Fatalf("same-origin navigation on system view should succeed, got %v", err)
+		}
+		if err := sb.ResolveSelection(*sel); !errors.Is(err, ErrSelectionExpired) {
+			t.Fatalf("same-origin post-mount navigation must expire old selection, got %v", err)
+		}
+		bAfter, _ := sb.BindingFor(SampleAppSettingsID)
+		if bAfter.NavEpoch != bBefore.NavEpoch+1 || bAfter.Revoked {
+			t.Fatalf("expected NavEpoch +1 and active binding after same-origin nav, before=%+v after=%+v", bBefore, bAfter)
+		}
+
+		// Crash recovery on a system view remounts ViewStatusReady and restores a live valid token/grants.
+		fakeWV.Instances()[0].SimulateRenderCrash("gpu crash")
+		crashedBinding, _ := sb.BindingFor(SampleAppSettingsID)
+		if !crashedBinding.Revoked {
+			t.Fatal("crashed view binding must be revoked")
+		}
+		recovered, err := sb.RefreshApp(SampleAppSettingsID, proj, false)
+		if err != nil || recovered.Status != ViewStatusReady {
+			t.Fatalf("RefreshApp crash recovery failed: snap=%+v err=%v", recovered, err)
+		}
+		recBinding, _ := sb.BindingFor(SampleAppSettingsID)
+		if recBinding.Revoked || recBinding.ChannelToken == "" {
+			t.Fatalf("expected fresh active token after system view crash recovery, got %+v", recBinding)
+		}
+		res, err := sb.InvokeViewAction(ViewActionRequest{
+			ViewID:       recBinding.ViewID,
+			NavEpoch:     recBinding.NavEpoch,
+			Origin:       recBinding.Origin,
+			ChannelToken: recBinding.ChannelToken,
+			Action:       ViewActionReadSnapshot,
+		}, proj)
+		if err != nil || !res.Allowed {
+			t.Fatalf("post-recovery read_snapshot failed: res=%+v err=%v", res, err)
+		}
+	})
+
+	t.Run("external_initial_url_validation_detail_hijack_and_url_backed_refresh", func(t *testing.T) {
+		fakeWV := NewFakeWebViewBackend()
+		sb := NewSidebarManager(fakeWV)
+		defer sb.CloseAll()
+
+		// Open a read-only detail entry first, then verify OpenExternalApp cannot overwrite it.
+		if _, err := sb.OpenReadOnlyDetail("card-locked", "历史卡", "只读", proj, false); err != nil {
+			t.Fatalf("OpenReadOnlyDetail: %v", err)
+		}
+		if _, err := sb.OpenExternalApp(SideAppDescriptor{
+			AppID:  "detail:card-locked",
+			Origin: "https://evil.example.invalid",
+		}, proj, false); !errors.Is(err, ErrUntrustedSystemClaim) {
+			t.Fatalf("expected ErrUntrustedSystemClaim for detail: hijack, got %v", err)
+		}
+
+		// Mismatched or unsafe InitialURL must be rejected.
+		for _, badURL := range []string{
+			"https://evil.example.invalid/x",
+			"javascript:alert(1)",
+			"file:///etc/passwd",
+			"about:blank",
+		} {
+			if _, err := sb.OpenExternalApp(SideAppDescriptor{
+				AppID:      "ext-bad-url",
+				Origin:     "https://allowed.example.invalid",
+				InitialURL: badURL,
+			}, proj, false); !errors.Is(err, ErrViewOriginMismatch) {
+				t.Fatalf("bad InitialURL %q: expected ErrViewOriginMismatch, got %v", badURL, err)
+			}
+		}
+
+		// Valid URL-backed external app must NOT be clobbered with RenderSampleHTML and must use Reload on refresh.
+		extSnap, err := sb.OpenExternalApp(SideAppDescriptor{
+			AppID:      "ext-url-doc",
+			Title:      "外部文档",
+			Origin:     "https://docs.example.invalid",
+			InitialURL: "https://docs.example.invalid/doc/1",
+			AllowedActions: map[ViewAction]bool{
+				ViewActionAttachDraft: true,
+			},
+			GrantedObjects: map[string]bool{
+				"doc:1": true,
+			},
+		}, proj, false)
+		if err != nil {
+			t.Fatalf("OpenExternalApp valid URL-backed: %v", err)
+		}
+		insts := fakeWV.Instances()
+		extInst := insts[len(insts)-1]
+		if extInst.HTML() != "" {
+			t.Fatalf("URL-backed external app should not receive synthetic HTML, got %q", extInst.HTML())
+		}
+		if extInst.URL() != "https://docs.example.invalid/doc/1" {
+			t.Fatalf("unexpected external URL: %q", extInst.URL())
+		}
+		if _, err := sb.RefreshApp(extSnap.AppID, proj, false); err != nil {
+			t.Fatalf("RefreshApp URL-backed: %v", err)
+		}
+		if extInst.ReloadCount() != 1 || extInst.HTML() != "" {
+			t.Fatalf("URL-backed refresh must call Reload() without LoadHTML(): reloads=%d html=%q", extInst.ReloadCount(), extInst.HTML())
+		}
+
+		// Verify post-revocation navigation still updates CurrentURL.
+		extInst.SimulateNavigation("https://other.example.invalid/a")
+		extInst.SimulateNavigation("https://third.example.invalid/b")
+		if got := sb.Snapshot().ActivePanel.CurrentURL; got != "https://third.example.invalid/b" {
+			t.Fatalf("expected CurrentURL updated even after revocation, got %q", got)
+		}
+	})
+
+	t.Run("failed_mount_revokes_binding_and_stays_revoked_on_failed_refresh", func(t *testing.T) {
+		sb := NewSidebarManager(UnavailableWebViewBackend{Reason: "no webview runtime"})
+		defer sb.CloseAll()
+
+		degraded, err := sb.OpenApp(SampleAppSettingsID, proj, false)
+		if err != nil || degraded.Status != ViewStatusDegraded {
+			t.Fatalf("expected degraded panel, snap=%+v err=%v", degraded, err)
+		}
+		b1, ok := sb.BindingFor(SampleAppSettingsID)
+		if !ok || !b1.Revoked || b1.ChannelToken != "" || len(b1.AllowedActions) != 0 {
+			t.Fatalf("failed mount must revoke binding & clear token/grants, got %+v", b1)
+		}
+		if err := sb.NavigateView(degraded.ViewID, "dorothy-app://sample-settings/sub"); !errors.Is(err, ErrViewOriginMismatch) {
+			t.Fatalf("NavigateView on unmounted revoked view must be rejected, got %v", err)
+		}
+		if _, err := sb.RefreshApp(SampleAppSettingsID, proj, false); err != nil {
+			t.Fatalf("RefreshApp on unavailable backend: %v", err)
+		}
+		b2, _ := sb.BindingFor(SampleAppSettingsID)
+		if !b2.Revoked || b2.ChannelToken != "" {
+			t.Fatalf("refresh while still unavailable must NOT mint a live token, got %+v", b2)
+		}
+	})
+
+	t.Run("concurrent_crash_recovery_no_leak_and_board_live_task_sync", func(t *testing.T) {
+		fakeWV := NewFakeWebViewBackend()
+		sb := NewSidebarManager(fakeWV)
+		defer sb.CloseAll()
+
+		if _, err := sb.OpenApp(SampleAppBoardID, proj, false); err != nil {
+			t.Fatalf("OpenApp board: %v", err)
+		}
+		fakeWV.Instances()[0].SimulateRenderCrash("oom")
+
+		updatedProj := proj
+		updatedProj.Tasks = append(append([]ViewTaskProjection(nil), proj.Tasks...), ViewTaskProjection{
+			ID:     "task:live-900",
+			Title:  "动态新增任务",
+			Status: "running",
+		})
+
+		var wg sync.WaitGroup
+		for i := 0; i < 8; i++ {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				_, _ = sb.RefreshApp(SampleAppBoardID, updatedProj, false)
+			}()
+		}
+		wg.Wait()
+
+		created, destroyed, live := fakeWV.Stats()
+		if live != 1 || created-destroyed != 1 {
+			t.Fatalf("concurrent crash recovery leaked WebView instances: created=%d destroyed=%d live=%d", created, destroyed, live)
+		}
+
+		// Live task added before refresh must now be authorized in Board's GrantedObjects.
+		b, ok := sb.BindingFor(SampleAppBoardID)
+		if !ok || b.Revoked {
+			t.Fatalf("expected active board binding after recovery, got %+v", b)
+		}
+		res, err := sb.InvokeViewAction(ViewActionRequest{
+			ViewID:       b.ViewID,
+			NavEpoch:     b.NavEpoch,
+			Origin:       b.Origin,
+			ChannelToken: b.ChannelToken,
+			Action:       ViewActionSelectObject,
+			ObjectID:     "task:live-900",
+			Payload:      map[string]string{"preview": "动态新增任务"},
+		}, updatedProj)
+		if err != nil || !res.Allowed {
+			t.Fatalf("expected live task granted after board refresh, res=%+v err=%v", res, err)
+		}
+	})
+
+	t.Run("takeMessageLocked_preserves_pending_draft_quote_while_overlay_open", func(t *testing.T) {
+		st := NewState(newFakeBridge(snap))
+		st.SetWebViewBackend(NewFakeWebViewBackend())
+		defer st.Shutdown()
+
+		if _, err := st.OpenSideApp(SampleAppExternalID); err != nil {
+			t.Fatalf("OpenSideApp external: %v", err)
+		}
+		if _, err := st.Sidebar().SetPanelSelection(SampleAppExternalID, "doc:sample-article", "受保护的外部引用", "L3"); err != nil {
+			t.Fatalf("SetPanelSelection: %v", err)
+		}
+		if !st.Sidebar().AttachActiveSelectionToDraft() {
+			t.Fatal("AttachActiveSelectionToDraft failed")
+		}
+
+		st.SetOverlay(OverlaySettings)
+		st.mu.Lock()
+		_, sent := st.takeMessageLocked("不应发送")
+		st.mu.Unlock()
+		if sent {
+			t.Fatal("takeMessageLocked must not send while overlay is open")
+		}
+		if st.Sidebar().Snapshot().PendingDraftQuote == nil {
+			t.Fatal("PendingDraftQuote was dropped while overlay blocked sending")
+		}
+
+		st.SetOverlay(OverlayNone)
+		st.mu.Lock()
+		cmd, sent := st.takeMessageLocked("恢复后发送")
+		st.mu.Unlock()
+		if !sent || !strings.Contains(cmd.Text, "受保护的外部引用") || !strings.Contains(cmd.Text, "恢复后发送") {
+			t.Fatalf("expected preserved quote included once overlay closed, sent=%v cmd=%+v", sent, cmd)
+		}
+	})
+}
+
 func absInt(v int) int {
 	if v < 0 {
 		return -v

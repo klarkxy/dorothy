@@ -896,12 +896,15 @@ func (s *State) renderComposer(c *ui.Context, colors palette, sb SidebarSnapshot
 // and explicitly attached provenance-tagged side-view quotes.
 // The core serializes new messages behind an active turn.
 func (s *State) takeMessageLocked(text string) (model.Command, bool) {
+	if s.activeOverlay != OverlayNone {
+		return model.Command{}, false
+	}
 	text = strings.TrimSpace(text)
 	var quote *ViewSelectionRef
 	if s.sidebar != nil {
 		quote = s.sidebar.TakePendingDraftQuote()
 	}
-	if s.activeOverlay != OverlayNone || (text == "" && len(s.attachments) == 0 && quote == nil) {
+	if text == "" && len(s.attachments) == 0 && quote == nil {
 		return model.Command{}, false
 	}
 	composed := s.composeOutgoingMessageLocked(text)
