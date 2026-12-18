@@ -1,6 +1,6 @@
 # 任务与看板
 
-[阶段 2 总览](README.md) · [系统运行闭环](runtime.md) · [段拓扑与作用域](sessions.md) · [App 交互](apps.md) · [验证](validation.md)
+[阶段 2 总览](README.md) · [Life Loop](runtime.md) · [段拓扑与作用域](sessions.md) · [App 交互](apps.md) · [验证](validation.md)
 
 **任务由唯一的 Core 跟踪，看板是 App。** 主线或[项目分支段](workspaces.md)承载需求讨论，从锚点消息分叉出的受限任务段承载委派执行。一个任务可跨越多个分叉段与多次尝试，换底座接手仍沿用原任务卡，完成后以封存交接块合入父线。第二阶段用模拟数据与事件验证这条边界。真实多 Agent 并行、槽位分配、挂起恢复和完整调度算法留给后续阶段。
 

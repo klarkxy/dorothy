@@ -28,10 +28,11 @@ import (
 )
 
 const (
-	defaultSchedulerInterval = time.Second
-	defaultSnapshotMessages  = 200
-	defaultSubscriberBuffer  = 64
-	defaultRecentTurns       = 4
+	defaultSchedulerInterval        = time.Second
+	defaultSnapshotMessages         = 200
+	defaultSnapshotReminderTriggers = 200
+	defaultSubscriberBuffer         = 64
+	defaultRecentTurns              = 4
 )
 
 var (
@@ -61,6 +62,9 @@ type EngineOptions struct {
 	DiscoverAgents           func([]model.CustomAgentConfig) []model.DiscoveredAgent
 	ProbeAgent               func(context.Context, acpclient.StartOptions) (acpclient.ProbeResult, error)
 	ReminderExternalNotifier func(context.Context, model.ReminderTrigger) (string, error)
+	TaskListSource           TaskListSource
+	ReflexWriteVerifier      ReflexWriteVerifier
+	ReflexAfterMutateHook    ReflexDispatchHook
 }
 
 // Engine is the central orchestration runtime for Dorothy Phase 1.
@@ -145,8 +149,16 @@ type Engine struct {
 
 	taskMu          sync.RWMutex
 	tasks           map[string]model.ManagedTask
+	taskListSource  TaskListSource
 	msgWorkspaces   map[string]string
 	dreamCandidates []map[string]any
+
+	reflexMu              sync.Mutex
+	reflexRunSeq          atomic.Uint64
+	reflexReqLocks        map[string]*reflexRequestLock
+	reflexWriteVerifier   ReflexWriteVerifier
+	reflexAfterMutateHook ReflexDispatchHook
+	reflexActionObserver  ReflexActionObserver
 
 	subMu       sync.RWMutex
 	subsClosed  bool
@@ -246,7 +258,11 @@ func NewEngine(opts EngineOptions) (*Engine, error) {
 		turnPhase:                model.TurnPhaseIdle,
 		probing:                  make(map[string]bool),
 		tasks:                    make(map[string]model.ManagedTask),
+		taskListSource:           opts.TaskListSource,
 		msgWorkspaces:            make(map[string]string),
+		reflexReqLocks:           make(map[string]*reflexRequestLock),
+		reflexWriteVerifier:      opts.ReflexWriteVerifier,
+		reflexAfterMutateHook:    opts.ReflexAfterMutateHook,
 		wakeQueue:                make(chan struct{}, 1),
 		wakeTurn:                 make(chan struct{}, 1),
 		subscribers:              make(map[uint64]chan model.Event),
@@ -258,11 +274,12 @@ func NewEngine(opts EngineOptions) (*Engine, error) {
 // Start opens persistence, syncs workspace persona files, recovers stranded
 // queue work, starts the local HTTP IPC server, and launches background loops.
 func (e *Engine) Start(ctx context.Context) error {
-	return e.start(ctx, nil)
+	return e.startLifeLoop(ctx, nil)
 }
 
-// start takes ownership of a pre-opened store (when supplied by StartLocal).
-func (e *Engine) start(ctx context.Context, store *storage.Store) error {
+// startLifeLoop starts Dorothy's Life Loop in both desktop and standalone modes.
+// It takes ownership of the pre-opened store when called by StartLocal.
+func (e *Engine) startLifeLoop(ctx context.Context, store *storage.Store) error {
 	e.lifeMu.Lock()
 
 	if e.closed {
@@ -555,7 +572,7 @@ func (e *Engine) Snapshot() model.StateSnapshot {
 		if rems, err := e.store.ListReminders(true); err == nil && rems != nil {
 			snap.Reminders = rems
 		}
-		if trigs, err := e.store.ListReminderTriggers("", false); err == nil && trigs != nil {
+		if trigs, err := e.store.ListRecentReminderTriggers("", false, defaultSnapshotReminderTriggers); err == nil && trigs != nil {
 			snap.ReminderTriggers = trigs
 		}
 		if dream, err := e.store.GetDreamState(); err == nil {
