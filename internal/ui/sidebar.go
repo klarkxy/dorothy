@@ -228,6 +228,7 @@ type SidebarManager struct {
 	onInvalidate       func()
 	lifecycleListeners []func(event, viewID, appID string, epoch uint64)
 	nowFn              func() time.Time
+	observer           *WebViewObserver
 }
 
 // NewSidebarManager creates a SidebarManager initialized with the built-in
@@ -1055,6 +1056,9 @@ func (m *SidebarManager) CloseAll() {
 	m.drawerOpen = false
 	m.activeSelection = nil
 	m.pendingDraftQuote = nil
+	if m.observer != nil {
+		m.observer.clearAllEphemeral()
+	}
 	m.mu.Unlock()
 
 	for _, inst := range instances {
@@ -1171,6 +1175,9 @@ func (m *SidebarManager) ClearPanelSelection(appID string) {
 	if m.activeSelection != nil && m.activeSelection.ViewID == viewID {
 		m.activeSelection = nil
 	}
+	if m.observer != nil {
+		m.observer.invalidateSelection(viewID, "selection_cleared")
+	}
 }
 
 // DismissActiveSelection explicitly removes the active selection pill above the
@@ -1179,10 +1186,15 @@ func (m *SidebarManager) DismissActiveSelection() {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if m.activeSelection != nil {
-		if panel := m.findPanelByViewIDLocked(m.activeSelection.ViewID); panel != nil {
+		dismissed := *m.activeSelection
+		viewID := dismissed.ViewID
+		if panel := m.findPanelByViewIDLocked(viewID); panel != nil {
 			panel.Selection = nil
 		}
 		m.activeSelection = nil
+		if m.observer != nil {
+			m.observer.dismissSelectionRef(viewID, &dismissed)
+		}
 	}
 }
 
@@ -1208,7 +1220,14 @@ func (m *SidebarManager) AttachActiveSelectionToDraft() bool {
 func (m *SidebarManager) ClearPendingDraftQuote() {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	m.pendingDraftQuote = nil
+	if m.pendingDraftQuote != nil {
+		dismissed := *m.pendingDraftQuote
+		viewID := dismissed.ViewID
+		m.pendingDraftQuote = nil
+		if m.observer != nil {
+			m.observer.dismissSelectionRef(viewID, &dismissed)
+		}
+	}
 }
 
 // TakePendingDraftQuote consumes and returns the pending draft quote if its
@@ -1569,6 +1588,9 @@ func (m *SidebarManager) bumpEpochAndClearSelectionLocked(panel *SideAppPanel, n
 	if m.pendingDraftQuote != nil && m.pendingDraftQuote.ViewID == viewID {
 		m.pendingDraftQuote = nil
 	}
+	if m.observer != nil {
+		m.observer.invalidateView(viewID, "epoch_changed")
+	}
 }
 
 func (m *SidebarManager) revokeBindingLocked(panel *SideAppPanel) {
@@ -1582,6 +1604,9 @@ func (m *SidebarManager) revokeBindingLocked(panel *SideAppPanel) {
 	panel.Selection = nil
 	if m.activeSelection != nil && m.activeSelection.ViewID == viewID {
 		m.activeSelection = nil
+	}
+	if m.observer != nil {
+		m.observer.invalidateView(viewID, "view_revoked")
 	}
 }
 
