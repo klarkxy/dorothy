@@ -1,6 +1,6 @@
 # 上下文、按段历史与记忆
 
-[阶段 2 总览](README.md) · [系统运行闭环](runtime.md) · [段拓扑与作用域](sessions.md) · [换段、分叉与合入](segments.md) · [验证](validation.md)
+[阶段 2 总览](README.md) · [Life Loop](runtime.md) · [段拓扑与作用域](sessions.md) · [换段、分叉与合入](segments.md) · [验证](validation.md)
 
 **保存原话、维护段拓扑与交接档案、认定约定、演进认知、决定何时整理和召回，都是桃乐丝自己的职责。** 需要更强的全文或语义检索时可借助外部工具；外部工具离线甚至本地 KV 索引损坏时，仍能直接从按段保存的纯文本 Markdown 历史查证出处并重建拓扑，原有约定和认知继续生效。
 
