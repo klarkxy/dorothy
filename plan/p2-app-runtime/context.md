@@ -32,6 +32,8 @@
 
 ## 2. 在系统内部组织上下文
 
+D125 更新 D40 的换段时机。按[会话用途](sessions.md)确定每段可见范围，按[换段与恢复](segments.md)决定何时重建。历史文件按日切分，当前段可跨日继续。缓存未命中不清空已确认的投递位置。
+
 延续 D40 的混合注入。静态人格、来源纪律和稳定的命令用法保留在受管工作区。新段首轮按过去、现在、未来组织动态材料。参考 [DSH 的上下文分段](https://github.com/deepseek-ai/deepseek-harness/blob/9e7a0955611d0ce6ad198b8b750cbb90ee1d120b/packages/core/system-prompt/README.zh.md)，由内部代码决定段落、顺序、作用域和失效条件。
 
 | 内容 | 来源与更新时机 |
