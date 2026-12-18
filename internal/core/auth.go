@@ -391,9 +391,13 @@ func (a *AuthRegistry) AuthorizeAction(
 		return nil
 
 	case model.CallerLocalCLI:
-		// In standalone mode, global config writes, master message withdrawals, and
+		// In standalone mode, global config/policy writes, master message withdrawals, and
 		// segment takeover/release require the out-of-band DORO_OWNER_TOKEN.
 		if a.standalone && (spec.Name == model.ActionConfigSet ||
+			spec.Name == model.ActionConfigReset ||
+			spec.Name == model.ActionConfigRollback ||
+			spec.Name == model.ActionHarnessPolicySet ||
+			spec.Name == model.ActionModelPolicySet ||
 			spec.Name == model.ActionMessageWithdraw ||
 			spec.Name == model.ActionSegmentTakeover ||
 			spec.Name == model.ActionSegmentRelease) {
@@ -428,11 +432,15 @@ func (a *AuthRegistry) AuthorizeAction(
 				Message: fmt.Sprintf("%s segment %q is not authorized to fork child segments", scope.Role, caller.SegmentID),
 			}
 		}
-		if spec.Name == model.ActionConfigSet && !scope.AllowConfigWrite {
+		if (spec.Name == model.ActionConfigSet ||
+			spec.Name == model.ActionConfigReset ||
+			spec.Name == model.ActionConfigRollback ||
+			spec.Name == model.ActionHarnessPolicySet ||
+			spec.Name == model.ActionModelPolicySet) && !scope.AllowConfigWrite {
 			return &AuthError{
 				Status:  http.StatusForbidden,
 				Code:    "config_write_forbidden",
-				Message: "segment does not hold explicit owner authorization to modify global config",
+				Message: "segment does not hold explicit owner authorization to modify global config or harness policy",
 			}
 		}
 		if !slices.Contains(scope.AllowedActions, spec.Name) {

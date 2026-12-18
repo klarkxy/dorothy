@@ -53,6 +53,7 @@ func (e *Engine) refreshAgents() []model.DiscoveredAgent {
 		merged[i] = next
 	}
 
+	merged = e.RecomputeLoginIsolation(merged)
 	e.agents = merged
 	out := cloneDiscoveredAgents(e.agents)
 
@@ -78,13 +79,15 @@ func (e *Engine) listAgents() []model.DiscoveredAgent {
 	if e.agents != nil {
 		out := cloneDiscoveredAgents(e.agents)
 		e.agentsMu.RUnlock()
-		return out
+		return e.RecomputeLoginIsolation(out)
 	}
 	e.agentsMu.RUnlock()
 	return e.refreshAgents()
 }
 
 func (e *Engine) addCustomAgent(in model.CustomAgentConfig) error {
+	e.configWriteMu.Lock()
+	defer e.configWriteMu.Unlock()
 	validated, err := acpclient.ValidateCustomAgent(in)
 	if err != nil {
 		return fmt.Errorf("core: invalid custom agent: %w", err)
@@ -109,6 +112,8 @@ func (e *Engine) addCustomAgent(in model.CustomAgentConfig) error {
 }
 
 func (e *Engine) removeCustomAgent(targetID string) error {
+	e.configWriteMu.Lock()
+	defer e.configWriteMu.Unlock()
 	id := strings.TrimSpace(targetID)
 	if id == "" {
 		return fmt.Errorf("core: custom agent id is required")
@@ -218,6 +223,13 @@ func (e *Engine) probeAgentAsync(targetID string) error {
 			CustomAgents: cfg.CustomAgents,
 		})
 
+		if err != nil {
+			st, reason := ClassifyDriverError(err)
+			e.RecordHarnessAvailability(agentID, st, reason)
+		} else {
+			e.SyncDiscoveredModelsToPolicy(agentID, res)
+		}
+
 		e.agentsMu.Lock()
 		delete(e.probing, key)
 		for i := range e.agents {
@@ -236,10 +248,14 @@ func (e *Engine) probeAgentAsync(targetID string) error {
 					e.agents[i].Modes = cloneStrings(res.Modes)
 					e.agents[i].CurrentModel = res.CurrentModel
 					e.agents[i].CurrentEffort = res.CurrentEffort
+					if res.LoginEnvFingerprint != "" {
+						e.agents[i].LoginEnvFingerprint = res.LoginEnvFingerprint
+					}
 				}
 				break
 			}
 		}
+		e.agents = e.RecomputeLoginIsolation(e.agents)
 		updatedAgents := cloneDiscoveredAgents(e.agents)
 		e.agentsMu.Unlock()
 
@@ -270,6 +286,7 @@ func cloneDiscoveredAgents(in []model.DiscoveredAgent) []model.DiscoveredAgent {
 		a.Models = cloneModelOptions(a.Models)
 		a.Efforts = cloneStrings(a.Efforts)
 		a.Modes = cloneStrings(a.Modes)
+		a.SharedLoginWith = cloneStrings(a.SharedLoginWith)
 		out[i] = a
 	}
 	return out

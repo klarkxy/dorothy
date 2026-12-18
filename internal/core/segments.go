@@ -258,12 +258,33 @@ func (e *Engine) ExecuteSegmentTurn(ctx context.Context, segmentID, prompt strin
 		harnessCfg.Model = node.Model
 	}
 
+	// P2-08 (V2-58, V2-59): Re-check live model policy BEFORE starting or reusing ACP client.
+	turnPurpose := segmentTurnPurpose(node)
+	preDec := e.EvaluateModelInvocation(string(harnessCfg.Kind), harnessCfg.Model, turnPurpose, node.ModelAuthGrant, node.SegmentID, node.TaskID, nil)
+	if !preDec.Allowed {
+		_, _ = e.store.UpdateSegmentModelStateAtomic(node.SegmentID, storage.SegmentModelStatePatch{
+			SetRequested:            true,
+			RequestedHarness:        harnessCfg.Kind,
+			RequestedModel:          harnessCfg.Model,
+			RequestedEffort:         harnessCfg.Effort,
+			ModelVerificationStatus: model.VerifyStatusPolicyBlocked,
+			ModelVerificationReason: preDec.Reason,
+			WaitingReason:           preDec.Reason,
+		})
+		if preDec.Code == "model_autonomous_forbidden" {
+			return model.HistoryMessage{}, fmt.Errorf("%w: %s", ErrModelAutonomousForbidden, preDec.Reason)
+		}
+		return model.HistoryMessage{}, fmt.Errorf("%w: %s", ErrModelPolicyBlocked, preDec.Reason)
+	}
+
 	slot.stateMu.RLock()
 	client := slot.acpClient
 	sessID := slot.acpSessionID
 	slot.stateMu.RUnlock()
 
+	isFreshSlot := false
 	if client == nil || !client.Alive() || strings.TrimSpace(sessID) == "" {
+		isFreshSlot = true
 		ipc := e.IPCInfo()
 		var doroAddr, doroToken, doroBinDir string
 		if node.Role != model.SegmentRoleDream {
@@ -293,11 +314,41 @@ func (e *Engine) ExecuteSegmentTurn(ctx context.Context, segmentID, prompt strin
 			DoroRestricted: true,
 		}); err != nil {
 			_ = newClient.Close()
+			avail, availReason := ClassifyDriverError(err)
+			e.RecordHarnessAvailability(string(harnessCfg.Kind), avail, availReason)
+			if avail == model.AvailabilityQuotaExhausted {
+				_, _ = e.store.UpdateSegmentModelStateAtomic(node.SegmentID, storage.SegmentModelStatePatch{
+					ModelVerificationStatus: node.ModelVerificationStatus,
+					WaitingReason:           availReason,
+				})
+				return model.HistoryMessage{}, fmt.Errorf("%w: %v", ErrQuotaExhausted, err)
+			}
 			return model.HistoryMessage{}, fmt.Errorf("%w: %v", ErrDriverUnavailable, err)
 		}
 		newSessID, sErr := newClient.NewSession(ctx, cwd, harnessCfg.Model, harnessCfg.Effort)
 		if sErr != nil {
 			_ = newClient.Close()
+			avail, availReason := ClassifyDriverError(sErr)
+			e.RecordHarnessAvailability(string(harnessCfg.Kind), avail, availReason)
+			if errors.Is(sErr, acpclient.ErrModelApplyFailed) {
+				_, _ = e.store.UpdateSegmentModelStateAtomic(node.SegmentID, storage.SegmentModelStatePatch{
+					SetRequested:            true,
+					RequestedHarness:        harnessCfg.Kind,
+					RequestedModel:          harnessCfg.Model,
+					RequestedEffort:         harnessCfg.Effort,
+					ModelVerificationStatus: model.VerifyStatusMismatch,
+					ModelVerificationReason: sErr.Error(),
+					WaitingReason:           sErr.Error(),
+				})
+				return model.HistoryMessage{}, fmt.Errorf("%w: %v", ErrModelVerificationFailed, sErr)
+			}
+			if avail == model.AvailabilityQuotaExhausted {
+				_, _ = e.store.UpdateSegmentModelStateAtomic(node.SegmentID, storage.SegmentModelStatePatch{
+					ModelVerificationStatus: node.ModelVerificationStatus,
+					WaitingReason:           availReason,
+				})
+				return model.HistoryMessage{}, fmt.Errorf("%w: %v", ErrQuotaExhausted, sErr)
+			}
 			return model.HistoryMessage{}, sErr
 		}
 
@@ -314,6 +365,59 @@ func (e *Engine) ExecuteSegmentTurn(ctx context.Context, segmentID, prompt strin
 			return model.HistoryMessage{}, sErr
 		}
 		node = saved
+	}
+
+	// P2-08 (V2-43): Apply next-turn-only Effort updates on reused active segment slots.
+	if !isFreshSlot && harnessCfg.Effort != "" && harnessCfg.Effort != node.ActualEffort {
+		if setter, ok := client.(acpclient.EffortSetter); ok {
+			_ = setter.SetEffort(ctx, sessID, harnessCfg.Effort)
+		}
+	}
+
+	// P2-08 (V2-59): Verify ACTUAL model reported by ACP session BEFORE issuing Prompt!
+	var actualModel, actualEffort string
+	var hasMeta bool
+	if mp, ok := client.(acpclient.SessionMetadataProvider); ok {
+		hasMeta = true
+		meta := mp.SessionMetadata()
+		actualModel = strings.TrimSpace(meta.CurrentModel)
+		actualEffort = strings.TrimSpace(meta.CurrentEffort)
+	}
+	vStatus, vReason, vErr := e.VerifyActualSessionModel(
+		string(harnessCfg.Kind),
+		harnessCfg.Model,
+		actualModel,
+		hasMeta,
+		turnPurpose,
+		node.ModelAuthGrant,
+		node.SegmentID,
+		node.TaskID,
+		nil,
+	)
+	effectiveActualModel := firstNonEmptyString(actualModel, harnessCfg.Model)
+	patch := storage.SegmentModelStatePatch{
+		SetRequested:            true,
+		RequestedHarness:        harnessCfg.Kind,
+		RequestedModel:          harnessCfg.Model,
+		RequestedEffort:         harnessCfg.Effort,
+		SetActual:               true,
+		ActualHarness:           harnessCfg.Kind,
+		ActualModel:             effectiveActualModel,
+		ActualEffort:            firstNonEmptyString(actualEffort, harnessCfg.Effort),
+		ModelVerificationStatus: vStatus,
+		ModelVerificationReason: vReason,
+	}
+	if vErr != nil {
+		patch.WaitingReason = vReason
+		_, _ = e.store.UpdateSegmentModelStateAtomic(node.SegmentID, patch)
+		_ = e.closeSegmentSlot(node.SegmentID)
+		return model.HistoryMessage{}, vErr
+	}
+	if saved, sErr := e.store.UpdateSegmentModelStateAtomic(node.SegmentID, patch); sErr == nil {
+		node = saved
+	} else if errors.Is(sErr, storage.ErrSegmentSealed) {
+		_ = e.closeSegmentSlot(node.SegmentID)
+		return model.HistoryMessage{}, storage.ErrSegmentSealed
 	}
 
 	turnCtx, turnCancel := context.WithCancel(ctx)
@@ -333,6 +437,23 @@ func (e *Engine) ExecuteSegmentTurn(ctx context.Context, segmentID, prompt strin
 		slot.activeTools = nil
 		slot.stateMu.Unlock()
 	}()
+
+	// Final TOCTOU barrier right before Prompt: verify slot liveness and live policy
+	// after registering turnCancel so concurrent EnforcePolicyRevocation cannot race
+	// past NewSession and dispatch a Prompt to a revoked model (V2-59).
+	slot.stateMu.RLock()
+	slotStillLive := slot.acpClient == client && client.Alive()
+	slot.stateMu.RUnlock()
+	if !slotStillLive {
+		return model.HistoryMessage{}, fmt.Errorf("%w: segment slot closed before prompt", ErrModelPolicyBlocked)
+	}
+	if reDec := e.EvaluateModelInvocation(string(harnessCfg.Kind), effectiveActualModel, turnPurpose, node.ModelAuthGrant, node.SegmentID, node.TaskID, nil); !reDec.Allowed {
+		_ = e.closeSegmentSlot(node.SegmentID)
+		if reDec.Code == "model_autonomous_forbidden" {
+			return model.HistoryMessage{}, fmt.Errorf("%w: %s", ErrModelAutonomousForbidden, reDec.Reason)
+		}
+		return model.HistoryMessage{}, fmt.Errorf("%w: %s", ErrModelPolicyBlocked, reDec.Reason)
+	}
 
 	var replyBuf strings.Builder
 	var replyRunes int
@@ -405,7 +526,30 @@ func (e *Engine) ExecuteSegmentTurn(ctx context.Context, segmentID, prompt strin
 		}
 	})
 	if promptErr != nil {
+		if !errors.Is(promptErr, context.Canceled) {
+			avail, availReason := ClassifyDriverError(promptErr)
+			if avail == model.AvailabilityQuotaExhausted || avail == model.AvailabilityUnauthenticated {
+				e.RecordHarnessAvailability(string(harnessCfg.Kind), avail, availReason)
+				_, _ = e.store.UpdateSegmentModelStateAtomic(node.SegmentID, storage.SegmentModelStatePatch{
+					ModelVerificationStatus: vStatus,
+					WaitingReason:           availReason,
+				})
+				if avail == model.AvailabilityQuotaExhausted {
+					return model.HistoryMessage{}, fmt.Errorf("%w: %v", ErrQuotaExhausted, promptErr)
+				}
+			}
+		}
 		return model.HistoryMessage{}, promptErr
+	}
+	e.RecordHarnessAvailability(string(harnessCfg.Kind), model.AvailabilityAvailable, "")
+
+	// Consume one-shot manual model grant after its single turn completes (V2-58).
+	if node.ModelAuthGrant != nil && node.ModelAuthGrant.OneShot && !node.ModelAuthGrant.Revoked {
+		_, _ = e.store.UpdateSegmentModelStateAtomic(node.SegmentID, storage.SegmentModelStatePatch{
+			ModelVerificationStatus: vStatus,
+			ModelVerificationReason: vReason,
+			RevokeModelAuthGrant:    true,
+		})
 	}
 
 	replyText := strings.TrimSpace(replyBuf.String())
@@ -506,6 +650,17 @@ func (e *Engine) RunDreamOnSealedSegments(ctx context.Context) (model.DreamTrigg
 	now := e.now().UTC()
 	baseVersion := dreamState.CognitionStoreVersion
 	lastMsgID := batchMsgs[len(batchMsgs)-1].ID
+
+	// P2-08 (V2-58): Dream is autonomous and requires allow_use && allow_autonomous.
+	// Defer without launching any model or advancing the dreamed-segment cursor when blocked.
+	preDec := e.EvaluateModelInvocation(string(cfg.Harness.Kind), cfg.Harness.Model, model.CallPurposeDream, nil, "", "", nil)
+	if !preDec.Allowed {
+		return model.DreamTriggerResponse{
+			Triggered:     false,
+			SkippedReason: "model_policy_denied: " + preDec.Reason,
+			State:         dreamState,
+		}, model.SegmentNode{}, nil
+	}
 
 	// Create a read-only dream segment node on refs/dream.
 	dreamNode, _, err := e.store.CreateForkSegment(model.SegmentNode{
@@ -1286,6 +1441,43 @@ func (e *Engine) ForkSegmentWithGrant(
 		modelName = cfg.Harness.Model
 	}
 
+	// P2-08 (V2-57, V2-58): Enforce per-harness model policy and autonomous gate on every fork!
+	// Even when main is running a manual-only model, Dot autonomous forks (same-model OR cross-model)
+	// MUST require allow_autonomous=true. One-shot master task grants bind strictly to one child segment
+	// and NEVER propagate to grandchildren, handbacks, or other tasks.
+	var forkPurpose model.ModelCallPurpose
+	var oneShotGrant *model.SegmentModelGrant
+	if isMaster {
+		if role == model.SegmentRoleBranch {
+			forkPurpose = model.CallPurposeBranchChat
+		} else if req.ExplicitMasterGrant {
+			forkPurpose = model.CallPurposeExplicitOneShotFork
+			oneShotGrant = &model.SegmentModelGrant{
+				TaskID:    strings.TrimSpace(req.TaskID),
+				Harness:   harness,
+				Model:     modelName,
+				OneShot:   true,
+				GrantedBy: caller.SourceLabel(),
+				GrantedAt: e.now().UTC(),
+			}
+		} else {
+			forkPurpose = model.CallPurposeAutonomousFork
+		}
+	} else {
+		// Non-master callers (Dot segment attempts, reflex rules) can NEVER claim ExplicitMasterGrant
+		// or inherit parent's one-shot manual grant.
+		forkPurpose = model.CallPurposeAutonomousFork
+	}
+
+	policyDec := e.EvaluateModelInvocation(string(harness), modelName, forkPurpose, oneShotGrant, "", strings.TrimSpace(req.TaskID), req.Constraints)
+	if !policyDec.Allowed {
+		return model.SegmentForkResponse{}, SegmentAttemptGrant{}, &ActionExecError{
+			Status:  http.StatusForbidden,
+			Code:    policyDec.Code,
+			Message: policyDec.Reason,
+		}
+	}
+
 	forkFromMsg := strings.TrimSpace(req.ForkFromMsgID)
 	if forkFromMsg == "" {
 		forkFromMsg = parentNode.LastMessageID
@@ -1301,27 +1493,39 @@ func (e *Engine) ForkSegmentWithGrant(
 	}
 
 	newNode := model.SegmentNode{
-		Ref:               targetRef,
-		Role:              role,
-		Status:            model.SegmentStatusActive,
-		ForkTrigger:       trigger,
-		ParentSegmentID:   parentNode.SegmentID,
-		ForkFromMsgID:     forkFromMsg,
-		AnchorMasterMsgID: anchorMaster,
-		Harness:           harness,
-		Model:             modelName,
-		WorkspaceID:       wsID,
-		WorkspaceDir:      wsDir,
-		TaskID:            strings.TrimSpace(req.TaskID),
-		Controller:        "dot",
-		ControlVersion:    1,
-		Background:        role == model.SegmentRoleTask,
-		Scope:             childScope,
+		Ref:                     targetRef,
+		Role:                    role,
+		Status:                  model.SegmentStatusActive,
+		ForkTrigger:             trigger,
+		ParentSegmentID:         parentNode.SegmentID,
+		ForkFromMsgID:           forkFromMsg,
+		AnchorMasterMsgID:       anchorMaster,
+		Harness:                 harness,
+		Model:                   modelName,
+		RequestedHarness:        harness,
+		RequestedModel:          modelName,
+		RequestedEffort:         cfg.Harness.Effort,
+		ModelVerificationStatus: model.VerifyStatusPending,
+		ModelAuthGrant:          oneShotGrant,
+		WorkspaceID:             wsID,
+		WorkspaceDir:            wsDir,
+		TaskID:                  strings.TrimSpace(req.TaskID),
+		Controller:              "dot",
+		ControlVersion:          1,
+		Background:              role == model.SegmentRoleTask,
+		Scope:                   childScope,
 	}
 
 	createdNode, createdBranch, err := e.store.CreateForkSegment(newNode, parentBr.Ref, false)
 	if err != nil {
 		return model.SegmentForkResponse{}, SegmentAttemptGrant{}, translateStorageError(err)
+	}
+	// Pin one-shot grant strictly to the allocated child SegmentID so it can never be reused elsewhere (V2-58).
+	if createdNode.ModelAuthGrant != nil && createdNode.ModelAuthGrant.SegmentID == "" {
+		createdNode.ModelAuthGrant.SegmentID = createdNode.SegmentID
+		if saved, sErr := e.store.SaveSegmentNode(createdNode); sErr == nil {
+			createdNode = saved
+		}
 	}
 
 	if e.segDocs != nil {

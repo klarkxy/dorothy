@@ -14,6 +14,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -80,6 +81,12 @@ type Engine struct {
 	cfg        model.AppConfig
 	configPath string
 
+	policyMu        sync.RWMutex
+	configWriteMu   sync.Mutex
+	configVersion   int64
+	configRevisions []model.ConfigRevision
+	harnessAvail    map[string]harnessAvailState
+
 	agentsMu sync.RWMutex
 	agents   []model.DiscoveredAgent
 	probing  map[string]bool
@@ -137,8 +144,10 @@ type Engine struct {
 
 	// dreamMu serializes background dream passes; dreamQueued deduplicates
 	// periodic scheduler enqueues.
-	dreamMu     sync.Mutex
-	dreamQueued atomic.Bool
+	dreamMu       sync.Mutex
+	dreamQueued   atomic.Bool
+	dreamCancelMu sync.Mutex
+	dreamCancel   context.CancelFunc
 
 	wakeQueue chan struct{}
 	wakeTurn  chan struct{}
@@ -432,6 +441,7 @@ func (e *Engine) start(ctx context.Context, store *storage.Store) error {
 
 	e.lifeMu.Unlock()
 
+	e.initConfigRevisions()
 	if !e.standalone {
 		// Discover ACP and wake both control and turn queues only in desktop/runtime mode.
 		e.emitAgentsUpdated(e.refreshAgents())
@@ -550,7 +560,7 @@ func (e *Engine) Snapshot() model.StateSnapshot {
 		InstanceID:           instID,
 		LastEventSeq:         lastSeq,
 		Status:               e.runtimeStatus(),
-		Config:               e.getConfig(),
+		Config:               model.SanitizeAppConfig(e.getConfig()),
 		Agents:               e.listAgents(),
 		Messages:             []model.HistoryMessage{},
 		Agreements:           []model.Agreement{},
@@ -723,11 +733,30 @@ func (e *Engine) sendDirectWithCaller(caller model.CallerIdentity, cmd model.Com
 		if cmd.Config == nil {
 			return errors.New("core: config is required")
 		}
+		e.configWriteMu.Lock()
+		defer e.configWriteMu.Unlock()
+		oldCfg := e.getConfig()
+		nextHarness := cmd.Config.Harness.Kind
+		if nextHarness == "" {
+			nextHarness = model.HarnessClaude
+		}
+		if nextHarness != oldCfg.Harness.Kind || strings.TrimSpace(cmd.Config.Harness.Model) != strings.TrimSpace(oldCfg.Harness.Model) {
+			dec := e.EvaluateModelInvocation(string(nextHarness), cmd.Config.Harness.Model, model.CallPurposeMainChat, nil, "", "", nil)
+			if !dec.Allowed {
+				return fmt.Errorf("%w: %s", ErrModelPolicyBlocked, dec.Reason)
+			}
+		}
 		return e.applyConfigUpdate(*cmd.Config, "config_updated")
 
 	case model.CmdSwitchHarness:
 		if cmd.Harness == nil {
 			return errors.New("core: harness config is required")
+		}
+		e.configWriteMu.Lock()
+		defer e.configWriteMu.Unlock()
+		dec := e.EvaluateModelInvocation(string(cmd.Harness.Kind), cmd.Harness.Model, model.CallPurposeMainChat, nil, "", "", nil)
+		if !dec.Allowed {
+			return fmt.Errorf("%w: %s", ErrModelPolicyBlocked, dec.Reason)
 		}
 		updated := e.getConfig()
 		updated.Harness = cloneHarnessConfig(*cmd.Harness)
@@ -882,8 +911,38 @@ func (e *Engine) sendDirectWithCaller(caller model.CallerIdentity, cmd model.Com
 	}
 }
 
+func (e *Engine) setDreamCancel(fn context.CancelFunc) {
+	e.dreamCancelMu.Lock()
+	e.dreamCancel = fn
+	e.dreamCancelMu.Unlock()
+}
+
+func (e *Engine) cancelActiveDream() {
+	e.dreamCancelMu.Lock()
+	fn := e.dreamCancel
+	e.dreamCancelMu.Unlock()
+	if fn != nil {
+		fn()
+	}
+}
+
 func (e *Engine) applyConfigUpdate(next model.AppConfig, reason string) error {
 	oldCfg := e.getConfig()
+	next = model.RestoreRedactedSecrets(next, oldCfg)
+	changed, effective := diffConfigFields(oldCfg, next)
+	return e.applyConfigUpdateWithMeta(next, "owner", effective, reason, changed, 0)
+}
+
+func (e *Engine) applyConfigUpdateWithMeta(
+	next model.AppConfig,
+	source string,
+	effective string,
+	reason string,
+	changedFields []string,
+	rolledBackTo int64,
+) error {
+	oldCfg := e.getConfig()
+	next = model.RestoreRedactedSecrets(next, oldCfg)
 
 	if strings.TrimSpace(next.DataDir) == "" {
 		next.DataDir = oldCfg.DataDir
@@ -904,6 +963,9 @@ func (e *Engine) applyConfigUpdate(next model.AppConfig, reason string) error {
 	next.Address = model.NormalizeAddress(next.Address)
 	next.FontSize = model.ClampFontSize(next.FontSize)
 	next.FontFamily = strings.TrimSpace(next.FontFamily)
+	if next.HarnessPolicies == nil && len(oldCfg.HarnessPolicies) > 0 {
+		next.HarnessPolicies = model.CloneHarnessPolicies(oldCfg.HarnessPolicies)
+	}
 
 	if err := model.SaveConfig(e.configPath, next); err != nil {
 		return fmt.Errorf("core: save config: %w", err)
@@ -925,7 +987,7 @@ func (e *Engine) applyConfigUpdate(next model.AppConfig, reason string) error {
 
 	// Only driver/model/command/env/workspace changes switch the running ACP
 	// process and bump driverEpoch; next-turn-only fields such as Harness.Effort
-	// must not cancel an active turn (V2-37).
+	// must not cancel an active turn (V2-37, V2-43).
 	harnessChanged := oldCfg.Harness.Kind != next.Harness.Kind ||
 		oldCfg.Harness.Model != next.Harness.Model ||
 		!reflect.DeepEqual(oldCfg.Harness.Command, next.Harness.Command) ||
@@ -944,6 +1006,12 @@ func (e *Engine) applyConfigUpdate(next model.AppConfig, reason string) error {
 			st.NeedsRotation = true
 			st.RotationReason = rotReason
 			st.DriverEpoch = newEpoch
+			st.RequestedHarness = next.Harness.Kind
+			st.RequestedModel = next.Harness.Model
+			st.RequestedEffort = next.Harness.Effort
+			st.ModelVerificationStatus = model.VerifyStatusPending
+			st.ModelVerificationReason = ""
+			st.WaitingReason = ""
 		}); err != nil {
 			return err
 		}
@@ -968,11 +1036,29 @@ func (e *Engine) applyConfigUpdate(next model.AppConfig, reason string) error {
 		}
 	}
 
-	cfgCopy := e.getConfig()
+	if len(changedFields) == 0 {
+		changedFields, effective = diffConfigFields(oldCfg, next)
+	}
+	if strings.TrimSpace(effective) == "" {
+		effective = "immediate"
+	}
+	if strings.TrimSpace(source) == "" {
+		source = "owner"
+	}
+	ver := e.recordConfigRevision(next, source, effective, reason, changedFields, rolledBackTo)
+
+	sanitizedCfg := model.SanitizeAppConfig(e.getConfig())
 	e.broadcast(model.Event{
 		Kind:      model.EventConfigChanged,
 		Timestamp: e.now().UTC(),
-		Config:    &cfgCopy,
+		Config:    &sanitizedCfg,
+		ConfigChange: &model.ConfigChangeMeta{
+			Version:       ver,
+			ChangedFields: slices.Clone(changedFields),
+			Effective:     effective,
+			Source:        source,
+			Reason:        reason,
+		},
 	})
 	if !reflect.DeepEqual(oldCfg.CustomAgents, next.CustomAgents) {
 		agents := e.refreshAgents()
@@ -1069,6 +1155,11 @@ func (e *Engine) runtimeStatus() model.RuntimeStatus {
 			status.ACPSessionID = seg.ACPSessionID
 			status.TurnCount = seg.TurnCount
 			status.EstimatedTokens = seg.EstimatedTokens
+			status.ActualHarness = seg.ActualHarness
+			status.ActualModel = seg.ActualModel
+			status.ActualEffort = seg.ActualEffort
+			status.ModelVerificationStatus = seg.ModelVerificationStatus
+			status.WaitingReason = seg.WaitingReason
 			if seg.Harness != "" && status.Harness == "" {
 				status.Harness = seg.Harness
 			}
@@ -1306,6 +1397,7 @@ func (e *Engine) CheckUnverifiedIntent(action, targetID string) (model.WriteInte
 func cloneAppConfig(in model.AppConfig) model.AppConfig {
 	out := in
 	out.Harness = cloneHarnessConfig(in.Harness)
+	out.HarnessPolicies = model.CloneHarnessPolicies(in.HarnessPolicies)
 	out.CustomAgents = cloneCustomAgents(in.CustomAgents)
 	return out
 }

@@ -154,9 +154,19 @@ type SegmentNode struct {
 	AnchorMasterMsgID string          `json:"anchor_master_msg,omitempty"`
 	MergedSegments    []string        `json:"merged_segments,omitempty"`
 	MergedInto        string          `json:"merged_into,omitempty"`
-	Harness           HarnessKind     `json:"harness,omitempty"`
-	Model             string          `json:"model,omitempty"`
-	ACPSessionID      string          `json:"acp_session_id,omitempty"`
+	Harness                 HarnessKind        `json:"harness,omitempty"`
+	Model                   string             `json:"model,omitempty"`
+	RequestedHarness        HarnessKind        `json:"requested_harness,omitempty"`
+	RequestedModel          string             `json:"requested_model,omitempty"`
+	RequestedEffort         string             `json:"requested_effort,omitempty"`
+	ActualHarness           HarnessKind        `json:"actual_harness,omitempty"`
+	ActualModel             string             `json:"actual_model,omitempty"`
+	ActualEffort            string             `json:"actual_effort,omitempty"`
+	ModelVerificationStatus string             `json:"model_verification_status,omitempty"`
+	ModelVerificationReason string             `json:"model_verification_reason,omitempty"`
+	WaitingReason           string             `json:"waiting_reason,omitempty"`
+	ModelAuthGrant          *SegmentModelGrant `json:"model_auth_grant,omitempty"`
+	ACPSessionID            string             `json:"acp_session_id,omitempty"`
 	WorkspaceID       string          `json:"workspace_id,omitempty"`
 	WorkspaceDir      string          `json:"workspace_dir,omitempty"`
 	TaskID            string          `json:"task_id,omitempty"`
@@ -270,11 +280,13 @@ func NarrowChildScope(
 
 	out := AttenuateSegmentScope(parentScope, candidate, parentSegmentID)
 	out.Role = childRole
-	// Task and dream segments can never self-accept tasks or modify global config/agreements.
+	// Task and dream segments can never self-accept tasks or modify global config/policies/agreements.
 	if childRole == SegmentRoleTask || childRole == SegmentRoleDream {
 		out.AllowConfigWrite = false
 		out.AllowedActions = filterOutActions(out.AllowedActions,
-			ActionConfigSet, ActionAgreementAdd, ActionAgreementRemove,
+			ActionConfigSet, ActionConfigReset, ActionConfigRollback,
+			ActionHarnessPolicySet, ActionModelPolicySet,
+			ActionAgreementAdd, ActionAgreementRemove,
 			ActionTaskComplete, ActionSegmentTakeover, ActionSegmentRelease,
 		)
 	}
@@ -313,11 +325,13 @@ type SegmentForkRequest struct {
 	WorkspaceID       string          `json:"workspace_id,omitempty"`
 	WorkspaceDir      string          `json:"workspace_dir,omitempty"`
 	TaskID            string          `json:"task_id,omitempty"`
-	Harness           HarnessKind     `json:"harness,omitempty"`
-	Model             string          `json:"model,omitempty"`
-	ForkTrigger       ForkTriggerKind `json:"fork_trigger,omitempty"`
-	RequestedScope    *SegmentScope   `json:"requested_scope,omitempty"`
-	AllowFork         *bool           `json:"allow_fork,omitempty"`
+	Harness             HarnessKind                 `json:"harness,omitempty"`
+	Model               string                      `json:"model,omitempty"`
+	ExplicitMasterGrant bool                        `json:"explicit_master_grant,omitempty"`
+	Constraints         *ModelInvocationConstraints `json:"constraints,omitempty"`
+	ForkTrigger         ForkTriggerKind             `json:"fork_trigger,omitempty"`
+	RequestedScope      *SegmentScope               `json:"requested_scope,omitempty"`
+	AllowFork           *bool                       `json:"allow_fork,omitempty"`
 }
 
 // SegmentForkResponse returns the newly forked segment node, its branch ref, and scoped attempt metadata.

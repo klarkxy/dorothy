@@ -36,8 +36,19 @@ const (
 	ActionList             ActionName = "action.list"
 	ActionStatusGet        ActionName = "status.get"
 	ActionAgentList        ActionName = "agent.list"
+	ActionConfigList       ActionName = "config.list"
+	ActionConfigDescribe   ActionName = "config.describe"
 	ActionConfigGet        ActionName = "config.get"
 	ActionConfigSet        ActionName = "config.set"
+	ActionConfigReset      ActionName = "config.reset"
+	ActionConfigHistory    ActionName = "config.history"
+	ActionConfigRollback   ActionName = "config.rollback"
+	ActionHarnessList      ActionName = "harness.list"
+	ActionHarnessStatus    ActionName = "harness.status"
+	ActionHarnessProbe     ActionName = "harness.probe"
+	ActionHarnessPolicyGet ActionName = "harness.policy.get"
+	ActionHarnessPolicySet ActionName = "harness.policy.set"
+	ActionModelPolicySet   ActionName = "model.policy.set"
 	ActionMessageWithdraw  ActionName = "message.withdraw"
 	ActionHistoryRecent    ActionName = "history.recent"
 	ActionHistorySearch    ActionName = "history.search"
@@ -114,8 +125,19 @@ var builtinActions = []ActionSpec{
 	{Name: ActionList, Object: "action", Summary: "List permitted doro actions for current caller", CLIUsage: "doro actions", HTTPMethod: "GET", HTTPPath: "/v1/actions", Mutating: false, Retry: RetryIdempotentRead, ResultLimit: 64},
 	{Name: ActionStatusGet, Object: "status", Summary: "Read Core runtime, segment, and memory counts", CLIUsage: "doro status", HTTPMethod: "GET", HTTPPath: "/v1/status", Mutating: false, Retry: RetryIdempotentRead},
 	{Name: ActionAgentList, Object: "agent", Summary: "List discovered local ACP harnesses and models", HTTPMethod: "GET", HTTPPath: "/v1/agents", Mutating: false, Retry: RetryIdempotentRead, ResultLimit: 64},
-	{Name: ActionConfigGet, Object: "config", Summary: "Read redacted Core configuration", CLIUsage: "doro config get", HTTPMethod: "GET", HTTPPath: "/v1/config", Mutating: false, Retry: RetryIdempotentRead},
-	{Name: ActionConfigSet, Object: "config", Summary: "Update Core configuration with secret redaction", CLIUsage: "doro config set [--theme <t>] [--font-size <n>] [--address <a>] [--harness <h>] [--model <m>] [--effort <e>]", HTTPMethod: "POST", HTTPPath: "/v1/config", Mutating: true, Retry: RetryIdempotentWrite},
+	{Name: ActionConfigList, Object: "config", Summary: "List self-describing Core configuration fields and constraints", CLIUsage: "doro config list", HTTPMethod: "GET", HTTPPath: "/v1/config/schema", Mutating: false, Retry: RetryIdempotentRead},
+	{Name: ActionConfigDescribe, Object: "config", Summary: "Describe configuration constraints, timing, and dynamic harness/model availability", CLIUsage: "doro config describe [--key <k>]", HTTPMethod: "GET", HTTPPath: "/v1/config/describe", Mutating: false, Retry: RetryIdempotentRead},
+	{Name: ActionConfigGet, Object: "config", Summary: "Read redacted Core configuration with saved, pending, and actual runtime values", CLIUsage: "doro config get [--branch <ref>] [--key <k>]", HTTPMethod: "GET", HTTPPath: "/v1/config", Mutating: false, Retry: RetryIdempotentRead},
+	{Name: ActionConfigSet, Object: "config", Summary: "Update Core configuration with version checking and secret redaction", CLIUsage: "doro config set [--expected-version <v>] [--theme <t>] [--font-size <n>] [--address <a>] [--harness <h>] [--model <m>] [--effort <e>]", HTTPMethod: "POST", HTTPPath: "/v1/config", Mutating: true, Retry: RetryIdempotentWrite},
+	{Name: ActionConfigReset, Object: "config", Summary: "Reset one or more configuration keys to defaults", CLIUsage: "doro config reset --key <k> [--expected-version <v>]", HTTPMethod: "POST", HTTPPath: "/v1/config/reset", Mutating: true, Retry: RetryIdempotentWrite},
+	{Name: ActionConfigHistory, Object: "config", Summary: "List sanitized configuration revision history", CLIUsage: "doro config history", HTTPMethod: "GET", HTTPPath: "/v1/config/history", Mutating: false, Retry: RetryIdempotentRead, ResultLimit: 200},
+	{Name: ActionConfigRollback, Object: "config", Summary: "Rollback configuration to a prior sanitized revision without restoring revoked permissions", CLIUsage: "doro config rollback --version <v> [--expected-version <v>]", HTTPMethod: "POST", HTTPPath: "/v1/config/rollback", Mutating: true, Retry: RetryIdempotentWrite},
+	{Name: ActionHarnessList, Object: "harness", Summary: "List local harness instances with login isolation, availability, and effective model permissions", CLIUsage: "doro harness list", HTTPMethod: "GET", HTTPPath: "/v1/harnesses", Mutating: false, Retry: RetryIdempotentRead, ResultLimit: 64},
+	{Name: ActionHarnessStatus, Object: "harness", Summary: "Read saved, pending, and actual verified harness/model state for a branch", CLIUsage: "doro harness status [--branch <ref>]", HTTPMethod: "GET", HTTPPath: "/v1/harness/status", Mutating: false, Retry: RetryIdempotentRead},
+	{Name: ActionHarnessProbe, Object: "harness", Summary: "Probe a local harness instance and refresh its model catalog while retaining saved rules", CLIUsage: "doro harness probe --id <harness-id>", HTTPMethod: "POST", HTTPPath: "/v1/harnesses/{id}/probe", Mutating: true, Retry: RetryIdempotentWrite},
+	{Name: ActionHarnessPolicyGet, Object: "harness", Summary: "Inspect per-harness model permission policy and login isolation state", CLIUsage: "doro harness policy get --id <harness-id>", HTTPMethod: "GET", HTTPPath: "/v1/harnesses/{id}/policy", Mutating: false, Retry: RetryIdempotentRead},
+	{Name: ActionHarnessPolicySet, Object: "harness", Summary: "Update per-harness model permission policy (allow_all, denylist, allowlist)", CLIUsage: "doro harness policy set --id <harness-id> [--mode allow_all|denylist|allowlist] [--dry-run]", HTTPMethod: "POST", HTTPPath: "/v1/harnesses/{id}/policy", Mutating: true, Retry: RetryIdempotentWrite},
+	{Name: ActionModelPolicySet, Object: "harness", Summary: "Update per-model manual and autonomous permissions for a specific harness and real model ID", CLIUsage: "doro model policy set --harness <id> --model <model-id> [--allow-use=true|false] [--allow-autonomous=true|false]", HTTPMethod: "POST", HTTPPath: "/v1/harnesses/{id}/models/{model_id}/policy", Mutating: true, Retry: RetryIdempotentWrite},
 	{Name: ActionMessageWithdraw, Object: "message", Summary: "Withdraw a pending, waiting, or in-flight master message", CLIUsage: "doro message withdraw --id <msg-id>", HTTPMethod: "POST", HTTPPath: "/v1/messages/{id}/withdraw", Mutating: true, Retry: RetryIdempotentWrite},
 	{Name: ActionHistoryRecent, Object: "history", Summary: "Read recent conversation turns within allowed scope", CLIUsage: "doro history recent [--limit N]", HTTPMethod: "GET", HTTPPath: "/v1/history/recent", Mutating: false, Retry: RetryIdempotentRead, ResultLimit: 200},
 	{Name: ActionHistorySearch, Object: "history", Summary: "Search conversation history within allowed scope", CLIUsage: "doro history search <query> [--limit N]", HTTPMethod: "GET", HTTPPath: "/v1/history/search", Mutating: false, Retry: RetryIdempotentRead, ResultLimit: 200},
@@ -264,7 +286,9 @@ func DefaultSegmentScope(role SegmentRole, workspace, taskID string) SegmentScop
 		return SegmentScope{
 			Role: SegmentRoleMain, Workspace: ws, Memory: MemoryAccessFull, AllowFork: true,
 			AllowedActions: []ActionName{
-				ActionList, ActionStatusGet, ActionAgentList, ActionConfigGet,
+				ActionList, ActionStatusGet, ActionAgentList,
+				ActionConfigList, ActionConfigDescribe, ActionConfigGet, ActionConfigHistory,
+				ActionHarnessList, ActionHarnessStatus, ActionHarnessPolicyGet,
 				ActionHistoryRecent, ActionHistorySearch, ActionHistoryGet,
 				ActionAgreementList, ActionAgreementAdd, ActionAgreementRemove,
 				ActionCognitionList, ActionCognitionHistory, ActionCognitionAdd, ActionCognitionUpdate, ActionCognitionRemove,
@@ -283,7 +307,9 @@ func DefaultSegmentScope(role SegmentRole, workspace, taskID string) SegmentScop
 		return SegmentScope{
 			Role: SegmentRoleBranch, Workspace: ws, RestrictProjects: restrictProjects, AllowedProjects: projects, Memory: MemoryAccessProject, AllowFork: true,
 			AllowedActions: []ActionName{
-				ActionList, ActionStatusGet, ActionConfigGet,
+				ActionList, ActionStatusGet,
+				ActionConfigList, ActionConfigDescribe, ActionConfigGet,
+				ActionHarnessList, ActionHarnessStatus, ActionHarnessPolicyGet,
 				ActionHistoryRecent, ActionHistorySearch, ActionHistoryGet,
 				ActionAgreementList,
 				ActionCognitionList, ActionCognitionHistory, ActionCognitionAdd, ActionCognitionUpdate,
@@ -413,44 +439,109 @@ func (c CallerIdentity) SourceLabel() string {
 
 // ConfigView exposes configuration safely without secret environment values (D104, V2-43).
 type ConfigView struct {
-	WorkspaceDir        string      `json:"workspace_dir"`
-	Harness             HarnessKind `json:"harness"`
-	Model               string      `json:"model,omitempty"`
-	Effort              string      `json:"effort,omitempty"`
-	MagpieURL           string      `json:"magpie_url,omitempty"`
-	MagpieKeyEnv        string      `json:"magpie_key_env,omitempty"`
-	ExtraEnvKeys        []string    `json:"extra_env_keys,omitempty"`
-	Theme               string      `json:"theme"`
-	Address             string      `json:"address"`
-	FontSize            int         `json:"font_size"`
-	FontFamily          string      `json:"font_family,omitempty"`
-	ShowThought         bool        `json:"show_thought"`
-	SystemNotifications bool        `json:"system_notifications"`
-	EnableDeepUI        bool        `json:"enable_deep_ui"`
-	Standalone          bool        `json:"standalone"`
-	ModelAvailable      bool        `json:"model_available"`
-	NeedsRotation       bool        `json:"needs_rotation"`
+	Version             int64                     `json:"version,omitempty"`
+	BranchRef           string                    `json:"branch_ref,omitempty"`
+	WorkspaceDir        string                    `json:"workspace_dir"`
+	Harness             HarnessKind               `json:"harness"`
+	Model               string                    `json:"model,omitempty"`
+	Effort              string                    `json:"effort,omitempty"`
+	Saved               *HarnessSelectionView     `json:"saved,omitempty"`
+	Pending             *HarnessSelectionView     `json:"pending,omitempty"`
+	Actual              *HarnessSelectionView     `json:"actual,omitempty"`
+	WaitingReason       string                    `json:"waiting_reason,omitempty"`
+	MagpieURL           string                    `json:"magpie_url,omitempty"`
+	MagpieKeyEnv        string                    `json:"magpie_key_env,omitempty"`
+	ExtraEnvKeys        []string                  `json:"extra_env_keys,omitempty"`
+	SecretsConfigured   []SecretStatusView        `json:"secrets_configured,omitempty"`
+	CustomAgents        []RedactedCustomAgentView `json:"custom_agents,omitempty"`
+	HarnessPolicies     map[string]HarnessPolicy  `json:"harness_policies,omitempty"`
+	Theme               string                    `json:"theme"`
+	Address             string                    `json:"address"`
+	Persona             string                    `json:"persona,omitempty"`
+	FontSize            int                       `json:"font_size"`
+	FontFamily          string                    `json:"font_family,omitempty"`
+	ShowThought         bool                      `json:"show_thought"`
+	SystemNotifications bool                      `json:"system_notifications"`
+	EnableDeepUI        bool                      `json:"enable_deep_ui"`
+	Standalone          bool                      `json:"standalone"`
+	ModelAvailable      bool                      `json:"model_available"`
+	NeedsRotation       bool                      `json:"needs_rotation"`
 }
 
 func RedactConfigView(cfg AppConfig, standalone, modelAvailable, needsRotation bool) ConfigView {
 	var keys []string
+	var secrets []SecretStatusView
 	if len(cfg.Harness.ExtraEnv) > 0 {
 		keys = make([]string, 0, len(cfg.Harness.ExtraEnv))
 		for k := range cfg.Harness.ExtraEnv {
 			keys = append(keys, k)
 		}
 		sort.Strings(keys)
+		for _, k := range keys {
+			secrets = append(secrets, SecretStatusView{
+				Scope:      "harness.extra_env",
+				Key:        k,
+				Configured: strings.TrimSpace(cfg.Harness.ExtraEnv[k]) != "",
+				Redacted:   true,
+			})
+		}
+	}
+	if strings.TrimSpace(cfg.Harness.MagpieKeyEnv) != "" {
+		secrets = append(secrets, SecretStatusView{
+			Scope:      "harness.magpie_key_env",
+			Key:        strings.TrimSpace(cfg.Harness.MagpieKeyEnv),
+			Configured: true,
+			Redacted:   true,
+		})
+	}
+	var customViews []RedactedCustomAgentView
+	if len(cfg.CustomAgents) > 0 {
+		customViews = make([]RedactedCustomAgentView, 0, len(cfg.CustomAgents))
+		for _, ca := range cfg.CustomAgents {
+			var envKeys []string
+			if len(ca.Env) > 0 {
+				envKeys = make([]string, 0, len(ca.Env))
+				for k := range ca.Env {
+					envKeys = append(envKeys, k)
+				}
+				sort.Strings(envKeys)
+				for _, k := range envKeys {
+					secrets = append(secrets, SecretStatusView{
+						Scope:      "custom_agent:" + ca.ID + ".env",
+						Key:        k,
+						Configured: strings.TrimSpace(ca.Env[k]) != "",
+						Redacted:   true,
+					})
+				}
+			}
+			customViews = append(customViews, RedactedCustomAgentView{
+				ID:      ca.ID,
+				Name:    ca.Name,
+				Command: ca.Command,
+				Args:    slices.Clone(ca.Args),
+				EnvKeys: envKeys,
+			})
+		}
 	}
 	return ConfigView{
 		WorkspaceDir:        cfg.WorkspaceDir,
 		Harness:             cfg.Harness.Kind,
 		Model:               cfg.Harness.Model,
 		Effort:              cfg.Harness.Effort,
+		Saved: &HarnessSelectionView{
+			Harness: cfg.Harness.Kind,
+			Model:   cfg.Harness.Model,
+			Effort:  cfg.Harness.Effort,
+		},
 		MagpieURL:           cfg.Harness.MagpieURL,
 		MagpieKeyEnv:        cfg.Harness.MagpieKeyEnv,
 		ExtraEnvKeys:        keys,
+		SecretsConfigured:   secrets,
+		CustomAgents:        customViews,
+		HarnessPolicies:     CloneHarnessPolicies(cfg.HarnessPolicies),
 		Theme:               cfg.Theme,
 		Address:             cfg.Address,
+		Persona:             cfg.Persona,
 		FontSize:            cfg.FontSize,
 		FontFamily:          cfg.FontFamily,
 		ShowThought:         cfg.ShowThought,
@@ -463,6 +554,7 @@ func RedactConfigView(cfg AppConfig, standalone, modelAvailable, needsRotation b
 }
 
 type ConfigSetRequest struct {
+	ExpectedVersion     *int64       `json:"expected_version,omitempty"`
 	Theme               *string      `json:"theme,omitempty"`
 	Address             *string      `json:"address,omitempty"`
 	Persona             *string      `json:"persona,omitempty"`
