@@ -590,13 +590,19 @@ func (e *Engine) ExecuteAction(ctx context.Context, caller model.CallerIdentity,
 		var p struct {
 			ReminderID  string `json:"reminder_id"`
 			PendingView bool   `json:"pending_view"`
+			Limit       int    `json:"limit"`
 		}
 		_ = decodeRawParams(req.Params, &p, false)
 		remID := strings.TrimSpace(p.ReminderID)
 		if remID == "" {
 			remID = targetID
 		}
-		if (caller.Kind == model.CallerAppView || caller.Kind == model.CallerReflexRule) && len(caller.AllowedObjects) > 0 && remID != "" {
+		limit := p.Limit
+		if limit <= 0 || (spec.ResultLimit > 0 && limit > spec.ResultLimit) {
+			limit = spec.ResultLimit
+		}
+		isObjectScoped := (caller.Kind == model.CallerAppView || caller.Kind == model.CallerReflexRule) && len(caller.AllowedObjects) > 0
+		if isObjectScoped && remID != "" {
 			if !slices.Contains(caller.AllowedObjects, remID) {
 				return model.ActionInvokeResponse{}, &ActionExecError{
 					Status:  http.StatusForbidden,
@@ -605,11 +611,21 @@ func (e *Engine) ExecuteAction(ctx context.Context, caller model.CallerIdentity,
 				}
 			}
 		}
-		items, err := e.store.ListReminderTriggers(remID, p.PendingView)
+		var (
+			items []model.ReminderTrigger
+			err   error
+		)
+		if isObjectScoped && remID == "" {
+			// Filter by AllowedObjects before truncating to limit so unauthorized
+			// reminders cannot crowd out the caller's authorized triggers.
+			items, err = e.store.ListRecentReminderTriggers("", p.PendingView, 0)
+		} else {
+			items, err = e.store.ListRecentReminderTriggers(remID, p.PendingView, limit)
+		}
 		if err != nil {
 			return model.ActionInvokeResponse{}, &ActionExecError{Status: http.StatusInternalServerError, Code: "storage_error", Message: err.Error()}
 		}
-		if (caller.Kind == model.CallerAppView || caller.Kind == model.CallerReflexRule) && len(caller.AllowedObjects) > 0 {
+		if isObjectScoped {
 			filtered := make([]model.ReminderTrigger, 0, len(items))
 			for _, tr := range items {
 				if slices.Contains(caller.AllowedObjects, tr.ReminderID) || slices.Contains(caller.AllowedObjects, tr.ID) {
@@ -617,6 +633,9 @@ func (e *Engine) ExecuteAction(ctx context.Context, caller model.CallerIdentity,
 				}
 			}
 			items = filtered
+			if limit > 0 && len(items) > limit {
+				items = items[len(items)-limit:]
+			}
 		}
 		if items == nil {
 			items = []model.ReminderTrigger{}

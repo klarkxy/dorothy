@@ -800,7 +800,7 @@ func handleReminder(ctx context.Context, args []string, global ClientConfig, std
 		return callAndPrint(ctx, global, http.MethodPost, "/v1/reminders/"+url.PathEscape(id)+"/"+sub, nil, stdout, stderr)
 
 	case "triggers":
-		pf, help, err := parseFlags(rest, map[string]bool{"pending-view": true}, map[string]bool{"reminder": true, "id": true}, &global)
+		pf, help, err := parseFlags(rest, map[string]bool{"pending-view": true}, map[string]bool{"reminder": true, "id": true, "limit": true}, &global)
 		if err != nil {
 			return usageErr(stderr, err)
 		}
@@ -821,6 +821,13 @@ func handleReminder(ctx context.Context, args []string, global ClientConfig, std
 		}
 		if pf.boolVal("pending-view") {
 			params.Set("pending_view", "true")
+		}
+		if pf.has("limit") {
+			limit, err := parsePositiveInt(pf.strVal("limit"), "limit")
+			if err != nil {
+				return usageErr(stderr, err)
+			}
+			params.Set("limit", strconv.Itoa(limit))
 		}
 		path := "/v1/reminders/triggers"
 		if encoded := params.Encode(); encoded != "" {
