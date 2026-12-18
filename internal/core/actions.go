@@ -7,7 +7,6 @@ import (
 	"fmt"
 	"net/http"
 	"reflect"
-	"slices"
 	"strings"
 
 	"dorothy/internal/model"
@@ -82,20 +81,20 @@ func (e *Engine) TagMessageWorkspace(msgID, workspace string) {
 
 func (e *Engine) messageAllowedForCaller(caller model.CallerIdentity, msgID, requestedWorkspace string) bool {
 	e.taskMu.RLock()
-	msgWS := e.msgWorkspaces[msgID]
+	msgWS := strings.TrimSpace(e.msgWorkspaces[msgID])
 	e.taskMu.RUnlock()
 
-	if reqWS := strings.TrimSpace(requestedWorkspace); reqWS != "" && msgWS != "" && msgWS != reqWS {
+	if reqWS := strings.TrimSpace(requestedWorkspace); reqWS != "" && msgWS != reqWS {
 		return false
 	}
 	switch caller.Kind {
 	case model.CallerSegmentAttempt:
-		if len(caller.Scope.AllowedProjects) > 0 && msgWS != "" {
-			return slices.Contains(caller.Scope.AllowedProjects, msgWS)
+		if caller.Scope.IsProjectRestricted() {
+			return caller.Scope.AllowsProject(msgWS)
 		}
 	case model.CallerAppView, model.CallerReflexRule:
-		if caller.Workspace != "" && msgWS != "" {
-			return caller.Workspace == msgWS
+		if ws := strings.TrimSpace(caller.Workspace); ws != "" {
+			return msgWS != "" && ws == msgWS
 		}
 	}
 	return true
@@ -123,8 +122,24 @@ func (e *Engine) ExecuteAction(ctx context.Context, caller model.CallerIdentity,
 		e.taskMu.RLock()
 		t, exists := e.tasks[targetID]
 		e.taskMu.RUnlock()
-		if exists && targetWS == "" {
-			targetWS = t.Workspace
+		if exists {
+			authWS := strings.TrimSpace(t.Workspace)
+			if targetWS != "" && targetWS != authWS {
+				return model.ActionInvokeResponse{}, &ActionExecError{
+					Status:  http.StatusForbidden,
+					Code:    "workspace_out_of_scope",
+					Message: fmt.Sprintf("task %q belongs to workspace %q, not %q", targetID, authWS, targetWS),
+				}
+			}
+			if authWS == "" && ((caller.Kind == model.CallerSegmentAttempt && caller.Scope.IsProjectRestricted()) ||
+				((caller.Kind == model.CallerAppView || caller.Kind == model.CallerReflexRule) && strings.TrimSpace(caller.Workspace) != "")) {
+				return model.ActionInvokeResponse{}, &ActionExecError{
+					Status:  http.StatusForbidden,
+					Code:    "workspace_out_of_scope",
+					Message: fmt.Sprintf("unbound task %q is outside caller workspace scope", targetID),
+				}
+			}
+			targetWS = authWS
 		}
 	}
 
