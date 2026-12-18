@@ -632,3 +632,23 @@ func TestIPCErrorAndUsageErrorsExitNonZero(t *testing.T) {
 		t.Fatalf("expected invalid scale error, got code=%d stderr=%q", code, errOut)
 	}
 }
+
+func TestCLIMessageWithdraw(t *testing.T) {
+	srv, reqs := startTestIPCServer(t, "good-tok", func(w http.ResponseWriter, r *http.Request, rec recordedReq) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"action":"message.withdraw","changed":true,"data":{"msg_id":"2026-12-18#001","status":"withdrawn"}}`))
+	})
+	t.Setenv("DORO_ADDR", srv.URL)
+	t.Setenv("DORO_TOKEN", "good-tok")
+
+	code, out, errOut := runCLI(t, "", "message", "withdraw", "--id", "2026-12-18#001")
+	if code != 0 {
+		t.Fatalf("expected exit 0, got %d (stderr=%q)", code, errOut)
+	}
+	if len(*reqs) != 1 || (*reqs)[0].Method != http.MethodPost || (*reqs)[0].Path != "/v1/messages/2026-12-18#001/withdraw" {
+		t.Fatalf("unexpected requests: %+v", *reqs)
+	}
+	if !strings.Contains(out, `"withdrawn"`) {
+		t.Fatalf("unexpected stdout: %s", out)
+	}
+}

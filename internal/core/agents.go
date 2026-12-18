@@ -21,7 +21,6 @@ func (e *Engine) refreshAgents() []model.DiscoveredAgent {
 	discovered := e.discoverAgents(cfg.CustomAgents)
 
 	e.agentsMu.Lock()
-	defer e.agentsMu.Unlock()
 
 	prevByID := make(map[string]model.DiscoveredAgent, len(e.agents))
 	for _, prev := range e.agents {
@@ -55,7 +54,23 @@ func (e *Engine) refreshAgents() []model.DiscoveredAgent {
 	}
 
 	e.agents = merged
-	return cloneDiscoveredAgents(e.agents)
+	out := cloneDiscoveredAgents(e.agents)
+
+	configuredAvailable := false
+	if !e.standalone {
+		for _, ag := range merged {
+			if strings.EqualFold(ag.ID, string(cfg.Harness.Kind)) && ag.Installed {
+				configuredAvailable = true
+				break
+			}
+		}
+	}
+	e.agentsMu.Unlock()
+
+	if configuredAvailable {
+		_, _ = e.NotifyDriverAvailable()
+	}
+	return out
 }
 
 func (e *Engine) listAgents() []model.DiscoveredAgent {
@@ -229,6 +244,9 @@ func (e *Engine) probeAgentAsync(targetID string) error {
 		e.agentsMu.Unlock()
 
 		e.emitAgentsUpdated(updatedAgents)
+		if err == nil && strings.EqualFold(string(e.getConfig().Harness.Kind), agentID) {
+			_, _ = e.NotifyDriverAvailable()
+		}
 	}()
 
 	return nil
