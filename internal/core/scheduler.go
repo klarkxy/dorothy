@@ -36,6 +36,9 @@ func (e *Engine) runSchedulerTick(ctx context.Context) {
 	}
 	now := e.now()
 	e.checkDueReminders(ctx, now)
+	if e.caps != nil {
+		e.caps.ProcessDueWaitPolls(ctx, now)
+	}
 	if !e.standalone {
 		e.reapIdleAgent(now)
 		e.checkPeriodicDream(now)

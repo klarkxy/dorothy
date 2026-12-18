@@ -167,6 +167,14 @@ func (e *Engine) ExecuteAction(ctx context.Context, caller model.CallerIdentity,
 	}
 
 	authTargetID := targetID
+	if spec.Object == "app" {
+		var capAuthErr *ActionExecError
+		authTargetID, targetWS, capAuthErr = e.resolveCapabilityAuthContext(caller, req, targetID, targetWS)
+		if capAuthErr != nil {
+			return model.ActionInvokeResponse{}, capAuthErr
+		}
+	}
+
 	if req.Action == model.ActionReminderAck && targetID != "" &&
 		(caller.Kind == model.CallerAppView || caller.Kind == model.CallerReflexRule) &&
 		len(caller.AllowedObjects) > 0 && !slices.Contains(caller.AllowedObjects, targetID) {
@@ -847,6 +855,18 @@ func (e *Engine) ExecuteAction(ctx context.Context, caller model.CallerIdentity,
 		e.dreamCandidates = append(e.dreamCandidates, cand)
 		e.taskMu.Unlock()
 		return model.ActionInvokeResponse{ID: req.ID, Action: req.Action, Source: source, Changed: true, Data: cand}, nil
+
+	case model.ActionAppList,
+		model.ActionAppRegister,
+		model.ActionAppRemove,
+		model.ActionAppProbe,
+		model.ActionAppRevoke,
+		model.ActionAppInvoke,
+		model.ActionAppRefresh,
+		model.ActionAppWatch,
+		model.ActionAppWatchList,
+		model.ActionAppEvent:
+		return e.executeCapabilityAction(ctx, caller, req, targetID, targetWS)
 
 	default:
 		return model.ActionInvokeResponse{}, &ActionExecError{Status: http.StatusBadRequest, Code: "unknown_action", Message: string(req.Action)}

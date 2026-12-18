@@ -3173,8 +3173,9 @@ func (e *Engine) resolveBlockingIntentKey(action, targetID, fallbackKey string) 
 
 // preAuthorizeReflexStep mirrors ExecuteAction's exact target-scope resolution
 // (task.list params.workspace, authoritative task workspace, unbound task guard,
-// and reminder.ack trigger -> reminderID mapping) so dry-run, single mutating steps,
-// and foreach mutations enforce identical authorization before any write intent is recorded.
+// capability auth context resolution, and reminder.ack trigger -> reminderID mapping)
+// so dry-run, single mutating steps, and foreach mutations enforce identical
+// authorization before any write intent is recorded.
 func (e *Engine) preAuthorizeReflexStep(
 	ctx context.Context,
 	caller model.CallerIdentity,
@@ -3232,6 +3233,24 @@ func (e *Engine) preAuthorizeReflexStep(
 	}
 
 	authTargetID := targetID
+	if spec.Object == "app" {
+		var capAuthErr *ActionExecError
+		authTargetID, targetWS, capAuthErr = e.resolveCapabilityAuthContext(
+			caller,
+			model.ActionInvokeRequest{
+				Action:    spec.Name,
+				TargetID:  targetID,
+				Workspace: targetWS,
+				Params:    rawParams,
+			},
+			targetID,
+			targetWS,
+		)
+		if capAuthErr != nil {
+			return capAuthErr
+		}
+	}
+
 	if spec.Name == model.ActionReminderAck && targetID != "" &&
 		(caller.Kind == model.CallerAppView || caller.Kind == model.CallerReflexRule) &&
 		len(caller.AllowedObjects) > 0 && !slices.Contains(caller.AllowedObjects, targetID) {
