@@ -33,10 +33,10 @@ flowchart TD
 
 | 入口 | 示例 | 归属 |
 |---|---|---|
-| 实例与会话 | `doro serve`、`doro status`、`doro chat`、`doro chat --workspace <项目> --session <会话>` | 启动或连接同一 Core。未指定会话时默认主对话，项目内可显式续接工作会话。已断开或选错实例时不静默新建副本 |
+| 实例与分支段 | `doro serve`、`doro status`、`doro chat`、`doro chat --workspace <项目> --branch <分支>`、`doro segment fork` | 启动或连接同一 Core。默认连接 `main` 主线当前活跃段，项目内可显式切入项目分支段或从锚点分叉新段。已断开或选错实例时不静默新建副本 |
 | 内置业务 | `doro config get`、`doro task cancel`、`doro reflex pause` | 直接使用业务名称。内置页面使用对应的受限业务接口 |
 | 组合调用 | `doro batch`、`doro reflex run` | 入口草案。前者是已知动作列表的简写，后者可携带受限组合逻辑。复用同一执行路径 |
-| 已有业务 | `doro history search`、`doro agreement list`、`doro cognition history`、`doro reminder pause`、`doro browser snapshot` | 保持既有命令，避免迁移破坏原有使用方式 |
+| 已有业务 | `doro history search`、`doro history read --segment <id>`、`doro agreement list`、`doro cognition history`、`doro reminder pause`、`doro browser snapshot` | 保持既有命令并补充按段读取与祖先链检索 |
 | 外部受管操作 | `doro app github list-pr`、`doro app editor replace-selection` | 按外部名称与动作定位已授权工具。现有 CLI、MCP 也可直接使用，无需一律包装 |
 | 外壳与观察 | `doro app list`、`open`、`close`、`focus`、`snapshot`、`screenshot` | 这些动词在 `doro app` 下保留。外部名称冲突时显式改别名，禁止覆盖 |
 
@@ -48,16 +48,16 @@ flowchart TD
 
 每项动作说明名称、输入与输出结构、可操作对象、读写性质、授权要求、结果上限及重试条件。CLI 帮助、结构化输入输出、反射步骤与获准的 App 操作从同一定义取用。沿用现有标准输入和文件通道，支持 JSON 传参和返回。名称草案不要求改写已有命令。Core 在内部调用业务服务，执行步骤无需反复启动 CLI。
 
-发现结果按[会话权限](sessions.md)过滤，页面另受视图授权限制。既有 TS Bridge 仍只暴露获准的方法，不向普通页面开放通用执行入口。需要类型提示时可以从同一定义生成，P2 无需独立维护第二份 SDK 或工具注册表。
+发现结果按[段作用域权限](sessions.md)过滤，页面另受视图授权限制。既有 TS Bridge 仍只暴露获准的方法，不向普通页面开放通用执行入口。需要类型提示时可以从同一定义生成，P2 无需独立维护第二份 SDK 或工具注册表。
 
 ### Batch 如何执行
 
-例如一次查询任务、会话和提醒。以下为 `doro batch` 的输入草案，等价于一次立即触发的临时反射。
+例如一次查询任务、分支段和提醒。以下为 `doro batch` 的输入草案，等价于一次立即触发的临时反射。
 
 ```json
 [
   {"id": "tasks", "op": "task.list"},
-  {"id": "sessions", "op": "session.list"},
+  {"id": "segments", "op": "segment.list"},
   {"id": "reminders", "op": "reminder.list"}
 ]
 ```
@@ -77,9 +77,9 @@ Core 只解释已知动作之间的结构化引用、条件、有限遍历和必
 
 ## 3. 设置也是普通 App
 
-[模型使用范围](handoff.md)按底座管理。配置页和 CLI 都能查看新模型的默认策略、每项「允许使用」与「允许自主调用」的有效值及受影响会话。主人可通过对话调整同一设置。收紧权限立即生效，扩大权限须有主人明确授权。当前组合被禁用时展示等待原因和修复入口，不替主人改选。
+[模型使用范围](handoff.md)按底座管理。配置页和 CLI 都能查看新模型的默认策略、每项「允许使用」与「允许自主调用」的有效值及受影响分支段。主人可通过对话调整同一设置。收紧权限立即生效，扩大权限须有主人明确授权。当前组合被禁用时展示等待原因和修复入口，不替主人改选。
 
-主会话只展示[底座和模型](handoff.md)两个执行选择。先列实际可用的底座，选定后读取它的模型。主会话更换由主人明确发起。工作会话或子任务的局部选择不改写全局设置，同一请求的多次重试不另存新默认值。
+主线只展示[底座和模型](handoff.md)两个执行选择。先列实际可用的底座，选定后读取它的模型。主线更换由主人明确发起。项目分支段或任务分叉段的局部选择不改写主线全局设置，同一请求的多次重试不另存新默认值。
 
 主人能说「以后用这个模型」「字体调大一点」「恢复到上次配置」。Agent 通过可发现的配置定义查询并提交变更。设置 App 用同一份定义构建基础表单或定制页面。每个配置项说明名称、含义、类型、默认值、范围、依赖、敏感性、允许的操作及生效时机。
 
