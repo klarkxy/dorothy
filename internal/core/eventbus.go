@@ -236,27 +236,37 @@ func (e *Engine) broadcastWithCount(ev model.Event) int {
 	}
 
 	inProcNotifiable := 0
-	streamClientIDs := make(map[string]struct{})
+	deliveredStreamClients := make(map[string]struct{})
+	undeliveredStreamClients := make(map[string]struct{})
 	for _, sub := range e.subscribers {
-		if sub.notifiable {
-			if sub.clientID == "" {
-				inProcNotifiable++
-			} else {
-				streamClientIDs[sub.clientID] = struct{}{}
-			}
-		}
 		if !sub.filter.matches(ev) {
+			if sub.clientID != "" {
+				undeliveredStreamClients[sub.clientID] = struct{}{}
+			}
 			continue
 		}
 		select {
 		case sub.ch <- ev:
+			if sub.notifiable {
+				if sub.clientID == "" {
+					inProcNotifiable++
+				} else {
+					deliveredStreamClients[sub.clientID] = struct{}{}
+				}
+			}
 		default:
-			// Drop for slow subscribers so Core never blocks; client recovers via cursor replay / snapshot.
+			// Drop for slow subscribers so Core never blocks; do not count dropped delivery as reached.
+			if sub.clientID != "" {
+				undeliveredStreamClients[sub.clientID] = struct{}{}
+			}
 		}
 	}
 	e.subMu.Unlock()
 
-	remoteNotifiable := e.countNotifiableClientsMerged(streamClientIDs)
+	for cid := range deliveredStreamClients {
+		delete(undeliveredStreamClients, cid)
+	}
+	remoteNotifiable := e.countNotifiableClientsMerged(deliveredStreamClients, undeliveredStreamClients)
 	totalNotifiable := inProcNotifiable + remoteNotifiable
 
 	if ev.Kind == model.EventReminderNotification && ev.Reminder != nil && e.store != nil {

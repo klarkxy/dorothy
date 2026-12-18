@@ -307,10 +307,11 @@ func (b *RemoteBridge) AttachInfo() model.ClientAttachResponse {
 	return b.attachInfo
 }
 
-// Close detaches this client from Core and stops the background event stream.
-// It intentionally leaves Core running for other local clients (V2-45, V2-49).
+// Close stops the background event stream first (preventing any in-flight
+// reconnect attach race), then detaches this client from Core without stopping Core (V2-45, V2-49).
 func (b *RemoteBridge) Close() error {
 	b.cancel()
+	b.wg.Wait()
 
 	b.mu.RLock()
 	cid := b.clientID
@@ -324,7 +325,6 @@ func (b *RemoteBridge) Close() error {
 		cancel()
 	}
 
-	b.wg.Wait()
 	b.closeSubscribers()
 	return nil
 }
@@ -339,10 +339,11 @@ func (b *RemoteBridge) Snapshot() model.StateSnapshot {
 		b.mu.Lock()
 		b.lastSnap = snap
 		b.connected = true
+		instanceChanged := snap.InstanceID != "" && b.instanceID != "" && snap.InstanceID != b.instanceID
 		if snap.InstanceID != "" {
 			b.instanceID = snap.InstanceID
 		}
-		if snap.LastEventSeq > b.lastEventSeq {
+		if instanceChanged || snap.LastEventSeq > b.lastEventSeq {
 			b.lastEventSeq = snap.LastEventSeq
 		}
 		b.mu.Unlock()
@@ -610,17 +611,20 @@ func (b *RemoteBridge) consumeStreamOnce() error {
 func (b *RemoteBridge) handleIncomingEvent(ev model.Event) {
 	b.mu.Lock()
 	if ev.Kind == model.EventSnapshot {
-		if ev.InstanceID != "" {
-			b.instanceID = ev.InstanceID
+		newInst := ev.InstanceID
+		if newInst == "" && ev.Snapshot != nil {
+			newInst = ev.Snapshot.InstanceID
+		}
+		instanceChanged := newInst != "" && b.instanceID != "" && newInst != b.instanceID
+		if newInst != "" {
+			b.instanceID = newInst
 		}
 		if ev.Snapshot != nil {
 			b.lastSnap = *ev.Snapshot
-			if ev.Snapshot.LastEventSeq > 0 {
+			if instanceChanged || ev.Snapshot.LastEventSeq > b.lastEventSeq {
 				b.lastEventSeq = ev.Snapshot.LastEventSeq
-			} else {
-				b.lastEventSeq = ev.Seq
 			}
-		} else {
+		} else if instanceChanged || ev.Seq > b.lastEventSeq {
 			b.lastEventSeq = ev.Seq
 		}
 		b.mu.Unlock()

@@ -438,6 +438,14 @@ func (s *Store) VerifyWorktreeLease(workspaceID string, req model.WorktreeLeaseV
 				Message: fmt.Sprintf("workspace %q has no write lease to verify", workspaceID),
 			}
 		}
+		if ws.WriteLease.Status != model.WorktreeLeaseNeedsVerification {
+			leaseCopy := *ws.WriteLease
+			return &WorktreeLeaseError{
+				Code:    "worktree_lease_not_pending_verification",
+				Message: fmt.Sprintf("workspace %q lease status is %q, not needs_verification", workspaceID, ws.WriteLease.Status),
+				Lease:   &leaseCopy,
+			}
+		}
 		now := time.Now().UTC()
 		taskID := strings.TrimSpace(ws.WriteLease.TaskID)
 		evidence := strings.TrimSpace(req.Evidence)
@@ -694,6 +702,44 @@ func (s *Store) AdvanceBranchHead(req model.BranchAdvanceRequest) (model.BranchR
 }
 
 // --- Managed Tasks (durable in bbolt with optimistic version locking, V2-47, V2-48) ---
+
+// CreateTask inserts a brand-new ManagedTask, rejecting collisions if an explicit ID already exists.
+func (s *Store) CreateTask(task model.ManagedTask) (model.ManagedTask, error) {
+	task.ID = strings.TrimSpace(task.ID)
+	task.Workspace = strings.TrimSpace(task.Workspace)
+	if task.Status == "" {
+		task.Status = "in_progress"
+	}
+	if task.Version <= 0 {
+		task.Version = 1
+	}
+	now := time.Now().UTC()
+	if task.CreatedAt.IsZero() {
+		task.CreatedAt = now
+	}
+	if task.UpdatedAt.IsZero() {
+		task.UpdatedAt = now
+	}
+	var out model.ManagedTask
+	err := s.db.Update(func(tx *bbolt.Tx) error {
+		bt := tx.Bucket(bucketTasks)
+		if task.ID == "" {
+			seq, err := nextCounter(tx, keySeqTask)
+			if err != nil {
+				return err
+			}
+			task.ID = fmt.Sprintf("task-%03d", seq)
+		} else if bt.Get([]byte(task.ID)) != nil {
+			return ErrAlreadyExists
+		}
+		if err := putJSON(bt, []byte(task.ID), task); err != nil {
+			return err
+		}
+		out = task
+		return nil
+	})
+	return out, err
+}
 
 // SaveTask upserts a ManagedTask directly (used by RegisterTask and seeding).
 func (s *Store) SaveTask(task model.ManagedTask) (model.ManagedTask, error) {

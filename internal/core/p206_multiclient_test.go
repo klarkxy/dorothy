@@ -291,9 +291,21 @@ func TestV247IdempotentRetryConcurrentRaceVersionConflictAndCursorCatchUp(t *tes
 		t.Fatalf("expected 409 request_id_conflict, got %d %s", conflictResp.StatusCode, string(conflictRaw))
 	}
 
-	// 3. Idempotent command retransmission via /v1/commands appends master message strictly once.
+	// 3. Standalone owner boundary + idempotent command retransmission via /v1/commands:
+	// CallerLocalCLI (ipc.json token) MUST be rejected on mutating commands in standalone mode,
+	// while CallerOwnerClient (ownerTok) succeeds and appends strictly once across retries.
+	deniedCmdResp, deniedCmdRaw := ipcDoWithToken(t, info.Addr, info.Token, http.MethodPost, "/v1/commands", model.Command{
+		ClientID:  "desktop-1",
+		RequestID: "msg-req-denied",
+		Kind:      model.CmdSendMessage,
+		Text:      "Should be rejected without owner token",
+	}, nil)
+	if deniedCmdResp.StatusCode != http.StatusForbidden || !strings.Contains(string(deniedCmdRaw), "owner_capability_required") {
+		t.Fatalf("expected 403 owner_capability_required for CallerLocalCLI in standalone, got %d %s", deniedCmdResp.StatusCode, string(deniedCmdRaw))
+	}
+
 	for i := 0; i < 3; i++ {
-		cResp, cRaw := ipcDoWithToken(t, info.Addr, info.Token, http.MethodPost, "/v1/commands", model.Command{
+		cResp, cRaw := ipcDoWithToken(t, info.Addr, eng.ownerToken, http.MethodPost, "/v1/commands", model.Command{
 			ClientID:  "desktop-1",
 			RequestID: "msg-req-9",
 			Kind:      model.CmdSendMessage,
@@ -643,5 +655,199 @@ func TestV249FaultIsolationClientDisconnectExecutorExitAndCoreRestart(t *testing
 		SegmentID: "seg-worker-2",
 	}, nil); reAcq.StatusCode != http.StatusOK {
 		t.Fatalf("expected acquire to succeed after verification, got %d %s", reAcq.StatusCode, string(reRaw))
+	}
+}
+
+// TestP206VerifierRegressions locks down fixes for duplicate task ID overwrite,
+// restricted-caller unbound task / main branch advance, VerifyWorktreeLease on released
+// leases, NeedsVerification task status bypass, and segment-filtered / abruptly dropped
+// SSE clients skewing pending-view notification detection.
+func TestP206VerifierRegressions(t *testing.T) {
+	dir := t.TempDir()
+	now := time.Date(2026, 12, 18, 9, 0, 0, 0, time.UTC)
+	var nowMu sync.Mutex
+	clock := func() time.Time {
+		nowMu.Lock()
+		defer nowMu.Unlock()
+		return now
+	}
+	cfg := model.DefaultConfig(dir)
+	cfg.Dream.Enabled = false
+
+	eng, err := NewEngine(EngineOptions{
+		Config:            cfg,
+		SchedulerInterval: 24 * time.Hour,
+		Now:               clock,
+		DiscoverAgents:    func([]model.CustomAgentConfig) []model.DiscoveredAgent { return nil },
+		NewACPClient:      newFakeACPFactory().New,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	eng.standalone = true
+	eng.ownerToken = strings.Repeat("c", 64)
+	if err := eng.Start(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	defer eng.Close()
+
+	info := eng.IPCInfo()
+	wsDirA := filepath.Join(t.TempDir(), "ws-a")
+	wsDirB := filepath.Join(t.TempDir(), "ws-b")
+	_ = os.MkdirAll(wsDirA, 0o755)
+	_ = os.MkdirAll(wsDirB, 0o755)
+
+	wsA, _, err := eng.ResolveOrCreateWorkspace(model.WorkspaceResolveRequest{RootPath: wsDirA})
+	if err != nil {
+		t.Fatal(err)
+	}
+	wsB, _, err := eng.ResolveOrCreateWorkspace(model.WorkspaceResolveRequest{RootPath: wsDirB})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Finding 2: ActionTaskCreate must NOT overwrite an existing task ID across workspaces.
+	r1, raw1 := ipcDoWithToken(t, info.Addr, info.Token, http.MethodPost, "/v1/tasks", model.TaskCreateRequest{
+		ID:          "task-fixed",
+		Title:       "Original Task B",
+		WorkspaceID: wsB.ID,
+	}, nil)
+	if r1.StatusCode != http.StatusCreated {
+		t.Fatalf("create task-fixed: %d %s", r1.StatusCode, string(raw1))
+	}
+	rDup, rawDup := ipcDoWithToken(t, info.Addr, info.Token, http.MethodPost, "/v1/tasks", model.TaskCreateRequest{
+		ID:          "task-fixed",
+		Title:       "Hijacked Task A",
+		WorkspaceID: wsA.ID,
+	}, nil)
+	if rDup.StatusCode != http.StatusConflict || !strings.Contains(string(rawDup), "already_exists") {
+		t.Fatalf("expected 409 already_exists on duplicate task ID, got %d %s", rDup.StatusCode, string(rawDup))
+	}
+	kept, ok, _ := eng.store.GetTask("task-fixed")
+	if !ok || kept.Workspace != wsB.ID || kept.Title != "Original Task B" {
+		t.Fatalf("existing task was overwritten: %+v", kept)
+	}
+
+	// Finding 2 & 3: Workspace-restricted caller cannot create unbound tasks or advance global "main".
+	branchScope := model.DefaultSegmentScope(model.SegmentRoleBranch, wsA.ID, "")
+	branchScope.AllowedActions = append(branchScope.AllowedActions, model.ActionBranchAdvance)
+	branchGrant, err := eng.Auth().IssueSegmentAttempt("seg-branch-a", "att-1", branchScope)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rUnbound, rawUnbound := ipcDoWithToken(t, info.Addr, branchGrant.Token, http.MethodPost, "/v1/tasks", model.TaskCreateRequest{
+		Title: "Unbound task attempt",
+	}, nil)
+	if rUnbound.StatusCode != http.StatusForbidden {
+		t.Fatalf("expected 403 for restricted caller creating unbound task, got %d %s", rUnbound.StatusCode, string(rawUnbound))
+	}
+	rMain, rawMain := ipcDoWithToken(t, info.Addr, branchGrant.Token, http.MethodPost, "/v1/branches/advance", model.BranchAdvanceRequest{
+		BranchRef:    "main",
+		NewSegmentID: "seg-hijack",
+	}, nil)
+	if rMain.StatusCode != http.StatusForbidden {
+		t.Fatalf("expected 403 for restricted caller advancing global main branch, got %d %s", rMain.StatusCode, string(rawMain))
+	}
+
+	// Finding 4: VerifyWorktreeLease rejects released leases, and NeedsVerification blocks task advancement & invalid statuses.
+	if _, err := eng.AcquireWorktreeLease(wsB.ID, model.WorktreeLeaseAcquireRequest{
+		SegmentID: "seg-b1",
+		TaskID:    "task-fixed",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := eng.ReportLocalExecutorExit(wsB.ID, model.WorktreeLeaseExitRequest{
+		SegmentID: "seg-b1",
+		Reason:    "crashed",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	badStatus := "bogus_status"
+	if rBad, rawBad := ipcDoWithToken(t, info.Addr, info.Token, http.MethodPost, "/v1/tasks/task-fixed", model.TaskUpdateRequest{
+		Status: &badStatus,
+	}, nil); rBad.StatusCode != http.StatusBadRequest {
+		t.Fatalf("expected 400 invalid_status, got %d %s", rBad.StatusCode, string(rawBad))
+	}
+	inProg := "in_progress"
+	if rBypass, rawBypass := ipcDoWithToken(t, info.Addr, info.Token, http.MethodPost, "/v1/tasks/task-fixed", model.TaskUpdateRequest{
+		Status: &inProg,
+	}, nil); rBypass.StatusCode != http.StatusConflict || !strings.Contains(string(rawBypass), "task_needs_verification") {
+		t.Fatalf("expected 409 task_needs_verification on update bypass, got %d %s", rBypass.StatusCode, string(rawBypass))
+	}
+	if rComp, rawComp := ipcDoWithToken(t, info.Addr, info.Token, http.MethodPost, "/v1/tasks/task-fixed/complete", nil, nil); rComp.StatusCode != http.StatusConflict || !strings.Contains(string(rawComp), "task_needs_verification") {
+		t.Fatalf("expected 409 task_needs_verification on complete bypass, got %d %s", rComp.StatusCode, string(rawComp))
+	}
+	// Verify & release once -> second VerifyWorktreeLease on already-released lease MUST fail.
+	if _, _, err := eng.VerifyWorktreeLease(wsB.ID, model.WorktreeLeaseVerifyRequest{Release: true, Evidence: "clean"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := eng.VerifyWorktreeLease(wsB.ID, model.WorktreeLeaseVerifyRequest{Release: false, Evidence: "re-activate?"}); err == nil {
+		t.Fatal("expected VerifyWorktreeLease on already-released lease to fail")
+	}
+
+	// Finding 7: Segment-filtered SSE stream AND abruptly disconnected SSE client must NOT mask pending_view notifications.
+	// Attach client-bg and open a background-segment-only SSE stream (which filters out EventReminderNotification).
+	ipcDoWithToken(t, info.Addr, info.Token, http.MethodPost, "/v1/clients/attach", model.ClientAttachRequest{
+		ClientID: "client-bg", Kind: model.ClientKindCLI,
+	}, nil)
+	bgCtx, bgCancel := context.WithCancel(context.Background())
+	bgReq, _ := http.NewRequestWithContext(bgCtx, http.MethodGet, info.Addr+"/v1/events/stream?after_seq=0&client_id=client-bg&segment=seg-background-only", nil)
+	bgReq.Header.Set("Authorization", "Bearer "+info.Token)
+	bgResp, err := http.DefaultClient.Do(bgReq)
+	if err != nil {
+		bgCancel()
+		t.Fatal(err)
+	}
+	// Also attach client-crash, open an SSE stream, and abruptly disconnect WITHOUT calling /detach.
+	ipcDoWithToken(t, info.Addr, info.Token, http.MethodPost, "/v1/clients/attach", model.ClientAttachRequest{
+		ClientID: "client-crash", Kind: model.ClientKindDesktop,
+	}, nil)
+	crashCtx, crashCancel := context.WithCancel(context.Background())
+	crashReq, _ := http.NewRequestWithContext(crashCtx, http.MethodGet, info.Addr+"/v1/events/stream?after_seq=0&client_id=client-crash", nil)
+	crashReq.Header.Set("Authorization", "Bearer "+info.Token)
+	crashResp, err := http.DefaultClient.Do(crashReq)
+	if err != nil {
+		bgCancel()
+		bgResp.Body.Close()
+		crashCancel()
+		t.Fatal(err)
+	}
+	// Abruptly disconnect client-crash without calling /detach.
+	crashCancel()
+	_ = crashResp.Body.Close()
+
+	// Wait briefly for server SSE handler defer to clean up client-crash reachability.
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		var crashStillNotifiable bool
+		for _, cl := range eng.ListClients() {
+			if cl.ClientID == "client-crash" && cl.Notifiable {
+				crashStillNotifiable = true
+			}
+		}
+		if !crashStillNotifiable {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+
+	// Schedule and fire a due reminder: client-crash is disconnected, client-bg filters out reminder notifications -> PendingView MUST be true!
+	due := now.Add(time.Minute)
+	if _, err := eng.store.AddReminder("Unreachable reminder check", due, ""); err != nil {
+		bgCancel()
+		bgResp.Body.Close()
+		t.Fatal(err)
+	}
+	nowMu.Lock()
+	now = now.Add(2 * time.Minute)
+	nowMu.Unlock()
+	eng.runSchedulerTick(context.Background())
+
+	bgCancel()
+	_ = bgResp.Body.Close()
+
+	notifs, err := eng.store.ListPendingNotifications(true)
+	if err != nil || len(notifs) != 1 || !notifs[0].PendingView || notifs[0].Delivered {
+		t.Fatalf("expected PendingView=true Delivered=false when only segment-filtered and crashed clients exist, got %+v (err=%v)", notifs, err)
 	}
 }

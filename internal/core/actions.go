@@ -692,10 +692,18 @@ func (e *Engine) executeAuthorizedAction(
 			v := *req.ExpectedVersion
 			in.ExpectedRefVersion = &v
 		}
-		if in.WorkspaceID != "" && !e.callerAllowsWorkspace(caller, in.WorkspaceID) {
+		existing, found, gErr := e.store.GetBranch(in.BranchRef)
+		if gErr != nil {
+			return model.ActionInvokeResponse{}, translateStorageError(gErr)
+		}
+		effWS := strings.TrimSpace(in.WorkspaceID)
+		if effWS == "" && found {
+			effWS = strings.TrimSpace(existing.WorkspaceID)
+		}
+		if !e.callerAllowsWorkspace(caller, effWS) {
 			return model.ActionInvokeResponse{}, &ActionExecError{Status: http.StatusForbidden, Code: "workspace_out_of_scope", Message: "branch workspace is outside caller scope"}
 		}
-		if existing, found, gErr := e.store.GetBranch(in.BranchRef); gErr == nil && found && existing.WorkspaceID != "" && !e.callerAllowsWorkspace(caller, existing.WorkspaceID) {
+		if found && !e.callerAllowsWorkspace(caller, strings.TrimSpace(existing.WorkspaceID)) {
 			return model.ActionInvokeResponse{}, &ActionExecError{Status: http.StatusForbidden, Code: "workspace_out_of_scope", Message: "existing branch workspace is outside caller scope"}
 		}
 		br, _, err := e.AdvanceBranchHead(in)
@@ -787,7 +795,7 @@ func (e *Engine) executeAuthorizedAction(
 				}
 			}
 		}
-		if wsID != "" && !e.callerAllowsWorkspace(caller, wsID) {
+		if !e.callerAllowsWorkspace(caller, wsID) {
 			return model.ActionInvokeResponse{}, &ActionExecError{Status: http.StatusForbidden, Code: "workspace_out_of_scope", Message: "task workspace is outside caller scope"}
 		}
 		if branchRef == "" {
@@ -802,7 +810,7 @@ func (e *Engine) executeAuthorizedAction(
 			}
 		}
 		now := e.now().UTC()
-		created, err := e.store.SaveTask(model.ManagedTask{
+		created, err := e.store.CreateTask(model.ManagedTask{
 			ID:           strings.TrimSpace(in.ID),
 			Workspace:    wsID,
 			BranchRef:    branchRef,
@@ -845,6 +853,16 @@ func (e *Engine) executeAuthorizedAction(
 		if err := decodeRawParams(req.Params, &in, true); err != nil {
 			return model.ActionInvokeResponse{}, err
 		}
+		if in.Status != nil {
+			st := strings.TrimSpace(*in.Status)
+			if st != "" && !isValidTaskStatus(st) {
+				return model.ActionInvokeResponse{}, &ActionExecError{
+					Status:  http.StatusBadRequest,
+					Code:    "invalid_status",
+					Message: fmt.Sprintf("invalid task status %q", st),
+				}
+			}
+		}
 		expVer := in.ExpectedVersion
 		if expVer == nil && req.ExpectedVersion != nil {
 			v := int(*req.ExpectedVersion)
@@ -861,6 +879,9 @@ func (e *Engine) executeAuthorizedAction(
 			if in.Status != nil {
 				trimmed := strings.TrimSpace(*in.Status)
 				if trimmed != "" {
+					if t.NeedsVerification && trimmed != "needs_verification" && trimmed != "cancelled" {
+						return storage.ErrTaskNeedsVerification
+					}
 					t.Status = trimmed
 				}
 			}
@@ -927,6 +948,9 @@ func (e *Engine) executeAuthorizedAction(
 			expVer = &v
 		}
 		updated, err := e.store.UpdateTaskWithVersion(targetID, expVer, source, func(t *model.ManagedTask) error {
+			if t.NeedsVerification {
+				return storage.ErrTaskNeedsVerification
+			}
 			t.Status = "completed"
 			return nil
 		})
