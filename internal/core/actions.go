@@ -282,22 +282,27 @@ func (e *Engine) executeAuthorizedAction(
 			v := *req.ExpectedVersion
 			expVer = &v
 		}
+		e.configWriteMu.Lock()
 		if expVer != nil && *expVer != e.ConfigVersion() {
+			curVer := e.ConfigVersion()
+			e.configWriteMu.Unlock()
 			return model.ActionInvokeResponse{}, &ActionExecError{
 				Status:  http.StatusConflict,
 				Code:    "version_conflict",
-				Message: fmt.Sprintf("config version conflict: expected v%d, current v%d", *expVer, e.ConfigVersion()),
+				Message: fmt.Sprintf("config version conflict: expected v%d, current v%d", *expVer, curVer),
 			}
 		}
 		current := e.getConfig()
 		next, effective, execErr := mergeConfigPatch(current, patch)
 		if execErr != nil {
+			e.configWriteMu.Unlock()
 			return model.ActionInvokeResponse{}, execErr
 		}
 		// Validate target (harness, model) against current per-harness policy before committing (V2-43, V2-57).
 		if patch.Harness != nil || patch.Model != nil {
 			dec := e.EvaluateModelInvocation(string(next.Harness.Kind), next.Harness.Model, model.CallPurposeMainChat, nil, "", "", nil)
 			if !dec.Allowed {
+				e.configWriteMu.Unlock()
 				return model.ActionInvokeResponse{}, &ActionExecError{
 					Status:  http.StatusForbidden,
 					Code:    dec.Code,
@@ -306,6 +311,7 @@ func (e *Engine) executeAuthorizedAction(
 			}
 		}
 		if reflect.DeepEqual(current, next) {
+			e.configWriteMu.Unlock()
 			view := e.BuildConfigView("main")
 			return model.ActionInvokeResponse{
 				ID: req.ID, Action: req.Action, Source: source, Changed: false, Effective: "unchanged", Data: view,
@@ -313,8 +319,10 @@ func (e *Engine) executeAuthorizedAction(
 		}
 		changedFields, _ := diffConfigFields(current, next)
 		if err := e.applyConfigUpdateWithMeta(next, source, effective, "config_updated", changedFields, 0); err != nil {
+			e.configWriteMu.Unlock()
 			return model.ActionInvokeResponse{}, &ActionExecError{Status: http.StatusInternalServerError, Code: "config_error", Message: err.Error()}
 		}
+		e.configWriteMu.Unlock()
 		view := e.BuildConfigView("main")
 		return model.ActionInvokeResponse{
 			ID: req.ID, Action: req.Action, Source: source, Changed: true, Effective: effective, Data: view,

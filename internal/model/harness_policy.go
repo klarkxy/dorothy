@@ -772,6 +772,7 @@ type ModelPolicySetRequest struct {
 	Paid              *bool    `json:"paid,omitempty"`
 	DataScope         *string  `json:"data_scope,omitempty"`
 	AllowedDataScopes []string `json:"allowed_data_scopes,omitempty"`
+	ExpectedVersion   *int64   `json:"expected_version,omitempty"`
 }
 
 // HarnessSummaryView combines local discovery, login isolation, availability,

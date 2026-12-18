@@ -82,6 +82,7 @@ type Engine struct {
 	configPath string
 
 	policyMu        sync.RWMutex
+	configWriteMu   sync.Mutex
 	configVersion   int64
 	configRevisions []model.ConfigRevision
 	harnessAvail    map[string]harnessAvailState
@@ -729,6 +730,17 @@ func (e *Engine) sendDirectWithCaller(caller model.CallerIdentity, cmd model.Com
 	case model.CmdUpdateConfig:
 		if cmd.Config == nil {
 			return errors.New("core: config is required")
+		}
+		oldCfg := e.getConfig()
+		nextHarness := cmd.Config.Harness.Kind
+		if nextHarness == "" {
+			nextHarness = model.HarnessClaude
+		}
+		if nextHarness != oldCfg.Harness.Kind || strings.TrimSpace(cmd.Config.Harness.Model) != strings.TrimSpace(oldCfg.Harness.Model) {
+			dec := e.EvaluateModelInvocation(string(nextHarness), cmd.Config.Harness.Model, model.CallPurposeMainChat, nil, "", "", nil)
+			if !dec.Allowed {
+				return fmt.Errorf("%w: %s", ErrModelPolicyBlocked, dec.Reason)
+			}
 		}
 		return e.applyConfigUpdate(*cmd.Config, "config_updated")
 
