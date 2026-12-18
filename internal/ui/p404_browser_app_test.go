@@ -350,3 +350,113 @@ func TestP404_UIVerifierRegressions(t *testing.T) {
 		t.Fatalf("expected ErrBrowserAppCaptureStopped after render process crash, got %v", sErr)
 	}
 }
+
+// TestP404_ReviewFix_SameOriginOpenForTabLifecycleUnbindAndMasterSwitchTab verifies:
+// 1) Same-origin OpenForTab rebuilds a fresh panel (rotates ViewID, updates URL & GrantedObjects),
+// 2) "origin_changed" and "crash" lifecycle callbacks unbind ViewID on browser.Manager,
+//    and reopening OpenForTab rebuilds cleanly instead of reusing a revoked/crashed panel,
+// 3) MasterSwitchTab halts capture and degrades to read-only status on empty origin (about:blank)
+//    and on same-origin cross-tab switches.
+func TestP404_ReviewFix_SameOriginOpenForTabLifecycleUnbindAndMasterSwitchTab(t *testing.T) {
+	mgr := newTestPlaywrightManager(t)
+	_, _ = mgr.Execute(context.Background(), model.BrowserActionRequest{Action: "navigate", URL: "https://docs.example/page-a"})
+
+	sidebar := NewSidebarManager(NewFakeWebViewBackend())
+	defer sidebar.CloseAll()
+
+	coord, err := NewBrowserAppCoordinator(BrowserAppOptions{
+		Sidebar:            sidebar,
+		Browser:            mgr,
+		WebViewUserDataDir: filepath.Join(t.TempDir(), "mygo-userdata"),
+		InteractiveAllowed: true,
+	})
+	if err != nil {
+		t.Fatalf("NewBrowserAppCoordinator: %v", err)
+	}
+
+	// 1. Open tab-0 at https://docs.example/page-a, then switch to tab-1 on same origin /page-b.
+	st1, err := coord.OpenForTab("tab-0", "Page A", "https://docs.example/page-a", BrowserModeSideInteractive, ViewSnapshotProjection{}, false)
+	if err != nil || !st1.SideViewOpen {
+		t.Fatalf("OpenForTab tab-0: st=%+v err=%v", st1, err)
+	}
+	_, _ = mgr.SwitchActiveTab("tab-1", "https://docs.example/page-b", "Page B")
+	st2, err := coord.OpenForTab("tab-1", "Page B", "https://docs.example/page-b", BrowserModeSideInteractive, ViewSnapshotProjection{}, false)
+	if err != nil {
+		t.Fatalf("OpenForTab same-origin tab-1: %v", err)
+	}
+	if st2.ViewID == st1.ViewID {
+		t.Fatalf("expected rotated ViewID on same-origin tab/path switch, still got %q", st2.ViewID)
+	}
+	snap2, ok := sidebar.PanelForViewID(st2.ViewID)
+	if !ok || snap2.CurrentURL != "https://docs.example/page-b" {
+		t.Fatalf("expected sidebar panel navigated to /page-b, got snap=%+v ok=%v", snap2, ok)
+	}
+	bind2, ok := sidebar.BindingFor("browser-companion")
+	if !ok || !bind2.GrantedObjects["tab-1"] || bind2.GrantedObjects["tab-0"] {
+		t.Fatalf("expected GrantedObjects updated to tab-1 only, got %+v ok=%v", bind2, ok)
+	}
+
+	// 2. Cross-origin in-page navigation ("origin_changed") unbinds ViewID and revokes binding;
+	//    reopening OpenForTab for the original origin rebuilds a fresh non-revoked panel.
+	sidebar.handleDidNavigate(st2.ViewID, "https://evil.example/phish")
+	activeTab, _ := mgr.ActiveTab()
+	if activeTab.BoundViewID != "" {
+		t.Fatalf("expected BoundViewID cleared on origin_changed, got %q", activeTab.BoundViewID)
+	}
+	if stAfterOrig := coord.State(); !stAfterOrig.CaptureStopped || stAfterOrig.CaptureStopReason != CaptureStopOriginChanged || stAfterOrig.Mode != BrowserModeReadOnlyStatus {
+		t.Fatalf("expected capture stopped & readonly after origin_changed, got %+v", stAfterOrig)
+	}
+	st3, err := coord.OpenForTab("tab-1", "Page B", "https://docs.example/page-b", BrowserModeSideInteractive, ViewSnapshotProjection{}, false)
+	if err != nil {
+		t.Fatalf("reopen after origin_changed: %v", err)
+	}
+	if st3.ViewID == st2.ViewID || st3.Degraded || st3.CaptureStopped || st3.Mode != BrowserModeSideInteractive {
+		t.Fatalf("expected clean rebuilt panel after origin_changed reopen, got %+v", st3)
+	}
+	bind3, ok := sidebar.BindingFor("browser-companion")
+	if !ok || bind3.Revoked || bind3.Origin != "https://docs.example" {
+		t.Fatalf("expected fresh non-revoked binding after reopen, got %+v ok=%v", bind3, ok)
+	}
+
+	// 3. Render process crash ("crash") unbinds ViewID; reopening same-origin rebuilds healthy panel.
+	sidebar.handleRenderProcessGone(st3.ViewID, "renderer killed")
+	activeTab, _ = mgr.ActiveTab()
+	if activeTab.BoundViewID != "" {
+		t.Fatalf("expected BoundViewID cleared on crash, got %q", activeTab.BoundViewID)
+	}
+	st4, err := coord.OpenForTab("tab-1", "Page B", "https://docs.example/page-b", BrowserModeSideInteractive, ViewSnapshotProjection{}, false)
+	if err != nil {
+		t.Fatalf("reopen after crash: %v", err)
+	}
+	if st4.ViewID == st3.ViewID || st4.Degraded || st4.CaptureStopped || st4.Mode != BrowserModeSideInteractive {
+		t.Fatalf("expected clean rebuilt panel after crash reopen, got %+v", st4)
+	}
+
+	// 4. MasterSwitchTab to empty origin (about:blank) halts capture & degrades to readonly_status.
+	if _, err := coord.MasterSwitchTab("tab-2", "about:blank", "Blank"); err != nil {
+		t.Fatalf("MasterSwitchTab about:blank: %v", err)
+	}
+	stBlank := coord.State()
+	if !stBlank.CaptureStopped || stBlank.CaptureStopReason != CaptureStopOriginChanged || stBlank.Mode != BrowserModeReadOnlyStatus || !stBlank.Degraded {
+		t.Fatalf("expected capture stopped & degraded on about:blank switch, got %+v", stBlank)
+	}
+	if _, fErr := coord.RenderLocalInteractiveFrame([]byte("frame"), 100, 100, false); fErr == nil {
+		t.Fatalf("expected local interactive frame blocked after about:blank tab switch")
+	}
+
+	// 5. MasterSwitchTab to a different tab on the SAME origin also halts capture & degrades to readonly_status.
+	_, _ = mgr.SwitchActiveTab("tab-0", "https://docs.example/page-a", "Page A")
+	if _, err := coord.OpenForTab("tab-0", "Page A", "https://docs.example/page-a", BrowserModeSideInteractive, ViewSnapshotProjection{}, false); err != nil {
+		t.Fatalf("reopen tab-0: %v", err)
+	}
+	if _, err := coord.MasterSwitchTab("tab-3", "https://docs.example/other", "Other Same-Origin Tab"); err != nil {
+		t.Fatalf("MasterSwitchTab same-origin tab-3: %v", err)
+	}
+	stSameOrig := coord.State()
+	if !stSameOrig.CaptureStopped || stSameOrig.Mode != BrowserModeReadOnlyStatus || !stSameOrig.Degraded {
+		t.Fatalf("expected capture stopped & degraded on same-origin cross-tab switch, got %+v", stSameOrig)
+	}
+	if _, fErr := coord.RenderLocalInteractiveFrame([]byte("frame"), 100, 100, false); fErr == nil {
+		t.Fatalf("expected local interactive frame blocked after same-origin cross-tab switch")
+	}
+}
