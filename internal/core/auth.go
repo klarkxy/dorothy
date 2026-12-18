@@ -348,6 +348,28 @@ func (a *AuthRegistry) ReverifyCaller(caller model.CallerIdentity) *AuthError {
 	}
 }
 
+// VerifyIdentityClaims rejects any attempt by a non-owner caller to spoof owner or parent segment identity (V2-70).
+func (a *AuthRegistry) VerifyIdentityClaims(caller model.CallerIdentity, claimedCaller, claimedSegment string) *AuthError {
+	if caller.Kind == model.CallerOwnerClient {
+		return nil
+	}
+	if cc := strings.TrimSpace(claimedCaller); cc != "" && cc != string(caller.Kind) && cc != caller.SourceLabel() && cc != caller.ID {
+		return &AuthError{
+			Status:  http.StatusForbidden,
+			Code:    "identity_spoof_rejected",
+			Message: fmt.Sprintf("caller %q cannot impersonate %q", caller.SourceLabel(), cc),
+		}
+	}
+	if cs := strings.TrimSpace(claimedSegment); cs != "" && cs != caller.SegmentID {
+		return &AuthError{
+			Status:  http.StatusForbidden,
+			Code:    "identity_spoof_rejected",
+			Message: fmt.Sprintf("caller on segment %q cannot act as segment %q", caller.SegmentID, cs),
+		}
+	}
+	return nil
+}
+
 func (a *AuthRegistry) AuthorizeAction(
 	caller model.CallerIdentity,
 	spec model.ActionSpec,
@@ -360,22 +382,8 @@ func (a *AuthRegistry) AuthorizeAction(
 		return err
 	}
 
-	// Reject any attempt by a non-owner caller to spoof owner/parent segment identity (V2-70).
-	if caller.Kind != model.CallerOwnerClient {
-		if cc := strings.TrimSpace(claimedCaller); cc != "" && cc != string(caller.Kind) && cc != caller.SourceLabel() && cc != caller.ID {
-			return &AuthError{
-				Status:  http.StatusForbidden,
-				Code:    "identity_spoof_rejected",
-				Message: fmt.Sprintf("caller %q cannot impersonate %q", caller.SourceLabel(), cc),
-			}
-		}
-		if cs := strings.TrimSpace(claimedSegment); cs != "" && cs != caller.SegmentID {
-			return &AuthError{
-				Status:  http.StatusForbidden,
-				Code:    "identity_spoof_rejected",
-				Message: fmt.Sprintf("caller on segment %q cannot act as segment %q", caller.SegmentID, cs),
-			}
-		}
+	if spoofErr := a.VerifyIdentityClaims(caller, claimedCaller, claimedSegment); spoofErr != nil {
+		return spoofErr
 	}
 
 	switch caller.Kind {
@@ -416,8 +424,8 @@ func (a *AuthRegistry) AuthorizeAction(
 				Message: fmt.Sprintf("action %q is not permitted for %s segment %q", spec.Name, scope.Role, caller.SegmentID),
 			}
 		}
-		if ws := strings.TrimSpace(targetWorkspace); ws != "" && len(scope.AllowedProjects) > 0 {
-			if !slices.Contains(scope.AllowedProjects, ws) {
+		if ws := strings.TrimSpace(targetWorkspace); ws != "" && scope.IsProjectRestricted() {
+			if !scope.AllowsProject(ws) {
 				return &AuthError{
 					Status:  http.StatusForbidden,
 					Code:    "workspace_out_of_scope",
