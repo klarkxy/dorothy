@@ -33,7 +33,7 @@ flowchart TD
 
 | 入口 | 示例 | 归属 |
 |---|---|---|
-| 实例与分支段 | `doro serve`、`doro status`、`doro chat`、`doro chat --workspace <项目> --branch <分支>`、`doro segment fork` | 启动或连接同一 Core。默认连接 `main` 主线当前活跃段，项目内可显式切入项目分支段或从锚点分叉新段。已断开或选错实例时不静默新建副本 |
+| 实例与分支段 | `doro serve`、`doro status`、`doro chat`、`doro chat --workspace <项目> --branch <分支>`、`doro segment fork`、`doro segment steer` | 启动或连接同一 Core。默认连接 `main` 主线当前最新活跃段，可显式切入项目分支段、主动分叉新段或从当前前台段向运行中的后台段发送软/硬插话引导。已断开或选错实例时不静默新建副本 |
 | 内置业务 | `doro config get`、`doro task cancel`、`doro reflex pause` | 直接使用业务名称。内置页面使用对应的受限业务接口 |
 | 组合调用 | `doro batch`、`doro reflex run` | 入口草案。前者是已知动作列表的简写，后者可携带受限组合逻辑。复用同一执行路径 |
 | 已有业务 | `doro history search`、`doro history read --segment <id>`、`doro agreement list`、`doro cognition history`、`doro reminder pause`、`doro browser snapshot` | 保持既有命令并补充按段读取与祖先链检索 |
