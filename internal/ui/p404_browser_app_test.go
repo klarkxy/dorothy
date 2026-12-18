@@ -279,3 +279,74 @@ func TestP404_V404_DegradedWebViewFallbackMasterTakeoverAndD158Matrix(t *testing
 		}
 	}
 }
+
+// TestP404_UIVerifierRegressions covers verifier #112 item 4:
+// - RequestOnDemandSnapshot fails closed after CloseSideView / RenderProcessGone and checks ExpectedOrigin
+// - Reopening OpenForTab cleanly unbinds prior ViewID from old tabs
+func TestP404_UIVerifierRegressions(t *testing.T) {
+	mgr := newTestPlaywrightManager(t)
+	_, _ = mgr.Execute(context.Background(), model.BrowserActionRequest{Action: "navigate", URL: "https://docs.example/guide"})
+
+	sidebar := NewSidebarManager(NewFakeWebViewBackend())
+	defer sidebar.CloseAll()
+
+	coord, err := NewBrowserAppCoordinator(BrowserAppOptions{
+		Sidebar:            sidebar,
+		Browser:            mgr,
+		WebViewUserDataDir: filepath.Join(t.TempDir(), "mygo-userdata"),
+		InteractiveAllowed: true,
+	})
+	if err != nil {
+		t.Fatalf("NewBrowserAppCoordinator: %v", err)
+	}
+
+	st1, err := coord.OpenForTab("tab-0", "Guide", "https://docs.example/guide", BrowserModeSnapshotLocate, ViewSnapshotProjection{}, false)
+	if err != nil {
+		t.Fatalf("OpenForTab tab-0: %v", err)
+	}
+
+	// 1. After CloseSideView, RequestOnDemandSnapshot MUST fail closed!
+	coord.CloseSideView()
+	if _, sErr := coord.RequestOnDemandSnapshot(context.Background(), "tab-0"); !errors.Is(sErr, ErrBrowserAppCaptureStopped) {
+		t.Fatalf("expected ErrBrowserAppCaptureStopped after CloseSideView, got %v", sErr)
+	}
+
+	// 2. Re-open on tab-0, then simulate managed browser navigating cross-origin without notifying UI ->
+	//    RequestOnDemandSnapshot passes ExpectedOrigin and fails with browser.ErrOriginMismatch!
+	st2, err := coord.OpenForTab("tab-0", "Guide", "https://docs.example/guide", BrowserModeSnapshotLocate, ViewSnapshotProjection{}, false)
+	if err != nil || st2.ViewID == st1.ViewID {
+		t.Fatalf("re-open tab-0: st2=%+v err=%v", st2, err)
+	}
+	_, _ = mgr.SwitchActiveTab("tab-1", "https://evil-other.example/secret", "Other")
+	_, _ = mgr.BindSideView("tab-1", st2.ViewID)
+	if _, sErr := coord.RequestOnDemandSnapshot(context.Background(), "tab-1"); !errors.Is(sErr, browser.ErrOriginMismatch) {
+		t.Fatalf("expected ErrOriginMismatch when managed browser origin differs from boundOrigin, got %v", sErr)
+	}
+
+	// 3. Reopening OpenForTab on tab-1 cleanly unbinds prior ViewID from tab-0 (no leaked BoundViewID)!
+	_, _ = mgr.SwitchActiveTab("tab-0", "https://docs.example/guide", "Guide")
+	_, err = coord.OpenForTab("tab-0", "Guide", "https://docs.example/guide", BrowserModeSnapshotLocate, ViewSnapshotProjection{}, false)
+	if err != nil {
+		t.Fatalf("OpenForTab tab-0 again: %v", err)
+	}
+	// Close and open on tab-1 with a fresh viewID -> tab-0 must not retain a stale BoundViewID!
+	_, _ = mgr.SwitchActiveTab("tab-1", "https://other.example/page", "Other")
+	st3, err := coord.OpenForTab("tab-1", "Other", "https://other.example/page", BrowserModeSnapshotLocate, ViewSnapshotProjection{}, false)
+	if err != nil {
+		t.Fatalf("OpenForTab tab-1: %v", err)
+	}
+	for _, tab := range mgr.ListManagedTabs() {
+		if tab.TabID == "tab-0" && tab.BoundViewID != "" {
+			t.Fatalf("expected prior tab-0 BoundViewID cleared after OpenForTab on tab-1, got %+v", tab)
+		}
+		if tab.TabID == "tab-1" && tab.BoundViewID != st3.ViewID {
+			t.Fatalf("expected tab-1 bound to %s, got %+v", st3.ViewID, tab)
+		}
+	}
+
+	// 4. Simulated render process crash fails closed on RequestOnDemandSnapshot!
+	coord.handleSidebarLifecycle("crash", st3.ViewID, "browser-companion")
+	if _, sErr := coord.RequestOnDemandSnapshot(context.Background(), "tab-1"); !errors.Is(sErr, ErrBrowserAppCaptureStopped) {
+		t.Fatalf("expected ErrBrowserAppCaptureStopped after render process crash, got %v", sErr)
+	}
+}

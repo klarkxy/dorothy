@@ -294,6 +294,18 @@ func (c *BrowserAppCoordinator) OpenForTab(
 		title = "浏览器协作视图"
 	}
 
+	c.mu.Lock()
+	prevViewID := c.viewID
+	prevOrigin := c.boundOrigin
+	prevOpen := c.sideViewOpen
+	c.mu.Unlock()
+	if prevViewID != "" {
+		c.browser.UnbindSideView(prevViewID)
+	}
+	if prevOpen && prevOrigin != "" && prevOrigin != normOrigin {
+		c.sidebar.CloseApp(c.appID)
+	}
+
 	desc := SideAppDescriptor{
 		AppID:         c.appID,
 		Title:         title,
@@ -512,17 +524,32 @@ func (c *BrowserAppCoordinator) MasterHandback(ctx context.Context, tabID string
 }
 
 // RequestOnDemandSnapshot executes a single on-demand D41-fenced read-only snapshot from the
-// managed browser, refusing capture if the sensitive/blur/origin-change circuit-breaker is tripped.
+// managed browser, failing closed when the side view is closed/crashed, bound origin drifted,
+// or any capture circuit-breaker is tripped (verifier #112 item 4).
 func (c *BrowserAppCoordinator) RequestOnDemandSnapshot(ctx context.Context, tabID string) (model.BrowserActionResponse, error) {
 	c.mu.RLock()
+	open := c.sideViewOpen
 	stopped := c.captureStopped
 	reason := c.captureStopReason
 	vid := c.viewID
+	boundOrig := c.boundOrigin
 	if tabID == "" {
 		tabID = c.tabID
 	}
 	c.mu.RUnlock()
 
+	if !open || vid == "" {
+		stopReason := reason
+		if stopReason == CaptureStopNone {
+			stopReason = CaptureStopViewClosed
+		}
+		return model.BrowserActionResponse{
+			OK:        false,
+			Action:    "snapshot",
+			TabID:     tabID,
+			ErrorCode: string(stopReason),
+		}, fmt.Errorf("%w: %s", ErrBrowserAppCaptureStopped, stopReason)
+	}
 	if stopped && isSensitiveOrSecurityStop(reason) {
 		return model.BrowserActionResponse{
 			OK:        false,
@@ -533,9 +560,10 @@ func (c *BrowserAppCoordinator) RequestOnDemandSnapshot(ctx context.Context, tab
 	}
 
 	resp, err := c.browser.Execute(ctx, model.BrowserActionRequest{
-		Action: "snapshot",
-		TabID:  tabID,
-		ViewID: vid,
+		Action:         "snapshot",
+		TabID:          tabID,
+		ViewID:         vid,
+		ExpectedOrigin: boundOrig,
 	})
 	if err != nil {
 		return resp, err
@@ -621,7 +649,9 @@ func isSensitiveOrSecurityStop(reason CaptureStopReason) bool {
 		CaptureStopRestrictedSubframe,
 		CaptureStopUnmaskableRegion,
 		CaptureStopOriginChanged,
-		CaptureStopFocusLost:
+		CaptureStopFocusLost,
+		CaptureStopViewClosed,
+		CaptureStopRenderProcessGone:
 		return true
 	default:
 		return false
