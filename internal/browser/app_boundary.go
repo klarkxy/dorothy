@@ -143,10 +143,10 @@ func (m *Manager) ensureBoundaryInitLocked() {
 }
 
 // isMutatingBrowserAction classifies browser actions that may trigger external side effects
-// (form submissions, clicks, key presses, navigations, script evals) vs pure readback queries.
+// (form submissions, clicks, key presses, navigations, script evals, session close) vs pure readback queries.
 func isMutatingBrowserAction(action string) bool {
 	switch strings.ToLower(strings.TrimSpace(action)) {
-	case "navigate", "click", "type", "press_key", "press-key", "eval", "back":
+	case "navigate", "click", "type", "press_key", "press-key", "eval", "back", "close":
 		return true
 	default:
 		return false
@@ -470,6 +470,14 @@ func (m *Manager) precheckBoundaryAction(action string, req model.BrowserActionR
 	if active.Controller == ControllerMaster && callerRole != ControllerMaster {
 		return cloneManagedTab(*active), "", makeFail("master_in_control", false, false),
 			fmt.Errorf("%w: tab %s (version=%d) is currently controlled by master", ErrMasterInControl, active.TabID, active.ControlVersion)
+	}
+	if action == "close" && callerRole != ControllerMaster {
+		for _, t := range m.boundary.tabs {
+			if t != nil && t.Controller == ControllerMaster {
+				return cloneManagedTab(*t), "", makeFail("master_in_control", false, false),
+					fmt.Errorf("%w: cannot close browser while master controls tab %s", ErrMasterInControl, t.TabID)
+			}
+		}
 	}
 
 	// RequestID idempotency & post-disconnect no-replay check (V4-04).

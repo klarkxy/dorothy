@@ -189,13 +189,6 @@ func (m *Manager) Execute(ctx context.Context, req model.BrowserActionRequest) (
 	m.opMu.Lock()
 	defer m.opMu.Unlock()
 
-	if action == "close" {
-		if err := m.closeLocked(); err != nil {
-			return model.BrowserActionResponse{OK: false, Action: "close"}, fmt.Errorf("close browser session: %w", err)
-		}
-		return model.BrowserActionResponse{OK: true, Action: "close"}, nil
-	}
-
 	tabSnap, reqID, failResp, preErr := m.precheckBoundaryAction(action, req)
 	if preErr != nil {
 		return failResp, preErr
@@ -209,6 +202,28 @@ func (m *Manager) Execute(ctx context.Context, req model.BrowserActionRequest) (
 			delete(m.boundary.sideEffects, reqID)
 		}
 		m.stateMu.Unlock()
+	}
+
+	if action == "close" {
+		if err := m.closeLocked(); err != nil {
+			m.recordSideEffectOutcome(reqID, tabSnap.TabID, SideEffectFailed, err.Error())
+			return model.BrowserActionResponse{
+				OK:             false,
+				Action:         "close",
+				TabID:          tabSnap.TabID,
+				Controller:     string(tabSnap.Controller),
+				ControlVersion: tabSnap.ControlVersion,
+			}, fmt.Errorf("close browser session: %w", err)
+		}
+		updatedTab := m.recordSideEffectOutcome(reqID, tabSnap.TabID, SideEffectConfirmed, "")
+		return model.BrowserActionResponse{
+			OK:             true,
+			Action:         "close",
+			TabID:          updatedTab.TabID,
+			Controller:     string(updatedTab.Controller),
+			ControlVersion: updatedTab.ControlVersion,
+			NavEpoch:       updatedTab.NavEpoch,
+		}, nil
 	}
 
 	sess, err := m.ensureConnectedLocked(ctx)
@@ -296,11 +311,14 @@ func (m *Manager) Execute(ctx context.Context, req model.BrowserActionRequest) (
 	})
 	if err != nil {
 		connErr := isConnectionError(err)
-		timeoutErr := errors.Is(err, context.DeadlineExceeded) || errors.Is(ctx.Err(), context.DeadlineExceeded)
+		uncertainErr := errors.Is(err, context.DeadlineExceeded) ||
+			errors.Is(err, context.Canceled) ||
+			errors.Is(ctx.Err(), context.DeadlineExceeded) ||
+			errors.Is(ctx.Err(), context.Canceled)
 		if connErr {
 			_ = m.closeLocked()
 		}
-		if isMutatingBrowserAction(action) && (connErr || timeoutErr) {
+		if isMutatingBrowserAction(action) && (connErr || uncertainErr) {
 			updatedTab := m.recordSideEffectOutcome(reqID, tabSnap.TabID, SideEffectOutcomeUnknown, err.Error())
 			return model.BrowserActionResponse{
 				OK:             false,
@@ -334,15 +352,18 @@ func (m *Manager) Execute(ctx context.Context, req model.BrowserActionRequest) (
 	rawText := extractTextContent(res)
 	pageURL, pageTitle := parsePageMetadata(rawText)
 	curURL, curTitle := m.updatePageState(pageURL, pageTitle)
-	updatedTab := m.syncTabStateFromOutput(action, rawText, pageURL, pageTitle)
 
 	if res.IsError {
 		msg := rawText
 		if msg == "" {
 			msg = "unknown tool error"
 		}
+		// Never clear PendingUnknownRequestID on a failed readback (verifier #112 item 2).
+		updatedTab := tabSnap
 		if isMutatingBrowserAction(action) {
-			m.recordSideEffectOutcome(reqID, updatedTab.TabID, SideEffectFailed, msg)
+			updatedTab = m.recordSideEffectOutcome(reqID, tabSnap.TabID, SideEffectFailed, msg)
+		} else if cur, ok := m.ActiveTab(); ok {
+			updatedTab = cur
 		}
 		return model.BrowserActionResponse{
 			OK:             false,
@@ -354,10 +375,12 @@ func (m *Manager) Execute(ctx context.Context, req model.BrowserActionRequest) (
 			Controller:     string(updatedTab.Controller),
 			ControlVersion: updatedTab.ControlVersion,
 			NavEpoch:       updatedTab.NavEpoch,
+			NeedsReadback:  updatedTab.PendingUnknownRequestID != "",
 			ErrorCode:      "tool_error",
 		}, fmt.Errorf("%s failed: %s", spec.ToolName, msg)
 	}
 
+	updatedTab := m.syncTabStateFromOutput(action, rawText, pageURL, pageTitle)
 	if isMutatingBrowserAction(action) {
 		updatedTab = m.recordSideEffectOutcome(reqID, updatedTab.TabID, SideEffectConfirmed, "")
 	}

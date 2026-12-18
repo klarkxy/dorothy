@@ -366,3 +366,99 @@ func TestP404_V404_UnbindSideViewLeavesManagedBrowserAliveAndProfileIsolated(t *
 		t.Fatalf("expected distinct D41 nonce tags, got w1=%q w2=%q", w1, w2)
 	}
 }
+
+// TestP404_VerifierRegressions covers verifier #112 items 1, 2, and 3:
+// 1) Action "close" respects MasterInControl / ControlVersion / TabID / ViewID,
+// 2) failed readback (res.IsError == true) does NOT clear PendingUnknownRequestID,
+// 3) mid-flight context.Canceled on mutating action marks SideEffectOutcomeUnknown (no replay).
+func TestP404_VerifierRegressions(t *testing.T) {
+	// 1. Action "close" MUST be blocked while master holds control (active or non-active tab) or version is stale.
+	stub := &stubMCPSession{}
+	mgr := NewManager(ManagerOptions{DataDir: t.TempDir()})
+	mgr.connectFn = func(_ context.Context) (mcpSession, error) { return stub, nil }
+	defer mgr.Close()
+
+	_, _ = mgr.Execute(context.Background(), model.BrowserActionRequest{Action: "navigate", URL: "https://work.example/form"})
+	taken, err := mgr.TakeoverControl("tab-0", "master editing")
+	if err != nil {
+		t.Fatalf("TakeoverControl: %v", err)
+	}
+	if resp, err := mgr.Execute(context.Background(), model.BrowserActionRequest{Action: "close"}); !errors.Is(err, ErrMasterInControl) || resp.ErrorCode != "master_in_control" {
+		t.Fatalf("expected ErrMasterInControl when Dot calls close under master takeover, got resp=%+v err=%v", resp, err)
+	}
+	if !mgr.Connected() || stub.closeCount.Load() != 0 {
+		t.Fatalf("browser session must stay open when Dot close is rejected! connected=%v closes=%d", mgr.Connected(), stub.closeCount.Load())
+	}
+	if resp, err := mgr.Execute(context.Background(), model.BrowserActionRequest{
+		Action:           "close",
+		CallerController: string(ControllerMaster),
+		ExpectedVersion:  taken.ControlVersion - 1,
+	}); !errors.Is(err, ErrControlVersionConflict) || resp.ErrorCode != "control_version_conflict" {
+		t.Fatalf("expected ErrControlVersionConflict on stale close version, got resp=%+v err=%v", resp, err)
+	}
+
+	// 2 & 3. Mid-flight context.Canceled marks SideEffectOutcomeUnknown; failed snapshot (IsError=true) keeps latch intact!
+	var submitCount atomic.Int32
+	var snapshotShouldFail atomic.Bool
+	snapshotShouldFail.Store(true)
+
+	stub2 := &stubMCPSession{
+		onCall: func(name string, args map[string]any) (*mcp.CallToolResult, error) {
+			switch name {
+			case "browser_type":
+				submitCount.Add(1)
+				return nil, context.Canceled
+			case "browser_snapshot":
+				if snapshotShouldFail.Load() {
+					return &mcp.CallToolResult{
+						IsError: true,
+						Content: []mcp.Content{&mcp.TextContent{Text: "snapshot temporarily unavailable"}},
+					}, nil
+				}
+				return &mcp.CallToolResult{
+					Content: []mcp.Content{&mcp.TextContent{Text: "- Page URL: https://work.example/done\n- Page Title: Verified"}},
+				}, nil
+			default:
+				return &mcp.CallToolResult{
+					Content: []mcp.Content{&mcp.TextContent{Text: "- Page URL: https://work.example/form\n- Page Title: Work"}},
+				}, nil
+			}
+		},
+	}
+	mgr2 := NewManager(ManagerOptions{DataDir: t.TempDir()})
+	mgr2.connectFn = func(_ context.Context) (mcpSession, error) { return stub2, nil }
+	defer mgr2.Close()
+
+	submitReq := model.BrowserActionRequest{
+		Action:    "type",
+		Target:    "input#confirm",
+		Text:      "ok",
+		Submit:    true,
+		RequestID: "req-cancel-1",
+	}
+	resp, err := mgr2.Execute(context.Background(), submitReq)
+	if !errors.Is(err, ErrActionOutcomeUnknown) || !resp.OutcomeUnknown || !resp.NeedsReadback {
+		t.Fatalf("expected ErrActionOutcomeUnknown on mid-flight context.Canceled, got resp=%+v err=%v", resp, err)
+	}
+	// Replay of canceled RequestID MUST be blocked!
+	if _, repErr := mgr2.Execute(context.Background(), submitReq); !errors.Is(repErr, ErrActionOutcomeUnknown) || submitCount.Load() != 1 {
+		t.Fatalf("canceled submit was replayed! err=%v count=%d", repErr, submitCount.Load())
+	}
+
+	// Failed snapshot (IsError=true) MUST NOT clear PendingUnknownRequestID!
+	if failSnap, failErr := mgr2.Execute(context.Background(), model.BrowserActionRequest{Action: "snapshot"}); failErr == nil || !failSnap.NeedsReadback {
+		t.Fatalf("expected failed snapshot to keep NeedsReadback=true, got resp=%+v err=%v", failSnap, failErr)
+	}
+	if writeResp, writeErr := mgr2.Execute(context.Background(), model.BrowserActionRequest{Action: "click", Target: "btn-1"}); !errors.Is(writeErr, ErrReadbackRequired) {
+		t.Fatalf("expected ErrReadbackRequired after failed snapshot readback, got resp=%+v err=%v", writeResp, writeErr)
+	}
+
+	// Successful snapshot clears latch cleanly.
+	snapshotShouldFail.Store(false)
+	if okSnap, okErr := mgr2.Execute(context.Background(), model.BrowserActionRequest{Action: "snapshot"}); okErr != nil || !okSnap.OK {
+		t.Fatalf("expected successful snapshot readback, got resp=%+v err=%v", okSnap, okErr)
+	}
+	if okClick, okErr := mgr2.Execute(context.Background(), model.BrowserActionRequest{Action: "click", Target: "btn-1"}); okErr != nil || !okClick.OK {
+		t.Fatalf("expected click to succeed after confirmed snapshot readback, got resp=%+v err=%v", okClick, okErr)
+	}
+}
