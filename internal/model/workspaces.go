@@ -157,16 +157,34 @@ type WorktreeLeaseVerifyRequest struct {
 	Release    bool   `json:"release,omitempty"`
 }
 
-// BranchRefState maps a lightweight branch ref ("main" or "branch/<slug>") to its
-// current foreground head segment and monotonic ref version (D159, D163).
+// BranchRefState maps a lightweight branch ref ("main", "branch/<slug>", "task/<slug>", "dream")
+// to its current foreground head segment, monotonic ref/control versions, and ownership state (D159, D163, V2-61).
 type BranchRefState struct {
-	Ref                string    `json:"ref"`
-	HeadSegmentID      string    `json:"head_segment_id"`
-	RefVersion         int64     `json:"ref_version"`
-	WorkspaceID        string    `json:"workspace_id,omitempty"`
-	Controller         string    `json:"controller,omitempty"`
-	BackgroundSegments []string  `json:"background_segments,omitempty"`
-	UpdatedAt          time.Time `json:"updated_at"`
+	Ref                string      `json:"ref"`
+	FullRef            string      `json:"full_ref,omitempty"`
+	Role               SegmentRole `json:"role,omitempty"`
+	HeadSegmentID      string      `json:"head_segment_id"`
+	RefVersion         int64       `json:"ref_version"`
+	ControlVersion     int64       `json:"control_version,omitempty"`
+	WorkspaceID        string      `json:"workspace_id,omitempty"`
+	TaskID             string      `json:"task_id,omitempty"`
+	ParentRef          string      `json:"parent_ref,omitempty"`
+	Controller         string      `json:"controller,omitempty"`
+	TakenOver          bool        `json:"taken_over,omitempty"`
+	TakenOverBy        string      `json:"taken_over_by,omitempty"`
+	ParentPaused       bool        `json:"parent_paused,omitempty"`
+	ReadOnly           bool        `json:"read_only,omitempty"`
+	Archived           bool        `json:"archived,omitempty"`
+	BackgroundSegments []string    `json:"background_segments,omitempty"`
+	UpdatedAt          time.Time   `json:"updated_at"`
+}
+
+// EffectiveControlVersion returns ControlVersion if set, falling back to 1 for legacy records.
+func (b BranchRefState) EffectiveControlVersion() int64 {
+	if b.ControlVersion <= 0 {
+		return 1
+	}
+	return b.ControlVersion
 }
 
 // BranchHeadChange describes an atomic branch head pointer advance broadcast to

@@ -383,6 +383,7 @@ func (e *Engine) registerIPCRoutes(mux *http.ServeMux) {
 
 	e.registerClientAndSyncRoutes(mux)
 	e.registerWorkspaceAndTaskRoutes(mux)
+	e.registerSegmentRoutes(mux)
 
 	if e.standalone {
 		e.registerLocalRoutes(mux, e.ownerToken)

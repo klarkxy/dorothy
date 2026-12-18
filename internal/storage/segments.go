@@ -1,0 +1,1993 @@
+package storage
+
+import (
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io/fs"
+	"os"
+	"path/filepath"
+	"regexp"
+	"slices"
+	"sort"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+
+	"go.etcd.io/bbolt"
+
+	"dorothy/internal/model"
+)
+
+// --- bbolt Segment DAG & Branch Ref Operations (D159–D164) ---
+
+// EnsureMainSegmentGraph atomically guarantees that the unique "main" branch ref
+// (refs/heads/main), its root active SegmentNode, and the read-only "dream" ref
+// (refs/dream) exist in bbolt and on disk. On restart against the same data dir,
+// it reuses the existing main ref and head segment ID without duplication (D159, V2-60).
+func (s *Store) EnsureMainSegmentGraph(
+	harness model.HarnessKind,
+	modelName string,
+	workspaceDir string,
+	docs *SegmentDocStore,
+) (model.BranchRefState, model.SegmentNode, error) {
+	var mainRef model.BranchRefState
+	var headNode model.SegmentNode
+
+	err := s.db.Update(func(tx *bbolt.Tx) error {
+		bb := tx.Bucket(bucketBranches)
+		bs := tx.Bucket(bucketSegments)
+		bSeg := tx.Bucket(bucketSegment)
+		now := time.Now().UTC()
+
+		// 1. Ensure unique main ref.
+		br, hasMain, err := getJSON[model.BranchRefState](bb, []byte("main"))
+		if err != nil {
+			return err
+		}
+		if !hasMain {
+			br = model.BranchRefState{
+				Ref:            "main",
+				FullRef:        model.FullBranchRef("main"),
+				Role:           model.SegmentRoleMain,
+				RefVersion:     1,
+				ControlVersion: 1,
+				Controller:     "dot",
+				UpdatedAt:      now,
+			}
+		} else {
+			if br.FullRef == "" {
+				br.FullRef = model.FullBranchRef("main")
+			}
+			if br.Role == "" {
+				br.Role = model.SegmentRoleMain
+			}
+			if br.ControlVersion <= 0 {
+				br.ControlVersion = 1
+			}
+			if br.Controller == "" {
+				br.Controller = "dot"
+			}
+		}
+
+		// 2. Determine or allocate head segment ID for main.
+		segID := strings.TrimSpace(br.HeadSegmentID)
+		if segID == "" {
+			if legacySeg, okLegacy, lErr := getJSON[model.SegmentState](bSeg, keySegmentCurrent); lErr == nil && okLegacy && strings.TrimSpace(legacySeg.SegmentID) != "" {
+				segID = strings.TrimSpace(legacySeg.SegmentID)
+			}
+		}
+		if segID == "" {
+			seq, cErr := nextCounter(tx, keySeqSegment)
+			if cErr != nil {
+				return cErr
+			}
+			segID = fmt.Sprintf("seg-%04d", seq)
+		}
+
+		// 3. Ensure root SegmentNode exists in bucketSegments.
+		node, hasNode, err := getJSON[model.SegmentNode](bs, []byte(segID))
+		if err != nil {
+			return err
+		}
+		if !hasNode {
+			node = model.SegmentNode{
+				SegmentID:      segID,
+				Ref:            "main",
+				FullRef:        model.FullBranchRef("main"),
+				Role:           model.SegmentRoleMain,
+				Status:         model.SegmentStatusActive,
+				ForkTrigger:    model.ForkTriggerRoot,
+				Harness:        harness,
+				Model:          strings.TrimSpace(modelName),
+				WorkspaceDir:   strings.TrimSpace(workspaceDir),
+				Controller:     br.Controller,
+				ControlVersion: br.EffectiveControlVersion(),
+				Scope:          model.DefaultSegmentScope(model.SegmentRoleMain, "", ""),
+				CreatedAt:      now,
+				UpdatedAt:      now,
+			}
+			if err := putJSON(bs, []byte(segID), node); err != nil {
+				return err
+			}
+		}
+
+		br.HeadSegmentID = segID
+		br.UpdatedAt = now
+		if err := putJSON(bb, []byte("main"), br); err != nil {
+			return err
+		}
+
+		// 4. Ensure read-only dream ref exists (D159).
+		if _, hasDream, dErr := getJSON[model.BranchRefState](bb, []byte("dream")); dErr == nil && !hasDream {
+			dreamRef := model.BranchRefState{
+				Ref:            "dream",
+				FullRef:        model.FullBranchRef("dream"),
+				Role:           model.SegmentRoleDream,
+				RefVersion:     1,
+				ControlVersion: 1,
+				Controller:     "core",
+				ReadOnly:       true,
+				UpdatedAt:      now,
+			}
+			if err := putJSON(bb, []byte("dream"), dreamRef); err != nil {
+				return err
+			}
+		}
+
+		mainRef = br
+		headNode = node
+		return nil
+	})
+	if err != nil {
+		return model.BranchRefState{}, model.SegmentNode{}, err
+	}
+
+	if docs != nil {
+		if path, docErr := docs.EnsureSegmentFile(headNode); docErr == nil && path != "" && headNode.MarkdownPath != path {
+			headNode.MarkdownPath = path
+			if saved, sErr := s.SaveSegmentNode(headNode); sErr == nil {
+				headNode = saved
+			}
+		}
+	}
+	return mainRef, headNode, nil
+}
+
+// GetSegmentNode retrieves a SegmentNode by segment ID.
+func (s *Store) GetSegmentNode(segID string) (model.SegmentNode, bool, error) {
+	segID = strings.TrimSpace(segID)
+	if segID == "" {
+		return model.SegmentNode{}, false, nil
+	}
+	var out model.SegmentNode
+	var found bool
+	err := s.db.View(func(tx *bbolt.Tx) error {
+		n, ok, err := getJSON[model.SegmentNode](tx.Bucket(bucketSegments), []byte(segID))
+		if err != nil {
+			return err
+		}
+		out = n
+		found = ok
+		return nil
+	})
+	return out, found, err
+}
+
+// SaveSegmentNode persists an updated SegmentNode record.
+func (s *Store) SaveSegmentNode(node model.SegmentNode) (model.SegmentNode, error) {
+	node.SegmentID = strings.TrimSpace(node.SegmentID)
+	if node.SegmentID == "" {
+		return model.SegmentNode{}, errors.New("storage: segment_id is required")
+	}
+	if node.Ref != "" {
+		node.Ref = model.NormalizeBranchRef(node.Ref)
+		node.FullRef = model.FullBranchRef(node.Ref)
+	}
+	if node.ControlVersion <= 0 {
+		node.ControlVersion = 1
+	}
+	now := time.Now().UTC()
+	if node.CreatedAt.IsZero() {
+		node.CreatedAt = now
+	}
+	node.UpdatedAt = now
+	err := s.db.Update(func(tx *bbolt.Tx) error {
+		return putJSON(tx.Bucket(bucketSegments), []byte(node.SegmentID), node)
+	})
+	return node, err
+}
+
+// ListSegmentNodes returns all SegmentNode records ordered by segment ID.
+func (s *Store) ListSegmentNodes() ([]model.SegmentNode, error) {
+	out := make([]model.SegmentNode, 0)
+	err := s.db.View(func(tx *bbolt.Tx) error {
+		return tx.Bucket(bucketSegments).ForEach(func(_, v []byte) error {
+			var n model.SegmentNode
+			if err := json.Unmarshal(v, &n); err != nil {
+				return fmt.Errorf("storage: unmarshal segment node: %w", err)
+			}
+			out = append(out, n)
+			return nil
+		})
+	})
+	if err != nil {
+		return nil, err
+	}
+	sort.Slice(out, func(i, j int) bool {
+		return comparePrefixedID(out[i].SegmentID, out[j].SegmentID, "seg-") < 0
+	})
+	return out, nil
+}
+
+// ResolveSegmentOrRef resolves either a segment ID (e.g. "seg-0002") or a branch ref
+// (short or full, e.g. "main", "refs/heads/main", "task/t1", "refs/tasks/t1", "branch/ws-001").
+func (s *Store) ResolveSegmentOrRef(idOrRef string) (model.SegmentNode, model.BranchRefState, error) {
+	var outNode model.SegmentNode
+	var outBranch model.BranchRefState
+	err := s.db.View(func(tx *bbolt.Tx) error {
+		node, br, err := resolveSegmentOrRefTx(tx, idOrRef)
+		if err != nil {
+			return err
+		}
+		outNode = node
+		outBranch = br
+		return nil
+	})
+	return outNode, outBranch, err
+}
+
+func resolveSegmentOrRefTx(tx *bbolt.Tx, idOrRef string) (model.SegmentNode, model.BranchRefState, error) {
+	raw := strings.TrimSpace(idOrRef)
+	if raw == "" {
+		raw = "main"
+	}
+	bs := tx.Bucket(bucketSegments)
+	bb := tx.Bucket(bucketBranches)
+
+	// Try direct segment ID match first.
+	if node, ok, err := getJSON[model.SegmentNode](bs, []byte(raw)); err != nil {
+		return model.SegmentNode{}, model.BranchRefState{}, err
+	} else if ok {
+		ref := model.NormalizeBranchRef(node.Ref)
+		br, hasBr, bErr := getJSON[model.BranchRefState](bb, []byte(ref))
+		if bErr != nil {
+			return model.SegmentNode{}, model.BranchRefState{}, bErr
+		}
+		if !hasBr {
+			br = model.BranchRefState{
+				Ref:            ref,
+				FullRef:        model.FullBranchRef(ref),
+				Role:           node.Role,
+				HeadSegmentID:  node.SegmentID,
+				RefVersion:     1,
+				ControlVersion: node.EffectiveControlVersion(),
+				WorkspaceID:    node.WorkspaceID,
+				TaskID:         node.TaskID,
+				Controller:     node.Controller,
+				TakenOver:      node.TakenOver,
+				TakenOverBy:    node.TakenOverBy,
+				UpdatedAt:      node.UpdatedAt,
+			}
+		}
+		return node, br, nil
+	}
+
+	// Otherwise resolve as branch ref.
+	normRef := model.NormalizeBranchRef(raw)
+	br, hasBr, err := getJSON[model.BranchRefState](bb, []byte(normRef))
+	if err != nil {
+		return model.SegmentNode{}, model.BranchRefState{}, err
+	}
+	if !hasBr {
+		return model.SegmentNode{}, model.BranchRefState{}, ErrNotFound
+	}
+	if strings.TrimSpace(br.HeadSegmentID) == "" {
+		return model.SegmentNode{}, br, ErrNotFound
+	}
+	node, hasNode, err := getJSON[model.SegmentNode](bs, []byte(br.HeadSegmentID))
+	if err != nil {
+		return model.SegmentNode{}, model.BranchRefState{}, err
+	}
+	if !hasNode {
+		return model.SegmentNode{}, br, ErrNotFound
+	}
+	return node, br, nil
+}
+
+// CreateForkSegment atomically allocates a derived SegmentNode and creates/updates
+// its branch ref in bbolt. Active task/branch forks never move refs/heads/main (D159, D163).
+func (s *Store) CreateForkSegment(node model.SegmentNode, parentRef string, advanceTargetHead bool) (model.SegmentNode, model.BranchRefState, error) {
+	var outNode model.SegmentNode
+	var outBranch model.BranchRefState
+
+	err := s.db.Update(func(tx *bbolt.Tx) error {
+		bs := tx.Bucket(bucketSegments)
+		bb := tx.Bucket(bucketBranches)
+		now := time.Now().UTC()
+
+		if strings.TrimSpace(node.SegmentID) == "" {
+			seq, err := nextCounter(tx, keySeqSegment)
+			if err != nil {
+				return err
+			}
+			node.SegmentID = fmt.Sprintf("seg-%04d", seq)
+		}
+
+		ref := model.NormalizeBranchRef(node.Ref)
+		if ref == "" || (ref == "main" && !advanceTargetHead) {
+			switch node.Role {
+			case model.SegmentRoleTask:
+				if node.TaskID != "" {
+					ref = "task/" + node.TaskID + "-" + node.SegmentID
+				} else {
+					ref = "task/" + node.SegmentID
+				}
+			case model.SegmentRoleDream:
+				ref = "dream"
+			default:
+				ref = "branch/" + node.SegmentID
+			}
+		}
+
+		node.Ref = ref
+		node.FullRef = model.FullBranchRef(ref)
+		if node.Role == "" {
+			node.Role = model.InferSegmentRole(ref)
+		}
+		if node.Status == "" {
+			node.Status = model.SegmentStatusActive
+		}
+		if node.ForkTrigger == "" {
+			node.ForkTrigger = model.ForkTriggerActive
+		}
+		if node.Controller == "" {
+			if node.Role == model.SegmentRoleDream {
+				node.Controller = "core"
+			} else {
+				node.Controller = "dot"
+			}
+		}
+		if node.ControlVersion <= 0 {
+			node.ControlVersion = 1
+		}
+		if node.CreatedAt.IsZero() {
+			node.CreatedAt = now
+		}
+		node.UpdatedAt = now
+
+		br, exists, err := getJSON[model.BranchRefState](bb, []byte(ref))
+		if err != nil {
+			return err
+		}
+		if !exists {
+			br = model.BranchRefState{
+				Ref:            ref,
+				FullRef:        model.FullBranchRef(ref),
+				Role:           node.Role,
+				HeadSegmentID:  node.SegmentID,
+				RefVersion:     1,
+				ControlVersion: node.ControlVersion,
+				WorkspaceID:    node.WorkspaceID,
+				TaskID:         node.TaskID,
+				ParentRef:      model.NormalizeBranchRef(parentRef),
+				Controller:     node.Controller,
+				ReadOnly:       node.Role == model.SegmentRoleDream,
+				UpdatedAt:      now,
+			}
+		} else {
+			br.HeadSegmentID = node.SegmentID
+			br.RefVersion++
+			if br.ControlVersion <= 0 {
+				br.ControlVersion = 1
+			}
+			node.ControlVersion = br.ControlVersion
+			if node.WorkspaceID != "" {
+				br.WorkspaceID = node.WorkspaceID
+			}
+			if node.TaskID != "" {
+				br.TaskID = node.TaskID
+			}
+			if br.FullRef == "" {
+				br.FullRef = model.FullBranchRef(ref)
+			}
+			if br.Role == "" {
+				br.Role = node.Role
+			}
+			br.UpdatedAt = now
+		}
+
+		if err := putJSON(bs, []byte(node.SegmentID), node); err != nil {
+			return err
+		}
+		if err := putJSON(bb, []byte(ref), br); err != nil {
+			return err
+		}
+
+		outNode = node
+		outBranch = br
+		return nil
+	})
+	return outNode, outBranch, err
+}
+
+// PreemptForegroundSegmentAtomic performs D163/D164 human-interrupt passive preemptive fork
+// in a single atomic bbolt transaction:
+//  1. Demotes the constructing foreground segment S1 to background (preserving its worktree write lease),
+//  2. Allocates the new foreground segment S2 with ForkTriggerPassivePreempt and WriteLeaseHeld=false,
+//  3. Atomically advances the branch ref head pointer from S1 -> S2 and bumps RefVersion & ControlVersion.
+func (s *Store) PreemptForegroundSegmentAtomic(
+	branchRef string,
+	newNode model.SegmentNode,
+	workspaceID string,
+	reason string,
+) (demoted model.SegmentNode, newHead model.SegmentNode, br model.BranchRefState, change model.BranchHeadChange, err error) {
+	ref := model.NormalizeBranchRef(branchRef)
+	if ref == "dream" {
+		return model.SegmentNode{}, model.SegmentNode{}, model.BranchRefState{}, model.BranchHeadChange{}, ErrDreamReadOnly
+	}
+	err = s.db.Update(func(tx *bbolt.Tx) error {
+		bb := tx.Bucket(bucketBranches)
+		bs := tx.Bucket(bucketSegments)
+		bw := tx.Bucket(bucketWorkspaces)
+		now := time.Now().UTC()
+
+		curBranch, ok, bErr := getJSON[model.BranchRefState](bb, []byte(ref))
+		if bErr != nil {
+			return bErr
+		}
+		if !ok || strings.TrimSpace(curBranch.HeadSegmentID) == "" {
+			return ErrNotFound
+		}
+		if curBranch.TakenOver {
+			return ErrTakeoverActive
+		}
+
+		oldHead, hasOld, sErr := getJSON[model.SegmentNode](bs, []byte(curBranch.HeadSegmentID))
+		if sErr != nil {
+			return sErr
+		}
+		if !hasOld {
+			return ErrNotFound
+		}
+		if oldHead.IsTerminal() {
+			return ErrSegmentSealed
+		}
+
+		// Demote old foreground head S1 to background while keeping any active worktree write lease intact.
+		oldHead.Background = true
+		oldHead.UpdatedAt = now
+
+		if bw != nil {
+			var toUpdate []model.Workspace
+			if err := bw.ForEach(func(_, v []byte) error {
+				var ws model.Workspace
+				if uErr := json.Unmarshal(v, &ws); uErr != nil {
+					return uErr
+				}
+				if ws.WriteLease != nil &&
+					ws.WriteLease.Status == model.WorktreeLeaseActive &&
+					ws.WriteLease.SegmentID == oldHead.SegmentID {
+					ws.WriteLease.Background = true
+					ws.WriteLease.Reason = strings.TrimSpace(reason)
+					if ws.WriteLease.Reason == "" {
+						ws.WriteLease.Reason = "master_passive_preempt"
+					}
+					ws.WriteLease.UpdatedAt = now
+					ws.Version++
+					ws.UpdatedAt = now
+					toUpdate = append(toUpdate, ws)
+					oldHead.WriteLeaseHeld = true
+				}
+				return nil
+			}); err != nil {
+				return err
+			}
+			for _, ws := range toUpdate {
+				if err := putJSON(bw, []byte(ws.ID), ws); err != nil {
+					return err
+				}
+			}
+		}
+
+		// Allocate new foreground head S2.
+		if strings.TrimSpace(newNode.SegmentID) == "" {
+			seq, cErr := nextCounter(tx, keySeqSegment)
+			if cErr != nil {
+				return cErr
+			}
+			newNode.SegmentID = fmt.Sprintf("seg-%04d", seq)
+		}
+		nextCtrlVer := curBranch.EffectiveControlVersion() + 1
+		newNode.Ref = ref
+		newNode.FullRef = model.FullBranchRef(ref)
+		newNode.Role = oldHead.Role
+		if newNode.Role == "" {
+			newNode.Role = model.InferSegmentRole(ref)
+		}
+		newNode.Status = model.SegmentStatusActive
+		newNode.ForkTrigger = model.ForkTriggerPassivePreempt
+		newNode.ParentSegmentID = oldHead.SegmentID
+		if newNode.ForkFromMsgID == "" {
+			newNode.ForkFromMsgID = oldHead.LastMessageID
+		}
+		if newNode.Harness == "" {
+			newNode.Harness = oldHead.Harness
+		}
+		if newNode.Model == "" {
+			newNode.Model = oldHead.Model
+		}
+		if newNode.WorkspaceID == "" {
+			newNode.WorkspaceID = oldHead.WorkspaceID
+		}
+		if newNode.WorkspaceDir == "" {
+			newNode.WorkspaceDir = oldHead.WorkspaceDir
+		}
+		newNode.Controller = curBranch.Controller
+		if newNode.Controller == "" {
+			newNode.Controller = "dot"
+		}
+		newNode.ControlVersion = nextCtrlVer
+		newNode.Background = false
+		newNode.WriteLeaseHeld = false // Never steals S1's active worktree write lease!
+		if newNode.Scope.Role == "" {
+			newNode.Scope = oldHead.Scope
+		}
+		newNode.Scope.ParentSegmentID = oldHead.SegmentID
+		newNode.CreatedAt = now
+		newNode.UpdatedAt = now
+
+		if !slices.Contains(curBranch.BackgroundSegments, oldHead.SegmentID) {
+			curBranch.BackgroundSegments = append(curBranch.BackgroundSegments, oldHead.SegmentID)
+		}
+		curBranch.HeadSegmentID = newNode.SegmentID
+		curBranch.RefVersion++
+		curBranch.ControlVersion = nextCtrlVer
+		curBranch.UpdatedAt = now
+
+		// Keep legacy current segment synced when main advances.
+		if ref == "main" {
+			if legacySeg, okLegacy, lErr := getJSON[model.SegmentState](tx.Bucket(bucketSegment), keySegmentCurrent); lErr == nil && okLegacy {
+				legacySeg.SegmentID = newNode.SegmentID
+				legacySeg.ACPSessionID = ""
+				legacySeg.TurnPhase = model.TurnPhaseIdle
+				_ = putJSON(tx.Bucket(bucketSegment), keySegmentCurrent, legacySeg)
+			}
+		}
+
+		if err := putJSON(bs, []byte(oldHead.SegmentID), oldHead); err != nil {
+			return err
+		}
+		if err := putJSON(bs, []byte(newNode.SegmentID), newNode); err != nil {
+			return err
+		}
+		if err := putJSON(bb, []byte(ref), curBranch); err != nil {
+			return err
+		}
+
+		demoted = oldHead
+		newHead = newNode
+		br = curBranch
+		change = model.BranchHeadChange{
+			BranchRef:           ref,
+			OldSegmentID:        oldHead.SegmentID,
+			NewSegmentID:        newNode.SegmentID,
+			RefVersion:          curBranch.RefVersion,
+			WorkspaceID:         curBranch.WorkspaceID,
+			Reason:              strings.TrimSpace(reason),
+			BackgroundSegmentID: oldHead.SegmentID,
+		}
+		return nil
+	})
+	return demoted, newHead, br, change, err
+}
+
+// TakeoverSegmentAtomic atomically switches branch/segment control to master with
+// optimistic ControlVersion fencing, pausing automatic parent dispatch and early merge (V2-61).
+func (s *Store) TakeoverSegmentAtomic(idOrRef string, expectedVersion int64, controller string) (model.BranchRefState, model.SegmentNode, error) {
+	controller = strings.TrimSpace(controller)
+	if controller == "" {
+		controller = "master"
+	}
+	var outBranch model.BranchRefState
+	var outNode model.SegmentNode
+
+	err := s.db.Update(func(tx *bbolt.Tx) error {
+		node, br, err := resolveSegmentOrRefTx(tx, idOrRef)
+		if err != nil {
+			return err
+		}
+		if br.ReadOnly || node.Role == model.SegmentRoleDream {
+			return ErrDreamReadOnly
+		}
+		if node.IsTerminal() {
+			return ErrSegmentSealed
+		}
+		curVer := effectivePairVersion(br, node)
+		if expectedVersion <= 0 || curVer != expectedVersion {
+			brCopy := br
+			return &VersionConflictError{
+				Object:          "segment_control",
+				TargetID:        node.SegmentID,
+				ExpectedVersion: expectedVersion,
+				CurrentVersion:  curVer,
+				Current:         brCopy,
+			}
+		}
+
+		now := time.Now().UTC()
+		nextVer := curVer + 1
+		br.ControlVersion = nextVer
+		br.Controller = controller
+		br.TakenOver = true
+		br.TakenOverBy = controller
+		br.ParentPaused = true
+		br.UpdatedAt = now
+
+		node.ControlVersion = nextVer
+		node.Controller = controller
+		node.TakenOver = true
+		node.TakenOverBy = controller
+		node.UpdatedAt = now
+
+		if err := putJSON(tx.Bucket(bucketBranches), []byte(br.Ref), br); err != nil {
+			return err
+		}
+		if err := putJSON(tx.Bucket(bucketSegments), []byte(node.SegmentID), node); err != nil {
+			return err
+		}
+		outBranch = br
+		outNode = node
+		return nil
+	})
+	return outBranch, outNode, err
+}
+
+// ReleaseSegmentAtomic atomically hands back a taken-over branch/segment to automated control,
+// bumps ControlVersion, and updates any bound ManagedTask in the same transaction so the parent
+// sees the latest requirements & task version before resuming (V2-61).
+func (s *Store) ReleaseSegmentAtomic(
+	idOrRef string,
+	expectedVersion int64,
+	restoredController string,
+	taskNote string,
+	releasedBy string,
+) (model.BranchRefState, model.SegmentNode, *model.ManagedTask, error) {
+	restoredController = strings.TrimSpace(restoredController)
+	if restoredController == "" {
+		restoredController = "dot"
+	}
+	var outBranch model.BranchRefState
+	var outNode model.SegmentNode
+	var outTask *model.ManagedTask
+
+	err := s.db.Update(func(tx *bbolt.Tx) error {
+		node, br, err := resolveSegmentOrRefTx(tx, idOrRef)
+		if err != nil {
+			return err
+		}
+		if node.IsTerminal() {
+			return ErrSegmentSealed
+		}
+		curVer := effectivePairVersion(br, node)
+		if expectedVersion <= 0 || curVer != expectedVersion {
+			brCopy := br
+			return &VersionConflictError{
+				Object:          "segment_control",
+				TargetID:        node.SegmentID,
+				ExpectedVersion: expectedVersion,
+				CurrentVersion:  curVer,
+				Current:         brCopy,
+			}
+		}
+		if !br.TakenOver && !node.TakenOver {
+			return fmt.Errorf("%w: segment %q is not currently taken over", ErrControlConflict, node.SegmentID)
+		}
+
+		now := time.Now().UTC()
+		nextVer := curVer + 1
+		br.ControlVersion = nextVer
+		br.Controller = restoredController
+		br.TakenOver = false
+		br.TakenOverBy = ""
+		br.ParentPaused = false
+		br.UpdatedAt = now
+
+		node.ControlVersion = nextVer
+		node.Controller = restoredController
+		node.TakenOver = false
+		node.TakenOverBy = ""
+		node.UpdatedAt = now
+
+		if err := putJSON(tx.Bucket(bucketBranches), []byte(br.Ref), br); err != nil {
+			return err
+		}
+		if err := putJSON(tx.Bucket(bucketSegments), []byte(node.SegmentID), node); err != nil {
+			return err
+		}
+
+		taskID := strings.TrimSpace(node.TaskID)
+		if taskID == "" {
+			taskID = strings.TrimSpace(br.TaskID)
+		}
+		if taskID != "" {
+			bt := tx.Bucket(bucketTasks)
+			if t, ok, tErr := getJSON[model.ManagedTask](bt, []byte(taskID)); tErr == nil && ok {
+				if note := strings.TrimSpace(taskNote); note != "" {
+					t.ProgressNote = note
+				}
+				if strings.TrimSpace(releasedBy) != "" {
+					t.UpdatedBy = strings.TrimSpace(releasedBy)
+				}
+				t.Version++
+				t.UpdatedAt = now
+				if err := putJSON(bt, []byte(t.ID), t); err != nil {
+					return err
+				}
+				tCopy := t
+				outTask = &tCopy
+			}
+		}
+
+		outBranch = br
+		outNode = node
+		return nil
+	})
+	return outBranch, outNode, outTask, err
+}
+
+// SetSegmentStatusAtomic transitions a segment between active, paused, or cancelled
+// with optimistic ControlVersion verification (V2-60, V2-61).
+func (s *Store) SetSegmentStatusAtomic(
+	idOrRef string,
+	expectedVersion *int64,
+	nextStatus model.SegmentStatus,
+	reason string,
+) (model.BranchRefState, model.SegmentNode, error) {
+	var outBranch model.BranchRefState
+	var outNode model.SegmentNode
+
+	err := s.db.Update(func(tx *bbolt.Tx) error {
+		node, br, err := resolveSegmentOrRefTx(tx, idOrRef)
+		if err != nil {
+			return err
+		}
+		if node.IsTerminal() {
+			return ErrSegmentSealed
+		}
+		curVer := effectivePairVersion(br, node)
+		if expectedVersion != nil && curVer != *expectedVersion {
+			nodeCopy := node
+			return &VersionConflictError{
+				Object:          "segment_control",
+				TargetID:        node.SegmentID,
+				ExpectedVersion: *expectedVersion,
+				CurrentVersion:  curVer,
+				Current:         nodeCopy,
+			}
+		}
+		switch nextStatus {
+		case model.SegmentStatusPaused:
+			if node.Status != model.SegmentStatusActive {
+				return fmt.Errorf("%w: cannot pause segment in status %q", ErrControlConflict, node.Status)
+			}
+			node.PauseReason = strings.TrimSpace(reason)
+		case model.SegmentStatusActive:
+			if node.Status != model.SegmentStatusPaused {
+				return fmt.Errorf("%w: cannot resume segment in status %q", ErrControlConflict, node.Status)
+			}
+			node.PauseReason = ""
+		case model.SegmentStatusCancelled:
+			node.CancelReason = strings.TrimSpace(reason)
+			node.WriteLeaseHeld = false
+			br.TakenOver = false
+			br.TakenOverBy = ""
+			br.ParentPaused = false
+			node.TakenOver = false
+			node.TakenOverBy = ""
+		default:
+			return fmt.Errorf("storage: unsupported status transition %q", nextStatus)
+		}
+
+		now := time.Now().UTC()
+		nextVer := curVer + 1
+		node.Status = nextStatus
+		node.ControlVersion = nextVer
+		node.UpdatedAt = now
+		if br.HeadSegmentID == node.SegmentID {
+			br.ControlVersion = nextVer
+			br.UpdatedAt = now
+		}
+
+		if err := putJSON(tx.Bucket(bucketSegments), []byte(node.SegmentID), node); err != nil {
+			return err
+		}
+		if br.Ref != "" {
+			if err := putJSON(tx.Bucket(bucketBranches), []byte(br.Ref), br); err != nil {
+				return err
+			}
+		}
+		outBranch = br
+		outNode = node
+		return nil
+	})
+	return outBranch, outNode, err
+}
+
+// EnqueueSegmentSteerAtomic durably records a soft or --interrupt steer instruction
+// on a running background segment while enforcing takeover mutual exclusion and version
+// checks. Never pulls the background segment back to foreground (D164, V2-61).
+func (s *Store) EnqueueSegmentSteerAtomic(
+	targetIDOrRef string,
+	entry model.SteerEntry,
+	expectedVersion *int64,
+	callerIsMaster bool,
+) (model.SegmentNode, model.SteerEntry, error) {
+	var outNode model.SegmentNode
+	var outEntry model.SteerEntry
+
+	err := s.db.Update(func(tx *bbolt.Tx) error {
+		node, br, err := resolveSegmentOrRefTx(tx, targetIDOrRef)
+		if err != nil {
+			return err
+		}
+		if node.Role == model.SegmentRoleDream || br.ReadOnly {
+			return ErrDreamReadOnly
+		}
+		if node.IsTerminal() {
+			return ErrSegmentSealed
+		}
+		if node.Status == model.SegmentStatusPaused {
+			return fmt.Errorf("%w: cannot steer paused segment %q", ErrControlConflict, node.SegmentID)
+		}
+		// Critical V2-61 invariant: active master takeover blocks non-master steering (soft or interrupt).
+		if (br.TakenOver || node.TakenOver) && !callerIsMaster {
+			return fmt.Errorf("%w: segment %q is taken over by %s (control v%d)", ErrTakeoverActive, node.SegmentID, br.TakenOverBy, effectivePairVersion(br, node))
+		}
+		curVer := effectivePairVersion(br, node)
+		if expectedVersion != nil && curVer != *expectedVersion {
+			nodeCopy := node
+			return &VersionConflictError{
+				Object:          "segment_control",
+				TargetID:        node.SegmentID,
+				ExpectedVersion: *expectedVersion,
+				CurrentVersion:  curVer,
+				Current:         nodeCopy,
+			}
+		}
+
+		seq, err := nextCounter(tx, keySeqSteer)
+		if err != nil {
+			return err
+		}
+		now := time.Now().UTC()
+		entry.ID = fmt.Sprintf("steer-%04d", seq)
+		entry.TargetSegmentID = node.SegmentID
+		if entry.Mode == "" {
+			entry.Mode = model.SteerModeSoft
+		}
+		entry.Status = model.SteerStatusPending
+		entry.ExpectedVersion = curVer
+		entry.CreatedAt = now
+
+		node.SteerQueue = append(node.SteerQueue, entry)
+		node.PendingSteers++
+		for _, eff := range entry.PendingEffects {
+			eff = strings.TrimSpace(eff)
+			if eff != "" && !slices.Contains(node.PendingEffects, eff) {
+				node.PendingEffects = append(node.PendingEffects, eff)
+			}
+		}
+		node.UpdatedAt = now
+
+		if err := putJSON(tx.Bucket(bucketSegments), []byte(node.SegmentID), node); err != nil {
+			return err
+		}
+		outNode = node
+		outEntry = entry
+		return nil
+	})
+	return outNode, outEntry, err
+}
+
+// ConsumeSegmentSteersAtomic marks all pending steering entries on segID as consumed
+// at a turn/tool safe boundary so the segment may subsequently seal (D164, V2-61).
+func (s *Store) ConsumeSegmentSteersAtomic(segID string) (model.SegmentNode, []model.SteerEntry, error) {
+	segID = strings.TrimSpace(segID)
+	var outNode model.SegmentNode
+	var consumed []model.SteerEntry
+
+	err := s.db.Update(func(tx *bbolt.Tx) error {
+		bs := tx.Bucket(bucketSegments)
+		node, ok, err := getJSON[model.SegmentNode](bs, []byte(segID))
+		if err != nil {
+			return err
+		}
+		if !ok {
+			return ErrNotFound
+		}
+		if node.IsTerminal() {
+			return ErrSegmentSealed
+		}
+		now := time.Now().UTC()
+		for i := range node.SteerQueue {
+			if node.SteerQueue[i].Status == model.SteerStatusPending {
+				node.SteerQueue[i].Status = model.SteerStatusConsumed
+				node.SteerQueue[i].ConsumedAt = now
+				consumed = append(consumed, node.SteerQueue[i])
+			}
+		}
+		node.PendingSteers = 0
+		node.UpdatedAt = now
+		if err := putJSON(bs, []byte(node.SegmentID), node); err != nil {
+			return err
+		}
+		outNode = node
+		return nil
+	})
+	return outNode, consumed, err
+}
+
+// SealSegmentAtomic transitions a segment to permanently sealed read-only status with its
+// handoff block, rejecting premature sealing while PendingSteers > 0 unless force=true (D160, D164, V2-61).
+func (s *Store) SealSegmentAtomic(
+	segID string,
+	expectedVersion *int64,
+	handoff model.SegmentHandoff,
+	force bool,
+) (model.SegmentNode, model.BranchRefState, error) {
+	var outNode model.SegmentNode
+	var outBranch model.BranchRefState
+
+	err := s.db.Update(func(tx *bbolt.Tx) error {
+		node, br, err := resolveSegmentOrRefTx(tx, segID)
+		if err != nil {
+			return err
+		}
+		if node.IsTerminal() {
+			return ErrSegmentSealed
+		}
+		curVer := effectivePairVersion(br, node)
+		if expectedVersion != nil && curVer != *expectedVersion {
+			nodeCopy := node
+			return &VersionConflictError{
+				Object:          "segment_control",
+				TargetID:        node.SegmentID,
+				ExpectedVersion: *expectedVersion,
+				CurrentVersion:  curVer,
+				Current:         nodeCopy,
+			}
+		}
+		// Critical D164/V2-61 seal fence: do not seal while pending steers remain unconsumed.
+		if !force && node.PendingSteers > 0 {
+			return fmt.Errorf("%w: segment %q still has %d pending steer(s) to consume before sealing", ErrPendingSteers, node.SegmentID, node.PendingSteers)
+		}
+
+		now := time.Now().UTC()
+		handoff.SegmentID = node.SegmentID
+		if strings.TrimSpace(handoff.Source) == "" {
+			handoff.Source = "core-checkpoint"
+		}
+		if handoff.CreatedAt.IsZero() {
+			handoff.CreatedAt = now
+		}
+
+		nextVer := curVer + 1
+		node.Status = model.SegmentStatusSealed
+		node.SealedAt = now
+		node.Handoff = &handoff
+		node.ControlVersion = nextVer
+		node.WriteLeaseHeld = false
+		node.UpdatedAt = now
+
+		if br.HeadSegmentID == node.SegmentID {
+			br.ControlVersion = nextVer
+			br.TakenOver = false
+			br.TakenOverBy = ""
+			br.ParentPaused = false
+			br.UpdatedAt = now
+		}
+
+		if err := putJSON(tx.Bucket(bucketSegments), []byte(node.SegmentID), node); err != nil {
+			return err
+		}
+		if br.Ref != "" {
+			if err := putJSON(tx.Bucket(bucketBranches), []byte(br.Ref), br); err != nil {
+				return err
+			}
+		}
+		outNode = node
+		outBranch = br
+		return nil
+	})
+	return outNode, outBranch, err
+}
+
+// RecordSegmentMergeAtomic records a D161/D164 merge of a sealed source segment into
+// the dynamically resolved latest head segment of targetRef (default "main").
+func (s *Store) RecordSegmentMergeAtomic(
+	sourceSegID string,
+	targetRef string,
+	expectedTargetVersion *int64,
+	mergeMsgID string,
+) (source model.SegmentNode, target model.SegmentNode, br model.BranchRefState, err error) {
+	targetRef = model.NormalizeBranchRef(targetRef)
+	if targetRef == "dream" {
+		return model.SegmentNode{}, model.SegmentNode{}, model.BranchRefState{}, ErrDreamReadOnly
+	}
+	err = s.db.Update(func(tx *bbolt.Tx) error {
+		bs := tx.Bucket(bucketSegments)
+		bb := tx.Bucket(bucketBranches)
+
+		srcNode, srcBr, rErr := resolveSegmentOrRefTx(tx, sourceSegID)
+		if rErr != nil {
+			return rErr
+		}
+		if srcBr.TakenOver || srcBr.ParentPaused {
+			return ErrTakeoverActive
+		}
+		if srcNode.Status != model.SegmentStatusSealed {
+			return fmt.Errorf("%w: segment %q has status %q", ErrSegmentNotSealed, srcNode.SegmentID, srcNode.Status)
+		}
+		if strings.TrimSpace(srcNode.MergedInto) != "" {
+			return fmt.Errorf("%w: segment %q was already merged into %q", ErrControlConflict, srcNode.SegmentID, srcNode.MergedInto)
+		}
+
+		dstNode, dstBr, dErr := resolveSegmentOrRefTx(tx, targetRef)
+		if dErr != nil {
+			return dErr
+		}
+		if dstNode.IsTerminal() {
+			return ErrSegmentSealed
+		}
+		curDstVer := effectivePairVersion(dstBr, dstNode)
+		if expectedTargetVersion != nil && curDstVer != *expectedTargetVersion {
+			brCopy := dstBr
+			return &VersionConflictError{
+				Object:          "segment_control",
+				TargetID:        dstNode.SegmentID,
+				ExpectedVersion: *expectedTargetVersion,
+				CurrentVersion:  curDstVer,
+				Current:         brCopy,
+			}
+		}
+
+		now := time.Now().UTC()
+		if !slices.Contains(dstNode.MergedSegments, srcNode.SegmentID) {
+			dstNode.MergedSegments = append(dstNode.MergedSegments, srcNode.SegmentID)
+		}
+		dstNode.UpdatedAt = now
+
+		if strings.TrimSpace(mergeMsgID) != "" {
+			srcNode.MergedInto = strings.TrimSpace(mergeMsgID)
+		} else {
+			srcNode.MergedInto = dstNode.SegmentID
+		}
+		srcNode.UpdatedAt = now
+
+		// Remove merged source from target branch's background list if present.
+		if idx := slices.Index(dstBr.BackgroundSegments, srcNode.SegmentID); idx >= 0 {
+			dstBr.BackgroundSegments = slices.Delete(dstBr.BackgroundSegments, idx, idx+1)
+			dstBr.UpdatedAt = now
+		}
+
+		if err := putJSON(bs, []byte(srcNode.SegmentID), srcNode); err != nil {
+			return err
+		}
+		if err := putJSON(bs, []byte(dstNode.SegmentID), dstNode); err != nil {
+			return err
+		}
+		if err := putJSON(bb, []byte(dstBr.Ref), dstBr); err != nil {
+			return err
+		}
+
+		source = srcNode
+		target = dstNode
+		br = dstBr
+		return nil
+	})
+	return source, target, br, err
+}
+
+// UpdateSegmentMergedInto updates a merged segment's MergedInto pointer to the exact merge message ID.
+func (s *Store) UpdateSegmentMergedInto(sourceSegID, mergeMsgID string) (model.SegmentNode, error) {
+	var out model.SegmentNode
+	err := s.db.Update(func(tx *bbolt.Tx) error {
+		bs := tx.Bucket(bucketSegments)
+		node, ok, err := getJSON[model.SegmentNode](bs, []byte(strings.TrimSpace(sourceSegID)))
+		if err != nil {
+			return err
+		}
+		if !ok {
+			return ErrNotFound
+		}
+		node.MergedInto = strings.TrimSpace(mergeMsgID)
+		node.UpdatedAt = time.Now().UTC()
+		if err := putJSON(bs, []byte(node.SegmentID), node); err != nil {
+			return err
+		}
+		out = node
+		return nil
+	})
+	return out, err
+}
+
+// ReleaseWorktreeLeasesForSegment releases every active (non-unverified) worktree write lease
+// currently held by segmentID across all workspaces when that segment seals or cancels (D164).
+func (s *Store) ReleaseWorktreeLeasesForSegment(segmentID, reason string) error {
+	segID := strings.TrimSpace(segmentID)
+	if segID == "" {
+		return nil
+	}
+	return s.db.Update(func(tx *bbolt.Tx) error {
+		bw := tx.Bucket(bucketWorkspaces)
+		if bw == nil {
+			return nil
+		}
+		now := time.Now().UTC()
+		var toUpdate []model.Workspace
+		if err := bw.ForEach(func(_, v []byte) error {
+			var ws model.Workspace
+			if uErr := json.Unmarshal(v, &ws); uErr != nil {
+				return uErr
+			}
+			if ws.WriteLease != nil &&
+				ws.WriteLease.Status == model.WorktreeLeaseActive &&
+				ws.WriteLease.SegmentID == segID {
+				ws.WriteLease.Status = model.WorktreeLeaseReleased
+				ws.WriteLease.Background = false
+				ws.WriteLease.Reason = strings.TrimSpace(reason)
+				ws.WriteLease.UpdatedAt = now
+				ws.Version++
+				ws.UpdatedAt = now
+				toUpdate = append(toUpdate, ws)
+			}
+			return nil
+		}); err != nil {
+			return err
+		}
+		for _, ws := range toUpdate {
+			if err := putJSON(bw, []byte(ws.ID), ws); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+}
+
+// RecordSegmentMessageMetaAtomic updates LastMessageID, TurnCount, EstimatedTokens,
+// and optional SteerMessageID after appending a message to a segment's Markdown file.
+func (s *Store) RecordSegmentMessageMetaAtomic(segID, msgID string, incrementTurn bool, tokens int, steerID string) (model.SegmentNode, error) {
+	var out model.SegmentNode
+	err := s.db.Update(func(tx *bbolt.Tx) error {
+		bs := tx.Bucket(bucketSegments)
+		node, ok, err := getJSON[model.SegmentNode](bs, []byte(segID))
+		if err != nil {
+			return err
+		}
+		if !ok {
+			return ErrNotFound
+		}
+		if strings.TrimSpace(msgID) != "" {
+			node.LastMessageID = strings.TrimSpace(msgID)
+		}
+		if incrementTurn {
+			node.TurnCount++
+		}
+		if tokens > 0 {
+			node.EstimatedTokens += tokens
+		}
+		if steerID != "" {
+			for i := range node.SteerQueue {
+				if node.SteerQueue[i].ID == steerID {
+					node.SteerQueue[i].MessageID = msgID
+					break
+				}
+			}
+		}
+		node.UpdatedAt = time.Now().UTC()
+		if err := putJSON(bs, []byte(node.SegmentID), node); err != nil {
+			return err
+		}
+		out = node
+		return nil
+	})
+	return out, err
+}
+
+// MainReachableSealedSegments walks the Segment DAG backward from refs/heads/main
+// along parent_segment_id and merged_segments, returning only sealed segments reachable
+// from main (excluding active segments and unmerged/abandoned task forks) (D162, V2-60).
+func (s *Store) MainReachableSealedSegments() ([]model.SegmentNode, error) {
+	var out []model.SegmentNode
+	err := s.db.View(func(tx *bbolt.Tx) error {
+		bb := tx.Bucket(bucketBranches)
+		bs := tx.Bucket(bucketSegments)
+		mainBr, ok, err := getJSON[model.BranchRefState](bb, []byte("main"))
+		if err != nil || !ok || strings.TrimSpace(mainBr.HeadSegmentID) == "" {
+			return err
+		}
+
+		visited := make(map[string]bool)
+		queue := []string{mainBr.HeadSegmentID}
+		for len(queue) > 0 {
+			curID := queue[0]
+			queue = queue[1:]
+			if curID == "" || visited[curID] {
+				continue
+			}
+			visited[curID] = true
+
+			node, exists, gErr := getJSON[model.SegmentNode](bs, []byte(curID))
+			if gErr != nil || !exists {
+				continue
+			}
+			if node.Status == model.SegmentStatusSealed && node.Role != model.SegmentRoleDream {
+				out = append(out, node)
+			}
+			if node.ParentSegmentID != "" && !visited[node.ParentSegmentID] {
+				queue = append(queue, node.ParentSegmentID)
+			}
+			for _, mID := range node.MergedSegments {
+				if mID != "" && !visited[mID] {
+					queue = append(queue, mID)
+				}
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	sort.Slice(out, func(i, j int) bool {
+		return comparePrefixedID(out[i].SegmentID, out[j].SegmentID, "seg-") < 0
+	})
+	return out, nil
+}
+
+// ApplyDreamOpsForSegments atomically verifies baseVersion, applies dream ops, and
+// advances DreamState.DreamedSegmentIDs ONLY when the transaction commits (D162, V2-60).
+func (s *Store) ApplyDreamOpsForSegments(
+	baseVersion int64,
+	res model.DreamResult,
+	segIDs []string,
+	lastHistoryMsgID string,
+	now time.Time,
+) (bool, model.DreamState, error) {
+	changed, st, err := s.ApplyDreamOps(baseVersion, res, lastHistoryMsgID, now)
+	if err != nil {
+		return changed, st, err
+	}
+	if len(segIDs) == 0 {
+		return changed, st, nil
+	}
+	err = s.db.Update(func(tx *bbolt.Tx) error {
+		cur, lErr := loadDreamStateTx(tx)
+		if lErr != nil {
+			return lErr
+		}
+		for _, id := range segIDs {
+			id = strings.TrimSpace(id)
+			if id != "" && !slices.Contains(cur.DreamedSegmentIDs, id) {
+				cur.DreamedSegmentIDs = append(cur.DreamedSegmentIDs, id)
+			}
+		}
+		if err := saveDreamStateTx(tx, cur); err != nil {
+			return err
+		}
+		st = cur
+		return nil
+	})
+	return changed, st, err
+}
+
+// RebuildSegmentIndexFromDocs scans all per-segment Markdown files under history/segments/
+// and restores any missing SegmentNode entries in bbolt (D162).
+func (s *Store) RebuildSegmentIndexFromDocs(docs *SegmentDocStore) (int, error) {
+	if docs == nil {
+		return 0, nil
+	}
+	scanned, err := docs.ScanAllSegmentDocs()
+	if err != nil {
+		return 0, err
+	}
+	restored := 0
+	err = s.db.Update(func(tx *bbolt.Tx) error {
+		bs := tx.Bucket(bucketSegments)
+		for _, node := range scanned {
+			if node.SegmentID == "" {
+				continue
+			}
+			if _, ok, gErr := getJSON[model.SegmentNode](bs, []byte(node.SegmentID)); gErr != nil {
+				return gErr
+			} else if !ok {
+				if err := putJSON(bs, []byte(node.SegmentID), node); err != nil {
+					return err
+				}
+				restored++
+			}
+		}
+		return nil
+	})
+	return restored, err
+}
+
+func effectivePairVersion(br model.BranchRefState, node model.SegmentNode) int64 {
+	v := br.EffectiveControlVersion()
+	if nv := node.EffectiveControlVersion(); nv > v {
+		return nv
+	}
+	return v
+}
+
+// --- D162 Per-Segment Markdown Store ("一段一档、封存只读") ---
+
+var (
+	segMsgHeaderRegex     = regexp.MustCompile(`^## \[msg:([A-Za-z0-9._-]+#\d{3,})\] (\S+) (master|fork-brief|steer|dot|merge|system)$`)
+	segMsgIDRegex         = regexp.MustCompile(`^([A-Za-z0-9._-]+)#(\d{3,})$`)
+	segHandoffHeaderRegex = regexp.MustCompile(`^## \[handoff:([A-Za-z0-9._-]+)\] (\S+) (\S+)$`)
+	anchorCommentRegex    = regexp.MustCompile(`^<!-- anchor_master_msg:(.*?) -->$`)
+	sourceSegCommentRegex = regexp.MustCompile(`^<!-- source_segment:(.*?) -->$`)
+	mergeFromCommentRegex = regexp.MustCompile(`^<!-- merge_from:(.*?) -->$`)
+)
+
+// SegmentDocStore manages D162 per-segment Markdown documents under history/segments/YYYY-MM/<segment-id>.md
+// with per-segment locks so concurrent main/branch/task/dream segments never interleave or contend (V2-60).
+type SegmentDocStore struct {
+	rootDir   string
+	mu        sync.Mutex
+	segLocks  map[string]*sync.Mutex
+	pathBySeg map[string]string
+	seqBySeg  map[string]int
+	nowFunc   func() time.Time
+}
+
+// NewSegmentDocStore initializes a SegmentDocStore rooted at segmentsDir.
+func NewSegmentDocStore(segmentsDir string) (*SegmentDocStore, error) {
+	if strings.TrimSpace(segmentsDir) == "" {
+		return nil, errors.New("storage: segmentsDir is required")
+	}
+	clean := filepath.Clean(segmentsDir)
+	if err := os.MkdirAll(clean, 0o755); err != nil {
+		return nil, fmt.Errorf("storage: create segments dir %q: %w", clean, err)
+	}
+	return &SegmentDocStore{
+		rootDir:   clean,
+		segLocks:  make(map[string]*sync.Mutex),
+		pathBySeg: make(map[string]string),
+		seqBySeg:  make(map[string]int),
+		nowFunc:   time.Now,
+	}, nil
+}
+
+func (d *SegmentDocStore) lockFor(segID string) *sync.Mutex {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	m, ok := d.segLocks[segID]
+	if !ok {
+		m = &sync.Mutex{}
+		d.segLocks[segID] = m
+	}
+	return m
+}
+
+func (d *SegmentDocStore) resolvePath(segID string, createdAt time.Time) string {
+	d.mu.Lock()
+	if p, ok := d.pathBySeg[segID]; ok && p != "" {
+		d.mu.Unlock()
+		return p
+	}
+	d.mu.Unlock()
+
+	if existing := d.findExistingSegmentFile(segID); existing != "" {
+		d.mu.Lock()
+		d.pathBySeg[segID] = existing
+		d.mu.Unlock()
+		return existing
+	}
+
+	ts := createdAt.UTC()
+	if ts.IsZero() {
+		ts = d.nowFunc().UTC()
+	}
+	monthDir := ts.Format("2006-01")
+	p := filepath.Join(d.rootDir, monthDir, segID+".md")
+	d.mu.Lock()
+	d.pathBySeg[segID] = p
+	d.mu.Unlock()
+	return p
+}
+
+func (d *SegmentDocStore) findExistingSegmentFile(segID string) string {
+	target := segID + ".md"
+	var found string
+	_ = filepath.WalkDir(d.rootDir, func(path string, entry fs.DirEntry, err error) error {
+		if err != nil || entry == nil || entry.IsDir() {
+			return nil
+		}
+		if entry.Name() == target {
+			found = path
+			return fs.SkipAll
+		}
+		return nil
+	})
+	return found
+}
+
+// EnsureSegmentFile creates history/segments/YYYY-MM/<segment-id>.md with YAML frontmatter if absent.
+func (d *SegmentDocStore) EnsureSegmentFile(node model.SegmentNode) (string, error) {
+	segID := strings.TrimSpace(node.SegmentID)
+	if segID == "" {
+		return "", errors.New("storage: segment_id is required")
+	}
+	segLock := d.lockFor(segID)
+	segLock.Lock()
+	defer segLock.Unlock()
+
+	path := d.resolvePath(segID, node.CreatedAt)
+	if _, err := os.Stat(path); err == nil {
+		return path, nil
+	}
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		return "", fmt.Errorf("storage: mkdir segment dir: %w", err)
+	}
+	header := formatSegmentFrontmatter(node)
+	if err := os.WriteFile(path, []byte(header+"\n"), 0o644); err != nil {
+		return "", fmt.Errorf("storage: write segment file %q: %w", path, err)
+	}
+	return path, nil
+}
+
+// AppendSegmentMessage appends one typed message (<segment-id>#NNN) to the segment's
+// dedicated Markdown file. Rejects writes to sealed segments with ErrSegmentSealed (D162).
+func (d *SegmentDocStore) AppendSegmentMessage(node model.SegmentNode, msg model.HistoryMessage) (model.HistoryMessage, error) {
+	segID := strings.TrimSpace(node.SegmentID)
+	if segID == "" {
+		return model.HistoryMessage{}, errors.New("storage: segment_id is required")
+	}
+	switch msg.Speaker {
+	case model.SpeakerMaster, model.SpeakerForkBrief, model.SpeakerSteer,
+		model.SpeakerDot, model.SpeakerMerge, model.SpeakerSystem:
+	default:
+		return model.HistoryMessage{}, fmt.Errorf("storage: invalid segment speaker %q", msg.Speaker)
+	}
+	if node.Status == model.SegmentStatusSealed {
+		return model.HistoryMessage{}, ErrSegmentSealed
+	}
+
+	segLock := d.lockFor(segID)
+	segLock.Lock()
+	defer segLock.Unlock()
+
+	path := d.resolvePath(segID, node.CreatedAt)
+	if _, err := os.Stat(path); errors.Is(err, os.ErrNotExist) {
+		if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+			return model.HistoryMessage{}, fmt.Errorf("storage: mkdir segment dir: %w", err)
+		}
+		if err := os.WriteFile(path, []byte(formatSegmentFrontmatter(node)+"\n"), 0o644); err != nil {
+			return model.HistoryMessage{}, fmt.Errorf("storage: create segment file %q: %w", path, err)
+		}
+	}
+
+	// Verify file on disk is not already sealed read-only.
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return model.HistoryMessage{}, fmt.Errorf("storage: read segment file %q: %w", path, err)
+	}
+	parsedNode, existingMsgs, _, pErr := parseSegmentMarkdown(string(raw))
+	if pErr == nil && parsedNode.Status == model.SegmentStatusSealed {
+		return model.HistoryMessage{}, ErrSegmentSealed
+	}
+
+	d.mu.Lock()
+	curSeq := d.seqBySeg[segID]
+	d.mu.Unlock()
+	for _, em := range existingMsgs {
+		if _, seq, ok := parseSegMsgID(em.ID); ok && seq > curSeq {
+			curSeq = seq
+		}
+	}
+	nextSeq := curSeq + 1
+	msgID := fmt.Sprintf("%s#%03d", segID, nextSeq)
+	now := d.nowFunc().UTC().Truncate(time.Second)
+
+	normText := normalizeNewlines(msg.Text)
+	escapedBody := escapeSegmentBodyHeaders(normText)
+	cleanAnchor := sanitizeCommentValue(msg.AnchorMasterMsgID)
+	cleanSourceSeg := sanitizeCommentValue(msg.SourceSegmentID)
+	cleanMergeFrom := sanitizeCommentValue(msg.MergeFromSegmentID)
+	cleanSum := sanitizeCommentValue(msg.ResultSummary)
+
+	var b strings.Builder
+	b.WriteString(fmt.Sprintf("## [msg:%s] %s %s\n", msgID, now.Format(time.RFC3339), msg.Speaker))
+	if cleanAnchor != "" {
+		b.WriteString(fmt.Sprintf("<!-- anchor_master_msg:%s -->\n", cleanAnchor))
+	}
+	if cleanSourceSeg != "" {
+		b.WriteString(fmt.Sprintf("<!-- source_segment:%s -->\n", cleanSourceSeg))
+	}
+	if cleanMergeFrom != "" {
+		b.WriteString(fmt.Sprintf("<!-- merge_from:%s -->\n", cleanMergeFrom))
+	}
+	if cleanSum != "" {
+		b.WriteString(fmt.Sprintf("<!-- summary:%s -->\n", cleanSum))
+	}
+	b.WriteString(escapedBody)
+	b.WriteString("\n\n")
+
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o644)
+	if err != nil {
+		return model.HistoryMessage{}, fmt.Errorf("storage: open segment file %q: %w", path, err)
+	}
+	_, writeErr := f.WriteString(b.String())
+	closeErr := f.Close()
+	if writeErr != nil {
+		return model.HistoryMessage{}, fmt.Errorf("storage: append segment file %q: %w", path, writeErr)
+	}
+	if closeErr != nil {
+		return model.HistoryMessage{}, fmt.Errorf("storage: close segment file %q: %w", path, closeErr)
+	}
+
+	d.mu.Lock()
+	d.seqBySeg[segID] = nextSeq
+	d.mu.Unlock()
+
+	return model.HistoryMessage{
+		ID:                 msgID,
+		Timestamp:          now,
+		Speaker:            msg.Speaker,
+		Text:               normText,
+		ResultSummary:      cleanSum,
+		SegmentID:          segID,
+		Kind:               msg.Kind,
+		AnchorMasterMsgID:  cleanAnchor,
+		SourceSegmentID:    cleanSourceSeg,
+		MergeFromSegmentID: cleanMergeFrom,
+	}, nil
+}
+
+// WriteSegmentHandoffAndSeal writes the [handoff:<segment-id>] footer and updates the
+// YAML frontmatter status to sealed atomically via temp file + rename (D160, D162).
+func (d *SegmentDocStore) WriteSegmentHandoffAndSeal(node model.SegmentNode, handoff model.SegmentHandoff) (string, error) {
+	segID := strings.TrimSpace(node.SegmentID)
+	if segID == "" {
+		return "", errors.New("storage: segment_id is required")
+	}
+	segLock := d.lockFor(segID)
+	segLock.Lock()
+	defer segLock.Unlock()
+
+	path := d.resolvePath(segID, node.CreatedAt)
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		return "", fmt.Errorf("storage: mkdir segment dir: %w", err)
+	}
+
+	var existingBody string
+	if raw, err := os.ReadFile(path); err == nil {
+		content := normalizeNewlines(string(raw))
+		if strings.HasPrefix(content, "---\n") {
+			if idx := strings.Index(content[4:], "\n---\n"); idx >= 0 {
+				existingBody = strings.TrimLeft(content[4+idx+5:], "\n")
+			} else {
+				existingBody = content
+			}
+		} else {
+			existingBody = content
+		}
+	}
+
+	node.Status = model.SegmentStatusSealed
+	if node.SealedAt.IsZero() {
+		node.SealedAt = d.nowFunc().UTC().Truncate(time.Second)
+	}
+	if handoff.CreatedAt.IsZero() {
+		handoff.CreatedAt = node.SealedAt
+	}
+	if strings.TrimSpace(handoff.Source) == "" {
+		handoff.Source = "core-checkpoint"
+	}
+
+	var out strings.Builder
+	out.WriteString(formatSegmentFrontmatter(node))
+	out.WriteString("\n")
+	if strings.TrimSpace(existingBody) != "" {
+		out.WriteString(strings.TrimRight(existingBody, "\n"))
+		out.WriteString("\n\n")
+	}
+	out.WriteString(fmt.Sprintf("## [handoff:%s] %s %s\n", segID, handoff.CreatedAt.UTC().Format(time.RFC3339), sanitizeCommentValue(handoff.Source)))
+	out.WriteString(normalizeNewlines(strings.TrimSpace(handoff.Summary)))
+	if len(handoff.Artifacts) > 0 {
+		out.WriteString("\n- artifacts: " + strings.Join(handoff.Artifacts, ", "))
+	}
+	if len(handoff.PendingRefs) > 0 {
+		out.WriteString("\n- pending_refs: " + strings.Join(handoff.PendingRefs, ", "))
+	}
+	out.WriteString("\n")
+
+	tmp, err := os.CreateTemp(filepath.Dir(path), ".seg-*.tmp")
+	if err != nil {
+		return "", fmt.Errorf("storage: create temp segment file: %w", err)
+	}
+	tmpPath := tmp.Name()
+	if _, err := tmp.WriteString(out.String()); err != nil {
+		_ = tmp.Close()
+		_ = os.Remove(tmpPath)
+		return "", err
+	}
+	if err := tmp.Close(); err != nil {
+		_ = os.Remove(tmpPath)
+		return "", err
+	}
+	if err := os.Rename(tmpPath, path); err != nil {
+		_ = os.Remove(tmpPath)
+		return "", err
+	}
+	return path, nil
+}
+
+// ReadSegmentDoc reads and parses a segment's Markdown document (frontmatter, messages, handoff).
+func (d *SegmentDocStore) ReadSegmentDoc(segID string) (model.SegmentNode, []model.HistoryMessage, *model.SegmentHandoff, error) {
+	segID = strings.TrimSpace(segID)
+	if segID == "" {
+		return model.SegmentNode{}, nil, nil, ErrNotFound
+	}
+	segLock := d.lockFor(segID)
+	segLock.Lock()
+	defer segLock.Unlock()
+
+	path := d.findExistingSegmentFile(segID)
+	if path == "" {
+		return model.SegmentNode{}, nil, nil, ErrNotFound
+	}
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return model.SegmentNode{}, nil, nil, ErrNotFound
+		}
+		return model.SegmentNode{}, nil, nil, err
+	}
+	node, msgs, handoff, err := parseSegmentMarkdown(string(raw))
+	if err != nil {
+		return model.SegmentNode{}, nil, nil, err
+	}
+	node.MarkdownPath = path
+	return node, msgs, handoff, nil
+}
+
+// GetMessageByID looks up a segment-scoped message ID (<segment-id>#NNN).
+func (d *SegmentDocStore) GetMessageByID(msgID string) (model.HistoryMessage, bool, error) {
+	segID, _, ok := parseSegMsgID(msgID)
+	if !ok {
+		return model.HistoryMessage{}, false, nil
+	}
+	_, msgs, _, err := d.ReadSegmentDoc(segID)
+	if err != nil {
+		if errors.Is(err, ErrNotFound) {
+			return model.HistoryMessage{}, false, nil
+		}
+		return model.HistoryMessage{}, false, err
+	}
+	for _, m := range msgs {
+		if m.ID == msgID {
+			return m, true, nil
+		}
+	}
+	return model.HistoryMessage{}, false, nil
+}
+
+// ScanAllSegmentDocs walks history/segments/ and parses every segment file for DAG rebuild (D162).
+func (d *SegmentDocStore) ScanAllSegmentDocs() ([]model.SegmentNode, error) {
+	var out []model.SegmentNode
+	err := filepath.WalkDir(d.rootDir, func(path string, entry fs.DirEntry, err error) error {
+		if err != nil || entry == nil || entry.IsDir() {
+			return nil
+		}
+		if !strings.HasSuffix(entry.Name(), ".md") {
+			return nil
+		}
+		raw, rErr := os.ReadFile(path)
+		if rErr != nil {
+			return rErr
+		}
+		node, msgs, handoff, pErr := parseSegmentMarkdown(string(raw))
+		if pErr != nil || node.SegmentID == "" {
+			return nil
+		}
+		node.MarkdownPath = path
+		if len(msgs) > 0 {
+			node.LastMessageID = msgs[len(msgs)-1].ID
+		}
+		if handoff != nil {
+			node.Handoff = handoff
+		}
+		out = append(out, node)
+		return nil
+	})
+	return out, err
+}
+
+func formatSegmentFrontmatter(node model.SegmentNode) string {
+	var b strings.Builder
+	b.WriteString("---\n")
+	b.WriteString("segment_id: " + sanitizeCommentValue(node.SegmentID) + "\n")
+	b.WriteString("ref: " + sanitizeCommentValue(node.Ref) + "\n")
+	if node.FullRef != "" {
+		b.WriteString("full_ref: " + sanitizeCommentValue(node.FullRef) + "\n")
+	}
+	b.WriteString("role: " + sanitizeCommentValue(string(node.Role)) + "\n")
+	b.WriteString("status: " + sanitizeCommentValue(string(node.Status)) + "\n")
+	if node.ForkTrigger != "" {
+		b.WriteString("fork_trigger: " + sanitizeCommentValue(string(node.ForkTrigger)) + "\n")
+	}
+	if node.ParentSegmentID != "" {
+		b.WriteString("parent_segment: " + sanitizeCommentValue(node.ParentSegmentID) + "\n")
+	}
+	if node.ForkFromMsgID != "" {
+		b.WriteString("fork_from_msg: " + sanitizeCommentValue(node.ForkFromMsgID) + "\n")
+	}
+	if node.AnchorMasterMsgID != "" {
+		b.WriteString("anchor_master_msg: " + sanitizeCommentValue(node.AnchorMasterMsgID) + "\n")
+	}
+	if len(node.MergedSegments) > 0 {
+		b.WriteString("merged_segments: " + strings.Join(node.MergedSegments, ",") + "\n")
+	}
+	if node.MergedInto != "" {
+		b.WriteString("merged_into: " + sanitizeCommentValue(node.MergedInto) + "\n")
+	}
+	if node.Harness != "" {
+		b.WriteString("harness: " + sanitizeCommentValue(string(node.Harness)) + "\n")
+	}
+	if node.Model != "" {
+		b.WriteString("model: " + sanitizeCommentValue(node.Model) + "\n")
+	}
+	if node.ACPSessionID != "" {
+		b.WriteString("acp_session_id: " + sanitizeCommentValue(node.ACPSessionID) + "\n")
+	}
+	if node.WorkspaceID != "" {
+		b.WriteString("workspace_id: " + sanitizeCommentValue(node.WorkspaceID) + "\n")
+	}
+	if node.WorkspaceDir != "" {
+		b.WriteString("workspace_dir: " + sanitizeCommentValue(node.WorkspaceDir) + "\n")
+	}
+	if node.TaskID != "" {
+		b.WriteString("task_id: " + sanitizeCommentValue(node.TaskID) + "\n")
+	}
+	if node.Controller != "" {
+		b.WriteString("controller: " + sanitizeCommentValue(node.Controller) + "\n")
+	}
+	b.WriteString(fmt.Sprintf("control_version: %d\n", node.EffectiveControlVersion()))
+	if !node.CreatedAt.IsZero() {
+		b.WriteString("created_at: " + node.CreatedAt.UTC().Format(time.RFC3339) + "\n")
+	}
+	if !node.SealedAt.IsZero() {
+		b.WriteString("sealed_at: " + node.SealedAt.UTC().Format(time.RFC3339) + "\n")
+	}
+	if rawScope, err := json.Marshal(node.Scope); err == nil {
+		b.WriteString("scope_json: " + string(rawScope) + "\n")
+	}
+	b.WriteString("---\n")
+	return b.String()
+}
+
+func parseSegmentMarkdown(content string) (model.SegmentNode, []model.HistoryMessage, *model.SegmentHandoff, error) {
+	norm := normalizeNewlines(content)
+	var node model.SegmentNode
+	body := norm
+
+	if strings.HasPrefix(norm, "---\n") {
+		if idx := strings.Index(norm[4:], "\n---\n"); idx >= 0 {
+			fmText := norm[4 : 4+idx]
+			body = norm[4+idx+5:]
+			for _, line := range strings.Split(fmText, "\n") {
+				k, v, ok := strings.Cut(line, ":")
+				if !ok {
+					continue
+				}
+				k = strings.TrimSpace(k)
+				v = strings.TrimSpace(v)
+				switch k {
+				case "segment_id":
+					node.SegmentID = v
+				case "ref":
+					node.Ref = v
+				case "full_ref":
+					node.FullRef = v
+				case "role":
+					node.Role = model.SegmentRole(v)
+				case "status":
+					node.Status = model.SegmentStatus(v)
+				case "fork_trigger":
+					node.ForkTrigger = model.ForkTriggerKind(v)
+				case "parent_segment":
+					node.ParentSegmentID = v
+				case "fork_from_msg":
+					node.ForkFromMsgID = v
+				case "anchor_master_msg":
+					node.AnchorMasterMsgID = v
+				case "merged_segments":
+					if v != "" {
+						for _, item := range strings.Split(v, ",") {
+							if s := strings.TrimSpace(item); s != "" {
+								node.MergedSegments = append(node.MergedSegments, s)
+							}
+						}
+					}
+				case "merged_into":
+					node.MergedInto = v
+				case "harness":
+					node.Harness = model.HarnessKind(v)
+				case "model":
+					node.Model = v
+				case "acp_session_id":
+					node.ACPSessionID = v
+				case "workspace_id":
+					node.WorkspaceID = v
+				case "workspace_dir":
+					node.WorkspaceDir = v
+				case "task_id":
+					node.TaskID = v
+				case "controller":
+					node.Controller = v
+				case "control_version":
+					if n, err := strconv.ParseInt(v, 10, 64); err == nil {
+						node.ControlVersion = n
+					}
+				case "created_at":
+					if ts, err := time.Parse(time.RFC3339Nano, v); err == nil {
+						node.CreatedAt = ts
+					}
+				case "sealed_at":
+					if ts, err := time.Parse(time.RFC3339Nano, v); err == nil {
+						node.SealedAt = ts
+					}
+				case "scope_json":
+					var sc model.SegmentScope
+					if err := json.Unmarshal([]byte(v), &sc); err == nil {
+						node.Scope = sc
+					}
+				}
+			}
+		}
+	}
+
+	if strings.TrimSpace(body) == "" {
+		return node, []model.HistoryMessage{}, nil, nil
+	}
+
+	lines := strings.Split(strings.TrimSuffix(body, "\n"), "\n")
+	type section struct {
+		lineIdx   int
+		isHandoff bool
+		id        string
+		ts        time.Time
+		speaker   model.Speaker
+		source    string
+	}
+	var sections []section
+	for i, line := range lines {
+		if m := segMsgHeaderRegex.FindStringSubmatch(line); m != nil {
+			ts, _ := time.Parse(time.RFC3339Nano, m[2])
+			sections = append(sections, section{
+				lineIdx: i,
+				id:      m[1],
+				ts:      ts,
+				speaker: model.Speaker(m[3]),
+			})
+			continue
+		}
+		if hm := segHandoffHeaderRegex.FindStringSubmatch(line); hm != nil {
+			ts, _ := time.Parse(time.RFC3339Nano, hm[2])
+			sections = append(sections, section{
+				lineIdx:   i,
+				isHandoff: true,
+				id:        hm[1],
+				ts:        ts,
+				source:    hm[3],
+			})
+		}
+	}
+
+	msgs := make([]model.HistoryMessage, 0, len(sections))
+	var handoff *model.SegmentHandoff
+
+	for i, sec := range sections {
+		endIdx := len(lines)
+		if i+1 < len(sections) {
+			endIdx = sections[i+1].lineIdx
+		}
+		cursor := sec.lineIdx + 1
+		if sec.isHandoff {
+			bodyLines := lines[cursor:endIdx]
+			summary := strings.TrimSpace(strings.Join(bodyLines, "\n"))
+			handoff = &model.SegmentHandoff{
+				SegmentID: sec.id,
+				Source:    sec.source,
+				Summary:   summary,
+				CreatedAt: sec.ts,
+			}
+			continue
+		}
+
+		var anchor, srcSeg, mergeFrom, summary string
+		for cursor < endIdx {
+			line := lines[cursor]
+			if anchor == "" {
+				if sm := anchorCommentRegex.FindStringSubmatch(line); sm != nil {
+					anchor = sm[1]
+					cursor++
+					continue
+				}
+			}
+			if srcSeg == "" {
+				if sm := sourceSegCommentRegex.FindStringSubmatch(line); sm != nil {
+					srcSeg = sm[1]
+					cursor++
+					continue
+				}
+			}
+			if mergeFrom == "" {
+				if sm := mergeFromCommentRegex.FindStringSubmatch(line); sm != nil {
+					mergeFrom = sm[1]
+					cursor++
+					continue
+				}
+			}
+			if summary == "" {
+				if sm := summaryCommentRegex.FindStringSubmatch(line); sm != nil {
+					summary = sm[1]
+					cursor++
+					continue
+				}
+			}
+			break
+		}
+
+		bodyLines := make([]string, len(lines[cursor:endIdx]))
+		copy(bodyLines, lines[cursor:endIdx])
+		for len(bodyLines) > 0 && bodyLines[len(bodyLines)-1] == "" {
+			bodyLines = bodyLines[:len(bodyLines)-1]
+		}
+		for idx, bl := range bodyLines {
+			if strings.HasPrefix(bl, zeroWidthEscape+"## [msg:") || strings.HasPrefix(bl, zeroWidthEscape+"## [handoff:") {
+				bodyLines[idx] = strings.TrimPrefix(bl, zeroWidthEscape)
+			}
+		}
+
+		msgs = append(msgs, model.HistoryMessage{
+			ID:                 sec.id,
+			Timestamp:          sec.ts,
+			Speaker:            sec.speaker,
+			Text:               strings.Join(bodyLines, "\n"),
+			ResultSummary:      summary,
+			SegmentID:          node.SegmentID,
+			AnchorMasterMsgID:  anchor,
+			SourceSegmentID:    srcSeg,
+			MergeFromSegmentID: mergeFrom,
+		})
+	}
+
+	return node, msgs, handoff, nil
+}
+
+func parseSegMsgID(msgID string) (string, int, bool) {
+	m := segMsgIDRegex.FindStringSubmatch(strings.TrimSpace(msgID))
+	if m == nil {
+		return "", 0, false
+	}
+	seq, err := strconv.Atoi(m[2])
+	if err != nil {
+		return "", 0, false
+	}
+	return m[1], seq, true
+}
+
+func escapeSegmentBodyHeaders(body string) string {
+	lines := strings.Split(body, "\n")
+	for i, line := range lines {
+		if strings.HasPrefix(line, "## [msg:") || strings.HasPrefix(line, "## [handoff:") {
+			lines[i] = zeroWidthEscape + line
+		}
+	}
+	return strings.Join(lines, "\n")
+}
