@@ -626,8 +626,9 @@ func TestEngineReminderSchedulerFiresAndWakesDot(t *testing.T) {
 
 	info := eng.IPCInfo()
 	resp, raw := ipcDo(t, info, http.MethodPost, "/v1/reminders", model.ReminderAddRequest{
-		Text: "喝水",
-		When: "+50ms",
+		Text:           "喝水",
+		When:           "+50ms",
+		NeedsInference: true,
 	}, true)
 	if resp.StatusCode != http.StatusCreated {
 		t.Fatalf("POST /v1/reminders status=%d body=%s", resp.StatusCode, string(raw))

@@ -38,6 +38,7 @@ type historyMeta struct {
 	ThoughtSeconds int               `json:"thought_seconds,omitempty"`
 	Tools          []model.ToolStep  `json:"tools,omitempty"`
 	ReminderID     string            `json:"reminder_id,omitempty"`
+	TriggerID      string            `json:"trigger_id,omitempty"`
 	RotationReason string            `json:"rotation_reason,omitempty"`
 	ReplyToMsgID   string            `json:"reply_to_msg_id,omitempty"`
 }
@@ -48,6 +49,7 @@ func (m historyMeta) isEmpty() bool {
 		m.ThoughtSeconds == 0 &&
 		len(m.Tools) == 0 &&
 		m.ReminderID == "" &&
+		m.TriggerID == "" &&
 		m.RotationReason == "" &&
 		m.ReplyToMsgID == ""
 }
@@ -68,6 +70,12 @@ type dayFile struct {
 // NewHistoryLog initializes a HistoryLog rooted at historyDir, creating the
 // directory if needed and indexing today's existing message sequence.
 func NewHistoryLog(historyDir string) (*HistoryLog, error) {
+	return NewHistoryLogWithNow(historyDir, nil)
+}
+
+// NewHistoryLogWithNow initializes a HistoryLog using an injectable clock so
+// daily log partitioning and timestamps follow a controllable clock (P2-05).
+func NewHistoryLogWithNow(historyDir string, nowFn func() time.Time) (*HistoryLog, error) {
 	if strings.TrimSpace(historyDir) == "" {
 		return nil, errors.New("storage: historyDir is required")
 	}
@@ -75,11 +83,14 @@ func NewHistoryLog(historyDir string) (*HistoryLog, error) {
 	if err := os.MkdirAll(cleanDir, 0o755); err != nil {
 		return nil, fmt.Errorf("storage: create history dir %q: %w", cleanDir, err)
 	}
+	if nowFn == nil {
+		nowFn = time.Now
+	}
 
 	h := &HistoryLog{
 		dir:       cleanDir,
 		seqByDate: make(map[string]int),
-		nowFunc:   time.Now,
+		nowFunc:   nowFn,
 	}
 
 	today := h.nowFunc().Format("2006-01-02")
@@ -89,6 +100,19 @@ func NewHistoryLog(historyDir string) (*HistoryLog, error) {
 	}
 	h.seqByDate[today] = maxSeq
 	return h, nil
+}
+
+// SetNowFunc updates the clock used by HistoryLog for future appends.
+func (h *HistoryLog) SetNowFunc(fn func() time.Time) {
+	if h == nil {
+		return
+	}
+	if fn == nil {
+		fn = time.Now
+	}
+	h.mu.Lock()
+	h.nowFunc = fn
+	h.mu.Unlock()
 }
 
 // Append appends a single message to today's Markdown file, assigning the next
@@ -146,6 +170,7 @@ func (h *HistoryLog) AppendMessage(msg model.HistoryMessage) (model.HistoryMessa
 		ThoughtSeconds: msg.ThoughtSeconds,
 		Tools:          toolsCopy,
 		ReminderID:     msg.ReminderID,
+		TriggerID:      strings.TrimSpace(msg.TriggerID),
 		RotationReason: msg.RotationReason,
 		ReplyToMsgID:   strings.TrimSpace(msg.ReplyToMsgID),
 	}
@@ -199,9 +224,40 @@ func (h *HistoryLog) AppendMessage(msg model.HistoryMessage) (model.HistoryMessa
 		ThoughtSeconds: meta.ThoughtSeconds,
 		Tools:          toolsCopy,
 		ReminderID:     meta.ReminderID,
+		TriggerID:      meta.TriggerID,
 		RotationReason: meta.RotationReason,
 		ReplyToMsgID:   meta.ReplyToMsgID,
 	}, nil
+}
+
+// FindByTriggerID searches daily history files newest-first for a message
+// tagged with triggerID so crash recovery never duplicates an already-written
+// reminder record (P2-05, V2-35).
+func (h *HistoryLog) FindByTriggerID(triggerID string) (model.HistoryMessage, bool, error) {
+	want := strings.TrimSpace(triggerID)
+	if want == "" {
+		return model.HistoryMessage{}, false, nil
+	}
+
+	h.mu.RLock()
+	defer h.mu.RUnlock()
+
+	files, err := h.listDayFiles(false) // newest first
+	if err != nil {
+		return model.HistoryMessage{}, false, err
+	}
+	for _, df := range files {
+		msgs, err := h.readDayFile(df.path)
+		if err != nil {
+			return model.HistoryMessage{}, false, err
+		}
+		for i := len(msgs) - 1; i >= 0; i-- {
+			if msgs[i].TriggerID == want {
+				return msgs[i], true, nil
+			}
+		}
+	}
+	return model.HistoryMessage{}, false, nil
 }
 
 // GetByID locates the daily Markdown file for msgID (YYYY-MM-DD#NNN) and
@@ -539,6 +595,7 @@ func parseHistoryMarkdown(content string) ([]model.HistoryMessage, error) {
 			ThoughtSeconds: meta.ThoughtSeconds,
 			Tools:          meta.Tools,
 			ReminderID:     meta.ReminderID,
+			TriggerID:      meta.TriggerID,
 			RotationReason: meta.RotationReason,
 			ReplyToMsgID:   meta.ReplyToMsgID,
 		})

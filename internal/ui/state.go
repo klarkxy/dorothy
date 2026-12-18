@@ -1583,6 +1583,15 @@ func parseReminderSchedule(raw string, now time.Time) (*time.Time, string, error
 	}
 	if fields := strings.Fields(text); len(fields) == 5 {
 		return nil, strings.Join(fields, " "), nil
+	} else if len(fields) == 2 {
+		switch strings.ToLower(fields[0]) {
+		case "daily", "weekdays", "every":
+			return nil, strings.ToLower(fields[0]) + " " + fields[1], nil
+		case "每天":
+			return nil, "daily " + fields[1], nil
+		case "工作日":
+			return nil, "weekdays " + fields[1], nil
+		}
 	}
 
 	loc := now.Location()
