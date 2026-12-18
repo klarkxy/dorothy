@@ -3,6 +3,7 @@ package core
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"strings"
 
@@ -43,46 +44,122 @@ func (e *Engine) signalQueue() {
 	}
 }
 
+func (e *Engine) signalTurn() {
+	select {
+	case e.wakeTurn <- struct{}{}:
+	default:
+	}
+}
+
+func (e *Engine) signalAllQueues() {
+	e.signalQueue()
+	e.signalTurn()
+}
+
+func (e *Engine) currentSegmentID() string {
+	if e.store == nil {
+		return ""
+	}
+	if seg, err := e.store.GetSegmentState(); err == nil {
+		return seg.SegmentID
+	}
+	return ""
+}
+
 func (e *Engine) enqueueMasterMessage(msgID, text string) error {
-	_, err := e.store.Enqueue(model.QueueMasterMessage, masterMessagePayload{
-		MsgID: msgID,
-		Text:  text,
-	})
+	_, err := e.store.EnqueueWithMeta(
+		model.QueueMasterMessage,
+		masterMessagePayload{
+			MsgID: msgID,
+			Text:  text,
+		},
+		msgID,
+		model.WakeupRoleMaster,
+		e.currentSegmentID(),
+		e.driverEpoch.Load(),
+	)
 	if err != nil {
 		return err
 	}
-	e.signalQueue()
+	e.signalTurn()
 	return nil
 }
 
 func (e *Engine) enqueueReminderFired(reminderID, text string) error {
-	_, err := e.store.Enqueue(model.QueueReminderFired, reminderFiredPayload{
-		ReminderID: reminderID,
-		Text:       text,
-	})
+	_, err := e.store.EnqueueWithMeta(
+		model.QueueReminderFired,
+		reminderFiredPayload{
+			ReminderID: reminderID,
+			Text:       text,
+		},
+		reminderID,
+		model.WakeupRoleNonHuman,
+		e.currentSegmentID(),
+		e.driverEpoch.Load(),
+	)
 	if err != nil {
 		return err
 	}
-	e.signalQueue()
+	e.signalTurn()
 	return nil
 }
 
 func (e *Engine) enqueueDreamTick(force bool) error {
-	_, err := e.store.Enqueue(model.QueueDreamTick, dreamTickPayload{
-		Force: force,
-	})
+	_, err := e.store.EnqueueWithMeta(
+		model.QueueDreamTick,
+		dreamTickPayload{
+			Force: force,
+		},
+		"",
+		model.WakeupRoleNonHuman,
+		e.currentSegmentID(),
+		e.driverEpoch.Load(),
+	)
 	if err != nil {
 		return err
 	}
-	e.signalQueue()
+	e.signalTurn()
 	return nil
 }
 
 func (e *Engine) enqueueRotateSegment(reason string, force bool) error {
-	_, err := e.store.Enqueue(model.QueueRotateSegment, rotateSegmentPayload{
-		Reason: reason,
-		Force:  force,
-	})
+	_, err := e.store.EnqueueWithMeta(
+		model.QueueRotateSegment,
+		rotateSegmentPayload{
+			Reason: reason,
+			Force:  force,
+		},
+		"",
+		model.WakeupRoleNonHuman,
+		e.currentSegmentID(),
+		e.driverEpoch.Load(),
+	)
+	if err != nil {
+		return err
+	}
+	if force {
+		e.signalTurn()
+	} else {
+		e.signalQueue()
+	}
+	return nil
+}
+
+func (e *Engine) enqueueSwitchHarness(reason string, targetEpoch uint64) error {
+	if targetEpoch == 0 {
+		targetEpoch = e.driverEpoch.Load()
+	}
+	_, err := e.store.EnqueueWithMeta(
+		model.QueueSystemEvent,
+		systemEventPayload{
+			Action: systemActionSwitchHarness,
+			Reason: reason,
+		},
+		"",
+		model.WakeupRoleNonHuman,
+		e.currentSegmentID(),
+		targetEpoch,
+	)
 	if err != nil {
 		return err
 	}
@@ -90,19 +167,28 @@ func (e *Engine) enqueueRotateSegment(reason string, force bool) error {
 	return nil
 }
 
-func (e *Engine) enqueueSwitchHarness(reason string) error {
-	_, err := e.store.Enqueue(model.QueueSystemEvent, systemEventPayload{
-		Action: systemActionSwitchHarness,
-		Reason: reason,
-	})
-	if err != nil {
-		return err
+func isControlQueueItem(item model.QueueItem) bool {
+	switch item.Kind {
+	case model.QueueSystemEvent:
+		return true
+	case model.QueueRotateSegment:
+		var p rotateSegmentPayload
+		if err := json.Unmarshal([]byte(item.Payload), &p); err == nil && !p.Force {
+			return true
+		}
+		return false
+	default:
+		return false
 	}
-	e.signalQueue()
-	return nil
 }
 
-// queueLoop is the single serial consumer goroutine for the persistent main queue (D20).
+func isInferenceQueueItem(item model.QueueItem) bool {
+	return !isControlQueueItem(item)
+}
+
+// queueLoop is the fast, non-blocking event-acknowledgement loop for control
+// events (e.g. harness switches, lazy rotations) so they never stall behind
+// long-running ACP model turns (P2-04).
 func (e *Engine) queueLoop(ctx context.Context) {
 	for {
 		if ctx.Err() != nil {
@@ -113,9 +199,9 @@ func (e *Engine) queueLoop(ctx context.Context) {
 			if ctx.Err() != nil {
 				return
 			}
-			item, ok, err := e.store.ClaimNext()
+			item, ok, err := e.store.ClaimNextMatching(isControlQueueItem)
 			if err != nil {
-				e.emitError(fmt.Sprintf("claim queue item: %v", err))
+				e.emitError(fmt.Sprintf("claim control queue item: %v", err))
 				break
 			}
 			if !ok {
@@ -124,15 +210,7 @@ func (e *Engine) queueLoop(ctx context.Context) {
 
 			seq, seqErr := storage.ParseQueueSeq(item.ID)
 			procErr := e.processQueueItem(ctx, item)
-
-			if seqErr == nil {
-				if procErr != nil {
-					_ = e.store.MarkQueueFailed(seq, procErr.Error())
-				} else {
-					_ = e.store.MarkQueueDone(seq)
-				}
-			}
-			e.emitStatusChanged()
+			e.finalizeQueueItem(ctx, seq, seqErr, procErr)
 		}
 
 		select {
@@ -143,7 +221,101 @@ func (e *Engine) queueLoop(ctx context.Context) {
 	}
 }
 
+// turnWorkerLoop is the single serialized consumer for inference-bound queue
+// items (master turns, proactive reminders, dream ticks, forced rotations).
+// Keeping exactly one worker enforces serial model execution (no agent pool)
+// while keeping event acknowledgement completely decoupled.
+func (e *Engine) turnWorkerLoop(ctx context.Context) {
+	for {
+		if ctx.Err() != nil {
+			return
+		}
+
+		for {
+			if ctx.Err() != nil {
+				return
+			}
+			item, ok, err := e.store.ClaimNextInferenceStrictFIFO(isInferenceQueueItem)
+			if err != nil {
+				e.emitError(fmt.Sprintf("claim inference queue item: %v", err))
+				break
+			}
+			if !ok {
+				break
+			}
+
+			seq, seqErr := storage.ParseQueueSeq(item.ID)
+			procErr := e.processQueueItem(ctx, item)
+			e.finalizeQueueItem(ctx, seq, seqErr, procErr)
+
+			if errors.Is(procErr, ErrDriverUnavailable) {
+				// Park any pending inference items behind the unavailable driver so
+				// they stay in FIFO order and do not spin until the driver recovers.
+				_, _ = e.store.ParkPendingMatching(isInferenceQueueItem, procErr.Error())
+				e.emitStatusChanged()
+				break
+			}
+			if procErr == nil {
+				// A previously parked item succeeded: resume any remaining parked
+				// items so they drain in strict FIFO order.
+				_, _ = e.store.ResumeWaitingQueueItems()
+			}
+		}
+
+		select {
+		case <-ctx.Done():
+			return
+		case <-e.wakeTurn:
+		}
+	}
+}
+
+func (e *Engine) finalizeQueueItem(ctx context.Context, seq uint64, seqErr error, procErr error) {
+	if seqErr == nil {
+		switch {
+		case procErr == nil:
+			_ = e.store.MarkQueueDone(seq)
+		case errors.Is(procErr, errQueueItemCancelled):
+			_ = e.store.CancelQueueItem(seq, "withdrawn_by_master")
+		case errors.Is(procErr, errStaleBeforeDispatch):
+			// Harness switched before the prompt was ever dispatched: safely
+			// requeue for the new driver without polluting QueueCancelled.
+			_ = e.store.RequeueItem(seq)
+			e.signalTurn()
+		case errors.Is(procErr, ErrStaleTurnEpoch):
+			// Harness switched mid-turn after prompt dispatch: do not mark
+			// QueueCancelled (which is reserved for user withdrawal) so the
+			// unanswered master message remains visible in new-segment history.
+			_ = e.store.MarkQueueFailed(seq, "stale_driver_epoch")
+		case errors.Is(procErr, ErrDriverUnavailable):
+			_ = e.store.ParkQueueItem(seq, procErr.Error())
+		case ctx != nil && ctx.Err() != nil:
+			// Graceful or interrupted shutdown: leave item in QueueProcessing so
+			// startup RecoverProcessingWithEvidence reconciles it accurately.
+		default:
+			_ = e.store.MarkQueueFailed(seq, procErr.Error())
+		}
+	}
+	e.emitStatusChanged()
+}
+
+func (e *Engine) isQueueItemCancelled(seq uint64) bool {
+	if e.store == nil || seq == 0 {
+		return false
+	}
+	item, ok, err := e.store.GetQueueItem(seq)
+	if err != nil || !ok {
+		return false
+	}
+	return item.Status == model.QueueCancelled
+}
+
 func (e *Engine) processQueueItem(ctx context.Context, item model.QueueItem) error {
+	seq, seqErr := storage.ParseQueueSeq(item.ID)
+	if seqErr == nil && e.isQueueItemCancelled(seq) {
+		return errQueueItemCancelled
+	}
+
 	switch item.Kind {
 	case model.QueueMasterMessage:
 		var p masterMessagePayload
@@ -152,7 +324,10 @@ func (e *Engine) processQueueItem(ctx context.Context, item model.QueueItem) err
 			p.Text = item.Payload
 			p.MsgID = item.RefID
 		}
-		return e.deliverTurn(ctx, "master", p.MsgID, p.Text)
+		if p.MsgID == "" {
+			p.MsgID = item.RefID
+		}
+		return e.deliverTurn(ctx, "master", p.MsgID, p.Text, seq, item.Attempts)
 
 	case model.QueueReminderFired:
 		var p reminderFiredPayload
@@ -160,7 +335,7 @@ func (e *Engine) processQueueItem(ctx context.Context, item model.QueueItem) err
 			p.Text = item.Payload
 			p.ReminderID = item.RefID
 		}
-		return e.deliverTurn(ctx, "reminder", "", p.Text)
+		return e.deliverTurn(ctx, "reminder", "", p.Text, seq, item.Attempts)
 
 	case model.QueueDreamTick:
 		defer e.dreamQueued.Store(false)
@@ -194,7 +369,7 @@ func (e *Engine) processQueueItem(ctx context.Context, item model.QueueItem) err
 		}
 		switch p.Action {
 		case systemActionSwitchHarness:
-			return e.handleSwitchHarness(p.Reason)
+			return e.handleSwitchHarness(p.Reason, item.AttemptEpoch)
 		default:
 			return nil
 		}

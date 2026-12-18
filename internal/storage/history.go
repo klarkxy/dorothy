@@ -39,6 +39,7 @@ type historyMeta struct {
 	Tools          []model.ToolStep  `json:"tools,omitempty"`
 	ReminderID     string            `json:"reminder_id,omitempty"`
 	RotationReason string            `json:"rotation_reason,omitempty"`
+	ReplyToMsgID   string            `json:"reply_to_msg_id,omitempty"`
 }
 
 func (m historyMeta) isEmpty() bool {
@@ -47,7 +48,8 @@ func (m historyMeta) isEmpty() bool {
 		m.ThoughtSeconds == 0 &&
 		len(m.Tools) == 0 &&
 		m.ReminderID == "" &&
-		m.RotationReason == ""
+		m.RotationReason == "" &&
+		m.ReplyToMsgID == ""
 }
 
 // HistoryLog manages daily append-only Markdown conversation files under historyDir.
@@ -145,6 +147,7 @@ func (h *HistoryLog) AppendMessage(msg model.HistoryMessage) (model.HistoryMessa
 		Tools:          toolsCopy,
 		ReminderID:     msg.ReminderID,
 		RotationReason: msg.RotationReason,
+		ReplyToMsgID:   strings.TrimSpace(msg.ReplyToMsgID),
 	}
 
 	var b strings.Builder
@@ -197,6 +200,7 @@ func (h *HistoryLog) AppendMessage(msg model.HistoryMessage) (model.HistoryMessa
 		Tools:          toolsCopy,
 		ReminderID:     meta.ReminderID,
 		RotationReason: meta.RotationReason,
+		ReplyToMsgID:   meta.ReplyToMsgID,
 	}, nil
 }
 
@@ -536,6 +540,7 @@ func parseHistoryMarkdown(content string) ([]model.HistoryMessage, error) {
 			Tools:          meta.Tools,
 			ReminderID:     meta.ReminderID,
 			RotationReason: meta.RotationReason,
+			ReplyToMsgID:   meta.ReplyToMsgID,
 		})
 	}
 	return msgs, nil

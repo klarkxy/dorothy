@@ -74,6 +74,26 @@ func (e *Engine) TriggerDream(ctx context.Context, force bool) (model.DreamTrigg
 		}, nil
 	}
 
+	withdrawn := e.withdrawnRefIDs()
+	if len(withdrawn) > 0 {
+		filtered := make([]model.HistoryMessage, 0, len(msgs))
+		for _, m := range msgs {
+			if _, isWithdrawn := withdrawn[m.ID]; isWithdrawn {
+				continue
+			}
+			filtered = append(filtered, m)
+		}
+		msgs = filtered
+	}
+	if len(msgs) == 0 {
+		return model.DreamTriggerResponse{
+			Triggered:     false,
+			SkippedReason: "no_history",
+			State:         dreamState,
+		}, nil
+	}
+
+	dreamEpoch := e.driverEpoch.Load()
 	baseVersion := dreamState.CognitionStoreVersion
 	lastMsgID := msgs[len(msgs)-1].ID
 
@@ -116,6 +136,13 @@ func (e *Engine) TriggerDream(ctx context.Context, force bool) (model.DreamTrigg
 	}()
 
 	recordFailure := func(runErr error) (model.DreamTriggerResponse, error) {
+		if e.driverEpoch.Load() != dreamEpoch {
+			return model.DreamTriggerResponse{
+				Triggered:     true,
+				SkippedReason: "stale_driver_epoch",
+				State:         dreamState,
+			}, nil
+		}
 		if latest, lErr := e.store.GetDreamState(); lErr == nil {
 			latest.LastFailureAt = now.UTC()
 			_ = e.store.SaveDreamState(latest)
@@ -149,6 +176,15 @@ func (e *Engine) TriggerDream(ctx context.Context, force bool) (model.DreamTrigg
 	res, err := persona.ParseDreamResult(output.String())
 	if err != nil {
 		return recordFailure(fmt.Errorf("core: parse dream result: %w", err))
+	}
+
+	if e.driverEpoch.Load() != dreamEpoch {
+		return model.DreamTriggerResponse{
+			Triggered:     true,
+			SkippedReason: "stale_driver_epoch",
+			Result:        &res,
+			State:         dreamState,
+		}, nil
 	}
 
 	changed, updatedState, err := e.store.ApplyDreamOps(baseVersion, res, lastMsgID, now)
