@@ -415,6 +415,20 @@ func (m *SidebarManager) OpenExternalApp(desc SideAppDescriptor, proj ViewSnapsh
 		m.mu.Unlock()
 		return &snap, nil
 	}
+	for _, pinned := range m.pinned {
+		if pinned.AppID == appID {
+			pinnedOrigin, okPinned := NormalizeOrigin(pinned.Origin)
+			if !okPinned {
+				pinnedOrigin = pinned.Origin
+			}
+			if pinnedOrigin != "" && pinnedOrigin != sanitized.Origin {
+				m.recordAuditLocked("", appID, 0, normOrigin, ViewActionUpgradePrivilege, "", false, "conflicting origin on pinned external app")
+				m.mu.Unlock()
+				return nil, fmt.Errorf("%w: pinned app %q has origin %q (cannot override with %q)", ErrViewOriginMismatch, appID, pinned.Origin, sanitized.Origin)
+			}
+			break
+		}
+	}
 	if _, exists := m.catalog[appID]; !exists {
 		m.catalogOrder = append(m.catalogOrder, appID)
 	}
@@ -491,6 +505,7 @@ func (m *SidebarManager) OpenReadOnlyDetail(cardKey, title, summary string, proj
 		m.activeAppID = appID
 		m.narrowShowingSide = true
 		m.drawerOpen = false
+		m.syncActiveSelectionLocked(existing)
 	}
 	m.mu.Unlock()
 
@@ -799,10 +814,30 @@ func (m *SidebarManager) RefreshApp(appID string, proj ViewSnapshotProjection, d
 	}
 
 	now := m.nowLocked()
-	recoveringCrash := panel.Status == ViewStatusDegraded && panel.instance == nil && m.backend != nil && m.backend.Available()
+	inst := panel.instance
+	viewID := panel.Binding.ViewID
+	desc := panel.Descriptor.clone()
+	origin, _ := NormalizeOrigin(desc.Origin)
+	if origin == "" {
+		origin = desc.Origin
+	}
+	urlBacked := strings.TrimSpace(desc.InitialURL) != ""
+	recoveringCrash := panel.Status == ViewStatusDegraded && inst == nil && m.backend != nil && m.backend.Available()
 	if recoveringCrash {
 		// Transition to Mounting before unlocking so concurrent RefreshApp calls
-		// cannot race to create a second WebView instance.
+		// cannot race to create a second WebView instance. Reset origin/URL back to
+		// the descriptor so post-create un-revocation and navigation preflight match.
+		panel.Status = ViewStatusMounting
+		panel.loadFinished = false
+		panel.Binding.Origin = origin
+		if urlBacked {
+			panel.CurrentURL = desc.InitialURL
+		} else {
+			panel.CurrentURL = origin + "/"
+		}
+	} else if inst != nil && !inst.IsDestroyed() && !urlBacked {
+		// Reset to Mounting before LoadHTML so async engines stay Mounting until
+		// OnDidFinishLoad fires while sync backends flip back to Ready inside LoadHTML.
 		panel.Status = ViewStatusMounting
 		panel.loadFinished = false
 	}
@@ -822,14 +857,6 @@ func (m *SidebarManager) RefreshApp(appID string, proj ViewSnapshotProjection, d
 	panel.LastRefreshedAt = now
 	m.refreshCount++
 
-	inst := panel.instance
-	viewID := panel.Binding.ViewID
-	desc := panel.Descriptor.clone()
-	origin, _ := NormalizeOrigin(desc.Origin)
-	if origin == "" {
-		origin = desc.Origin
-	}
-	urlBacked := strings.TrimSpace(desc.InitialURL) != ""
 	backend := m.backend
 	snap := m.panelSnapshotLocked(panel)
 	m.mu.Unlock()
@@ -844,6 +871,11 @@ func (m *SidebarManager) RefreshApp(appID string, proj ViewSnapshotProjection, d
 			_ = inst.Reload()
 		} else {
 			_ = inst.LoadHTML(htmlDoc, origin+"/")
+			m.mu.Lock()
+			if cur, stillOpen := m.panels[appID]; stillOpen && cur.Binding.ViewID == viewID {
+				snap = m.panelSnapshotLocked(cur)
+			}
+			m.mu.Unlock()
 		}
 	} else if recoveringCrash {
 		bg := "#FAF7F4"
@@ -1383,11 +1415,16 @@ func (m *SidebarManager) handleWillNavigate(viewID, targetURL string) bool {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	panel := m.findPanelByViewIDLocked(viewID)
-	if panel == nil || panel.Binding.Revoked {
+	if panel == nil {
+		return false
+	}
+	recoveringRemount := panel.Status == ViewStatusMounting && panel.instance == nil
+	if panel.Binding.Revoked && !recoveringRemount {
 		return false
 	}
 	trimmed := strings.TrimSpace(targetURL)
-	// Allow initial about:blank preflight while a local HTML-backed WebView is mounting.
+	// Allow initial about:blank preflight while a local HTML-backed WebView is mounting
+	// (including during crash recovery remount before post-create un-revocation completes).
 	if panel.Status == ViewStatusMounting && strings.TrimSpace(panel.Descriptor.InitialURL) == "" &&
 		(trimmed == "" || strings.EqualFold(trimmed, "about:blank")) {
 		return true
