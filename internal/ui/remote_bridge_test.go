@@ -1,0 +1,241 @@
+package ui_test
+
+import (
+	"context"
+	"strings"
+	"testing"
+	"time"
+
+	"dorothy/internal/core"
+	"dorothy/internal/model"
+	"dorothy/internal/ui"
+)
+
+func waitCond(t *testing.T, timeout time.Duration, desc string, cond func() bool) {
+	t.Helper()
+	deadline := time.Now().Add(timeout)
+	for time.Now().Before(deadline) {
+		if cond() {
+			return
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	t.Fatalf("timed out waiting for %s", desc)
+}
+
+func TestRemoteBridgeAttachStreamDetachAndDraftIsolation(t *testing.T) {
+	dir := t.TempDir()
+	eng, _, err := core.StartLocal(t.Context(), core.LocalOptions{
+		DataDir:    dir,
+		Standalone: true,
+		OwnerToken: strings.Repeat("a", 64),
+	})
+	if err != nil {
+		t.Fatalf("StartLocal: %v", err)
+	}
+	defer eng.Close()
+
+	rbA, err := ui.NewRemoteBridge(t.Context(), ui.RemoteBridgeOptions{
+		DataDir:  dir,
+		ClientID: "desktop-A",
+		Kind:     model.ClientKindDesktop,
+	})
+	if err != nil {
+		t.Fatalf("NewRemoteBridge A: %v", err)
+	}
+	defer rbA.Close()
+
+	rbB, err := ui.NewRemoteBridge(t.Context(), ui.RemoteBridgeOptions{
+		DataDir:  dir,
+		ClientID: "desktop-B",
+		Kind:     model.ClientKindDesktop,
+	})
+	if err != nil {
+		t.Fatalf("NewRemoteBridge B: %v", err)
+	}
+	defer rbB.Close()
+
+	stA := ui.NewState(rbA)
+	stB := ui.NewState(rbB)
+
+	// Client-local drafts, selections, and overlays must stay isolated per client (V2-47, V2-48).
+	stA.SetChatDraft("draft in window A")
+	stA.SetLocalSelection("paragraph-2-selection-A")
+	stA.SetOverlay(ui.OverlaySettings)
+
+	stB.SetChatDraft("different draft in window B")
+	stB.SetLocalSelection("task-card-selection-B")
+	stB.SetOverlay(ui.OverlayReminders)
+
+	chA, unsubA := rbA.Subscribe()
+	defer unsubA()
+	chB, unsubB := rbB.Subscribe()
+	defer unsubB()
+
+	go func() {
+		for ev := range chA {
+			if stA.ApplyEvent(ev) {
+				stA.Hydrate(rbA.Snapshot())
+			}
+		}
+	}()
+	go func() {
+		for ev := range chB {
+			if stB.ApplyEvent(ev) {
+				stB.Hydrate(rbB.Snapshot())
+			}
+		}
+	}()
+
+	// Send one message with a fixed RequestID twice (simulated retry) -> must appear strictly once on both clients.
+	cmd := model.Command{
+		ClientID:  "desktop-A",
+		RequestID: "ui-send-1",
+		Kind:      model.CmdSendMessage,
+		Text:      "Shared conversation message",
+	}
+	if err := rbA.Send(cmd); err != nil {
+		t.Fatalf("Send 1: %v", err)
+	}
+	if err := rbA.Send(cmd); err != nil {
+		t.Fatalf("Send 2 (idempotent retry): %v", err)
+	}
+
+	waitCond(t, 3*time.Second, "both clients receive shared message", func() bool {
+		return len(stA.Messages()) == 1 && len(stB.Messages()) == 1
+	})
+
+	// Advance main branch head (D163) -> both clients follow atomically without clobbering drafts/selections.
+	if _, _, err := eng.AdvanceBranchHead(model.BranchAdvanceRequest{
+		BranchRef:             "main",
+		NewSegmentID:          "seg-head-2",
+		Reason:                "human_preempt",
+		DemoteOldToBackground: true,
+	}); err != nil {
+		t.Fatalf("AdvanceBranchHead: %v", err)
+	}
+
+	waitCond(t, 3*time.Second, "both clients follow new head segment", func() bool {
+		return stA.SegmentID() == "seg-head-2" && stB.SegmentID() == "seg-head-2"
+	})
+
+	// Force full snapshot refresh on both clients; verify local drafts, selections, and overlays survive intact.
+	stA.Hydrate(rbA.Snapshot())
+	stB.Hydrate(rbB.Snapshot())
+
+	if stA.ChatDraft() != "draft in window A" || stA.LocalSelection() != "paragraph-2-selection-A" || stA.ActiveOverlay() != ui.OverlaySettings {
+		t.Fatalf("Client A local state clobbered: draft=%q sel=%q overlay=%q", stA.ChatDraft(), stA.LocalSelection(), stA.ActiveOverlay())
+	}
+	if stB.ChatDraft() != "different draft in window B" || stB.LocalSelection() != "task-card-selection-B" || stB.ActiveOverlay() != ui.OverlayReminders {
+		t.Fatalf("Client B local state clobbered: draft=%q sel=%q overlay=%q", stB.ChatDraft(), stB.LocalSelection(), stB.ActiveOverlay())
+	}
+	if len(stA.Messages()) != 1 || len(stB.Messages()) != 1 {
+		t.Fatalf("duplicate messages observed: A=%d B=%d", len(stA.Messages()), len(stB.Messages()))
+	}
+
+	// Closing RemoteBridge A detaches ONLY desktop-A; Core and desktop-B keep running!
+	if err := rbA.Close(); err != nil {
+		t.Fatalf("Close rbA: %v", err)
+	}
+	select {
+	case <-eng.Done():
+		t.Fatal("closing RemoteBridge A unexpectedly stopped Core")
+	default:
+	}
+
+	if err := rbB.Send(model.Command{
+		ClientID:  "desktop-B",
+		RequestID: "ui-send-2",
+		Kind:      model.CmdSendMessage,
+		Text:      "After A detached",
+	}); err != nil {
+		t.Fatalf("rbB Send after rbA detach: %v", err)
+	}
+	waitCond(t, 3*time.Second, "client B receives second message", func() bool {
+		return len(stB.Messages()) == 2
+	})
+}
+
+func TestRemoteBridgeCoreStopOfflineAndRestartReconnect(t *testing.T) {
+	dir := t.TempDir()
+	eng1, _, err := core.StartLocal(context.Background(), core.LocalOptions{
+		DataDir:    dir,
+		Standalone: true,
+		OwnerToken: strings.Repeat("1", 64),
+	})
+	if err != nil {
+		t.Fatalf("StartLocal 1: %v", err)
+	}
+	firstInstance := eng1.InstanceID()
+
+	rb, err := ui.NewRemoteBridge(t.Context(), ui.RemoteBridgeOptions{
+		DataDir:           dir,
+		ClientID:          "desktop-reconnect",
+		Kind:              model.ClientKindDesktop,
+		ReconnectInterval: 50 * time.Millisecond,
+	})
+	if err != nil {
+		_ = eng1.Close()
+		t.Fatalf("NewRemoteBridge: %v", err)
+	}
+	defer rb.Close()
+
+	st := ui.NewState(rb)
+	st.SetChatDraft("preserve me across core restart")
+
+	evCh, unsub := rb.Subscribe()
+	defer unsub()
+	go func() {
+		for ev := range evCh {
+			if st.ApplyEvent(ev) {
+				st.Hydrate(rb.Snapshot())
+			}
+		}
+	}()
+
+	// Stop Core -> bridge enters offline state without losing local draft.
+	if err := eng1.Close(); err != nil {
+		t.Fatalf("Close eng1: %v", err)
+	}
+	waitCond(t, 3*time.Second, "bridge reports offline", func() bool {
+		return !rb.Connected() && st.CoreOffline()
+	})
+	if st.ChatDraft() != "preserve me across core restart" {
+		t.Fatalf("draft lost during Core offline: %q", st.ChatDraft())
+	}
+
+	// Restart Core on the same data directory -> bridge rediscovers new port & new InstanceID.
+	eng2, _, err := core.StartLocal(context.Background(), core.LocalOptions{
+		DataDir:    dir,
+		Standalone: true,
+		OwnerToken: strings.Repeat("2", 64),
+	})
+	if err != nil {
+		t.Fatalf("StartLocal 2: %v", err)
+	}
+	defer eng2.Close()
+
+	waitCond(t, 4*time.Second, "bridge reconnects to restarted Core", func() bool {
+		return rb.Connected() && rb.InstanceID() == eng2.InstanceID() && rb.InstanceID() != firstInstance
+	})
+
+	if err := rb.Send(model.Command{
+		ClientID:  "desktop-reconnect",
+		RequestID: "after-restart-1",
+		Kind:      model.CmdSendMessage,
+		Text:      "Message after Core restart",
+	}); err != nil {
+		t.Fatalf("Send after Core restart: %v", err)
+	}
+	waitCond(t, 3*time.Second, "client receives message after reconnect", func() bool {
+		for _, m := range st.Messages() {
+			if m.Text == "Message after Core restart" {
+				return true
+			}
+		}
+		return false
+	})
+	if st.ChatDraft() != "preserve me across core restart" {
+		t.Fatalf("draft lost after Core reconnect: %q", st.ChatDraft())
+	}
+}
