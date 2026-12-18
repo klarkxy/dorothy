@@ -72,6 +72,13 @@ Commands:
 
   doro segment rotate [--reason <r>] [--force]
   doro dream trigger
+
+  doro app list [--all]
+  doro app register (--json-stdin | --file <path>)
+  doro app probe <connection>
+  doro app revoke <connection> <operation> [--reason <r>]
+  doro app remove <connection>
+  doro app <connection> <operation> [--object <ref>] [--revision <rev>] [--stdin | --json-stdin | --file <path>] [-- <args...>]
 `
 
 type parsedFlags struct {
@@ -343,6 +350,8 @@ func dispatch(ctx context.Context, cmd string, args []string, global ClientConfi
 		return handleSegment(ctx, args, global, stdout, stderr)
 	case "dream":
 		return handleDream(ctx, args, global, stdout, stderr)
+	case "app":
+		return handleApp(ctx, args, global, stdin, stdout, stderr)
 	default:
 		fmt.Fprintf(stderr, "doro: unknown command %q (run `doro --help` for usage)\n", cmd)
 		return 2

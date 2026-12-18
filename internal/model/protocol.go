@@ -85,24 +85,27 @@ const (
 	EventMemoryChanged        EventKind = "memory_changed"
 	EventReminderChanged      EventKind = "reminder_changed"
 	EventReminderNotification EventKind = "reminder_notification"
-	EventConfigChanged        EventKind = "config_changed"
-	EventAgentsUpdated        EventKind = "agents_updated"
-	EventError                EventKind = "error"
+	EventConfigChanged          EventKind = "config_changed"
+	EventAgentsUpdated          EventKind = "agents_updated"
+	EventCapabilityChanged      EventKind = "capability_changed"
+	EventCapabilityNotification EventKind = "capability_notification"
+	EventError                  EventKind = "error"
 )
 
 // Event is a serializable event pushed from Dorothy Core to the UI layer.
 type Event struct {
-	Kind      EventKind         `json:"kind"`
-	Timestamp time.Time         `json:"timestamp"`
-	Message   *HistoryMessage   `json:"message,omitempty"`
-	Turn      *TurnEvent        `json:"turn,omitempty"`
-	Snapshot  *StateSnapshot    `json:"snapshot,omitempty"`
-	Status    *RuntimeStatus    `json:"status,omitempty"`
-	Reminder  *Reminder         `json:"reminder,omitempty"`
-	Trigger   *ReminderTrigger  `json:"trigger,omitempty"`
-	Config    *AppConfig        `json:"config,omitempty"`
-	Agents    []DiscoveredAgent `json:"agents,omitempty"`
-	Error     string            `json:"error,omitempty"`
+	Kind       EventKind               `json:"kind"`
+	Timestamp  time.Time               `json:"timestamp"`
+	Message    *HistoryMessage         `json:"message,omitempty"`
+	Turn       *TurnEvent              `json:"turn,omitempty"`
+	Snapshot   *StateSnapshot          `json:"snapshot,omitempty"`
+	Status     *RuntimeStatus          `json:"status,omitempty"`
+	Reminder   *Reminder               `json:"reminder,omitempty"`
+	Trigger    *ReminderTrigger        `json:"trigger,omitempty"`
+	Config     *AppConfig              `json:"config,omitempty"`
+	Agents     []DiscoveredAgent       `json:"agents,omitempty"`
+	Capability *CapabilityEventPayload `json:"capability,omitempty"`
+	Error      string                  `json:"error,omitempty"`
 }
 
 // RuntimeStatus summarizes the live operational state of Dorothy Core.

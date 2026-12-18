@@ -21,6 +21,7 @@ import (
 
 	"dorothy/internal/acpclient"
 	"dorothy/internal/browser"
+	"dorothy/internal/capability"
 	"dorothy/internal/model"
 	"dorothy/internal/persona"
 	"dorothy/internal/storage"
@@ -71,6 +72,7 @@ type Engine struct {
 	doroBinDir               string
 	newACPClient             func() acpclient.SessionRunner
 	browser                  browser.BrowserController
+	caps                     *capability.Manager
 	schedulerInterval        time.Duration
 	nowFn                    func() time.Time
 	discoverAgents           func([]model.CustomAgentConfig) []model.DiscoveredAgent
@@ -352,6 +354,7 @@ func (e *Engine) start(ctx context.Context, store *storage.Store) error {
 	e.store = store
 	e.history = history
 	e.auth = newAuthRegistry(e.standalone, e.ownerToken)
+	e.initCapabilitiesLocked()
 
 	baseCtx := ctx
 	if baseCtx == nil {
@@ -458,6 +461,9 @@ func (e *Engine) Close() error {
 
 	if e.browser != nil {
 		recordErr(e.browser.Close())
+	}
+	if e.caps != nil {
+		recordErr(e.caps.Close())
 	}
 
 	if store != nil {
