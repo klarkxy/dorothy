@@ -402,6 +402,7 @@ func (e *Engine) start(ctx context.Context, store *storage.Store) error {
 	e.history = history
 	e.segDocs = history.Segments()
 	e.auth = newAuthRegistry(e.standalone, e.ownerToken)
+	_, _ = e.ReconcileSegmentTopologyOnStartup()
 
 	baseCtx := ctx
 	if baseCtx == nil {
