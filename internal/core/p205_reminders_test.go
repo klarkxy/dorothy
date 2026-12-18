@@ -216,28 +216,50 @@ func TestP205_V233_NoAgentLeaveMessageReminderSettingsAndRestart(t *testing.T) {
 	}
 
 	// 3. Advance clock across midnight past reminder time and restart Core.
-	startAttemptsBeforeRestart := acpStartAttempts.Load()
 	clock.Set(time.Date(2026, 12, 19, 0, 5, 0, 0, shanghai))
 
 	eng2 := newEng()
 	defer eng2.Close()
 	info2 := eng2.IPCInfo()
 
-	// Verify startup recovery fired the reminder deterministically with ZERO new ACP calls.
+	// Wait for non-standalone startup's auto-resume check on the parked master
+	// message to settle back into waiting_driver (no agent configured).
+	deadline = time.Now().Add(3 * time.Second)
+	for eng2.Snapshot().Status.WaitingQueue < 1 || eng2.Snapshot().Status.Busy {
+		if time.Now().After(deadline) {
+			t.Fatalf("expected original master message re-parked in waiting_driver=1, got %+v", eng2.Snapshot().Status)
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+
+	// Verify startup recovery fired the reminder deterministically with ZERO inference calls.
 	if promptCalls.Load() != 0 {
 		t.Fatalf("expected 0 inference prompt calls, got %d", promptCalls.Load())
 	}
-	if acpStartAttempts.Load() != startAttemptsBeforeRestart {
-		t.Fatalf("reminder firing must not attempt to start ACP: before=%d after=%d",
-			startAttemptsBeforeRestart, acpStartAttempts.Load())
+
+	// Firing another deterministic reminder after restart must make ZERO ACP start attempts.
+	startsAfterSettle := acpStartAttempts.Load()
+	resp, raw = ipcDo(t, info2, http.MethodPost, "/v1/reminders", model.ReminderAddRequest{
+		Text:     "重启后二次无模型提醒",
+		When:     "+5m",
+		Timezone: "Asia/Shanghai",
+	}, true)
+	if resp.StatusCode != http.StatusCreated {
+		t.Fatalf("POST /v1/reminders (2) status=%d body=%s", resp.StatusCode, string(raw))
+	}
+	clock.Advance(5 * time.Minute)
+	eng2.runSchedulerTick(context.Background())
+	if acpStartAttempts.Load() != startsAfterSettle || promptCalls.Load() != 0 {
+		t.Fatalf("deterministic reminder must not start ACP or run inference: starts before=%d after=%d prompts=%d",
+			startsAfterSettle, acpStartAttempts.Load(), promptCalls.Load())
 	}
 
 	snap := eng2.Snapshot()
 	if snap.Status.WaitingQueue != 1 {
 		t.Fatalf("expected original master message still marked waiting_driver=1, got %+v", snap.Status)
 	}
-	if snap.Status.PendingViewReminders != 1 {
-		t.Fatalf("expected PendingViewReminders=1 after offline firing, got %d", snap.Status.PendingViewReminders)
+	if snap.Status.PendingViewReminders != 2 {
+		t.Fatalf("expected PendingViewReminders=2 after offline firings, got %d", snap.Status.PendingViewReminders)
 	}
 
 	// Check history: 1 master message (2026-12-18#001) + 1 reminder (2026-12-19#001), 0 error cards.
@@ -405,6 +427,9 @@ func TestP205_V234_Weekday0800ThreeWayComparisonAndEarlyCancel(t *testing.T) {
 			select {
 			case ev := <-evCh:
 				if ev.Kind == model.EventReminderNotification && ev.Reminder != nil && ev.Reminder.ID == added.ID {
+					if ev.Trigger == nil || ev.Trigger.Status != model.ReminderTriggerConfirmed {
+						t.Errorf("[%s] expected notification trigger status=confirmed, got %+v", name, ev.Trigger)
+					}
 					notifs++
 				}
 			case <-drainDeadline:
@@ -643,11 +668,14 @@ func TestP205_V235_MissedPoliciesAndCrashRecovery(t *testing.T) {
 			t.Fatalf("catch_up next FireAt=%v, want %v", remCatch.FireAt.In(shanghai), wantWed0800)
 		}
 
-		// Verify skip: 1 skipped trigger (missed=3), 0 history msgs, next Wed 08:00.
+		// Verify skip: 1 skipped trigger (missed=3, empty Delivery, 409 on ack), 0 history msgs, next Wed 08:00.
 		trSkip, _ := eng2.store.ListReminderTriggers(rSkip.ID, false)
 		remSkip, _, _ := eng2.store.GetReminder(rSkip.ID)
-		if len(trSkip) != 1 || trSkip[0].Status != model.ReminderTriggerSkipped || trSkip[0].MissedCount != 3 {
+		if len(trSkip) != 1 || trSkip[0].Status != model.ReminderTriggerSkipped || trSkip[0].MissedCount != 3 || trSkip[0].Delivery != "" {
 			t.Fatalf("skip triggers mismatch: %+v", trSkip)
+		}
+		if resp, _ := ipcDo(t, eng2.IPCInfo(), http.MethodPost, "/v1/reminders/triggers/"+trSkip[0].ID+"/ack", nil, true); resp.StatusCode != http.StatusConflict {
+			t.Fatalf("acking skipped trigger must return 409, got %d", resp.StatusCode)
 		}
 		if !remSkip.FireAt.Equal(wantWed0800) {
 			t.Fatalf("skip next FireAt=%v, want %v", remSkip.FireAt.In(shanghai), wantWed0800)
@@ -1050,8 +1078,8 @@ func TestP205_StandaloneHeadlessReminderFiresZeroInference(t *testing.T) {
 		t.Fatalf("expected PendingViewReminders=1 in standalone mode, got %d", st.PendingViewReminders)
 	}
 
-	// Scoped view grant limited to r2 must NOT see r1's triggers.
-	viewGrant, err := eng.Auth().IssueViewGrant("view-r2", "", []model.ActionName{model.ActionReminderTriggers}, []string{r2.ID})
+	// Scoped view grant limited to r2 must NOT see r1's triggers or ack r1's trigger.
+	viewGrant, err := eng.Auth().IssueViewGrant("view-r2", "", []model.ActionName{model.ActionReminderTriggers, model.ActionReminderAck}, []string{r2.ID})
 	if err != nil {
 		t.Fatalf("IssueViewGrant: %v", err)
 	}
@@ -1070,11 +1098,34 @@ func TestP205_StandaloneHeadlessReminderFiresZeroInference(t *testing.T) {
 		t.Fatalf("scoped view limited to r2 leaked r1 triggers: %+v", scopedTrigs)
 	}
 
+	// Fetch r1's trigger ID as owner/CLI, then verify:
+	// - view-r2 (AllowedObjects=[r2.ID]) is DENIED ack on r1's trigger (403)
+	// - view-r1 (AllowedObjects=[r1.ID]) is ALLOWED to list and ack r1's trigger by reminder ID!
+	r1Trigs, _ := eng.store.ListReminderTriggers(r1.ID, false)
+	if len(r1Trigs) != 1 {
+		t.Fatalf("expected 1 trigger for r1, got %+v", r1Trigs)
+	}
+	if resp, _ := ipcDo(t, viewInfo, http.MethodPost, "/v1/reminders/triggers/"+r1Trigs[0].ID+"/ack", nil, true); resp.StatusCode != http.StatusForbidden {
+		t.Fatalf("scoped view limited to r2 must be denied ack on r1 trigger, got %d", resp.StatusCode)
+	}
+	viewR1Grant, err := eng.Auth().IssueViewGrant("view-r1", "", []model.ActionName{model.ActionReminderTriggers, model.ActionReminderAck}, []string{r1.ID})
+	if err != nil {
+		t.Fatalf("IssueViewGrant view-r1: %v", err)
+	}
+	viewR1Info := eng.IPCInfo()
+	viewR1Info.Token = viewR1Grant.Token
+	if resp, raw := ipcDo(t, viewR1Info, http.MethodPost, "/v1/reminders/triggers/"+r1Trigs[0].ID+"/ack", nil, true); resp.StatusCode != http.StatusOK {
+		t.Fatalf("scoped view limited to r1 must be allowed to ack r1 trigger, got %d body=%s", resp.StatusCode, string(raw))
+	}
+	if eng.runtimeStatus().PendingViewReminders != 0 {
+		t.Fatalf("expected PendingViewReminders=0 after view-r1 ack, got %d", eng.runtimeStatus().PendingViewReminders)
+	}
+
 	if err := eng.Close(); err != nil {
 		t.Fatalf("eng.Close: %v", err)
 	}
 
-	// Restart standalone Core -> no duplicate history or trigger, pending_view still 1.
+	// Restart standalone Core -> no duplicate history or trigger, viewed state preserved.
 	eng2, _, err := StartLocal(t.Context(), LocalOptions{
 		DataDir:    dir,
 		Standalone: true,
@@ -1085,7 +1136,7 @@ func TestP205_StandaloneHeadlessReminderFiresZeroInference(t *testing.T) {
 	}
 	defer eng2.Close()
 
-	if st2 := eng2.runtimeStatus(); st2.PendingQueue != 0 || st2.PendingViewReminders != 1 {
+	if st2 := eng2.runtimeStatus(); st2.PendingQueue != 0 || st2.PendingViewReminders != 0 {
 		t.Fatalf("unexpected standalone status after restart: %+v", st2)
 	}
 	msgs, _ := eng2.history.Recent(20)

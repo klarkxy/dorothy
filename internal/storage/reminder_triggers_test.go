@@ -142,6 +142,56 @@ func TestReminderTriggerLedgerAtomicAndIdempotent(t *testing.T) {
 	if err != nil || committedPaused || len(createdPaused) != 0 {
 		t.Fatalf("paused reminder must not commit fire: committed=%v created=%d err=%v", committedPaused, len(createdPaused), err)
 	}
+
+	// Verify skipped triggers have empty Delivery, cannot be overwritten by
+	// Confirm/Unverified, and cannot be acknowledged via AckReminderTriggerViewed.
+	slot3 := slot2.Add(24 * time.Hour)
+	remSkip, err := s.AddReminderWithOptions(model.Reminder{Text: "跳过回归", FireAt: slot3})
+	if err != nil {
+		t.Fatalf("AddReminderWithOptions remSkip: %v", err)
+	}
+	skipTrigID := ReminderTriggerID(remSkip.ID, slot3)
+	if _, _, committed, err := s.CommitReminderFire(ReminderFirePlan{
+		ReminderID:     remSkip.ID,
+		ExpectedFireAt: slot3,
+		NextStatus:     model.ReminderFired,
+		NextFireAt:     slot3,
+		Triggers: []model.ReminderTrigger{{
+			ID:          skipTrigID,
+			ReminderID:  remSkip.ID,
+			ScheduledAt: slot3,
+			Status:      model.ReminderTriggerRecorded,
+		}},
+	}); err != nil || !committed {
+		t.Fatalf("CommitReminderFire remSkip: committed=%v err=%v", committed, err)
+	}
+	// Recorded trigger cannot be acked before confirmation.
+	if _, _, err := s.AckReminderTriggerViewed(skipTrigID); err == nil {
+		t.Fatal("expected ErrTriggerNotAckable for recorded trigger")
+	}
+	// Follow-up enqueue deduplicates by trigger ID even if called twice before confirm.
+	qA, newlyA, err := s.EnqueueReminderFollowUpIdempotent(remSkip.ID, skipTrigID, map[string]string{"reminder_id": remSkip.ID}, "seg-001", 1)
+	if err != nil || !newlyA {
+		t.Fatalf("first EnqueueReminderFollowUpIdempotent: newly=%v err=%v", newlyA, err)
+	}
+	qB, newlyB, err := s.EnqueueReminderFollowUpIdempotent(remSkip.ID, skipTrigID, map[string]string{"reminder_id": remSkip.ID}, "seg-001", 1)
+	if err != nil || newlyB || qB.ID != qA.ID {
+		t.Fatalf("second EnqueueReminderFollowUpIdempotent should deduplicate: newly=%v qB=%+v qA=%+v err=%v", newlyB, qB, qA, err)
+	}
+	// Mark skipped (simulating concurrent pause/cancel) -> Confirm & Unverified must fail with ErrReminderTriggerSkipped.
+	skipped, err := s.MarkReminderTriggerSkipped(skipTrigID, "concurrent_cancel")
+	if err != nil || skipped.Status != model.ReminderTriggerSkipped || skipped.Delivery != "" {
+		t.Fatalf("MarkReminderTriggerSkipped: err=%v tr=%+v", err, skipped)
+	}
+	if _, err := s.ConfirmReminderTrigger(skipTrigID, "2026-12-22#001", model.ReminderDeliveryPendingView, 0, "", "", ""); err != ErrReminderTriggerSkipped {
+		t.Fatalf("expected ErrReminderTriggerSkipped from ConfirmReminderTrigger, got %v", err)
+	}
+	if _, err := s.MarkReminderTriggerUnverified(skipTrigID, "2026-12-22#001", model.ReminderDeliveryPendingView, 0, "k", "d"); err != ErrReminderTriggerSkipped {
+		t.Fatalf("expected ErrReminderTriggerSkipped from MarkReminderTriggerUnverified, got %v", err)
+	}
+	if _, _, err := s.AckReminderTriggerViewed(skipTrigID); err == nil {
+		t.Fatal("expected ErrTriggerNotAckable for skipped trigger")
+	}
 }
 
 func TestHistoryLogClockInjectionAndFindByTriggerID(t *testing.T) {

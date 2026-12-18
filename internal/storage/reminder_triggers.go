@@ -12,6 +12,16 @@ import (
 	"go.etcd.io/bbolt"
 )
 
+var (
+	// ErrReminderTriggerSkipped is returned when attempting to confirm or mark
+	// unverified a trigger that was already skipped by a concurrent pause/cancel.
+	ErrReminderTriggerSkipped = errors.New("storage: reminder trigger was skipped")
+
+	// ErrTriggerNotAckable is returned when attempting to acknowledge a trigger
+	// that has not completed (recorded) or was skipped.
+	ErrTriggerNotAckable = errors.New("storage: reminder trigger is not acknowledgeable")
+)
+
 // ReminderTriggerID builds the deterministic idempotency key for a single
 // (reminder_id, scheduled_at) trigger occurrence (P2-05, V2-35).
 func ReminderTriggerID(reminderID string, scheduledAt time.Time) string {
@@ -86,7 +96,9 @@ func (s *Store) CommitReminderFire(plan ReminderFirePlan) (model.Reminder, []mod
 			if tr.Status == "" {
 				tr.Status = model.ReminderTriggerRecorded
 			}
-			if tr.Delivery == "" {
+			if tr.Status == model.ReminderTriggerSkipped {
+				tr.Delivery = ""
+			} else if tr.Delivery == "" {
 				tr.Delivery = model.ReminderDeliveryPendingView
 			}
 			// Idempotent insert: never overwrite an existing trigger for the same slot.
@@ -201,9 +213,113 @@ func (s *Store) ListIncompleteReminderTriggers() ([]model.ReminderTrigger, error
 	return out, nil
 }
 
+// EnqueueReminderFollowUpIdempotent atomically verifies that the reminder is not
+// paused/cancelled and the trigger is not skipped, deduplicates any existing
+// QueueReminderFired item for triggerID, and enqueues + links FollowUpQueueID
+// in a single bbolt transaction so a crash before confirmation never duplicates
+// the inference follow-up.
+func (s *Store) EnqueueReminderFollowUpIdempotent(
+	reminderID string,
+	triggerID string,
+	payload any,
+	segmentID string,
+	epoch uint64,
+) (model.QueueItem, bool, error) {
+	remID := strings.TrimSpace(reminderID)
+	trigID := strings.TrimSpace(triggerID)
+	if remID == "" || trigID == "" {
+		return model.QueueItem{}, false, errors.New("storage: reminder_id and trigger_id are required")
+	}
+	payloadStr, err := encodeQueuePayload(payload)
+	if err != nil {
+		return model.QueueItem{}, false, err
+	}
+
+	var out model.QueueItem
+	var newlyEnqueued bool
+	err = s.db.Update(func(tx *bbolt.Tx) error {
+		rb := tx.Bucket(bucketReminders)
+		tb := tx.Bucket(bucketReminderTriggers)
+		bq := tx.Bucket(bucketQueue)
+
+		rem, remOK, err := getJSON[model.Reminder](rb, []byte(remID))
+		if err != nil {
+			return err
+		}
+		if !remOK || rem.Status == model.ReminderPaused || rem.Status == model.ReminderCancelled {
+			return ErrReminderTriggerSkipped
+		}
+
+		tr, trOK, err := getJSON[model.ReminderTrigger](tb, []byte(trigID))
+		if err != nil {
+			return err
+		}
+		if !trOK {
+			return ErrNotFound
+		}
+		if tr.Status == model.ReminderTriggerSkipped {
+			return ErrReminderTriggerSkipped
+		}
+
+		// Deduplicate against already-linked FollowUpQueueID or any existing
+		// QueueReminderFired item with RefID == triggerID.
+		if strings.TrimSpace(tr.FollowUpQueueID) != "" {
+			if existing, ok, err := getJSON[model.QueueItem](bq, []byte(tr.FollowUpQueueID)); err == nil && ok {
+				out = existing
+				return nil
+			}
+		}
+		c := bq.Cursor()
+		for k, v := c.First(); k != nil; k, v = c.Next() {
+			var item model.QueueItem
+			if err := json.Unmarshal(v, &item); err != nil {
+				continue
+			}
+			if item.Kind == model.QueueReminderFired && item.RefID == trigID {
+				out = item
+				tr.FollowUpQueueID = item.ID
+				tr.UpdatedAt = s.now()
+				return putJSON(tb, []byte(trigID), tr)
+			}
+		}
+
+		seq, err := nextCounter(tx, keySeqQueue)
+		if err != nil {
+			return err
+		}
+		key := queueKey(seq)
+		now := s.now()
+		out = model.QueueItem{
+			ID:           string(key),
+			Kind:         model.QueueReminderFired,
+			Status:       model.QueuePending,
+			Payload:      payloadStr,
+			RefID:        trigID,
+			WakeupRole:   model.WakeupRoleNonHuman,
+			SegmentID:    strings.TrimSpace(segmentID),
+			AttemptEpoch: epoch,
+			CreatedAt:    now,
+			UpdatedAt:    now,
+		}
+		if err := putJSON(bq, key, out); err != nil {
+			return err
+		}
+		tr.FollowUpQueueID = out.ID
+		tr.UpdatedAt = now
+		if err := putJSON(tb, []byte(trigID), tr); err != nil {
+			return err
+		}
+		newlyEnqueued = true
+		return nil
+	})
+	return out, newlyEnqueued, err
+}
+
 // ConfirmReminderTrigger marks a recorded trigger confirmed with its history
 // message ID, delivery status, reachable client count, and optional follow-up
-// or write-intent references. Already-viewed delivery status is never downgraded.
+// or write-intent references. Already-skipped triggers are never overwritten
+// (returns ErrReminderTriggerSkipped), and already-viewed delivery status is
+// never downgraded.
 func (s *Store) ConfirmReminderTrigger(
 	id string,
 	historyMsgID string,
@@ -223,6 +339,10 @@ func (s *Store) ConfirmReminderTrigger(
 		}
 		if !ok {
 			return ErrNotFound
+		}
+		if tr.Status == model.ReminderTriggerSkipped {
+			out = tr
+			return ErrReminderTriggerSkipped
 		}
 		tr.Status = model.ReminderTriggerConfirmed
 		if strings.TrimSpace(historyMsgID) != "" {
@@ -253,8 +373,44 @@ func (s *Store) ConfirmReminderTrigger(
 	return out, err
 }
 
+// RecordReminderTriggerDelivered updates delivery metadata after pushing a
+// notification to at least one reachable client without downgrading viewed state
+// or mutating skipped triggers.
+func (s *Store) RecordReminderTriggerDelivered(id string, reachableClients int) (model.ReminderTrigger, error) {
+	key := []byte(strings.TrimSpace(id))
+	var out model.ReminderTrigger
+	err := s.db.Update(func(tx *bbolt.Tx) error {
+		b := tx.Bucket(bucketReminderTriggers)
+		tr, ok, err := getJSON[model.ReminderTrigger](b, key)
+		if err != nil {
+			return err
+		}
+		if !ok {
+			return ErrNotFound
+		}
+		if tr.Status == model.ReminderTriggerSkipped {
+			out = tr
+			return ErrReminderTriggerSkipped
+		}
+		if reachableClients > tr.ReachableClients {
+			tr.ReachableClients = reachableClients
+		}
+		if reachableClients > 0 && tr.Delivery != model.ReminderDeliveryViewed {
+			tr.Delivery = model.ReminderDeliveryDelivered
+		}
+		tr.UpdatedAt = s.now()
+		if err := putJSON(b, key, tr); err != nil {
+			return err
+		}
+		out = tr
+		return nil
+	})
+	return out, err
+}
+
 // MarkReminderTriggerSkipped transitions an unconfirmed trigger to skipped with
-// a reason. Already-confirmed or unverified triggers are left untouched.
+// a reason and clears its Delivery state. Already-confirmed or unverified
+// triggers are left untouched.
 func (s *Store) MarkReminderTriggerSkipped(id, detail string) (model.ReminderTrigger, error) {
 	key := []byte(strings.TrimSpace(id))
 	var out model.ReminderTrigger
@@ -272,6 +428,7 @@ func (s *Store) MarkReminderTriggerSkipped(id, detail string) (model.ReminderTri
 			return nil
 		}
 		tr.Status = model.ReminderTriggerSkipped
+		tr.Delivery = ""
 		if strings.TrimSpace(detail) != "" {
 			tr.Detail = strings.TrimSpace(detail)
 		}
@@ -287,6 +444,7 @@ func (s *Store) MarkReminderTriggerSkipped(id, detail string) (model.ReminderTri
 
 // MarkReminderTriggerUnverified records that an external side effect for this
 // trigger could not be confirmed and must not be blindly replayed (V2-35).
+// Already-skipped triggers are never overwritten.
 func (s *Store) MarkReminderTriggerUnverified(
 	id string,
 	historyMsgID string,
@@ -305,6 +463,10 @@ func (s *Store) MarkReminderTriggerUnverified(
 		}
 		if !ok {
 			return ErrNotFound
+		}
+		if tr.Status == model.ReminderTriggerSkipped {
+			out = tr
+			return ErrReminderTriggerSkipped
 		}
 		tr.Status = model.ReminderTriggerUnverified
 		if strings.TrimSpace(historyMsgID) != "" {
@@ -332,8 +494,9 @@ func (s *Store) MarkReminderTriggerUnverified(
 	return out, err
 }
 
-// AckReminderTriggerViewed marks a reminder trigger as viewed by a client (V2-46).
-// Returns changed=false if the trigger was already viewed.
+// AckReminderTriggerViewed marks a confirmed or unverified reminder trigger as
+// viewed by a client (V2-46). Skipped or still-recorded triggers return
+// ErrTriggerNotAckable. Returns changed=false if already viewed.
 func (s *Store) AckReminderTriggerViewed(id string) (model.ReminderTrigger, bool, error) {
 	key := []byte(strings.TrimSpace(id))
 	var out model.ReminderTrigger
@@ -346,6 +509,9 @@ func (s *Store) AckReminderTriggerViewed(id string) (model.ReminderTrigger, bool
 		}
 		if !ok {
 			return ErrNotFound
+		}
+		if tr.Status != model.ReminderTriggerConfirmed && tr.Status != model.ReminderTriggerUnverified {
+			return fmt.Errorf("%w (%s)", ErrTriggerNotAckable, tr.Status)
 		}
 		if tr.Delivery == model.ReminderDeliveryViewed {
 			out = tr
@@ -444,6 +610,7 @@ func (s *Store) CancelReminderFollowUps(reminderID, reason string) (int, error) 
 					continue
 				}
 				tr.Status = model.ReminderTriggerSkipped
+				tr.Delivery = ""
 				tr.Detail = reason
 				tr.UpdatedAt = now
 				if err := putJSON(bt, k, tr); err != nil {

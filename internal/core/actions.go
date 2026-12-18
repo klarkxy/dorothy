@@ -144,7 +144,16 @@ func (e *Engine) ExecuteAction(ctx context.Context, caller model.CallerIdentity,
 		}
 	}
 
-	if authErr := e.auth.AuthorizeAction(caller, spec, targetWS, targetID, req.ClaimedCaller, req.ClaimedSegment); authErr != nil {
+	authTargetID := targetID
+	if req.Action == model.ActionReminderAck && targetID != "" &&
+		(caller.Kind == model.CallerAppView || caller.Kind == model.CallerReflexRule) &&
+		len(caller.AllowedObjects) > 0 && !slices.Contains(caller.AllowedObjects, targetID) {
+		if tr, exists, tErr := e.store.GetReminderTrigger(targetID); tErr == nil && exists && slices.Contains(caller.AllowedObjects, tr.ReminderID) {
+			authTargetID = tr.ReminderID
+		}
+	}
+
+	if authErr := e.auth.AuthorizeAction(caller, spec, targetWS, authTargetID, req.ClaimedCaller, req.ClaimedSegment); authErr != nil {
 		return model.ActionInvokeResponse{}, fromAuthError(authErr)
 	}
 
@@ -622,6 +631,9 @@ func (e *Engine) ExecuteAction(ctx context.Context, caller model.CallerIdentity,
 		if err != nil {
 			if errors.Is(err, storage.ErrNotFound) {
 				return model.ActionInvokeResponse{}, &ActionExecError{Status: http.StatusNotFound, Code: "not_found", Message: "reminder trigger not found"}
+			}
+			if errors.Is(err, storage.ErrTriggerNotAckable) {
+				return model.ActionInvokeResponse{}, &ActionExecError{Status: http.StatusConflict, Code: "trigger_not_ackable", Message: err.Error()}
 			}
 			return model.ActionInvokeResponse{}, &ActionExecError{Status: http.StatusInternalServerError, Code: "storage_error", Message: err.Error()}
 		}

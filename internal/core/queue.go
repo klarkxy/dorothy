@@ -88,31 +88,6 @@ func (e *Engine) enqueueMasterMessage(msgID, text string) error {
 	return nil
 }
 
-func (e *Engine) enqueueReminderFired(reminderID, triggerID, text string, scheduledAt time.Time) (model.QueueItem, error) {
-	refID := strings.TrimSpace(triggerID)
-	if refID == "" {
-		refID = strings.TrimSpace(reminderID)
-	}
-	item, err := e.store.EnqueueWithMeta(
-		model.QueueReminderFired,
-		reminderFiredPayload{
-			ReminderID:  reminderID,
-			TriggerID:   triggerID,
-			ScheduledAt: scheduledAt.UTC(),
-			Text:        text,
-		},
-		refID,
-		model.WakeupRoleNonHuman,
-		e.currentSegmentID(),
-		e.driverEpoch.Load(),
-	)
-	if err != nil {
-		return model.QueueItem{}, err
-	}
-	e.signalTurn()
-	return item, nil
-}
-
 func (e *Engine) enqueueDreamTick(force bool) error {
 	_, err := e.store.EnqueueWithMeta(
 		model.QueueDreamTick,
