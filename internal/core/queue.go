@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"time"
 
 	"dorothy/internal/model"
 	"dorothy/internal/storage"
@@ -17,8 +18,10 @@ type masterMessagePayload struct {
 }
 
 type reminderFiredPayload struct {
-	ReminderID string `json:"reminder_id"`
-	Text       string `json:"text"`
+	ReminderID  string    `json:"reminder_id"`
+	TriggerID   string    `json:"trigger_id,omitempty"`
+	ScheduledAt time.Time `json:"scheduled_at,omitempty"`
+	Text        string    `json:"text"`
 }
 
 type dreamTickPayload struct {
@@ -85,23 +88,29 @@ func (e *Engine) enqueueMasterMessage(msgID, text string) error {
 	return nil
 }
 
-func (e *Engine) enqueueReminderFired(reminderID, text string) error {
-	_, err := e.store.EnqueueWithMeta(
+func (e *Engine) enqueueReminderFired(reminderID, triggerID, text string, scheduledAt time.Time) (model.QueueItem, error) {
+	refID := strings.TrimSpace(triggerID)
+	if refID == "" {
+		refID = strings.TrimSpace(reminderID)
+	}
+	item, err := e.store.EnqueueWithMeta(
 		model.QueueReminderFired,
 		reminderFiredPayload{
-			ReminderID: reminderID,
-			Text:       text,
+			ReminderID:  reminderID,
+			TriggerID:   triggerID,
+			ScheduledAt: scheduledAt.UTC(),
+			Text:        text,
 		},
-		reminderID,
+		refID,
 		model.WakeupRoleNonHuman,
 		e.currentSegmentID(),
 		e.driverEpoch.Load(),
 	)
 	if err != nil {
-		return err
+		return model.QueueItem{}, err
 	}
 	e.signalTurn()
-	return nil
+	return item, nil
 }
 
 func (e *Engine) enqueueDreamTick(force bool) error {
@@ -334,6 +343,26 @@ func (e *Engine) processQueueItem(ctx context.Context, item model.QueueItem) err
 		if err := json.Unmarshal([]byte(item.Payload), &p); err != nil {
 			p.Text = item.Payload
 			p.ReminderID = item.RefID
+		}
+		// Re-verify live reminder and trigger status before running any
+		// inference follow-up so pause/cancel blocks stale queued items (P2-05).
+		if strings.TrimSpace(p.ReminderID) != "" && e.store != nil {
+			rem, found, err := e.store.GetReminder(p.ReminderID)
+			if err != nil {
+				return err
+			}
+			if !found || rem.Status == model.ReminderPaused || rem.Status == model.ReminderCancelled {
+				return errQueueItemCancelled
+			}
+		}
+		if strings.TrimSpace(p.TriggerID) != "" && e.store != nil {
+			tr, found, err := e.store.GetReminderTrigger(p.TriggerID)
+			if err != nil {
+				return err
+			}
+			if found && tr.Status == model.ReminderTriggerSkipped {
+				return errQueueItemCancelled
+			}
 		}
 		return e.deliverTurn(ctx, "reminder", "", p.Text, seq, item.Attempts)
 

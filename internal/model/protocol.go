@@ -55,17 +55,20 @@ const (
 
 // Command is a serializable message sent from the thin UI layer into Dorothy Core.
 type Command struct {
-	ID          string             `json:"id,omitempty"`
-	Kind        CommandKind        `json:"kind"`
-	Text        string             `json:"text,omitempty"`
-	TargetID    string             `json:"target_id,omitempty"`
-	Reason      string             `json:"reason,omitempty"`
-	Pinned      *bool              `json:"pinned,omitempty"`
-	FireAt      *time.Time         `json:"fire_at,omitempty"`
-	CronExpr    string             `json:"cron_expr,omitempty"`
-	Harness     *HarnessConfig     `json:"harness,omitempty"`
-	Config      *AppConfig         `json:"config,omitempty"`
-	CustomAgent *CustomAgentConfig `json:"custom_agent,omitempty"`
+	ID             string               `json:"id,omitempty"`
+	Kind           CommandKind          `json:"kind"`
+	Text           string               `json:"text,omitempty"`
+	TargetID       string               `json:"target_id,omitempty"`
+	Reason         string               `json:"reason,omitempty"`
+	Pinned         *bool                `json:"pinned,omitempty"`
+	FireAt         *time.Time           `json:"fire_at,omitempty"`
+	CronExpr       string               `json:"cron_expr,omitempty"`
+	Timezone       string               `json:"timezone,omitempty"`
+	MissedPolicy   ReminderMissedPolicy `json:"missed_policy,omitempty"`
+	NeedsInference bool                 `json:"needs_inference,omitempty"`
+	Harness        *HarnessConfig       `json:"harness,omitempty"`
+	Config         *AppConfig           `json:"config,omitempty"`
+	CustomAgent    *CustomAgentConfig   `json:"custom_agent,omitempty"`
 }
 
 // EventKind identifies a state or streaming event emitted by Dorothy Core to subscribers.
@@ -96,6 +99,7 @@ type Event struct {
 	Snapshot  *StateSnapshot    `json:"snapshot,omitempty"`
 	Status    *RuntimeStatus    `json:"status,omitempty"`
 	Reminder  *Reminder         `json:"reminder,omitempty"`
+	Trigger   *ReminderTrigger  `json:"trigger,omitempty"`
 	Config    *AppConfig        `json:"config,omitempty"`
 	Agents    []DiscoveredAgent `json:"agents,omitempty"`
 	Error     string            `json:"error,omitempty"`
@@ -103,34 +107,36 @@ type Event struct {
 
 // RuntimeStatus summarizes the live operational state of Dorothy Core.
 type RuntimeStatus struct {
-	Busy             bool        `json:"busy"`
-	AgentConnected   bool        `json:"agent_connected"`
-	AgentStarting    bool        `json:"agent_starting"`
-	BrowserConnected bool        `json:"browser_connected"`
-	Harness          HarnessKind `json:"harness"`
-	Model            string      `json:"model,omitempty"`
-	SegmentID        string      `json:"segment_id,omitempty"`
-	ACPSessionID     string      `json:"acp_session_id,omitempty"`
-	TurnCount        int         `json:"turn_count"`
-	EstimatedTokens  int         `json:"estimated_tokens"`
-	PendingQueue     int         `json:"pending_queue"`
-	WaitingQueue     int         `json:"waiting_queue,omitempty"`
-	TurnPhase        TurnPhase   `json:"turn_phase,omitempty"`
-	IPCAddr          string      `json:"ipc_addr,omitempty"`
-	LastError        string      `json:"last_error,omitempty"`
+	Busy                 bool        `json:"busy"`
+	AgentConnected       bool        `json:"agent_connected"`
+	AgentStarting        bool        `json:"agent_starting"`
+	BrowserConnected     bool        `json:"browser_connected"`
+	Harness              HarnessKind `json:"harness"`
+	Model                string      `json:"model,omitempty"`
+	SegmentID            string      `json:"segment_id,omitempty"`
+	ACPSessionID         string      `json:"acp_session_id,omitempty"`
+	TurnCount            int         `json:"turn_count"`
+	EstimatedTokens      int         `json:"estimated_tokens"`
+	PendingQueue         int         `json:"pending_queue"`
+	WaitingQueue         int         `json:"waiting_queue,omitempty"`
+	PendingViewReminders int         `json:"pending_view_reminders,omitempty"`
+	TurnPhase            TurnPhase   `json:"turn_phase,omitempty"`
+	IPCAddr              string      `json:"ipc_addr,omitempty"`
+	LastError            string      `json:"last_error,omitempty"`
 }
 
 // StateSnapshot is the full serializable view sent to UI clients on initial subscribe or refresh.
 type StateSnapshot struct {
-	Status     RuntimeStatus     `json:"status"`
-	Config     AppConfig         `json:"config"`
-	Agents     []DiscoveredAgent `json:"agents,omitempty"`
-	Messages   []HistoryMessage  `json:"messages"`
-	Agreements []Agreement       `json:"agreements"`
-	Cognitions []Cognition       `json:"cognitions"`
-	Reminders  []Reminder        `json:"reminders"`
-	Dream      DreamState        `json:"dream"`
-	Segment    SegmentState      `json:"segment"`
+	Status           RuntimeStatus     `json:"status"`
+	Config           AppConfig         `json:"config"`
+	Agents           []DiscoveredAgent `json:"agents,omitempty"`
+	Messages         []HistoryMessage  `json:"messages"`
+	Agreements       []Agreement       `json:"agreements"`
+	Cognitions       []Cognition       `json:"cognitions"`
+	Reminders        []Reminder        `json:"reminders"`
+	ReminderTriggers []ReminderTrigger `json:"reminder_triggers,omitempty"`
+	Dream            DreamState        `json:"dream"`
+	Segment          SegmentState      `json:"segment"`
 }
 
 // TurnEventType enumerates the streaming event types emitted by internal/acpclient and forwarded by internal/core.
@@ -200,10 +206,13 @@ type CognitionUpdateRequest struct {
 
 // ReminderAddRequest is the HTTP body for POST /v1/reminders.
 type ReminderAddRequest struct {
-	Text     string     `json:"text"`
-	When     string     `json:"when,omitempty"`
-	FireAt   *time.Time `json:"fire_at,omitempty"`
-	CronExpr string     `json:"cron_expr,omitempty"`
+	Text           string               `json:"text"`
+	When           string               `json:"when,omitempty"`
+	FireAt         *time.Time           `json:"fire_at,omitempty"`
+	CronExpr       string               `json:"cron_expr,omitempty"`
+	Timezone       string               `json:"timezone,omitempty"`
+	MissedPolicy   ReminderMissedPolicy `json:"missed_policy,omitempty"`
+	NeedsInference bool                 `json:"needs_inference,omitempty"`
 }
 
 // BrowserActionRequest is the HTTP body for POST /v1/browser/action.
