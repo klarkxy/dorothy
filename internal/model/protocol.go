@@ -233,3 +233,10 @@ type DreamTriggerResponse struct {
 	Result        *DreamResult `json:"result,omitempty"`
 	State         DreamState   `json:"state"`
 }
+
+// LocalIPCInfo is the owner-facing discovery file. IPCInfo itself remains the
+// narrower credential supplied to an ACP child.
+type LocalIPCInfo struct {
+	IPCInfo
+	OwnerToken string `json:"owner_token"`
+}
