@@ -325,7 +325,7 @@ type TSBridgeHost struct {
 	grants           map[string]*TSBridgeGrant // viewID -> grant
 	coreViewGrants   map[string]CoreViewGrant  // viewID -> Core AuthRegistry grant
 	contextProviders map[string]*registeredContextProvider
-	handledRequests  map[string]model.CapabilityInvokeResult
+	handledRequests  map[string]standardChannelRecord
 	auditLog         []BridgeAuditEntry
 	nextProviderSeq  uint64
 }
@@ -347,7 +347,7 @@ func NewTSBridgeHost(opts TSBridgeHostOptions) *TSBridgeHost {
 		grants:           make(map[string]*TSBridgeGrant),
 		coreViewGrants:   make(map[string]CoreViewGrant),
 		contextProviders: make(map[string]*registeredContextProvider),
-		handledRequests:  make(map[string]model.CapabilityInvokeResult),
+		handledRequests:  make(map[string]standardChannelRecord),
 	}
 	if h.nowFn == nil {
 		h.nowFn = time.Now
@@ -905,30 +905,35 @@ func (h *TSBridgeHost) handleToolsCall(
 		return resp
 	}
 
-	// Deduplicate against standard channel requests so already-handled requests NEVER execute twice (V2-06, V2-24).
+	// Deduplicate against standard channel requests so already-handled requests NEVER execute twice (V2-06, V2-24),
+	// strictly verifying connection, operation, and object scope to prevent cross-view/cross-object data leaks.
 	stdReqID := strings.TrimSpace(params.StandardRequestID)
 	if stdReqID == "" {
 		stdReqID = strings.TrimSpace(req.StandardRequestID)
 	}
 	if stdReqID != "" {
+		var existing standardChannelRecord
+		var seen bool
 		if h.mcpApps != nil {
-			if existing, ok := h.mcpApps.LookupStandardChannelResult(stdReqID); ok {
-				resp.Status = BridgeStatusDuplicateSkipped
-				resp.Code = "already_handled_by_standard_channel"
-				resp.Data = existing
-				h.recordAudit(req, targetAddr, resp.Status, resp.Code, true)
+			existing, seen = h.mcpApps.lookupStandardChannelRecord(stdReqID)
+		}
+		if !seen {
+			h.mu.Lock()
+			existing, seen = h.handledRequests[stdReqID]
+			h.mu.Unlock()
+		}
+		if seen {
+			if !standardRecordMatchesScope(existing, connName, opName, objRef, grant.AllowedObjects) {
+				resp.Status = BridgeStatusDenied
+				resp.Code = "standard_request_scope_mismatch"
+				resp.Error = fmt.Sprintf("standard_request_id %q does not match granted tool/object scope", stdReqID)
+				h.recordAudit(req, targetAddr, resp.Status, resp.Code, false)
 				return resp
 			}
-		}
-		h.mu.Lock()
-		existing, seen := h.handledRequests[stdReqID]
-		h.mu.Unlock()
-		if seen {
 			resp.Status = BridgeStatusDuplicateSkipped
 			resp.Code = "already_handled_by_standard_channel"
-			resp.Data = existing
-			h.recordAudit(req, targetAddr, resp.Status, resp.Code, true)
-			return resp
+			resp.Data = existing.Result
+			return h.enforceResponseBudget(req, resp, targetAddr, grant)
 		}
 	}
 
@@ -1053,10 +1058,13 @@ func (h *TSBridgeHost) handleToolsCall(
 
 	if stdReqID != "" {
 		h.mu.Lock()
-		h.handledRequests[stdReqID] = res
+		h.handledRequests[stdReqID] = standardChannelRecord{
+			RequestedObjectRef: objRef,
+			Result:             res,
+		}
 		h.mu.Unlock()
 		if h.mcpApps != nil {
-			h.mcpApps.RecordStandardChannelResult(stdReqID, res)
+			h.mcpApps.RecordStandardChannelResultForObject(stdReqID, objRef, res)
 		}
 	}
 	resp.Status = BridgeStatusOK
@@ -1107,8 +1115,13 @@ func (h *TSBridgeHost) handleChatAttach(
 		AttachedAt:   h.now(),
 	})
 	if err != nil {
-		resp.Status = BridgeStatusInvalidRequest
-		resp.Code = "invalid_attachment"
+		if errors.Is(err, ErrViewActionForbidden) {
+			resp.Status = BridgeStatusDenied
+			resp.Code = "attachment_id_conflict"
+		} else {
+			resp.Status = BridgeStatusInvalidRequest
+			resp.Code = "invalid_attachment"
+		}
 		resp.Error = err.Error()
 		h.recordAudit(req, objRef, resp.Status, resp.Code, false)
 		return resp
@@ -1182,8 +1195,8 @@ func (h *TSBridgeHost) RegisterContextProvider(
 }
 
 // QueryViewContext invokes a view's registered `context.provide` handler on
-// demand, enforcing epoch/origin validation, timeout, and summary anchor
-// bounds (ts-bridge.md §2, foundation for P2-19).
+// demand, enforcing epoch/origin validation, non-blocking timeout, summary
+// anchor bounds, and MaxResponseBytes on all query kinds (ts-bridge.md §2, §3.3).
 func (h *TSBridgeHost) QueryViewContext(ctx context.Context, viewID string, req ContextQueryRequest) (ContextQueryResponse, BridgeStatus, error) {
 	if h.sidebar == nil {
 		return ContextQueryResponse{}, BridgeStatusUnavailable, errors.New("sidebar host is unavailable")
@@ -1197,8 +1210,10 @@ func (h *TSBridgeHost) QueryViewContext(ctx context.Context, viewID string, req 
 	prov, hasProv := h.contextProviders[viewID]
 	grant, hasGrant := h.grants[viewID]
 	timeout := DefaultBridgeTimeout
+	maxRespBytes := DefaultBridgeMaxResponseBytes
 	if hasGrant && grant != nil {
 		timeout = grant.effectiveTimeout()
+		maxRespBytes = grant.effectiveMaxResponseBytes()
 	}
 	h.mu.Unlock()
 
@@ -1215,7 +1230,25 @@ func (h *TSBridgeHost) QueryViewContext(ctx context.Context, viewID string, req 
 	qCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 
-	res, err := prov.handler(qCtx, req)
+	type providerResult struct {
+		res ContextQueryResponse
+		err error
+	}
+	resCh := make(chan providerResult, 1)
+	go func() {
+		r, e := prov.handler(qCtx, req)
+		resCh <- providerResult{res: r, err: e}
+	}()
+
+	var res ContextQueryResponse
+	var err error
+	select {
+	case <-qCtx.Done():
+		return ContextQueryResponse{}, BridgeStatusTimeout, qCtx.Err()
+	case out := <-resCh:
+		res = out.res
+		err = out.err
+	}
 	if err != nil {
 		if errors.Is(qCtx.Err(), context.DeadlineExceeded) {
 			return ContextQueryResponse{}, BridgeStatusTimeout, err
@@ -1233,6 +1266,10 @@ func (h *TSBridgeHost) QueryViewContext(ctx context.Context, viewID string, req 
 	if req.Kind == ContextQuerySummary {
 		res.Text = ""
 		res.Selection = truncateRunes(strings.TrimSpace(res.Selection), maxContextSummaryAnchorRunes)
+	}
+	// Enforce MaxResponseBytes on all context.provide responses (including ContextQuerySelection).
+	if raw, mErr := json.Marshal(res); mErr == nil && len(raw) > maxRespBytes {
+		return ContextQueryResponse{}, BridgeStatusPayloadTooLarge, fmt.Errorf("context query response (%d bytes) exceeds limit (%d bytes)", len(raw), maxRespBytes)
 	}
 	switch strings.ToLower(strings.TrimSpace(res.Status)) {
 	case "ok":
@@ -1362,7 +1399,11 @@ func (h *TSBridgeHost) enforceResponseBudget(req BridgeRequest, resp BridgeRespo
 		h.recordAudit(req, target, resp.Status, resp.Code, false)
 		return resp
 	}
-	h.recordAudit(req, target, resp.Status, "ok", true)
+	auditCode := resp.Code
+	if auditCode == "" {
+		auditCode = "ok"
+	}
+	h.recordAudit(req, target, resp.Status, auditCode, true)
 	return resp
 }
 

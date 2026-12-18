@@ -1247,6 +1247,9 @@ func (s *State) AddExternalAttachment(att ComposerAttachment) (ComposerAttachmen
 	defer s.mu.Unlock()
 	for i := range s.attachments {
 		if s.attachments[i].Kind == attachExternal && s.attachments[i].ID == clean.ID {
+			if s.attachments[i].ViewID != clean.ViewID || s.attachments[i].SourceOrigin != clean.SourceOrigin {
+				return ComposerAttachment{}, fmt.Errorf("%w: external attachment id %q belongs to another view", ErrViewActionForbidden, clean.ID)
+			}
 			s.attachments[i] = clean
 			return clean, nil
 		}

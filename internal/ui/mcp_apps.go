@@ -27,10 +27,13 @@ const (
 )
 
 var (
-	baseTagStripRe   = regexp.MustCompile(`(?is)<base\b[^>]*>`)
-	metaCSPTagRe     = regexp.MustCompile(`(?is)<meta\b[^>]*http-equiv\s*=\s*["']?content-security-policy["']?[^>]*>`)
-	metaRefreshTagRe = regexp.MustCompile(`(?is)<meta\b[^>]*http-equiv\s*=\s*["']?refresh["']?[^>]*>`)
-	headOpenTagRe    = regexp.MustCompile(`(?is)<head\b[^>]*>`)
+	htmlCommentRe      = regexp.MustCompile(`(?s)<!--.*?-->`)
+	unclosedCommentRe  = regexp.MustCompile(`(?s)<!--.*$`)
+	baseTagStripRe     = regexp.MustCompile(`(?is)<base\b[^>]*>`)
+	metaCSPTagRe       = regexp.MustCompile(`(?is)<meta\b[^>]*http-equiv\s*=\s*["']?\s*content-security-policy(?:-report-only)?\s*["']?[^>]*>`)
+	metaRefreshTagRe   = regexp.MustCompile(`(?is)<meta\b[^>]*http-equiv\s*=\s*["']?\s*refresh\s*["']?[^>]*>`)
+	headOpenTagRe      = regexp.MustCompile(`(?is)<head\b[^>]*>`)
+	scriptOrBodyOpenRe = regexp.MustCompile(`(?is)<(?:body|script|style|textarea|title)\b`)
 )
 
 // CapabilityActionInvoker executes a Core-authorized action on behalf of a scoped
@@ -247,6 +250,11 @@ type MCPAppToolCallRequest struct {
 	StandardRequestID string         `json:"standard_request_id,omitempty"`
 }
 
+type standardChannelRecord struct {
+	RequestedObjectRef string
+	Result             model.CapabilityInvokeResult
+}
+
 // MCPAppHost coordinates standard MCP Apps (`ui://` resources), parameter forms,
 // read-only fallback views, and external page onboarding on top of SidebarManager
 // and capability.Manager (P2-17: V2-06, V2-07, V2-19).
@@ -260,7 +268,7 @@ type MCPAppHost struct {
 	viewsByApp       map[string]*MCPAppViewRecord
 	viewsByID        map[string]*MCPAppViewRecord
 	coreViewGrants   map[string]CoreViewGrant // viewID -> Core AuthRegistry grant
-	standardRequests map[string]model.CapabilityInvokeResult
+	standardRequests map[string]standardChannelRecord
 }
 
 // NewMCPAppHost creates a host controller bridging P2-13 capabilities and P2-14
@@ -274,7 +282,7 @@ func NewMCPAppHost(sidebar *SidebarManager, caps *capability.Manager, coreInvoke
 		viewsByApp:       make(map[string]*MCPAppViewRecord),
 		viewsByID:        make(map[string]*MCPAppViewRecord),
 		coreViewGrants:   make(map[string]CoreViewGrant),
-		standardRequests: make(map[string]model.CapabilityInvokeResult),
+		standardRequests: make(map[string]standardChannelRecord),
 	}
 	if sidebar != nil {
 		sidebar.AddLifecycleListener(func(event, viewID, appID string, epoch uint64) {
@@ -294,6 +302,13 @@ func (h *MCPAppHost) SetCoreGrantManager(mgr CoreViewGrantManager) {
 }
 
 func (h *MCPAppHost) ensureCoreViewGrant(viewID string, allowedActions []model.ActionName, allowedObjects []string) (model.CallerIdentity, error) {
+	if h.sidebar != nil {
+		b, ok := h.sidebar.BindingForViewID(viewID)
+		if !ok || b.Revoked {
+			h.revokeCoreViewGrant(viewID)
+			return model.CallerIdentity{}, ErrViewChannelRevoked
+		}
+	}
 	h.mu.Lock()
 	mgr := h.coreGrants
 	existing, hasExisting := h.coreViewGrants[viewID]
@@ -315,9 +330,62 @@ func (h *MCPAppHost) ensureCoreViewGrant(viewID string, allowedActions []model.A
 		return model.CallerIdentity{}, err
 	}
 	h.mu.Lock()
+	if rec, ok := h.viewsByID[viewID]; ok && rec != nil && rec.Closed {
+		h.mu.Unlock()
+		mgr.RevokeViewGrant(g.Token)
+		return model.CallerIdentity{}, ErrViewChannelRevoked
+	}
 	h.coreViewGrants[viewID] = g
 	h.mu.Unlock()
+
+	// Post-store TOCTOU guard: if the view closed or changed origin concurrently
+	// while IssueViewGrant was running, immediately revoke the minted Core token.
+	if h.sidebar != nil {
+		afterB, stillOK := h.sidebar.BindingForViewID(viewID)
+		if !stillOK || afterB.Revoked {
+			h.revokeCoreViewGrant(viewID)
+			return model.CallerIdentity{}, ErrViewChannelRevoked
+		}
+	}
 	return g.Identity, nil
+}
+
+// standardRecordMatchesScope verifies that a cached StandardRequestID record
+// matches the caller's exact (connection, operation, objectRef) and view object
+// whitelist before serving it, preventing cross-view/cross-object data leaks (Finding 1).
+func standardRecordMatchesScope(
+	rec standardChannelRecord,
+	connName string,
+	opName string,
+	objRef string,
+	allowedObjects map[string]bool,
+) bool {
+	if !strings.EqualFold(strings.TrimSpace(rec.Result.Connection), strings.TrimSpace(connName)) {
+		return false
+	}
+	if !strings.EqualFold(strings.TrimSpace(rec.Result.Operation), strings.TrimSpace(opName)) {
+		return false
+	}
+	reqObj := strings.TrimSpace(objRef)
+	origObj := strings.TrimSpace(rec.RequestedObjectRef)
+	resObj := strings.TrimSpace(rec.Result.ObjectRef)
+	if len(allowedObjects) > 0 {
+		matchOrig := origObj != "" && allowedObjects[origObj] && (reqObj == "" || origObj == reqObj)
+		matchRes := resObj != "" && allowedObjects[resObj] && (reqObj == "" || resObj == reqObj)
+		return matchOrig || matchRes
+	}
+	if reqObj != "" {
+		if origObj != "" && origObj == reqObj {
+			return true
+		}
+		if resObj != "" && resObj == reqObj {
+			return true
+		}
+		if origObj != "" || resObj != "" {
+			return false
+		}
+	}
+	return true
 }
 
 func (h *MCPAppHost) revokeCoreViewGrant(viewID string) {
@@ -364,26 +432,41 @@ func (h *MCPAppHost) onSidebarLifecycle(event, viewID, appID string, _ uint64) {
 // the standard CLI/form/agent channel so neither MCP Apps mount nor TS Bridge
 // duplicates that execution (V2-06, V2-24).
 func (h *MCPAppHost) RecordStandardChannelResult(requestID string, res model.CapabilityInvokeResult) {
+	h.RecordStandardChannelResultForObject(requestID, res.ObjectRef, res)
+}
+
+// RecordStandardChannelResultForObject records an operation result along with
+// the caller-requested objectRef (preserved separately in case an MCP tool's
+// ObjectRefField rewrites Result.ObjectRef).
+func (h *MCPAppHost) RecordStandardChannelResultForObject(requestID, requestedObjectRef string, res model.CapabilityInvokeResult) {
 	key := strings.TrimSpace(requestID)
 	if key == "" {
 		return
 	}
 	h.mu.Lock()
-	h.standardRequests[key] = res
+	h.standardRequests[key] = standardChannelRecord{
+		RequestedObjectRef: strings.TrimSpace(requestedObjectRef),
+		Result:             res,
+	}
 	h.mu.Unlock()
 }
 
 // LookupStandardChannelResult reports whether requestID was already executed on
 // the standard channel and returns its recorded result.
 func (h *MCPAppHost) LookupStandardChannelResult(requestID string) (model.CapabilityInvokeResult, bool) {
+	rec, ok := h.lookupStandardChannelRecord(requestID)
+	return rec.Result, ok
+}
+
+func (h *MCPAppHost) lookupStandardChannelRecord(requestID string) (standardChannelRecord, bool) {
 	key := strings.TrimSpace(requestID)
 	if key == "" {
-		return model.CapabilityInvokeResult{}, false
+		return standardChannelRecord{}, false
 	}
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	res, ok := h.standardRequests[key]
-	return res, ok
+	rec, ok := h.standardRequests[key]
+	return rec, ok
 }
 
 // SelectPresentationMode chooses the default presentation tier according to
@@ -486,8 +569,11 @@ func (h *MCPAppHost) SubmitParameterForm(
 	objectRef string,
 	requestID string,
 ) (model.CapabilityInvokeResult, bool, error) {
-	if existing, ok := h.LookupStandardChannelResult(requestID); ok {
-		return existing, true, nil
+	if existing, ok := h.lookupStandardChannelRecord(requestID); ok {
+		if !standardRecordMatchesScope(existing, form.Connection, form.Operation, strings.TrimSpace(objectRef), nil) {
+			return model.CapabilityInvokeResult{}, false, fmt.Errorf("%w: standard_request_id %q belongs to a different operation/object", ErrViewObjectForbidden, requestID)
+		}
+		return existing.Result, true, nil
 	}
 	allowedSet := make(map[string]bool, len(form.Fields))
 	for _, f := range form.Fields {
@@ -519,7 +605,7 @@ func (h *MCPAppHost) SubmitParameterForm(
 		return res, false, err
 	}
 	if requestID != "" {
-		h.RecordStandardChannelResult(requestID, res)
+		h.RecordStandardChannelResultForObject(requestID, strings.TrimSpace(objectRef), res)
 	}
 	return res, false, nil
 }
@@ -533,10 +619,15 @@ func MCPAppSandboxOrigin(connName, resourceURI string) string {
 }
 
 // SanitizeMCPAppHTML wraps a standard MCP Apps `ui://` HTML payload with host
-// CSP enforcement, strips `<base>` / server CSP overrides, and embeds an
-// immutable read-only initial result payload (no IPC tokens or credentials!).
+// CSP enforcement, strips HTML comments, `<base>`, `<meta refresh>`, and server
+// CSP overrides, and embeds an immutable read-only initial result payload (no
+// IPC tokens or credentials!). Stripping comments and rejecting `<head>` tags
+// located after `<body`/`<script`/`<style`/`<textarea`/`<title>` ensures host
+// CSP can never be neutralized via comment or script-string injection (Finding 3).
 func SanitizeMCPAppHTML(rawHTML string, res model.MCPAppResource, initial *model.CapabilityInvokeResult, dark bool) string {
-	cleaned := baseTagStripRe.ReplaceAllString(rawHTML, "")
+	cleaned := htmlCommentRe.ReplaceAllString(rawHTML, "")
+	cleaned = unclosedCommentRe.ReplaceAllString(cleaned, "")
+	cleaned = baseTagStripRe.ReplaceAllString(cleaned, "")
 	cleaned = metaCSPTagRe.ReplaceAllString(cleaned, "")
 	cleaned = metaRefreshTagRe.ReplaceAllString(cleaned, "")
 
@@ -567,7 +658,10 @@ func SanitizeMCPAppHTML(rawHTML string, res model.MCPAppResource, initial *model
 	)
 
 	if loc := headOpenTagRe.FindStringIndex(cleaned); loc != nil {
-		return cleaned[:loc[1]] + "\n" + hostMeta + "\n" + cleaned[loc[1]:]
+		firstNonHead := scriptOrBodyOpenRe.FindStringIndex(cleaned)
+		if firstNonHead == nil || loc[0] < firstNonHead[0] {
+			return cleaned[:loc[1]] + "\n" + hostMeta + "\n" + cleaned[loc[1]:]
+		}
 	}
 	return fmt.Sprintf("<!DOCTYPE html><html><head><meta charset=\"utf-8\">%s</head><body>%s</body></html>", hostMeta, cleaned)
 }
@@ -665,6 +759,9 @@ func (h *MCPAppHost) MountMCPApp(
 			appID = fmt.Sprintf("mcp-app:%s:%s", connName, opName)
 		}
 	}
+	if existingBinding, alreadyOpen := h.sidebar.BindingFor(appID); alreadyOpen {
+		return MCPAppViewRecord{}, nil, fmt.Errorf("%w: app %q is already open as view %s; close before remounting", ErrViewActionForbidden, appID, existingBinding.ViewID)
+	}
 	title := strings.TrimSpace(opts.Title)
 	if title == "" {
 		title = fmt.Sprintf("MCP App · %s/%s", connName, opName)
@@ -674,7 +771,7 @@ func (h *MCPAppHost) MountMCPApp(
 	allowWrite := opts.AllowWrite && !readOnly
 
 	if opts.InitialResult != nil && opts.StandardRequestID != "" {
-		h.RecordStandardChannelResult(opts.StandardRequestID, *opts.InitialResult)
+		h.RecordStandardChannelResultForObject(opts.StandardRequestID, opts.ObjectRef, *opts.InitialResult)
 	}
 
 	var fetched model.MCPAppResource
@@ -933,10 +1030,14 @@ func (h *MCPAppHost) HandleMCPAppToolCall(ctx context.Context, req MCPAppToolCal
 		return model.CapabilityInvokeResult{}, false, fmt.Errorf("%w: object %q not granted to view", ErrViewObjectForbidden, objRef)
 	}
 
-	// Prevent duplicate execution when the standard channel already handled this request (V2-06).
+	// Prevent duplicate execution when the standard channel already handled this request (V2-06),
+	// strictly validating (connection, operation, object_ref) scope to prevent cross-view leaks.
 	if req.StandardRequestID != "" {
-		if existing, seen := h.LookupStandardChannelResult(req.StandardRequestID); seen {
-			return existing, true, nil
+		if existing, seen := h.lookupStandardChannelRecord(req.StandardRequestID); seen {
+			if !standardRecordMatchesScope(existing, connName, opName, objRef, rec.GrantedObjects) {
+				return model.CapabilityInvokeResult{}, false, fmt.Errorf("%w: standard_request_id %q does not match granted tool/object scope", ErrViewObjectForbidden, req.StandardRequestID)
+			}
+			return existing.Result, true, nil
 		}
 	}
 
@@ -973,7 +1074,7 @@ func (h *MCPAppHost) HandleMCPAppToolCall(ctx context.Context, req MCPAppToolCal
 	}
 
 	if req.StandardRequestID != "" {
-		h.RecordStandardChannelResult(req.StandardRequestID, res)
+		h.RecordStandardChannelResultForObject(req.StandardRequestID, objRef, res)
 	}
 	h.updateViewResult(req.ViewID, res)
 	return res, false, nil
@@ -996,6 +1097,16 @@ func (h *MCPAppHost) RefreshMCPAppView(
 	}
 	rec := recPtr.clone()
 	h.mu.Unlock()
+
+	// Never re-mint Core grants or perform capability readback for a revoked or
+	// origin-drifted view (Finding 2).
+	if h.sidebar != nil {
+		b, hasB := h.sidebar.BindingForViewID(rec.ViewID)
+		if !hasB || b.Revoked || (rec.SandboxOrigin != "" && b.Origin != rec.SandboxOrigin) {
+			h.revokeCoreViewGrant(rec.ViewID)
+			return rec, nil, ErrViewChannelRevoked
+		}
+	}
 
 	// 1. Read-only state readback (NEVER replay mutating write!).
 	readOp := rec.ReadbackOperation
@@ -1060,6 +1171,15 @@ func (h *MCPAppHost) RefreshMCPAppView(
 	if err != nil {
 		return rec, nil, err
 	}
+	if snap.Status == ViewStatusDegraded {
+		rec.FallbackActive = true
+		rec.Mode = PresentationReadOnlyFallback
+		if snap.DegradedReason != "" {
+			rec.FallbackReason = snap.DegradedReason
+		}
+		rec.ReadOnly = true
+		rec.AllowWrite = false
+	}
 	rec.RefreshCount++
 	rec.LastCheckedAt = h.now()
 
@@ -1103,6 +1223,9 @@ func (h *MCPAppHost) OnboardExternalPage(
 	appID := strings.TrimSpace(opts.AppID)
 	if appID == "" {
 		return MCPAppViewRecord{}, nil, errors.New("external page app_id is required")
+	}
+	if existingBinding, alreadyOpen := h.sidebar.BindingFor(appID); alreadyOpen {
+		return MCPAppViewRecord{}, nil, fmt.Errorf("%w: app %q is already open as view %s; close before onboarding again", ErrViewActionForbidden, appID, existingBinding.ViewID)
 	}
 	allowedActions := map[ViewAction]bool{
 		ViewActionSelectObject: true,
@@ -1221,6 +1344,16 @@ func (h *MCPAppHost) RefreshExternalPage(
 	}
 	rec := recPtr.clone()
 	h.mu.Unlock()
+
+	// Never re-mint Core grants or execute capability readback for a revoked or
+	// origin-drifted view (Finding 2).
+	if h.sidebar != nil {
+		b, hasB := h.sidebar.BindingForViewID(rec.ViewID)
+		if !hasB || b.Revoked || (rec.SandboxOrigin != "" && b.Origin != rec.SandboxOrigin) {
+			h.revokeCoreViewGrant(rec.ViewID)
+			return rec, nil, ErrViewChannelRevoked
+		}
+	}
 
 	if rec.Trackable && rec.Connection != "" && rec.ReadbackOperation != "" && h.caps != nil {
 		refCaller, gErr := h.ensureCoreViewGrant(rec.ViewID, []model.ActionName{model.ActionAppRefresh}, []string{rec.Connection + "/" + rec.ReadbackOperation})
