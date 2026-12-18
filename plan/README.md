@@ -6,7 +6,7 @@
 |---|---|---|---|
 | 0 | [p0-design/](p0-design/) | 方案讨论：为什么做、做成什么样、不做什么（D1–D38） | 已完成 |
 | 1 | [p1-single-bot/](p1-single-bot/) | 第一个里程碑：单个 bot 的形态，包括主动性 | 已完成（原型验收通过） |
-| 2 | [p2-app-runtime/](p2-app-runtime/) | Dorothy Runtime（桃乐丝运行时）。单 Core、反射、统一会话、模型权限、换段与故障接手（D70–D131，旧稿 D48–D69 已废止） | 设计草案（未施工） |
+| 2 | [p2-app-runtime/](p2-app-runtime/) | Dorothy Runtime（桃乐丝运行时）。单 Core、统一会话、`doro` 权限、反射与 App。[开发顺序](p2-app-runtime/delivery.md)（D70–D143，旧稿 D48–D69 已废止） | 设计草案（未施工） |
 
 ## 约定
 
