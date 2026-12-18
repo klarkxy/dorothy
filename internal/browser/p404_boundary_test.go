@@ -3,6 +3,9 @@ package browser
 import (
 	"context"
 	"errors"
+	"io"
+	"net"
+	"os"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -460,5 +463,265 @@ func TestP404_VerifierRegressions(t *testing.T) {
 	}
 	if okClick, okErr := mgr2.Execute(context.Background(), model.BrowserActionRequest{Action: "click", Target: "btn-1"}); okErr != nil || !okClick.OK {
 		t.Fatalf("expected click to succeed after confirmed snapshot readback, got resp=%+v err=%v", okClick, okErr)
+	}
+}
+
+// TestP404_ReviewFix_TransportErrorsLockSideEffectAndCloseSession verifies that
+// io.ErrUnexpectedEOF, os.ErrClosed, net.ErrClosed, and Windows broken-pipe errors
+// during mutating writes land in SideEffectOutcomeUnknown, set PendingUnknownRequestID,
+// close the broken session, and block replays.
+func TestP404_ReviewFix_TransportErrorsLockSideEffectAndCloseSession(t *testing.T) {
+	cases := []struct {
+		name string
+		err  error
+	}{
+		{name: "unexpected_eof", err: io.ErrUnexpectedEOF},
+		{name: "os_closed", err: os.ErrClosed},
+		{name: "net_closed", err: net.ErrClosed},
+		{name: "windows_pipe_ended", err: errors.New("write |1: The pipe has been ended.")},
+		{name: "windows_pipe_closing", err: errors.New("write |1: The pipe is being closed.")},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var wireCalls atomic.Int32
+			mgr := NewManager(ManagerOptions{DataDir: t.TempDir()})
+			mgr.connectFn = func(_ context.Context) (mcpSession, error) {
+				return &stubMCPSession{
+					onCall: func(name string, args map[string]any) (*mcp.CallToolResult, error) {
+						if name == "browser_type" {
+							wireCalls.Add(1)
+							return nil, tc.err
+						}
+						return &mcp.CallToolResult{
+							Content: []mcp.Content{&mcp.TextContent{Text: "- Page URL: https://work.example/form\n- Page Title: Work"}},
+						}, nil
+					},
+				}, nil
+			}
+			defer mgr.Close()
+
+			reqID := "req-transport-" + tc.name
+			req := model.BrowserActionRequest{
+				Action:    "type",
+				Target:    "input#submit",
+				Text:      "pay-now",
+				Submit:    true,
+				RequestID: reqID,
+			}
+			resp, err := mgr.Execute(context.Background(), req)
+			if !errors.Is(err, ErrActionOutcomeUnknown) || !resp.OutcomeUnknown || !resp.NeedsReadback || resp.ErrorCode != "outcome_unknown_needs_readback" {
+				t.Fatalf("expected OutcomeUnknown+NeedsReadback for %s, got resp=%+v err=%v", tc.name, resp, err)
+			}
+			if mgr.Connected() {
+				t.Fatalf("expected broken session closed for %s", tc.name)
+			}
+			rec, ok := mgr.SideEffectRecord(reqID)
+			if !ok || rec.Status != SideEffectOutcomeUnknown {
+				t.Fatalf("expected SideEffectOutcomeUnknown record, got %+v ok=%v", rec, ok)
+			}
+			tab, ok := mgr.ActiveTab()
+			if !ok || tab.PendingUnknownRequestID != reqID {
+				t.Fatalf("expected PendingUnknownRequestID=%q, got %+v", reqID, tab)
+			}
+			// Replaying the same RequestID after reconnect MUST be blocked.
+			if repResp, repErr := mgr.Execute(context.Background(), req); !errors.Is(repErr, ErrActionOutcomeUnknown) || wireCalls.Load() != 1 {
+				t.Fatalf("expected replay blocked with 1 wire call, got resp=%+v err=%v calls=%d", repResp, repErr, wireCalls.Load())
+			}
+		})
+	}
+}
+
+// TestP404_ReviewFix_ColdStartRecheckValidatesAllActionsViewIDAndOrigin verifies that
+// post-cold-start pre-dispatch re-checks validate ViewID, ExpectedOrigin, TabID, and
+// master takeover across both mutating actions and snapshot/screenshot reads.
+func TestP404_ReviewFix_ColdStartRecheckValidatesAllActionsViewIDAndOrigin(t *testing.T) {
+	// 1. Side view unbound during cold start -> mutating click with old ViewID rejected.
+	mgr1 := NewManager(ManagerOptions{DataDir: t.TempDir()})
+	stub1 := &stubMCPSession{}
+	_, _ = mgr1.BindSideView("tab-0", "view-cold-1")
+	mgr1.connectFn = func(_ context.Context) (mcpSession, error) {
+		mgr1.UnbindSideView("view-cold-1")
+		return stub1, nil
+	}
+	defer mgr1.Close()
+
+	resp1, err1 := mgr1.Execute(context.Background(), model.BrowserActionRequest{
+		Action: "click",
+		Target: "btn-save",
+		TabID:  "tab-0",
+		ViewID: "view-cold-1",
+	})
+	if !errors.Is(err1, ErrViewUnbound) || resp1.ErrorCode != "view_unbound" || stub1.callCount("browser_click") != 0 {
+		t.Fatalf("expected ErrViewUnbound after mid-connect unbind, got resp=%+v err=%v calls=%d", resp1, err1, stub1.callCount("browser_click"))
+	}
+
+	// 2. Active tab/origin changes during cold start -> snapshot carrying old TabID/ExpectedOrigin rejected.
+	mgr2 := NewManager(ManagerOptions{DataDir: t.TempDir()})
+	stub2 := &stubMCPSession{}
+	_, _ = mgr2.SwitchActiveTab("tab-0", "https://work.example/doc", "Doc")
+	// ReleaseControl back to Dot so precheck passes.
+	_, _, _ = mgr2.ReleaseControl(context.Background(), "tab-0", false)
+	mgr2.connectFn = func(_ context.Context) (mcpSession, error) {
+		_, _ = mgr2.SwitchActiveTab("tab-1", "https://secret.example/vault", "Vault")
+		return stub2, nil
+	}
+	defer mgr2.Close()
+
+	resp2, err2 := mgr2.Execute(context.Background(), model.BrowserActionRequest{
+		Action:         "snapshot",
+		TabID:          "tab-0",
+		ExpectedOrigin: "https://work.example",
+	})
+	if !errors.Is(err2, ErrTabMismatch) || resp2.ErrorCode != "tab_mismatch" || stub2.callCount("browser_snapshot") != 0 {
+		t.Fatalf("expected ErrTabMismatch on cold-start snapshot, got resp=%+v err=%v calls=%d", resp2, err2, stub2.callCount("browser_snapshot"))
+	}
+
+	// 3. Same tab origin changes during cold start -> snapshot carrying old ExpectedOrigin rejected.
+	mgr3 := NewManager(ManagerOptions{DataDir: t.TempDir()})
+	stub3 := &stubMCPSession{}
+	_, _ = mgr3.SwitchActiveTab("tab-0", "https://work.example/doc", "Doc")
+	_, _, _ = mgr3.ReleaseControl(context.Background(), "tab-0", false)
+	mgr3.connectFn = func(_ context.Context) (mcpSession, error) {
+		_, _ = mgr3.SwitchActiveTab("tab-0", "https://other.example/login", "Login")
+		return stub3, nil
+	}
+	defer mgr3.Close()
+
+	resp3, err3 := mgr3.Execute(context.Background(), model.BrowserActionRequest{
+		Action:         "snapshot",
+		TabID:          "tab-0",
+		ExpectedOrigin: "https://work.example",
+	})
+	if !errors.Is(err3, ErrOriginMismatch) || resp3.ErrorCode != "origin_mismatch" || stub3.callCount("browser_snapshot") != 0 {
+		t.Fatalf("expected ErrOriginMismatch on cold-start snapshot, got resp=%+v err=%v calls=%d", resp3, err3, stub3.callCount("browser_snapshot"))
+	}
+
+	// 4. Master takes over during cold start -> Dot screenshot rejected before wire dispatch.
+	mgr4 := NewManager(ManagerOptions{DataDir: t.TempDir()})
+	stub4 := &stubMCPSession{}
+	mgr4.connectFn = func(_ context.Context) (mcpSession, error) {
+		_, _ = mgr4.TakeoverControl("tab-0", "master typing password")
+		return stub4, nil
+	}
+	defer mgr4.Close()
+
+	resp4, err4 := mgr4.Execute(context.Background(), model.BrowserActionRequest{
+		Action: "screenshot",
+		TabID:  "tab-0",
+	})
+	if !errors.Is(err4, ErrMasterInControl) || resp4.ErrorCode != "master_in_control" || stub4.callCount("browser_take_screenshot") != 0 {
+		t.Fatalf("expected ErrMasterInControl on cold-start screenshot, got resp=%+v err=%v calls=%d", resp4, err4, stub4.callCount("browser_take_screenshot"))
+	}
+}
+
+// TestP404_ReviewFix_MasterTakeoverReadIsolationReleaseRaceAndStaleTabCleanup verifies:
+// 1) Dot cannot execute snapshot or screenshot during master takeover,
+// 2) ReleaseControl pins TabID & ControlVersion so concurrent re-takeover or tab switch is not overwritten,
+// 3) syncTabStateFromOutput prunes closed tabs and bumps ControlVersion on active tab switch.
+func TestP404_ReviewFix_MasterTakeoverReadIsolationReleaseRaceAndStaleTabCleanup(t *testing.T) {
+	// 1. Read isolation during master takeover.
+	stub := &stubMCPSession{}
+	mgr := NewManager(ManagerOptions{DataDir: t.TempDir()})
+	mgr.connectFn = func(_ context.Context) (mcpSession, error) { return stub, nil }
+	defer mgr.Close()
+
+	_, _ = mgr.Execute(context.Background(), model.BrowserActionRequest{Action: "navigate", URL: "https://login.example/auth"})
+	if _, err := mgr.TakeoverControl("tab-0", "entering password"); err != nil {
+		t.Fatalf("TakeoverControl: %v", err)
+	}
+	if resp, err := mgr.Execute(context.Background(), model.BrowserActionRequest{Action: "snapshot"}); !errors.Is(err, ErrMasterInControl) || resp.ErrorCode != "master_in_control" {
+		t.Fatalf("expected Dot snapshot blocked under master takeover, got resp=%+v err=%v", resp, err)
+	}
+	if resp, err := mgr.Execute(context.Background(), model.BrowserActionRequest{Action: "screenshot"}); !errors.Is(err, ErrMasterInControl) || resp.ErrorCode != "master_in_control" {
+		t.Fatalf("expected Dot screenshot blocked under master takeover, got resp=%+v err=%v", resp, err)
+	}
+	if stub.callCount("browser_snapshot") != 0 || stub.callCount("browser_take_screenshot") != 0 {
+		t.Fatalf("Dot read actions reached Playwright during master takeover: calls=%+v", stub.calls)
+	}
+
+	// 2a. ReleaseControl race: concurrent TakeoverControl during snapshot readback must NOT be overwritten.
+	stub.mu.Lock()
+	stub.onCall = func(name string, args map[string]any) (*mcp.CallToolResult, error) {
+		if name == "browser_snapshot" {
+			_, _ = mgr.TakeoverControl("tab-0", "master re-took control mid-release")
+		}
+		return &mcp.CallToolResult{
+			Content: []mcp.Content{&mcp.TextContent{Text: "- Page URL: https://login.example/auth\n- Page Title: Auth"}},
+		}, nil
+	}
+	stub.mu.Unlock()
+
+	if _, _, err := mgr.ReleaseControl(context.Background(), "", true); !errors.Is(err, ErrControlVersionConflict) {
+		t.Fatalf("expected ErrControlVersionConflict when TakeoverControl raced ReleaseControl, got %v", err)
+	}
+	cur, _ := mgr.ActiveTab()
+	if cur.Controller != ControllerMaster {
+		t.Fatalf("expected tab-0 to remain ControllerMaster after raced ReleaseControl, got %+v", cur)
+	}
+
+	// 2b. ReleaseControl race: concurrent SwitchActiveTab during snapshot readback (with tabID=="") must NOT overwrite new tab or old tab.
+	stub.mu.Lock()
+	stub.onCall = func(name string, args map[string]any) (*mcp.CallToolResult, error) {
+		if name == "browser_snapshot" {
+			_, _ = mgr.SwitchActiveTab("tab-1", "https://bank.example/pay", "Bank")
+		}
+		return &mcp.CallToolResult{
+			Content: []mcp.Content{&mcp.TextContent{Text: "- Page URL: https://login.example/auth\n- Page Title: Auth"}},
+		}, nil
+	}
+	stub.mu.Unlock()
+
+	if _, _, err := mgr.ReleaseControl(context.Background(), "", true); !errors.Is(err, ErrControlVersionConflict) {
+		t.Fatalf("expected ErrControlVersionConflict when SwitchActiveTab raced ReleaseControl, got %v", err)
+	}
+	for _, tab := range mgr.ListManagedTabs() {
+		if tab.Controller != ControllerMaster {
+			t.Fatalf("expected both tab-0 and tab-1 to remain ControllerMaster after raced ReleaseControl, got %+v", tab)
+		}
+	}
+
+	// 3. Stale closed tab cleanup in syncTabStateFromOutput: closing master-held tab-1 in browser unblocks close.
+	// Hand back tab-0 first (without snapshot) so only tab-1 is ControllerMaster.
+	if _, _, err := mgr.ReleaseControl(context.Background(), "tab-0", false); err != nil {
+		t.Fatalf("ReleaseControl tab-0: %v", err)
+	}
+	// Currently tab-1 is active & ControllerMaster -> Dot close is blocked.
+	if resp, err := mgr.Execute(context.Background(), model.BrowserActionRequest{Action: "close"}); !errors.Is(err, ErrMasterInControl) || resp.ErrorCode != "master_in_control" {
+		t.Fatalf("expected close blocked while tab-1 is open under master, got resp=%+v err=%v", resp, err)
+	}
+	// Record tab-0 version before browser_tabs reports tab-1 closed and tab-0 active.
+	var tab0Before ManagedTabState
+	for _, tab := range mgr.ListManagedTabs() {
+		if tab.TabID == "tab-0" {
+			tab0Before = tab
+		}
+	}
+	stub.mu.Lock()
+	stub.onCall = func(name string, args map[string]any) (*mcp.CallToolResult, error) {
+		if name == "browser_tabs" {
+			return &mcp.CallToolResult{
+				Content: []mcp.Content{&mcp.TextContent{Text: "- 0: (current) [Login](https://login.example/auth)"}},
+			}, nil
+		}
+		return &mcp.CallToolResult{
+			Content: []mcp.Content{&mcp.TextContent{Text: "- Page URL: https://login.example/auth\n- Page Title: Login"}},
+		}, nil
+	}
+	stub.mu.Unlock()
+
+	if _, err := mgr.Execute(context.Background(), model.BrowserActionRequest{Action: "tabs"}); err != nil {
+		t.Fatalf("tabs failed: %v", err)
+	}
+	remaining := mgr.ListManagedTabs()
+	if len(remaining) != 1 || remaining[0].TabID != "tab-0" {
+		t.Fatalf("expected closed tab-1 pruned from managed tabs, got %+v", remaining)
+	}
+	if remaining[0].ControlVersion <= tab0Before.ControlVersion {
+		t.Fatalf("expected tab-0 ControlVersion bumped when active tab changed from tab-1 to tab-0: before=%d after=%d", tab0Before.ControlVersion, remaining[0].ControlVersion)
+	}
+	// Now Dot close succeeds cleanly since no open tab is controlled by master.
+	if closeResp, closeErr := mgr.Execute(context.Background(), model.BrowserActionRequest{Action: "close"}); closeErr != nil || !closeResp.OK {
+		t.Fatalf("expected close to succeed after closed master tab pruned, got resp=%+v err=%v", closeResp, closeErr)
 	}
 }

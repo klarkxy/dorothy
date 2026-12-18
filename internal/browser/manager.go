@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -261,48 +262,11 @@ func (m *Manager) Execute(ctx context.Context, req model.BrowserActionRequest) (
 		}
 	}
 
-	// Re-check controller & active tab immediately prior to wire dispatch in case master
-	// took over or switched tabs while Playwright was starting/connecting (V4-04).
-	if isMutatingBrowserAction(action) {
-		m.stateMu.RLock()
-		curTab := m.boundary.tabs[m.boundary.activeTabID]
-		callerRole := BrowserControllerRole(strings.ToLower(strings.TrimSpace(req.CallerController)))
-		if callerRole == "" {
-			callerRole = ControllerDot
-		}
-		var lateErr error
-		var lateCode string
-		var snap ManagedTabState
-		if curTab != nil {
-			snap = cloneManagedTab(*curTab)
-			switch {
-			case curTab.TabID != tabSnap.TabID:
-				lateCode = "tab_mismatch"
-				lateErr = fmt.Errorf("%w: active tab switched from %q to %q before dispatch", ErrTabMismatch, tabSnap.TabID, curTab.TabID)
-			case curTab.Controller == ControllerMaster && callerRole != ControllerMaster:
-				lateCode = "master_in_control"
-				lateErr = fmt.Errorf("%w: master took control of tab %s before dispatch", ErrMasterInControl, curTab.TabID)
-			case curTab.ControlVersion != tabSnap.ControlVersion:
-				lateCode = "control_version_conflict"
-				lateErr = fmt.Errorf("%w: control version changed from %d to %d before dispatch", ErrControlVersionConflict, tabSnap.ControlVersion, curTab.ControlVersion)
-			}
-		}
-		m.stateMu.RUnlock()
-		if lateErr != nil {
-			rollbackInFlight()
-			return model.BrowserActionResponse{
-				OK:             false,
-				Action:         action,
-				URL:            snap.URL,
-				Title:          snap.Title,
-				TabID:          snap.TabID,
-				Origin:         snap.Origin,
-				Controller:     string(snap.Controller),
-				ControlVersion: snap.ControlVersion,
-				NavEpoch:       snap.NavEpoch,
-				ErrorCode:      lateCode,
-			}, lateErr
-		}
+	// Re-check all boundary invariants immediately prior to wire dispatch in case master took over,
+	// switched tabs, navigated cross-origin, or unbound the side view while Playwright was connecting (V4-04).
+	if lateResp, lateErr := m.recheckBoundaryBeforeDispatch(action, req, tabSnap); lateErr != nil {
+		rollbackInFlight()
+		return lateResp, lateErr
 	}
 
 	res, err := sess.CallTool(ctx, &mcp.CallToolParams{
@@ -590,7 +554,7 @@ func FindSystemChrome() string {
 	case "darwin":
 		candidates = append(candidates, "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome")
 		if home, err := os.UserHomeDir(); err == nil && home != "" {
-			candidates = append(candidates, filepath.Join(home, "Applications", "Google Chrome.app", "Contents", "MacOS", "Google Chrome"))
+			candidates = append(candidates, filepath.Join(home, "Applications", "Google Chrome.app", "Contents/MacOS", "Google Chrome"))
 		}
 	default:
 		for _, bin := range []string{"google-chrome", "google-chrome-stable", "chromium", "chromium-browser"} {
@@ -842,11 +806,21 @@ func isConnectionError(err error) bool {
 	if err == nil {
 		return false
 	}
-	if errors.Is(err, mcp.ErrConnectionClosed) || errors.Is(err, io.EOF) {
+	if errors.Is(err, mcp.ErrConnectionClosed) ||
+		errors.Is(err, io.EOF) ||
+		errors.Is(err, io.ErrUnexpectedEOF) ||
+		errors.Is(err, os.ErrClosed) ||
+		errors.Is(err, net.ErrClosed) {
 		return true
 	}
 	msg := strings.ToLower(err.Error())
-	return strings.Contains(msg, "connection closed") || strings.Contains(msg, "broken pipe")
+	return strings.Contains(msg, "connection closed") ||
+		strings.Contains(msg, "broken pipe") ||
+		strings.Contains(msg, "unexpected eof") ||
+		strings.Contains(msg, "the pipe has been ended") ||
+		strings.Contains(msg, "the pipe is being closed") ||
+		strings.Contains(msg, "file already closed") ||
+		strings.Contains(msg, "use of closed network connection")
 }
 
 func isRegularFile(path string) bool {
