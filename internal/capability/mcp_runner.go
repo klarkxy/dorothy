@@ -485,6 +485,7 @@ func parseDiscoveredMCPTool(wrap func(source, content string) string, connName s
 
 	reqKeys := mapKeysSorted(reqSet)
 	propKeys := mapKeysSorted(propSet)
+	uiResourceURI, uiVisibility := extractMCPToolUIMetadata(t.Meta)
 
 	return discoveredToolInfo{
 		meta: model.CapabilityDiscoveredTool{
@@ -493,6 +494,8 @@ func parseDiscoveredMCPTool(wrap func(source, content string) string, connName s
 			RequiredInputKeys:  reqKeys,
 			PropertyKeys:       propKeys,
 			DisallowExtraInput: disallowExtra,
+			UIResourceURI:      uiResourceURI,
+			UIVisibility:       uiVisibility,
 			Untrusted:          true,
 		},
 		requiredKeys:       reqSet,
