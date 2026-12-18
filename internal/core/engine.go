@@ -144,8 +144,10 @@ type Engine struct {
 
 	// dreamMu serializes background dream passes; dreamQueued deduplicates
 	// periodic scheduler enqueues.
-	dreamMu     sync.Mutex
-	dreamQueued atomic.Bool
+	dreamMu       sync.Mutex
+	dreamQueued   atomic.Bool
+	dreamCancelMu sync.Mutex
+	dreamCancel   context.CancelFunc
 
 	wakeQueue chan struct{}
 	wakeTurn  chan struct{}
@@ -731,6 +733,8 @@ func (e *Engine) sendDirectWithCaller(caller model.CallerIdentity, cmd model.Com
 		if cmd.Config == nil {
 			return errors.New("core: config is required")
 		}
+		e.configWriteMu.Lock()
+		defer e.configWriteMu.Unlock()
 		oldCfg := e.getConfig()
 		nextHarness := cmd.Config.Harness.Kind
 		if nextHarness == "" {
@@ -748,6 +752,8 @@ func (e *Engine) sendDirectWithCaller(caller model.CallerIdentity, cmd model.Com
 		if cmd.Harness == nil {
 			return errors.New("core: harness config is required")
 		}
+		e.configWriteMu.Lock()
+		defer e.configWriteMu.Unlock()
 		dec := e.EvaluateModelInvocation(string(cmd.Harness.Kind), cmd.Harness.Model, model.CallPurposeMainChat, nil, "", "", nil)
 		if !dec.Allowed {
 			return fmt.Errorf("%w: %s", ErrModelPolicyBlocked, dec.Reason)
@@ -905,8 +911,24 @@ func (e *Engine) sendDirectWithCaller(caller model.CallerIdentity, cmd model.Com
 	}
 }
 
+func (e *Engine) setDreamCancel(fn context.CancelFunc) {
+	e.dreamCancelMu.Lock()
+	e.dreamCancel = fn
+	e.dreamCancelMu.Unlock()
+}
+
+func (e *Engine) cancelActiveDream() {
+	e.dreamCancelMu.Lock()
+	fn := e.dreamCancel
+	e.dreamCancelMu.Unlock()
+	if fn != nil {
+		fn()
+	}
+}
+
 func (e *Engine) applyConfigUpdate(next model.AppConfig, reason string) error {
 	oldCfg := e.getConfig()
+	next = model.RestoreRedactedSecrets(next, oldCfg)
 	changed, effective := diffConfigFields(oldCfg, next)
 	return e.applyConfigUpdateWithMeta(next, "owner", effective, reason, changed, 0)
 }
