@@ -140,16 +140,20 @@ func (m *Manager) RefreshOperation(ctx context.Context, req model.CapabilityInvo
 }
 
 func (m *Manager) convergeMatchingWaitsOnRefresh(cKey, oKey, objRef string, res model.CapabilityInvokeResult) {
+	resObj := strings.TrimSpace(res.ObjectRef)
+	if resObj == "" {
+		return
+	}
+	if objRef != "" && resObj != objRef {
+		return
+	}
 	m.mu.RLock()
 	var ids []string
 	for _, w := range m.waits {
 		if w.Connection != cKey || w.Operation != oKey || w.Status != "watching" {
 			continue
 		}
-		if objRef != "" && w.ObjectRef != objRef {
-			continue
-		}
-		if objRef == "" && res.ObjectRef != "" && w.ObjectRef != res.ObjectRef {
+		if w.ObjectRef != resObj {
 			continue
 		}
 		ids = append(ids, w.ID)
