@@ -759,6 +759,16 @@ func TestParseReminderSchedule(t *testing.T) {
 		t.Fatalf("unexpected cron parse: fireAt=%v cron=%q err=%v", fireAt, cronExpr, err)
 	}
 
+	fireAt, cronExpr, err = parseReminderSchedule("weekdays 08:00", now)
+	if err != nil || fireAt != nil || cronExpr != "weekdays 08:00" {
+		t.Fatalf("unexpected weekdays parse: fireAt=%v cron=%q err=%v", fireAt, cronExpr, err)
+	}
+
+	fireAt, cronExpr, err = parseReminderSchedule("工作日 08:00", now)
+	if err != nil || fireAt != nil || cronExpr != "weekdays 08:00" {
+		t.Fatalf("unexpected 工作日 parse: fireAt=%v cron=%q err=%v", fireAt, cronExpr, err)
+	}
+
 	if _, _, err := parseReminderSchedule("not-a-time", now); err == nil {
 		t.Fatalf("expected error for invalid schedule")
 	}

@@ -50,30 +50,32 @@ var (
 
 // EngineOptions configures a Dorothy Core Engine instance.
 type EngineOptions struct {
-	Config            model.AppConfig
-	ConfigPath        string
-	DoroBinDir        string
-	NewACPClient      func() acpclient.SessionRunner
-	Browser           browser.BrowserController
-	SchedulerInterval time.Duration
-	Now               func() time.Time
-	DiscoverAgents    func([]model.CustomAgentConfig) []model.DiscoveredAgent
-	ProbeAgent        func(context.Context, acpclient.StartOptions) (acpclient.ProbeResult, error)
+	Config                   model.AppConfig
+	ConfigPath               string
+	DoroBinDir               string
+	NewACPClient             func() acpclient.SessionRunner
+	Browser                  browser.BrowserController
+	SchedulerInterval        time.Duration
+	Now                      func() time.Time
+	DiscoverAgents           func([]model.CustomAgentConfig) []model.DiscoveredAgent
+	ProbeAgent               func(context.Context, acpclient.StartOptions) (acpclient.ProbeResult, error)
+	ReminderExternalNotifier func(context.Context, model.ReminderTrigger) (string, error)
 }
 
 // Engine is the central orchestration runtime for Dorothy Phase 1.
 // It satisfies the UI layer's CoreBridge boundary (Send, Subscribe, Snapshot).
 type Engine struct {
-	standalone        bool
-	ownerToken        string
-	auth              *AuthRegistry
-	doroBinDir        string
-	newACPClient      func() acpclient.SessionRunner
-	browser           browser.BrowserController
-	schedulerInterval time.Duration
-	nowFn             func() time.Time
-	discoverAgents    func([]model.CustomAgentConfig) []model.DiscoveredAgent
-	probeAgent        func(context.Context, acpclient.StartOptions) (acpclient.ProbeResult, error)
+	standalone               bool
+	ownerToken               string
+	auth                     *AuthRegistry
+	doroBinDir               string
+	newACPClient             func() acpclient.SessionRunner
+	browser                  browser.BrowserController
+	schedulerInterval        time.Duration
+	nowFn                    func() time.Time
+	discoverAgents           func([]model.CustomAgentConfig) []model.DiscoveredAgent
+	probeAgent               func(context.Context, acpclient.StartOptions) (acpclient.ProbeResult, error)
+	reminderExternalNotifier func(context.Context, model.ReminderTrigger) (string, error)
 
 	cfgMu      sync.RWMutex
 	cfg        model.AppConfig
@@ -97,6 +99,10 @@ type Engine struct {
 
 	ipcInfoMu sync.RWMutex
 	ipcInfo   model.IPCInfo
+
+	// schedMu serializes reminder reconciliation and due-reminder ticks so
+	// startup recovery and periodic ticks never race on history verification.
+	schedMu sync.Mutex
 
 	// segMu serializes read-modify-write updates to SegmentState so concurrent
 	// NeedsRotation flags from UI edits or dream passes are never clobbered.
@@ -224,23 +230,24 @@ func NewEngine(opts EngineOptions) (*Engine, error) {
 	}
 
 	eng := &Engine{
-		doroBinDir:        strings.TrimSpace(opts.DoroBinDir),
-		newACPClient:      newClient,
-		browser:           br,
-		schedulerInterval: schedInterval,
-		nowFn:             nowFn,
-		discoverAgents:    discoverFn,
-		probeAgent:        probeFn,
-		cfg:               cloneAppConfig(cfg),
-		configPath:        cfgPath,
-		auth:              newAuthRegistry(false, ""),
-		turnPhase:         model.TurnPhaseIdle,
-		probing:           make(map[string]bool),
-		tasks:             make(map[string]model.ManagedTask),
-		msgWorkspaces:     make(map[string]string),
-		wakeQueue:         make(chan struct{}, 1),
-		wakeTurn:          make(chan struct{}, 1),
-		subscribers:       make(map[uint64]chan model.Event),
+		doroBinDir:               strings.TrimSpace(opts.DoroBinDir),
+		newACPClient:             newClient,
+		browser:                  br,
+		schedulerInterval:        schedInterval,
+		nowFn:                    nowFn,
+		discoverAgents:           discoverFn,
+		probeAgent:               probeFn,
+		reminderExternalNotifier: opts.ReminderExternalNotifier,
+		cfg:                      cloneAppConfig(cfg),
+		configPath:               cfgPath,
+		auth:                     newAuthRegistry(false, ""),
+		turnPhase:                model.TurnPhaseIdle,
+		probing:                  make(map[string]bool),
+		tasks:                    make(map[string]model.ManagedTask),
+		msgWorkspaces:            make(map[string]string),
+		wakeQueue:                make(chan struct{}, 1),
+		wakeTurn:                 make(chan struct{}, 1),
+		subscribers:              make(map[uint64]chan model.Event),
 	}
 	eng.driverEpoch.Store(1)
 	return eng, nil
@@ -279,8 +286,9 @@ func (e *Engine) start(ctx context.Context, store *storage.Store) error {
 			return fmt.Errorf("core: open store: %w", err)
 		}
 	}
+	store.SetNowFunc(e.nowFn)
 
-	history, err := storage.NewHistoryLog(filepath.Join(cfg.DataDir, "history"))
+	history, err := storage.NewHistoryLogWithNow(filepath.Join(cfg.DataDir, "history"), e.nowFn)
 	if err != nil {
 		_ = store.Close()
 		e.lifeMu.Unlock()
@@ -380,6 +388,10 @@ func (e *Engine) start(ctx context.Context, store *storage.Store) error {
 	}()
 
 	e.lifeMu.Unlock()
+
+	// Immediately reconcile interrupted reminder triggers and recover any due
+	// reminders missed during downtime according to their MissedPolicy (V2-35).
+	e.checkDueReminders(runCtx, e.now())
 
 	if !e.standalone {
 		// Discover ACP and wake both control and turn queues only in desktop/runtime mode.
@@ -500,13 +512,14 @@ func (e *Engine) Subscribe() (<-chan model.Event, func()) {
 // Snapshot builds a full serializable view of Dorothy's state for UI hydration.
 func (e *Engine) Snapshot() model.StateSnapshot {
 	snap := model.StateSnapshot{
-		Status:     e.runtimeStatus(),
-		Config:     e.getConfig(),
-		Agents:     e.listAgents(),
-		Messages:   []model.HistoryMessage{},
-		Agreements: []model.Agreement{},
-		Cognitions: []model.Cognition{},
-		Reminders:  []model.Reminder{},
+		Status:           e.runtimeStatus(),
+		Config:           e.getConfig(),
+		Agents:           e.listAgents(),
+		Messages:         []model.HistoryMessage{},
+		Agreements:       []model.Agreement{},
+		Cognitions:       []model.Cognition{},
+		Reminders:        []model.Reminder{},
+		ReminderTriggers: []model.ReminderTrigger{},
 	}
 
 	if e.history != nil {
@@ -535,6 +548,9 @@ func (e *Engine) Snapshot() model.StateSnapshot {
 		}
 		if rems, err := e.store.ListReminders(true); err == nil && rems != nil {
 			snap.Reminders = rems
+		}
+		if trigs, err := e.store.ListReminderTriggers("", false); err == nil && trigs != nil {
+			snap.ReminderTriggers = trigs
 		}
 		if dream, err := e.store.GetDreamState(); err == nil {
 			snap.Dream = dream
@@ -709,11 +725,18 @@ func (e *Engine) Send(cmd model.Command) error {
 		return nil
 
 	case model.CmdAddReminder:
-		fireAt, err := e.resolveReminderSchedule(cmd.FireAt, "", cmd.CronExpr)
+		fireAt, tzName, policy, err := e.resolveReminderScheduleWithOptions(cmd.FireAt, "", cmd.CronExpr, cmd.Timezone, cmd.MissedPolicy)
 		if err != nil {
 			return err
 		}
-		rem, err := e.store.AddReminder(cmd.Text, fireAt, cmd.CronExpr)
+		rem, err := e.store.AddReminderWithOptions(model.Reminder{
+			Text:           cmd.Text,
+			FireAt:         fireAt,
+			CronExpr:       cmd.CronExpr,
+			Timezone:       tzName,
+			MissedPolicy:   policy,
+			NeedsInference: cmd.NeedsInference,
+		})
 		if err != nil {
 			return err
 		}
@@ -955,6 +978,9 @@ func (e *Engine) runtimeStatus() model.RuntimeStatus {
 		if waiting, err := e.store.WaitingQueueCount(); err == nil {
 			status.WaitingQueue = waiting
 		}
+		if pendingView, err := e.store.PendingViewReminderCount(); err == nil {
+			status.PendingViewReminders = pendingView
+		}
 	}
 	return status
 }
@@ -972,18 +998,25 @@ func (e *Engine) setLastError(msg string) {
 }
 
 func (e *Engine) broadcast(ev model.Event) {
+	_ = e.broadcastDeliverCount(ev)
+}
+
+func (e *Engine) broadcastDeliverCount(ev model.Event) int {
 	e.subMu.RLock()
 	defer e.subMu.RUnlock()
 	if e.subsClosed {
-		return
+		return 0
 	}
+	delivered := 0
 	for _, ch := range e.subscribers {
 		select {
 		case ch <- ev:
+			delivered++
 		default:
 			// Drop for slow subscribers so Core never blocks on UI.
 		}
 	}
+	return delivered
 }
 
 func (e *Engine) closeSubscribers() {
@@ -1018,16 +1051,26 @@ func (e *Engine) emitMemoryChanged() {
 }
 
 func (e *Engine) emitReminderChanged(rem *model.Reminder) {
+	e.emitReminderChangedWithTrigger(rem, nil)
+}
+
+func (e *Engine) emitReminderChangedWithTrigger(rem *model.Reminder, trig *model.ReminderTrigger) {
 	snap := e.Snapshot()
 	var copyRem *model.Reminder
 	if rem != nil {
 		r := *rem
 		copyRem = &r
 	}
+	var copyTrig *model.ReminderTrigger
+	if trig != nil {
+		t := *trig
+		copyTrig = &t
+	}
 	e.broadcast(model.Event{
 		Kind:      model.EventReminderChanged,
 		Timestamp: e.now().UTC(),
 		Reminder:  copyRem,
+		Trigger:   copyTrig,
 		Snapshot:  &snap,
 	})
 }

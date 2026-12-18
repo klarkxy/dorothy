@@ -393,6 +393,10 @@ func TestReminderCommands(t *testing.T) {
 			_ = json.NewEncoder(w).Encode(model.Reminder{ID: "r2", Status: model.ReminderActive})
 		case r.Method == http.MethodPost && r.URL.Path == "/v1/reminders/r2/delete":
 			_ = json.NewEncoder(w).Encode(model.Reminder{ID: "r2", Status: model.ReminderCancelled})
+		case r.Method == http.MethodGet && r.URL.Path == "/v1/reminders/triggers":
+			_ = json.NewEncoder(w).Encode([]model.ReminderTrigger{{ID: "r2@2026-12-18T00:00:00Z", ReminderID: "r2", Status: model.ReminderTriggerConfirmed, Delivery: model.ReminderDeliveryPendingView}})
+		case r.Method == http.MethodPost && r.URL.Path == "/v1/reminders/triggers/r2@2026-12-18T00:00:00Z/ack":
+			_ = json.NewEncoder(w).Encode(model.ReminderTrigger{ID: "r2@2026-12-18T00:00:00Z", ReminderID: "r2", Status: model.ReminderTriggerConfirmed, Delivery: model.ReminderDeliveryViewed})
 		default:
 			t.Fatalf("unexpected reminder request: %s %s", r.Method, r.URL.String())
 		}
@@ -419,6 +423,14 @@ func TestReminderCommands(t *testing.T) {
 	if r2.CronExpr != "0 9 * * *" || r2.Text != "早报" {
 		t.Fatalf("unexpected reminder add --json-stdin: %+v", r2)
 	}
+	if code, _, errOut := runCLI(t, "", "reminder", "add", "--cron", "0 8 * * 1-5", "--tz", "Asia/Shanghai", "--missed-policy", "catch_up", "--text", "工作日早八"); code != 0 {
+		t.Fatalf("reminder add --tz/--missed-policy failed: code=%d err=%s", code, errOut)
+	}
+	var r3 model.ReminderAddRequest
+	_ = json.Unmarshal((*reqs)[3].Body, &r3)
+	if r3.CronExpr != "0 8 * * 1-5" || r3.Timezone != "Asia/Shanghai" || r3.MissedPolicy != model.ReminderMissedCatchUp {
+		t.Fatalf("unexpected reminder add options: %+v", r3)
+	}
 	if code, _, errOut := runCLI(t, "", "reminder", "pause", "--id", "r2"); code != 0 {
 		t.Fatalf("reminder pause failed: code=%d err=%s", code, errOut)
 	}
@@ -427,6 +439,16 @@ func TestReminderCommands(t *testing.T) {
 	}
 	if code, _, errOut := runCLI(t, "", "reminder", "delete", "--id", "r2"); code != 0 {
 		t.Fatalf("reminder delete failed: code=%d err=%s", code, errOut)
+	}
+	if code, _, errOut := runCLI(t, "", "reminder", "triggers", "--reminder", "r2", "--pending-view"); code != 0 {
+		t.Fatalf("reminder triggers failed: code=%d err=%s", code, errOut)
+	}
+	trigReq := (*reqs)[len(*reqs)-1]
+	if trigReq.Query != "pending_view=true&reminder_id=r2" {
+		t.Fatalf("unexpected reminder triggers query: %q", trigReq.Query)
+	}
+	if code, _, errOut := runCLI(t, "", "reminder", "ack", "--id", "r2@2026-12-18T00:00:00Z"); code != 0 {
+		t.Fatalf("reminder ack failed: code=%d err=%s", code, errOut)
 	}
 }
 

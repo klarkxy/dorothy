@@ -55,6 +55,8 @@ const (
 	ActionReminderPause    ActionName = "reminder.pause"
 	ActionReminderResume   ActionName = "reminder.resume"
 	ActionReminderDelete   ActionName = "reminder.delete"
+	ActionReminderTriggers ActionName = "reminder.triggers"
+	ActionReminderAck      ActionName = "reminder.ack"
 	ActionTaskGet          ActionName = "task.get"
 	ActionTaskReport       ActionName = "task.report"
 	ActionTaskComplete     ActionName = "task.complete"
@@ -105,10 +107,12 @@ var builtinActions = []ActionSpec{
 	{Name: ActionCognitionUpdate, Object: "cognition", Summary: "Update or pin an existing cognition entry", CLIUsage: "doro cognition update --id <id> (--text <text> | --stdin | --file <path> | --json-stdin) [--reason <r>]", HTTPMethod: "POST", HTTPPath: "/v1/cognitions/{id}", Mutating: true, Retry: RetryNonIdempotent},
 	{Name: ActionCognitionRemove, Object: "cognition", Summary: "Deactivate a cognition entry", CLIUsage: "doro cognition remove --id <id>", HTTPMethod: "POST", HTTPPath: "/v1/cognitions/{id}/remove", Mutating: true, Retry: RetryIdempotentWrite},
 	{Name: ActionReminderList, Object: "reminder", Summary: "List scheduled reminders", CLIUsage: "doro reminder list [--all]", HTTPMethod: "GET", HTTPPath: "/v1/reminders", Mutating: false, Retry: RetryIdempotentRead, ResultLimit: 200},
-	{Name: ActionReminderAdd, Object: "reminder", Summary: "Schedule a one-shot or recurring reminder", CLIUsage: "doro reminder add (--when <time> | --cron <expr>) (--text <text> | --stdin | --file <path> | --json-stdin)", HTTPMethod: "POST", HTTPPath: "/v1/reminders", Mutating: true, Retry: RetryNonIdempotent},
+	{Name: ActionReminderAdd, Object: "reminder", Summary: "Schedule a one-shot or recurring reminder", CLIUsage: "doro reminder add (--when <time> | --cron <expr>) [--tz <iana>] [--missed-policy coalesce|skip|catch_up] (--text <text> | --stdin | --file <path> | --json-stdin)", HTTPMethod: "POST", HTTPPath: "/v1/reminders", Mutating: true, Retry: RetryNonIdempotent},
 	{Name: ActionReminderPause, Object: "reminder", Summary: "Pause an active reminder", CLIUsage: "doro reminder pause --id <id>", HTTPMethod: "POST", HTTPPath: "/v1/reminders/{id}/pause", Mutating: true, Retry: RetryIdempotentWrite},
 	{Name: ActionReminderResume, Object: "reminder", Summary: "Resume a paused reminder", CLIUsage: "doro reminder resume --id <id>", HTTPMethod: "POST", HTTPPath: "/v1/reminders/{id}/resume", Mutating: true, Retry: RetryIdempotentWrite},
 	{Name: ActionReminderDelete, Object: "reminder", Summary: "Cancel a reminder", CLIUsage: "doro reminder delete --id <id>", HTTPMethod: "POST", HTTPPath: "/v1/reminders/{id}/delete", Mutating: true, Retry: RetryIdempotentWrite},
+	{Name: ActionReminderTriggers, Object: "reminder", Summary: "List durable reminder trigger records and delivery state", CLIUsage: "doro reminder triggers [--reminder <id>] [--pending-view]", HTTPMethod: "GET", HTTPPath: "/v1/reminders/triggers", Mutating: false, Retry: RetryIdempotentRead, ResultLimit: 200},
+	{Name: ActionReminderAck, Object: "reminder", Summary: "Acknowledge viewing a delivered or pending reminder trigger", CLIUsage: "doro reminder ack --id <trigger-id>", HTTPMethod: "POST", HTTPPath: "/v1/reminders/triggers/{id}/ack", Mutating: true, Retry: RetryIdempotentWrite},
 	{Name: ActionTaskGet, Object: "task", Summary: "Read a managed task within caller scope", HTTPMethod: "GET", HTTPPath: "/v1/tasks/{id}", Mutating: false, Retry: RetryIdempotentRead},
 	{Name: ActionTaskReport, Object: "task", Summary: "Report progress or evidence for an assigned task", HTTPMethod: "POST", HTTPPath: "/v1/tasks/{id}/report", Mutating: true, Retry: RetryIdempotentWrite},
 	{Name: ActionTaskComplete, Object: "task", Summary: "Accept and close a managed task", HTTPMethod: "POST", HTTPPath: "/v1/tasks/{id}/complete", Mutating: true, Retry: RetryIdempotentWrite},
@@ -221,7 +225,7 @@ func DefaultSegmentScope(role SegmentRole, workspace, taskID string) SegmentScop
 				ActionHistoryRecent, ActionHistorySearch, ActionHistoryGet,
 				ActionAgreementList, ActionAgreementAdd, ActionAgreementRemove,
 				ActionCognitionList, ActionCognitionHistory, ActionCognitionAdd, ActionCognitionUpdate, ActionCognitionRemove,
-				ActionReminderList, ActionReminderAdd, ActionReminderPause, ActionReminderResume, ActionReminderDelete,
+				ActionReminderList, ActionReminderAdd, ActionReminderPause, ActionReminderResume, ActionReminderDelete, ActionReminderTriggers, ActionReminderAck,
 				ActionTaskGet, ActionTaskReport, ActionTaskComplete,
 				ActionBrowserAction, ActionSegmentRotate, ActionDreamTrigger,
 			},
@@ -234,7 +238,7 @@ func DefaultSegmentScope(role SegmentRole, workspace, taskID string) SegmentScop
 				ActionHistoryRecent, ActionHistorySearch, ActionHistoryGet,
 				ActionAgreementList,
 				ActionCognitionList, ActionCognitionHistory, ActionCognitionAdd, ActionCognitionUpdate,
-				ActionReminderList, ActionReminderAdd, ActionReminderPause, ActionReminderResume,
+				ActionReminderList, ActionReminderAdd, ActionReminderPause, ActionReminderResume, ActionReminderTriggers, ActionReminderAck,
 				ActionTaskGet, ActionTaskReport, ActionTaskComplete,
 				ActionBrowserAction, ActionSegmentRotate,
 			},

@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"net/http"
 	"reflect"
+	"slices"
 	"strings"
 
 	"dorothy/internal/model"
@@ -487,11 +488,18 @@ func (e *Engine) ExecuteAction(ctx context.Context, caller model.CallerIdentity,
 		if strings.TrimSpace(in.Text) == "" {
 			return model.ActionInvokeResponse{}, &ActionExecError{Status: http.StatusBadRequest, Code: "invalid_request", Message: "reminder text is required"}
 		}
-		fireAt, err := e.resolveReminderSchedule(in.FireAt, in.When, in.CronExpr)
+		fireAt, tzName, policy, err := e.resolveReminderScheduleWithOptions(in.FireAt, in.When, in.CronExpr, in.Timezone, in.MissedPolicy)
 		if err != nil {
 			return model.ActionInvokeResponse{}, &ActionExecError{Status: http.StatusBadRequest, Code: "invalid_schedule", Message: err.Error()}
 		}
-		created, err := e.store.AddReminder(in.Text, fireAt, in.CronExpr)
+		created, err := e.store.AddReminderWithOptions(model.Reminder{
+			Text:           in.Text,
+			FireAt:         fireAt,
+			CronExpr:       in.CronExpr,
+			Timezone:       tzName,
+			MissedPolicy:   policy,
+			NeedsInference: in.NeedsInference,
+		})
 		if err != nil {
 			return model.ActionInvokeResponse{}, &ActionExecError{Status: http.StatusInternalServerError, Code: "storage_error", Message: err.Error()}
 		}
@@ -510,6 +518,7 @@ func (e *Engine) ExecuteAction(ctx context.Context, caller model.CallerIdentity,
 			return model.ActionInvokeResponse{}, &ActionExecError{Status: http.StatusNotFound, Code: "not_found", Message: "reminder not found"}
 		}
 		if before.Status == model.ReminderPaused {
+			_, _ = e.store.CancelReminderFollowUps(targetID, "reminder_paused")
 			return model.ActionInvokeResponse{ID: req.ID, Action: req.Action, Source: source, Changed: false, Data: before}, nil
 		}
 		updated, err := e.store.SetReminderStatus(targetID, model.ReminderPaused)
@@ -519,6 +528,7 @@ func (e *Engine) ExecuteAction(ctx context.Context, caller model.CallerIdentity,
 			}
 			return model.ActionInvokeResponse{}, &ActionExecError{Status: http.StatusInternalServerError, Code: "storage_error", Message: err.Error()}
 		}
+		_, _ = e.store.CancelReminderFollowUps(targetID, "reminder_paused")
 		e.emitReminderChanged(&updated)
 		return model.ActionInvokeResponse{ID: req.ID, Action: req.Action, Source: source, Changed: true, Data: updated}, nil
 
@@ -526,19 +536,35 @@ func (e *Engine) ExecuteAction(ctx context.Context, caller model.CallerIdentity,
 		if targetID == "" {
 			return model.ActionInvokeResponse{}, &ActionExecError{Status: http.StatusBadRequest, Code: "invalid_request", Message: "reminder id is required"}
 		}
-		updated, err := e.resumeReminder(targetID)
+		updated, changed, err := e.resumeReminder(targetID)
 		if err != nil {
 			if errors.Is(err, storage.ErrNotFound) {
 				return model.ActionInvokeResponse{}, &ActionExecError{Status: http.StatusNotFound, Code: "not_found", Message: "reminder not found"}
 			}
+			if errors.Is(err, errReminderNotResumable) {
+				return model.ActionInvokeResponse{}, &ActionExecError{Status: http.StatusConflict, Code: "reminder_not_resumable", Message: err.Error()}
+			}
 			return model.ActionInvokeResponse{}, &ActionExecError{Status: http.StatusBadRequest, Code: "invalid_schedule", Message: err.Error()}
 		}
-		e.emitReminderChanged(&updated)
-		return model.ActionInvokeResponse{ID: req.ID, Action: req.Action, Source: source, Changed: true, Data: updated}, nil
+		if changed {
+			e.emitReminderChanged(&updated)
+		}
+		return model.ActionInvokeResponse{ID: req.ID, Action: req.Action, Source: source, Changed: changed, Data: updated}, nil
 
 	case model.ActionReminderDelete:
 		if targetID == "" {
 			return model.ActionInvokeResponse{}, &ActionExecError{Status: http.StatusBadRequest, Code: "invalid_request", Message: "reminder id is required"}
+		}
+		before, found, err := e.store.GetReminder(targetID)
+		if err != nil {
+			return model.ActionInvokeResponse{}, &ActionExecError{Status: http.StatusInternalServerError, Code: "storage_error", Message: err.Error()}
+		}
+		if !found {
+			return model.ActionInvokeResponse{}, &ActionExecError{Status: http.StatusNotFound, Code: "not_found", Message: "reminder not found"}
+		}
+		if before.Status == model.ReminderCancelled {
+			_, _ = e.store.CancelReminderFollowUps(targetID, "reminder_cancelled")
+			return model.ActionInvokeResponse{ID: req.ID, Action: req.Action, Source: source, Changed: false, Data: before}, nil
 		}
 		updated, err := e.store.SetReminderStatus(targetID, model.ReminderCancelled)
 		if err != nil {
@@ -547,8 +573,67 @@ func (e *Engine) ExecuteAction(ctx context.Context, caller model.CallerIdentity,
 			}
 			return model.ActionInvokeResponse{}, &ActionExecError{Status: http.StatusInternalServerError, Code: "storage_error", Message: err.Error()}
 		}
+		_, _ = e.store.CancelReminderFollowUps(targetID, "reminder_cancelled")
 		e.emitReminderChanged(&updated)
 		return model.ActionInvokeResponse{ID: req.ID, Action: req.Action, Source: source, Changed: true, Data: updated}, nil
+
+	case model.ActionReminderTriggers:
+		var p struct {
+			ReminderID  string `json:"reminder_id"`
+			PendingView bool   `json:"pending_view"`
+		}
+		_ = decodeRawParams(req.Params, &p, false)
+		remID := strings.TrimSpace(p.ReminderID)
+		if remID == "" {
+			remID = targetID
+		}
+		if (caller.Kind == model.CallerAppView || caller.Kind == model.CallerReflexRule) && len(caller.AllowedObjects) > 0 && remID != "" {
+			if !slices.Contains(caller.AllowedObjects, remID) {
+				return model.ActionInvokeResponse{}, &ActionExecError{
+					Status:  http.StatusForbidden,
+					Code:    "target_out_of_scope",
+					Message: fmt.Sprintf("reminder %q is not in %s allowed objects", remID, caller.SourceLabel()),
+				}
+			}
+		}
+		items, err := e.store.ListReminderTriggers(remID, p.PendingView)
+		if err != nil {
+			return model.ActionInvokeResponse{}, &ActionExecError{Status: http.StatusInternalServerError, Code: "storage_error", Message: err.Error()}
+		}
+		if (caller.Kind == model.CallerAppView || caller.Kind == model.CallerReflexRule) && len(caller.AllowedObjects) > 0 {
+			filtered := make([]model.ReminderTrigger, 0, len(items))
+			for _, tr := range items {
+				if slices.Contains(caller.AllowedObjects, tr.ReminderID) || slices.Contains(caller.AllowedObjects, tr.ID) {
+					filtered = append(filtered, tr)
+				}
+			}
+			items = filtered
+		}
+		if items == nil {
+			items = []model.ReminderTrigger{}
+		}
+		return model.ActionInvokeResponse{ID: req.ID, Action: req.Action, Source: source, Data: items}, nil
+
+	case model.ActionReminderAck:
+		if targetID == "" {
+			return model.ActionInvokeResponse{}, &ActionExecError{Status: http.StatusBadRequest, Code: "invalid_request", Message: "trigger id is required"}
+		}
+		updated, changed, err := e.store.AckReminderTriggerViewed(targetID)
+		if err != nil {
+			if errors.Is(err, storage.ErrNotFound) {
+				return model.ActionInvokeResponse{}, &ActionExecError{Status: http.StatusNotFound, Code: "not_found", Message: "reminder trigger not found"}
+			}
+			return model.ActionInvokeResponse{}, &ActionExecError{Status: http.StatusInternalServerError, Code: "storage_error", Message: err.Error()}
+		}
+		if changed {
+			var remPtr *model.Reminder
+			if rem, ok, gErr := e.store.GetReminder(updated.ReminderID); gErr == nil && ok {
+				remPtr = &rem
+			}
+			e.emitReminderChangedWithTrigger(remPtr, &updated)
+			e.emitStatusChanged()
+		}
+		return model.ActionInvokeResponse{ID: req.ID, Action: req.Action, Source: source, Changed: changed, Data: updated}, nil
 
 	case model.ActionTaskGet:
 		e.taskMu.RLock()
