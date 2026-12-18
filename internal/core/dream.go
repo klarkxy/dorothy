@@ -124,9 +124,10 @@ func (e *Engine) TriggerDream(ctx context.Context, force bool) (model.DreamTrigg
 	}
 
 	if err := runner.Start(dreamCtx, acpclient.StartOptions{
-		CWD:          dreamDir,
-		Config:       cfg.Harness,
-		CustomAgents: cfg.CustomAgents,
+		CWD:            dreamDir,
+		Config:         cfg.Harness,
+		CustomAgents:   cfg.CustomAgents,
+		DoroRestricted: true,
 	}); err != nil {
 		return recordFailure(fmt.Errorf("core: start dream acp runner: %w", err))
 	}

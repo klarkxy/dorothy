@@ -30,6 +30,9 @@ Global Flags:
 Commands:
   doro serve
   doro status
+  doro actions
+  doro config get
+  doro config set [--theme <t>] [--font-size <n>] [--address <a>] [--harness <h>] [--model <m>] [--effort <e>]
   doro stop
   doro settings
   doro message (--text <text> | --stdin | --file <path>)
@@ -172,7 +175,18 @@ func consumeLeadingGlobals(args []string, global *ClientConfig) ([]string, bool,
 				return nil, true, nil
 			}
 			i++
-		case "data-dir", "addr", "token":
+		case "restricted":
+			v := true
+			if hasEq {
+				parsed, err := strconv.ParseBool(inlineVal)
+				if err != nil {
+					return nil, false, fmt.Errorf("invalid boolean value for --%s: %q", name, inlineVal)
+				}
+				v = parsed
+			}
+			global.Restricted = v
+			i++
+		case "data-dir", "addr", "token", "as-caller", "as-segment", "workspace":
 			val := inlineVal
 			if !hasEq {
 				if i+1 >= len(args) {
@@ -199,6 +213,12 @@ func applyGlobalFlag(global *ClientConfig, name, val string) {
 		global.Addr = val
 	case "token":
 		global.Token = val
+	case "as-caller":
+		global.AsCaller = val
+	case "as-segment":
+		global.AsSegment = val
+	case "workspace":
+		global.Workspace = val
 	}
 }
 
@@ -222,11 +242,11 @@ func parseFlags(args []string, boolFlags, valueFlags map[string]bool, global *Cl
 		set:    make(map[string]bool),
 	}
 
-	allBool := map[string]bool{"help": true, "h": true}
+	allBool := map[string]bool{"help": true, "h": true, "restricted": true}
 	for k, v := range boolFlags {
 		allBool[k] = v
 	}
-	allVal := map[string]bool{"data-dir": true, "addr": true, "token": true}
+	allVal := map[string]bool{"data-dir": true, "addr": true, "token": true, "as-caller": true, "as-segment": true, "workspace": true}
 	for k, v := range valueFlags {
 		allVal[k] = v
 	}
@@ -258,6 +278,10 @@ func parseFlags(args []string, boolFlags, valueFlags map[string]bool, global *Cl
 				}
 				continue
 			}
+			if name == "restricted" {
+				global.Restricted = val
+				continue
+			}
 			pf.bools[name] = val
 			pf.set[name] = true
 			continue
@@ -272,7 +296,7 @@ func parseFlags(args []string, boolFlags, valueFlags map[string]bool, global *Cl
 				i++
 				val = args[i]
 			}
-			if name == "data-dir" || name == "addr" || name == "token" {
+			if name == "data-dir" || name == "addr" || name == "token" || name == "as-caller" || name == "as-segment" || name == "workspace" {
 				applyGlobalFlag(global, name, val)
 			} else {
 				pf.values[name] = val
@@ -293,6 +317,10 @@ func dispatch(ctx context.Context, cmd string, args []string, global ClientConfi
 		return handleLocalCore(ctx, cmd, args, global, stdin, stdout, stderr)
 	case "status":
 		return handleStatus(ctx, args, global, stdout, stderr)
+	case "actions":
+		return handleActions(ctx, args, global, stdout, stderr)
+	case "config":
+		return handleConfig(ctx, args, global, stdin, stdout, stderr)
 	case "agreement":
 		return handleAgreement(ctx, args, global, stdin, stdout, stderr)
 	case "cognition":
