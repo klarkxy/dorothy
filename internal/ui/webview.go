@@ -921,6 +921,12 @@ func (fi *FakeWebViewInstance) LoadURL(rawURL string) error {
 }
 
 func (fi *FakeWebViewInstance) LoadHTML(markup, baseURL string) error {
+	asyncFinish := false
+	if fi.backend != nil {
+		fi.backend.mu.Lock()
+		asyncFinish = fi.backend.asyncFinishLoad
+		fi.backend.mu.Unlock()
+	}
 	fi.mu.Lock()
 	if fi.destroyed {
 		fi.mu.Unlock()
@@ -932,7 +938,7 @@ func (fi *FakeWebViewInstance) LoadHTML(markup, baseURL string) error {
 	}
 	finish := fi.finishCb
 	fi.mu.Unlock()
-	if finish != nil {
+	if !asyncFinish && finish != nil {
 		finish()
 	}
 	return nil
