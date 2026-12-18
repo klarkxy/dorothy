@@ -38,23 +38,40 @@ var (
 	// ErrIntentCancelled is returned by BeginWriteIntent when an intent with the
 	// same composite key was already cancelled (V2-12).
 	ErrIntentCancelled = errors.New("storage: write intent was cancelled")
+
+	// ErrObjectVersionConflict is returned when an optimistic expected_version check fails (V2-47).
+	ErrObjectVersionConflict = errors.New("storage: object version conflict")
+
+	// ErrRequestIDConflict is returned when a duplicate (client_id, request_id) is reused with different parameters (V2-47).
+	ErrRequestIDConflict = errors.New("storage: request_id already used with different parameters")
+
+	// ErrWorktreeLeaseConflict is returned when a local working copy is already held by another segment or needs verification (D164, V2-49).
+	ErrWorktreeLeaseConflict = errors.New("storage: worktree write lease conflict")
 )
 
 var (
-	bucketAgreements = []byte("agreements")
-	bucketCognitions = []byte("cognitions")
-	bucketReminders  = []byte("reminders")
-	bucketQueue      = []byte("queue")
-	bucketIntents    = []byte("intents")
-	bucketSegment    = []byte("segment")
-	bucketDream      = []byte("dream")
-	bucketMeta       = []byte("meta")
+	bucketAgreements    = []byte("agreements")
+	bucketCognitions    = []byte("cognitions")
+	bucketReminders     = []byte("reminders")
+	bucketQueue         = []byte("queue")
+	bucketIntents       = []byte("intents")
+	bucketSegment       = []byte("segment")
+	bucketDream         = []byte("dream")
+	bucketMeta          = []byte("meta")
+	bucketWorkspaces    = []byte("workspaces")
+	bucketBranches      = []byte("branches")
+	bucketTasks         = []byte("tasks")
+	bucketRequestLedger = []byte("request_ledger")
+	bucketNotifications = []byte("notifications")
 
-	keySeqAgreement = []byte("seq:agreement")
-	keySeqCognition = []byte("seq:cognition")
-	keySeqReminder  = []byte("seq:reminder")
-	keySeqQueue     = []byte("seq:queue")
-	keySeqSegment   = []byte("seq:segment")
+	keySeqAgreement    = []byte("seq:agreement")
+	keySeqCognition    = []byte("seq:cognition")
+	keySeqReminder     = []byte("seq:reminder")
+	keySeqQueue        = []byte("seq:queue")
+	keySeqSegment      = []byte("seq:segment")
+	keySeqWorkspace    = []byte("seq:workspace")
+	keySeqTask         = []byte("seq:task")
+	keySeqNotification = []byte("seq:notification")
 
 	keySegmentCurrent = []byte("current")
 	keyDreamState     = []byte("state")
@@ -69,6 +86,11 @@ var allBuckets = [][]byte{
 	bucketSegment,
 	bucketDream,
 	bucketMeta,
+	bucketWorkspaces,
+	bucketBranches,
+	bucketTasks,
+	bucketRequestLedger,
+	bucketNotifications,
 }
 
 // Store wraps a single-file bbolt database for Dorothy's structured state,

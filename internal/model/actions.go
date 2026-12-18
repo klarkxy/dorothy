@@ -55,9 +55,20 @@ const (
 	ActionReminderPause    ActionName = "reminder.pause"
 	ActionReminderResume   ActionName = "reminder.resume"
 	ActionReminderDelete   ActionName = "reminder.delete"
+	ActionTaskList         ActionName = "task.list"
+	ActionTaskCreate       ActionName = "task.create"
 	ActionTaskGet          ActionName = "task.get"
+	ActionTaskUpdate       ActionName = "task.update"
 	ActionTaskReport       ActionName = "task.report"
 	ActionTaskComplete     ActionName = "task.complete"
+	ActionTaskCancel       ActionName = "task.cancel"
+	ActionWorkspaceList    ActionName = "workspace.list"
+	ActionWorkspaceGet     ActionName = "workspace.get"
+	ActionWorkspaceResolve ActionName = "workspace.resolve"
+	ActionBranchList       ActionName = "branch.list"
+	ActionBranchAdvance    ActionName = "branch.advance"
+	ActionNotificationList ActionName = "notification.list"
+	ActionNotificationAck  ActionName = "notification.ack"
 	ActionBrowserAction    ActionName = "browser.action"
 	ActionSegmentRotate    ActionName = "segment.rotate"
 	ActionDreamTrigger     ActionName = "dream.trigger"
@@ -109,9 +120,20 @@ var builtinActions = []ActionSpec{
 	{Name: ActionReminderPause, Object: "reminder", Summary: "Pause an active reminder", CLIUsage: "doro reminder pause --id <id>", HTTPMethod: "POST", HTTPPath: "/v1/reminders/{id}/pause", Mutating: true, Retry: RetryIdempotentWrite},
 	{Name: ActionReminderResume, Object: "reminder", Summary: "Resume a paused reminder", CLIUsage: "doro reminder resume --id <id>", HTTPMethod: "POST", HTTPPath: "/v1/reminders/{id}/resume", Mutating: true, Retry: RetryIdempotentWrite},
 	{Name: ActionReminderDelete, Object: "reminder", Summary: "Cancel a reminder", CLIUsage: "doro reminder delete --id <id>", HTTPMethod: "POST", HTTPPath: "/v1/reminders/{id}/delete", Mutating: true, Retry: RetryIdempotentWrite},
-	{Name: ActionTaskGet, Object: "task", Summary: "Read a managed task within caller scope", HTTPMethod: "GET", HTTPPath: "/v1/tasks/{id}", Mutating: false, Retry: RetryIdempotentRead},
-	{Name: ActionTaskReport, Object: "task", Summary: "Report progress or evidence for an assigned task", HTTPMethod: "POST", HTTPPath: "/v1/tasks/{id}/report", Mutating: true, Retry: RetryIdempotentWrite},
-	{Name: ActionTaskComplete, Object: "task", Summary: "Accept and close a managed task", HTTPMethod: "POST", HTTPPath: "/v1/tasks/{id}/complete", Mutating: true, Retry: RetryIdempotentWrite},
+	{Name: ActionWorkspaceList, Object: "workspace", Summary: "List local workspaces within caller scope", CLIUsage: "doro workspace list", HTTPMethod: "GET", HTTPPath: "/v1/workspaces", Mutating: false, Retry: RetryIdempotentRead, ResultLimit: 200},
+	{Name: ActionWorkspaceGet, Object: "workspace", Summary: "Read a workspace and its write-lease status by ID", CLIUsage: "doro workspace get --id <ws-id>", HTTPMethod: "GET", HTTPPath: "/v1/workspaces/{id}", Mutating: false, Retry: RetryIdempotentRead},
+	{Name: ActionWorkspaceResolve, Object: "workspace", Summary: "Resolve or implicitly create a workspace for a local path", CLIUsage: "doro workspace resolve --path <dir> [--name <name>]", HTTPMethod: "POST", HTTPPath: "/v1/workspaces/resolve", Mutating: true, Retry: RetryIdempotentWrite},
+	{Name: ActionBranchList, Object: "branch", Summary: "List branch refs and current head segments", CLIUsage: "doro branch list", HTTPMethod: "GET", HTTPPath: "/v1/branches", Mutating: false, Retry: RetryIdempotentRead, ResultLimit: 200},
+	{Name: ActionBranchAdvance, Object: "branch", Summary: "Atomically advance a branch head segment with optimistic ref version", HTTPMethod: "POST", HTTPPath: "/v1/branches/advance", Mutating: true, Retry: RetryIdempotentWrite},
+	{Name: ActionNotificationList, Object: "notification", Summary: "List pending-view or all Core notifications", CLIUsage: "doro notifications list [--all]", HTTPMethod: "GET", HTTPPath: "/v1/notifications/pending", Mutating: false, Retry: RetryIdempotentRead, ResultLimit: 200},
+	{Name: ActionNotificationAck, Object: "notification", Summary: "Acknowledge a pending notification as viewed by master", CLIUsage: "doro notifications ack --id <id>", HTTPMethod: "POST", HTTPPath: "/v1/notifications/{id}/ack", Mutating: true, Retry: RetryIdempotentWrite},
+	{Name: ActionTaskList, Object: "task", Summary: "List managed tasks within caller scope", CLIUsage: "doro task list [--workspace <ws-id>]", HTTPMethod: "GET", HTTPPath: "/v1/tasks", Mutating: false, Retry: RetryIdempotentRead, ResultLimit: 200},
+	{Name: ActionTaskCreate, Object: "task", Summary: "Create a managed task (auto-resolving workspace from path when provided)", CLIUsage: "doro task create --title <t> [--workspace <ws-id>] [--path <dir>] [--branch <ref>]", HTTPMethod: "POST", HTTPPath: "/v1/tasks", Mutating: true, Retry: RetryNonIdempotent},
+	{Name: ActionTaskGet, Object: "task", Summary: "Read a managed task within caller scope", CLIUsage: "doro task get --id <task-id>", HTTPMethod: "GET", HTTPPath: "/v1/tasks/{id}", Mutating: false, Retry: RetryIdempotentRead},
+	{Name: ActionTaskUpdate, Object: "task", Summary: "Update a managed task with optimistic version check", CLIUsage: "doro task update --id <task-id> --expected-version <v> [--status <s>] [--note <n>]", HTTPMethod: "POST", HTTPPath: "/v1/tasks/{id}", Mutating: true, Retry: RetryIdempotentWrite},
+	{Name: ActionTaskReport, Object: "task", Summary: "Report progress or evidence for an assigned task", CLIUsage: "doro task report --id <task-id> --note <n> [--evidence <e>]", HTTPMethod: "POST", HTTPPath: "/v1/tasks/{id}/report", Mutating: true, Retry: RetryIdempotentWrite},
+	{Name: ActionTaskComplete, Object: "task", Summary: "Accept and close a managed task", CLIUsage: "doro task complete --id <task-id>", HTTPMethod: "POST", HTTPPath: "/v1/tasks/{id}/complete", Mutating: true, Retry: RetryIdempotentWrite},
+	{Name: ActionTaskCancel, Object: "task", Summary: "Cancel a managed task", CLIUsage: "doro task cancel --id <task-id>", HTTPMethod: "POST", HTTPPath: "/v1/tasks/{id}/cancel", Mutating: true, Retry: RetryIdempotentWrite},
 	{Name: ActionBrowserAction, Object: "browser", Summary: "Execute a managed Playwright browser action", CLIUsage: "doro browser <subcommand>", HTTPMethod: "POST", HTTPPath: "/v1/browser/action", Mutating: true, Retry: RetryNonIdempotent},
 	{Name: ActionSegmentRotate, Object: "segment", Summary: "Seal or mark the active segment for rotation", CLIUsage: "doro segment rotate [--reason <r>] [--force]", HTTPMethod: "POST", HTTPPath: "/v1/segment/rotate", Mutating: true, Retry: RetryIdempotentWrite},
 	{Name: ActionDreamTrigger, Object: "dream", Summary: "Trigger a read-only dream reflection pass", CLIUsage: "doro dream trigger", HTTPMethod: "POST", HTTPPath: "/v1/dream/trigger", Mutating: true, Retry: RetryNonIdempotent},
@@ -222,7 +244,9 @@ func DefaultSegmentScope(role SegmentRole, workspace, taskID string) SegmentScop
 				ActionAgreementList, ActionAgreementAdd, ActionAgreementRemove,
 				ActionCognitionList, ActionCognitionHistory, ActionCognitionAdd, ActionCognitionUpdate, ActionCognitionRemove,
 				ActionReminderList, ActionReminderAdd, ActionReminderPause, ActionReminderResume, ActionReminderDelete,
-				ActionTaskGet, ActionTaskReport, ActionTaskComplete,
+				ActionWorkspaceList, ActionWorkspaceGet, ActionWorkspaceResolve,
+				ActionBranchList, ActionNotificationList,
+				ActionTaskList, ActionTaskCreate, ActionTaskGet, ActionTaskUpdate, ActionTaskReport, ActionTaskComplete, ActionTaskCancel,
 				ActionBrowserAction, ActionSegmentRotate, ActionDreamTrigger,
 			},
 		}
@@ -235,7 +259,8 @@ func DefaultSegmentScope(role SegmentRole, workspace, taskID string) SegmentScop
 				ActionAgreementList,
 				ActionCognitionList, ActionCognitionHistory, ActionCognitionAdd, ActionCognitionUpdate,
 				ActionReminderList, ActionReminderAdd, ActionReminderPause, ActionReminderResume,
-				ActionTaskGet, ActionTaskReport, ActionTaskComplete,
+				ActionWorkspaceList, ActionWorkspaceGet, ActionBranchList,
+				ActionTaskList, ActionTaskCreate, ActionTaskGet, ActionTaskUpdate, ActionTaskReport, ActionTaskComplete,
 				ActionBrowserAction, ActionSegmentRotate,
 			},
 		}
@@ -247,6 +272,7 @@ func DefaultSegmentScope(role SegmentRole, workspace, taskID string) SegmentScop
 				ActionList, ActionStatusGet,
 				ActionHistoryRecent, ActionHistorySearch, ActionHistoryGet,
 				ActionAgreementList, ActionCognitionList,
+				ActionWorkspaceGet,
 				ActionTaskGet, ActionTaskReport,
 			},
 		}
@@ -418,20 +444,27 @@ type ConfigSetRequest struct {
 }
 
 type ManagedTask struct {
-	ID           string    `json:"id"`
-	Workspace    string    `json:"workspace"`
-	Title        string    `json:"title"`
-	Status       string    `json:"status"`
-	ProgressNote string    `json:"progress_note,omitempty"`
-	Evidence     string    `json:"evidence,omitempty"`
-	UpdatedBy    string    `json:"updated_by,omitempty"`
-	Version      int       `json:"version"`
-	UpdatedAt    time.Time `json:"updated_at"`
+	ID                 string    `json:"id"`
+	Workspace          string    `json:"workspace"`
+	BranchRef          string    `json:"branch_ref,omitempty"`
+	SegmentID          string    `json:"segment_id,omitempty"`
+	WorktreePath       string    `json:"worktree_path,omitempty"`
+	Title              string    `json:"title"`
+	Status             string    `json:"status"`
+	ProgressNote       string    `json:"progress_note,omitempty"`
+	Evidence           string    `json:"evidence,omitempty"`
+	NeedsVerification  bool      `json:"needs_verification,omitempty"`
+	VerificationReason string    `json:"verification_reason,omitempty"`
+	UpdatedBy          string    `json:"updated_by,omitempty"`
+	Version            int       `json:"version"`
+	CreatedAt          time.Time `json:"created_at,omitempty"`
+	UpdatedAt          time.Time `json:"updated_at"`
 }
 
 type TaskReportRequest struct {
-	ProgressNote string `json:"progress_note"`
-	Evidence     string `json:"evidence,omitempty"`
+	ProgressNote    string `json:"progress_note"`
+	Evidence        string `json:"evidence,omitempty"`
+	ExpectedVersion *int   `json:"expected_version,omitempty"`
 }
 
 type DreamCandidateRequest struct {
@@ -456,13 +489,16 @@ type ActionCatalogResponse struct {
 }
 
 type ActionInvokeRequest struct {
-	ID             string          `json:"id,omitempty"`
-	Action         ActionName      `json:"action"`
-	TargetID       string          `json:"target_id,omitempty"`
-	Workspace      string          `json:"workspace,omitempty"`
-	ClaimedCaller  string          `json:"claimed_caller,omitempty"`
-	ClaimedSegment string          `json:"claimed_segment,omitempty"`
-	Params         json.RawMessage `json:"params,omitempty"`
+	ID              string          `json:"id,omitempty"`
+	ClientID        string          `json:"client_id,omitempty"`
+	RequestID       string          `json:"request_id,omitempty"`
+	ExpectedVersion *int64          `json:"expected_version,omitempty"`
+	Action          ActionName      `json:"action"`
+	TargetID        string          `json:"target_id,omitempty"`
+	Workspace       string          `json:"workspace,omitempty"`
+	ClaimedCaller   string          `json:"claimed_caller,omitempty"`
+	ClaimedSegment  string          `json:"claimed_segment,omitempty"`
+	Params          json.RawMessage `json:"params,omitempty"`
 }
 
 type ActionInvokeResponse struct {
@@ -470,6 +506,7 @@ type ActionInvokeResponse struct {
 	Action    ActionName `json:"action"`
 	Source    string     `json:"source"`
 	Changed   bool       `json:"changed"`
+	Replayed  bool       `json:"replayed,omitempty"`
 	Effective string     `json:"effective,omitempty"`
 	Data      any        `json:"data,omitempty"`
 }
