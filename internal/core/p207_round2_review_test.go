@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"os"
 	"testing"
 	"time"
 
@@ -260,5 +261,146 @@ func TestP207_Round2_TakeoverExclusionScopeAndAllowedObjectsBounds(t *testing.T)
 		Params: steerBody,
 	}); stErr == nil || stErr.Code != "workspace_out_of_scope" {
 		t.Fatalf("expected workspace_out_of_scope on cross-ws AppView steer, got %v", stErr)
+	}
+}
+
+
+func TestP207_Round3_DemotedLineageSealTerminalAndMergeDefaultMain(t *testing.T) {
+	eng := newP207Round2TestEngine(t, nil)
+	owner := model.CallerIdentity{Kind: model.CallerOwnerClient, ID: "owner"}
+
+	// 1. Default "main" target check on ActionSegmentMerge for AllowedObjects-restricted caller.
+	wsFork, _, forkErr := eng.ForkSegmentWithGrant(context.Background(), owner, model.SegmentForkRequest{
+		ParentSegmentID: "main",
+		BranchRef:       "branch/proj-r3",
+		Role:            model.SegmentRoleBranch,
+	})
+	if forkErr != nil {
+		t.Fatalf("ForkSegment(branch/proj-r3): %v", forkErr)
+	}
+	sealedSrc, sealErr := eng.SealSegment(owner, model.SegmentSealRequest{
+		SegmentID: wsFork.Segment.SegmentID,
+		Summary:   "ready to merge",
+	})
+	if sealErr != nil {
+		t.Fatalf("SealSegment(branch/proj-r3): %v", sealErr)
+	}
+	// Repeated SealSegment on already-sealed segment must return 409 segment_sealed without duplicating handoff footer.
+	rawBefore, rErr := os.ReadFile(sealedSrc.MarkdownPath)
+	if rErr != nil {
+		t.Fatalf("ReadFile(%s): %v", sealedSrc.MarkdownPath, rErr)
+	}
+	if _, dupErr := eng.SealSegment(owner, model.SegmentSealRequest{
+		SegmentID: sealedSrc.SegmentID,
+		Summary:   "duplicate seal attempt",
+	}); dupErr == nil || dupErr.Code != "segment_sealed" {
+		t.Fatalf("expected 409 segment_sealed on repeated SealSegment, got %v", dupErr)
+	}
+	rawAfter, rErr := os.ReadFile(sealedSrc.MarkdownPath)
+	if rErr != nil {
+		t.Fatalf("ReadFile after dup seal: %v", rErr)
+	}
+	if string(rawBefore) != string(rawAfter) {
+		t.Fatalf("repeated SealSegment mutated sealed Markdown archive on disk")
+	}
+
+	vg, vgErr := eng.auth.IssueViewGrant("view-r3", "", []model.ActionName{model.ActionSegmentMerge}, []string{sealedSrc.SegmentID, "branch/proj-r3"})
+	if vgErr != nil {
+		t.Fatalf("IssueViewGrant: %v", vgErr)
+	}
+	restrictedView := vg.Identity
+	if _, mergeErr := eng.ExecuteAction(context.Background(), restrictedView, model.ActionInvokeRequest{
+		Action:   model.ActionSegmentMerge,
+		TargetID: sealedSrc.SegmentID,
+		Params:   json.RawMessage(`{}`), // omits target_ref -> defaults to "main"
+	}); mergeErr == nil || mergeErr.Code != "target_out_of_scope" {
+		t.Fatalf("expected 403 target_out_of_scope when omitted target_ref defaults to main, got %v", mergeErr)
+	}
+
+	// 2. Cancelled segment must also reject SealSegment without mutating disk status to sealed.
+	cancelFork, _, forkErr := eng.ForkSegmentWithGrant(context.Background(), owner, model.SegmentForkRequest{
+		ParentSegmentID: "main",
+		BranchRef:       "task/cancel-r3",
+		Role:            model.SegmentRoleTask,
+	})
+	if forkErr != nil {
+		t.Fatalf("ForkSegment(task/cancel-r3): %v", forkErr)
+	}
+	if _, cErr := eng.CancelSegment(owner, model.SegmentControlRequest{
+		SegmentID: cancelFork.Segment.SegmentID,
+		Reason:    "aborted",
+	}); cErr != nil {
+		t.Fatalf("CancelSegment: %v", cErr)
+	}
+	if _, sealCancelErr := eng.SealSegment(owner, model.SegmentSealRequest{
+		SegmentID: cancelFork.Segment.SegmentID,
+		Summary:   "try resurrect cancelled as sealed",
+	}); sealCancelErr == nil || sealCancelErr.Code != "segment_sealed" {
+		t.Fatalf("expected 409 segment_sealed on cancelled segment, got %v", sealCancelErr)
+	}
+
+	// 3. Passively demoted background segment cannot steer or mutate post-demotion foreground head or its descendants.
+	wsR3, _, wsErr := eng.ResolveOrCreateWorkspace(model.WorkspaceResolveRequest{RootPath: t.TempDir(), Name: "proj-r3"})
+	if wsErr != nil {
+		t.Fatalf("ResolveOrCreateWorkspace: %v", wsErr)
+	}
+	bFork, bGrant, forkErr := eng.ForkSegmentWithGrant(context.Background(), owner, model.SegmentForkRequest{
+		ParentSegmentID: "main",
+		BranchRef:       "branch/preempt-r3",
+		Role:            model.SegmentRoleBranch,
+		WorkspaceID:     wsR3.ID,
+	})
+	if forkErr != nil {
+		t.Fatalf("ForkSegment(branch/preempt-r3): %v", forkErr)
+	}
+	// Simulate passive preemption of B1 -> B2 becomes active foreground head on branch/preempt-r3.
+	b2Template := model.SegmentNode{
+		Ref:         "branch/preempt-r3",
+		FullRef:     model.FullBranchRef("branch/preempt-r3"),
+		Role:        model.SegmentRoleBranch,
+		Status:      model.SegmentStatusActive,
+		Harness:     bFork.Segment.Harness,
+		Model:       bFork.Segment.Model,
+		Controller:  "dot",
+		Scope:       bFork.Segment.Scope,
+	}
+	b2Template.WorkspaceID = wsR3.ID
+	_, b2Node, _, _, pErr := eng.store.PreemptForegroundSegmentAtomic("branch/preempt-r3", b2Template, wsR3.ID, "msg-preempt")
+	if pErr != nil {
+		t.Fatalf("PreemptForegroundSegmentAtomic: %v", pErr)
+	}
+	postChild, _, forkErr := eng.ForkSegmentWithGrant(context.Background(), owner, model.SegmentForkRequest{
+		ParentSegmentID: b2Node.SegmentID,
+		BranchRef:       "task/post-demote-r3",
+		Role:            model.SegmentRoleTask,
+	})
+	if forkErr != nil {
+		t.Fatalf("ForkSegment(task/post-demote-r3): %v", forkErr)
+	}
+	demotedCaller := model.CallerIdentity{
+		Kind:      model.CallerSegmentAttempt,
+		ID:        bGrant.SegmentID + "/" + bGrant.AttemptID,
+		SegmentID: bGrant.SegmentID,
+		AttemptID: bGrant.AttemptID,
+		Scope:     bGrant.Scope,
+	}
+	if _, stErr := eng.SteerSegment(context.Background(), demotedCaller, model.SegmentSteerRequest{
+		TargetSegmentID: b2Node.SegmentID,
+		Text:            "demoted B1 trying to interrupt active head B2",
+		Interrupt:       true,
+	}); stErr == nil || stErr.Code != "segment_out_of_scope" {
+		t.Fatalf("expected demoted B1 steer on active head B2 to fail with segment_out_of_scope, got %v", stErr)
+	}
+	if _, stChildErr := eng.SteerSegment(context.Background(), demotedCaller, model.SegmentSteerRequest{
+		TargetSegmentID: postChild.Segment.SegmentID,
+		Text:            "demoted B1 trying to steer B2's post-demotion child",
+	}); stChildErr == nil || stChildErr.Code != "segment_out_of_scope" {
+		t.Fatalf("expected demoted B1 steer on post-demotion child to fail with segment_out_of_scope, got %v", stChildErr)
+	}
+	if _, pauseErr := eng.PauseSegment(demotedCaller, model.SegmentControlRequest{
+		SegmentID: b2Node.SegmentID,
+		Reason:    "demoted B1 trying to pause B2",
+	}); pauseErr == nil || pauseErr.Code != "segment_out_of_scope" {
+		t.Fatalf("expected demoted B1 pause on active head B2 to fail with segment_out_of_scope, got %v", pauseErr)
 	}
 }
