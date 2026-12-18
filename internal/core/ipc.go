@@ -37,10 +37,11 @@ func (e *Engine) startIPCLocked(dataDir string) error {
 	}
 
 	info := model.IPCInfo{
-		Addr:      "http://" + ln.Addr().String(),
-		Token:     token,
-		PID:       os.Getpid(),
-		StartedAt: e.now().UTC(),
+		Addr:       "http://" + ln.Addr().String(),
+		Token:      token,
+		PID:        os.Getpid(),
+		InstanceID: e.instanceID,
+		StartedAt:  e.now().UTC(),
 	}
 
 	ipcPath := filepath.Join(dataDir, "ipc.json")
@@ -120,17 +121,27 @@ func (e *Engine) invokeHTTPAction(
 		ws = strings.TrimSpace(r.URL.Query().Get("workspace"))
 	}
 
-	resp, execErr := e.ExecuteAction(r.Context(), caller, model.ActionInvokeRequest{
+	invokeReq := model.ActionInvokeRequest{
 		Action:         action,
 		TargetID:       targetID,
 		Workspace:      ws,
+		ClientID:       strings.TrimSpace(r.Header.Get("X-Doro-Client-ID")),
+		RequestID:      strings.TrimSpace(r.Header.Get("X-Doro-Request-ID")),
 		ClaimedCaller:  r.Header.Get("X-Doro-Caller"),
 		ClaimedSegment: r.Header.Get("X-Doro-Segment"),
 		Params:         rawParams,
-	})
+	}
+	if ev, ok := parseExpectedVersionHeader(r); ok {
+		invokeReq.ExpectedVersion = &ev
+	}
+
+	resp, execErr := e.ExecuteAction(r.Context(), caller, invokeReq)
 	if execErr != nil {
-		writeIPCError(w, execErr.Status, execErr.Code, execErr.Message)
+		writeIPCErrorWithDetails(w, execErr.Status, execErr.Code, execErr.Message, execErr.Details)
 		return
+	}
+	if resp.Replayed {
+		w.Header().Set("X-Doro-Replayed", "true")
 	}
 	if unwrapData {
 		writeIPCJSON(w, successStatus, resp.Data)
@@ -174,6 +185,8 @@ func (e *Engine) registerIPCRoutes(mux *http.ServeMux) {
 		hdrCaller := r.Header.Get("X-Doro-Caller")
 		hdrSegment := r.Header.Get("X-Doro-Segment")
 		hdrWorkspace := strings.TrimSpace(r.Header.Get("X-Doro-Workspace"))
+		hdrClientID := strings.TrimSpace(r.Header.Get("X-Doro-Client-ID"))
+		hdrRequestID := strings.TrimSpace(r.Header.Get("X-Doro-Request-ID"))
 		if spoofErr := e.auth.VerifyIdentityClaims(caller, hdrCaller, hdrSegment); spoofErr != nil {
 			writeIPCError(w, spoofErr.Status, spoofErr.Code, spoofErr.Message)
 			return
@@ -192,10 +205,24 @@ func (e *Engine) registerIPCRoutes(mux *http.ServeMux) {
 		if req.Workspace == "" {
 			req.Workspace = hdrWorkspace
 		}
+		if req.ClientID == "" {
+			req.ClientID = hdrClientID
+		}
+		if req.RequestID == "" {
+			req.RequestID = hdrRequestID
+		}
+		if req.ExpectedVersion == nil {
+			if ev, ok := parseExpectedVersionHeader(r); ok {
+				req.ExpectedVersion = &ev
+			}
+		}
 		resp, execErr := e.ExecuteAction(r.Context(), caller, req)
 		if execErr != nil {
-			writeIPCError(w, execErr.Status, execErr.Code, execErr.Message)
+			writeIPCErrorWithDetails(w, execErr.Status, execErr.Code, execErr.Message, execErr.Details)
 			return
+		}
+		if resp.Replayed {
+			w.Header().Set("X-Doro-Replayed", "true")
 		}
 		writeIPCJSON(w, http.StatusOK, resp)
 	}))
@@ -203,6 +230,7 @@ func (e *Engine) registerIPCRoutes(mux *http.ServeMux) {
 		hdrCaller := r.Header.Get("X-Doro-Caller")
 		hdrSegment := r.Header.Get("X-Doro-Segment")
 		hdrWorkspace := strings.TrimSpace(r.Header.Get("X-Doro-Workspace"))
+		hdrClientID := strings.TrimSpace(r.Header.Get("X-Doro-Client-ID"))
 		if spoofErr := e.auth.VerifyIdentityClaims(caller, hdrCaller, hdrSegment); spoofErr != nil {
 			writeIPCError(w, spoofErr.Status, spoofErr.Code, spoofErr.Message)
 			return
@@ -224,6 +252,9 @@ func (e *Engine) registerIPCRoutes(mux *http.ServeMux) {
 			}
 			if strings.TrimSpace(req.Steps[i].Workspace) == "" && hdrWorkspace != "" {
 				req.Steps[i].Workspace = hdrWorkspace
+			}
+			if strings.TrimSpace(req.Steps[i].ClientID) == "" && hdrClientID != "" {
+				req.Steps[i].ClientID = hdrClientID
 			}
 		}
 		results := e.ExecuteActionSteps(r.Context(), caller, req.Steps, req.ContinueOnError)
@@ -350,6 +381,9 @@ func (e *Engine) registerIPCRoutes(mux *http.ServeMux) {
 		e.invokeHTTPAction(w, r, caller, model.ActionDreamCandidate, "", raw, http.StatusCreated, true)
 	}))
 
+	e.registerClientAndSyncRoutes(mux)
+	e.registerWorkspaceAndTaskRoutes(mux)
+
 	if e.standalone {
 		e.registerLocalRoutes(mux, e.ownerToken)
 	} else {
@@ -377,8 +411,11 @@ func (e *Engine) registerIPCRoutes(mux *http.ServeMux) {
 
 func (e *Engine) handleIPCHealth(w http.ResponseWriter, r *http.Request) {
 	writeIPCJSON(w, http.StatusOK, map[string]any{
-		"ok":  true,
-		"pid": os.Getpid(),
+		"ok":             true,
+		"pid":            os.Getpid(),
+		"instance_id":    e.InstanceID(),
+		"last_event_seq": e.LastEventSeq(),
+		"standalone":     e.standalone,
 	})
 }
 
@@ -464,9 +501,14 @@ func writeIPCJSON(w http.ResponseWriter, status int, v any) {
 }
 
 func writeIPCError(w http.ResponseWriter, status int, code, msg string) {
+	writeIPCErrorWithDetails(w, status, code, msg, nil)
+}
+
+func writeIPCErrorWithDetails(w http.ResponseWriter, status int, code, msg string, details any) {
 	writeIPCJSON(w, status, model.IPCError{
-		Code:  code,
-		Error: msg,
+		Code:    code,
+		Error:   msg,
+		Details: details,
 	})
 }
 

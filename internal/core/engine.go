@@ -56,6 +56,7 @@ type EngineOptions struct {
 	NewACPClient      func() acpclient.SessionRunner
 	Browser           browser.BrowserController
 	SchedulerInterval time.Duration
+	EventBufferSize   int
 	Now               func() time.Time
 	DiscoverAgents    func([]model.CustomAgentConfig) []model.DiscoveredAgent
 	ProbeAgent        func(context.Context, acpclient.StartOptions) (acpclient.ProbeResult, error)
@@ -86,6 +87,7 @@ type Engine struct {
 	lifeMu      sync.Mutex
 	started     bool
 	closed      bool
+	instanceID  string
 	runCtx      context.Context
 	runCancel   context.CancelFunc
 	wg          sync.WaitGroup
@@ -140,10 +142,20 @@ type Engine struct {
 	msgWorkspaces   map[string]string
 	dreamCandidates []map[string]any
 
+	idempMu  sync.Mutex
+	inFlight map[string]*inFlightRequest
+
+	clientsMu    sync.RWMutex
+	nextClientID uint64
+	clients      map[string]*model.ClientSession
+
 	subMu       sync.RWMutex
 	subsClosed  bool
 	nextSubID   uint64
-	subscribers map[uint64]chan model.Event
+	subscribers map[uint64]*eventSubscriber
+	eventSeq    uint64
+	eventLog    []model.Event
+	eventLogCap int
 }
 
 // NewEngine constructs an unstarted Engine with validated options and defaults.
@@ -223,6 +235,11 @@ func NewEngine(opts EngineOptions) (*Engine, error) {
 		probeFn = acpclient.ProbeAgent
 	}
 
+	eventBufCap := opts.EventBufferSize
+	if eventBufCap <= 0 {
+		eventBufCap = defaultEventBufferSize
+	}
+
 	eng := &Engine{
 		doroBinDir:        strings.TrimSpace(opts.DoroBinDir),
 		newACPClient:      newClient,
@@ -238,9 +255,12 @@ func NewEngine(opts EngineOptions) (*Engine, error) {
 		probing:           make(map[string]bool),
 		tasks:             make(map[string]model.ManagedTask),
 		msgWorkspaces:     make(map[string]string),
+		inFlight:          make(map[string]*inFlightRequest),
+		clients:           make(map[string]*model.ClientSession),
 		wakeQueue:         make(chan struct{}, 1),
 		wakeTurn:          make(chan struct{}, 1),
-		subscribers:       make(map[uint64]chan model.Event),
+		subscribers:       make(map[uint64]*eventSubscriber),
+		eventLogCap:       eventBufCap,
 	}
 	eng.driverEpoch.Store(1)
 	return eng, nil
@@ -328,7 +348,8 @@ func (e *Engine) start(ctx context.Context, store *storage.Store) error {
 		e.lifeMu.Unlock()
 		return fmt.Errorf("core: recover processing queue items: %w", err)
 	}
-	if seg, segErr := store.GetSegmentState(); segErr == nil {
+	seg, segErr := store.GetSegmentState()
+	if segErr == nil {
 		if seg.DriverEpoch > e.driverEpoch.Load() {
 			e.driverEpoch.Store(seg.DriverEpoch)
 		}
@@ -340,7 +361,27 @@ func (e *Engine) start(ctx context.Context, store *storage.Store) error {
 	if !e.standalone {
 		_, _ = store.ResumeWaitingQueueItems()
 	}
+	if _, brErr := store.EnsureDefaultBranch(seg.SegmentID); brErr != nil {
+		_ = store.Close()
+		e.lifeMu.Unlock()
+		return fmt.Errorf("core: ensure default main branch: %w", brErr)
+	}
+	if persistedTasks, tErr := store.ListTasks(""); tErr == nil {
+		e.taskMu.Lock()
+		for _, t := range persistedTasks {
+			e.tasks[t.ID] = t
+		}
+		e.taskMu.Unlock()
+	}
 
+	instTok, tokErr := generateHexToken(8)
+	if tokErr != nil {
+		_ = store.Close()
+		e.lifeMu.Unlock()
+		return fmt.Errorf("core: generate instance id: %w", tokErr)
+	}
+
+	e.instanceID = "inst-" + instTok
 	e.store = store
 	e.history = history
 	e.auth = newAuthRegistry(e.standalone, e.ownerToken)
@@ -480,33 +521,34 @@ func (e *Engine) Subscribe() (<-chan model.Event, func()) {
 	}
 	e.nextSubID++
 	id := e.nextSubID
-	e.subscribers[id] = ch
+	e.subscribers[id] = &eventSubscriber{
+		id:         id,
+		ch:         ch,
+		notifiable: true,
+	}
 	e.subMu.Unlock()
 
-	var once sync.Once
-	unsubscribe := func() {
-		once.Do(func() {
-			e.subMu.Lock()
-			if sub, ok := e.subscribers[id]; ok {
-				delete(e.subscribers, id)
-				close(sub)
-			}
-			e.subMu.Unlock()
-		})
-	}
-	return ch, unsubscribe
+	return ch, e.makeUnsubFunc(id)
 }
 
 // Snapshot builds a full serializable view of Dorothy's state for UI hydration.
 func (e *Engine) Snapshot() model.StateSnapshot {
+	instID := e.InstanceID()
+	lastSeq := e.LastEventSeq()
 	snap := model.StateSnapshot{
-		Status:     e.runtimeStatus(),
-		Config:     e.getConfig(),
-		Agents:     e.listAgents(),
-		Messages:   []model.HistoryMessage{},
-		Agreements: []model.Agreement{},
-		Cognitions: []model.Cognition{},
-		Reminders:  []model.Reminder{},
+		InstanceID:           instID,
+		LastEventSeq:         lastSeq,
+		Status:               e.runtimeStatus(),
+		Config:               e.getConfig(),
+		Agents:               e.listAgents(),
+		Messages:             []model.HistoryMessage{},
+		Agreements:           []model.Agreement{},
+		Cognitions:           []model.Cognition{},
+		Reminders:            []model.Reminder{},
+		Branches:             []model.BranchRefState{},
+		Workspaces:           []model.Workspace{},
+		Tasks:                []model.ManagedTask{},
+		PendingNotifications: []model.PendingNotification{},
 	}
 
 	if e.history != nil {
@@ -542,16 +584,63 @@ func (e *Engine) Snapshot() model.StateSnapshot {
 		if seg, err := e.store.GetSegmentState(); err == nil {
 			snap.Segment = seg
 		}
+		if branches, err := e.store.ListBranches(); err == nil && branches != nil {
+			snap.Branches = branches
+		}
+		if workspaces, err := e.store.ListWorkspaces(); err == nil && workspaces != nil {
+			snap.Workspaces = workspaces
+		}
+		if tasks, err := e.store.ListTasks(""); err == nil && tasks != nil {
+			snap.Tasks = tasks
+		}
+		if notifs, err := e.store.ListPendingNotifications(true); err == nil && notifs != nil {
+			snap.PendingNotifications = notifs
+		}
 	}
 	return snap
 }
 
 // Send handles a UI -> Core serializable Command (architecture.md §9.1).
+// When ClientID and RequestID (or ID) are provided on a mutating command, Core
+// deduplicates reconnect retries via the durable request ledger (V2-47).
 func (e *Engine) Send(cmd model.Command) error {
 	if err := e.ensureRunning(); err != nil {
 		return err
 	}
+	reqID := strings.TrimSpace(cmd.RequestID)
+	if reqID == "" {
+		reqID = strings.TrimSpace(cmd.ID)
+	}
+	if strings.TrimSpace(cmd.ClientID) != "" && reqID != "" && cmd.Kind != model.CmdRequestSnapshot {
+		rawCmd, _ := json.Marshal(cmd)
+		_, _, _, execErr := e.executeIdempotent(
+			cmd.ClientID,
+			reqID,
+			"command:"+string(cmd.Kind),
+			cmd.TargetID,
+			cmd.WorkspaceID,
+			cmd.ExpectedVersion,
+			rawCmd,
+			func() (any, int, *ActionExecError) {
+				if err := e.sendDirect(cmd); err != nil {
+					return nil, http.StatusBadRequest, &ActionExecError{
+						Status:  http.StatusBadRequest,
+						Code:    "command_failed",
+						Message: err.Error(),
+					}
+				}
+				return map[string]any{"status": "accepted"}, http.StatusAccepted, nil
+			},
+		)
+		if execErr != nil {
+			return execErr
+		}
+		return nil
+	}
+	return e.sendDirect(cmd)
+}
 
+func (e *Engine) sendDirect(cmd model.Command) error {
 	switch cmd.Kind {
 	case model.CmdSendMessage:
 		text := strings.TrimSpace(cmd.Text)
@@ -566,18 +655,32 @@ func (e *Engine) Send(cmd model.Command) error {
 				return nil
 			}
 		}
+		branchRef := strings.TrimSpace(cmd.BranchRef)
+		if branchRef == "" {
+			branchRef = "main"
+		}
 		seg, _ := e.store.GetSegmentState()
-		msg, err := e.history.Append(model.SpeakerMaster, cmd.Text, seg.SegmentID, "")
+		segID := seg.SegmentID
+		if br, ok, err := e.store.GetBranch(branchRef); err == nil && ok && br.HeadSegmentID != "" {
+			segID = br.HeadSegmentID
+		}
+		msg, err := e.history.Append(model.SpeakerMaster, cmd.Text, segID, "")
 		if err != nil {
 			return fmt.Errorf("core: append master message: %w", err)
 		}
 		if cmdID != "" {
 			_ = e.store.RecordCommandDedup(cmdID, msg.ID)
 		}
+		if ws := strings.TrimSpace(cmd.WorkspaceID); ws != "" {
+			e.TagMessageWorkspace(msg.ID, ws)
+		}
 		e.broadcast(model.Event{
-			Kind:      model.EventMessageAdded,
-			Timestamp: e.now().UTC(),
-			Message:   &msg,
+			Kind:        model.EventMessageAdded,
+			Timestamp:   e.now().UTC(),
+			BranchRef:   branchRef,
+			SegmentID:   segID,
+			WorkspaceID: strings.TrimSpace(cmd.WorkspaceID),
+			Message:     &msg,
 		})
 		if err := e.enqueueMasterMessage(msg.ID, msg.Text); err != nil {
 			return fmt.Errorf("core: enqueue master message: %w", err)
@@ -927,16 +1030,22 @@ func (e *Engine) runtimeStatus() model.RuntimeStatus {
 	agentConnected := activeClient != nil && activeClient.Alive()
 	browserConnected := e.browser != nil && e.browser.Connected()
 
+	connectedClients, notifiableClients := e.ClientCounts()
 	status := model.RuntimeStatus{
-		Busy:             busy,
-		AgentConnected:   agentConnected,
-		AgentStarting:    agentStarting,
-		BrowserConnected: browserConnected,
-		Harness:          cfg.Harness.Kind,
-		Model:            cfg.Harness.Model,
-		TurnPhase:        turnPhase,
-		IPCAddr:          e.IPCInfo().Addr,
-		LastError:        lastErr,
+		InstanceID:        e.InstanceID(),
+		LastEventSeq:      e.LastEventSeq(),
+		ConnectedClients:  connectedClients,
+		NotifiableClients: notifiableClients,
+		ActiveBranchRef:   "main",
+		Busy:              busy,
+		AgentConnected:    agentConnected,
+		AgentStarting:     agentStarting,
+		BrowserConnected:  browserConnected,
+		Harness:           cfg.Harness.Kind,
+		Model:             cfg.Harness.Model,
+		TurnPhase:         turnPhase,
+		IPCAddr:           e.IPCInfo().Addr,
+		LastError:         lastErr,
 	}
 
 	if e.store != nil {
@@ -955,6 +1064,9 @@ func (e *Engine) runtimeStatus() model.RuntimeStatus {
 		if waiting, err := e.store.WaitingQueueCount(); err == nil {
 			status.WaitingQueue = waiting
 		}
+		if pendingNotifs, err := e.store.PendingViewNotificationCount(); err == nil {
+			status.PendingNotifications = pendingNotifs
+		}
 	}
 	return status
 }
@@ -971,21 +1083,6 @@ func (e *Engine) setLastError(msg string) {
 	e.turnMu.Unlock()
 }
 
-func (e *Engine) broadcast(ev model.Event) {
-	e.subMu.RLock()
-	defer e.subMu.RUnlock()
-	if e.subsClosed {
-		return
-	}
-	for _, ch := range e.subscribers {
-		select {
-		case ch <- ev:
-		default:
-			// Drop for slow subscribers so Core never blocks on UI.
-		}
-	}
-}
-
 func (e *Engine) closeSubscribers() {
 	e.subMu.Lock()
 	defer e.subMu.Unlock()
@@ -993,9 +1090,9 @@ func (e *Engine) closeSubscribers() {
 		return
 	}
 	e.subsClosed = true
-	for id, ch := range e.subscribers {
+	for id, sub := range e.subscribers {
 		delete(e.subscribers, id)
-		close(ch)
+		close(sub.ch)
 	}
 }
 
