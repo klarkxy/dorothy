@@ -52,6 +52,7 @@ func handleLocalCore(ctx context.Context, cmd string, args []string, global Clie
 		fmt.Fprintf(stderr, "doro: %v\n", err)
 		return 1
 	}
+	attachCallerHeaders(client, global)
 
 	var method, path string
 	var body any
