@@ -38,6 +38,7 @@ const (
 	ActionAgentList        ActionName = "agent.list"
 	ActionConfigGet        ActionName = "config.get"
 	ActionConfigSet        ActionName = "config.set"
+	ActionMessageWithdraw  ActionName = "message.withdraw"
 	ActionHistoryRecent    ActionName = "history.recent"
 	ActionHistorySearch    ActionName = "history.search"
 	ActionHistoryGet       ActionName = "history.get"
@@ -91,6 +92,7 @@ var builtinActions = []ActionSpec{
 	{Name: ActionAgentList, Object: "agent", Summary: "List discovered local ACP harnesses and models", HTTPMethod: "GET", HTTPPath: "/v1/agents", Mutating: false, Retry: RetryIdempotentRead, ResultLimit: 64},
 	{Name: ActionConfigGet, Object: "config", Summary: "Read redacted Core configuration", CLIUsage: "doro config get", HTTPMethod: "GET", HTTPPath: "/v1/config", Mutating: false, Retry: RetryIdempotentRead},
 	{Name: ActionConfigSet, Object: "config", Summary: "Update Core configuration with secret redaction", CLIUsage: "doro config set [--theme <t>] [--font-size <n>] [--address <a>] [--harness <h>] [--model <m>] [--effort <e>]", HTTPMethod: "POST", HTTPPath: "/v1/config", Mutating: true, Retry: RetryIdempotentWrite},
+	{Name: ActionMessageWithdraw, Object: "message", Summary: "Withdraw a pending, waiting, or in-flight master message", CLIUsage: "doro message withdraw --id <msg-id>", HTTPMethod: "POST", HTTPPath: "/v1/messages/{id}/withdraw", Mutating: true, Retry: RetryIdempotentWrite},
 	{Name: ActionHistoryRecent, Object: "history", Summary: "Read recent conversation turns within allowed scope", CLIUsage: "doro history recent [--limit N]", HTTPMethod: "GET", HTTPPath: "/v1/history/recent", Mutating: false, Retry: RetryIdempotentRead, ResultLimit: 200},
 	{Name: ActionHistorySearch, Object: "history", Summary: "Search conversation history within allowed scope", CLIUsage: "doro history search <query> [--limit N]", HTTPMethod: "GET", HTTPPath: "/v1/history/search", Mutating: false, Retry: RetryIdempotentRead, ResultLimit: 200},
 	{Name: ActionHistoryGet, Object: "history", Summary: "Fetch a history message by ID within allowed scope", CLIUsage: "doro history get <msg-id>", HTTPMethod: "GET", HTTPPath: "/v1/history/msg/{id}", Mutating: false, Retry: RetryIdempotentRead},

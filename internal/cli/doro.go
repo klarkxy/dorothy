@@ -36,6 +36,7 @@ Commands:
   doro stop
   doro settings
   doro message (--text <text> | --stdin | --file <path>)
+  doro message withdraw --id <msg-id>
   doro agreement list [--all]
   doro agreement add --source-msg <id> (--text <text> | --stdin | --file <path> | --json-stdin)
   doro agreement remove --id <id>
@@ -313,7 +314,12 @@ func parseFlags(args []string, boolFlags, valueFlags map[string]bool, global *Cl
 
 func dispatch(ctx context.Context, cmd string, args []string, global ClientConfig, stdin io.Reader, stdout, stderr io.Writer) int {
 	switch cmd {
-	case "serve", "stop", "settings", "message":
+	case "serve", "stop", "settings":
+		return handleLocalCore(ctx, cmd, args, global, stdin, stdout, stderr)
+	case "message":
+		if len(args) > 0 && args[0] == "withdraw" {
+			return handleMessageWithdraw(ctx, args[1:], global, stdout, stderr)
+		}
 		return handleLocalCore(ctx, cmd, args, global, stdin, stdout, stderr)
 	case "status":
 		return handleStatus(ctx, args, global, stdout, stderr)
@@ -339,6 +345,22 @@ func dispatch(ctx context.Context, cmd string, args []string, global ClientConfi
 		fmt.Fprintf(stderr, "doro: unknown command %q (run `doro --help` for usage)\n", cmd)
 		return 2
 	}
+}
+
+func handleMessageWithdraw(ctx context.Context, args []string, global ClientConfig, stdout, stderr io.Writer) int {
+	pf, help, err := parseFlags(args, nil, map[string]bool{"id": true}, &global)
+	if err != nil {
+		return usageErr(stderr, err)
+	}
+	if help {
+		_, _ = io.WriteString(stdout, helpText)
+		return 0
+	}
+	id, err := resolveIDArg(pf, "message withdraw")
+	if err != nil {
+		return usageErr(stderr, err)
+	}
+	return callAndPrint(ctx, global, http.MethodPost, "/v1/messages/"+url.PathEscape(id)+"/withdraw", nil, stdout, stderr)
 }
 
 func handleStatus(ctx context.Context, args []string, global ClientConfig, stdout, stderr io.Writer) int {

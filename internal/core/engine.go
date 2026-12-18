@@ -41,8 +41,11 @@ var (
 	// ErrDriverUnavailable indicates no ACP driver could be started for an inference turn (V2-36).
 	ErrDriverUnavailable = errors.New("core: acp driver unavailable")
 	// ErrStaleTurnEpoch indicates a turn or dream completed after a newer driver/harness switch (V2-37).
-	ErrStaleTurnEpoch     = errors.New("core: stale driver epoch")
-	errQueueItemCancelled = errors.New("core: queue item cancelled")
+	ErrStaleTurnEpoch = errors.New("core: stale driver epoch")
+	// ErrMessageNotWithdrawable is returned when trying to withdraw a message that was already delivered.
+	ErrMessageNotWithdrawable = errors.New("core: message already delivered and cannot be withdrawn")
+	errStaleBeforeDispatch    = errors.New("core: stale driver epoch before dispatch")
+	errQueueItemCancelled     = errors.New("core: queue item cancelled")
 )
 
 // EngineOptions configures a Dorothy Core Engine instance.
@@ -100,8 +103,9 @@ type Engine struct {
 	segMu sync.Mutex
 
 	// acpMu serializes main-session ACP lifecycle and prompt execution.
-	acpMu     sync.Mutex
-	acpClient acpclient.SessionRunner
+	acpMu          sync.Mutex
+	acpClient      acpclient.SessionRunner
+	acpClientEpoch uint64
 
 	// driverEpoch increments monotonically on every harness/workspace switch so
 	// stale late callbacks from an old driver can never overwrite new state (V2-37).
@@ -116,8 +120,12 @@ type Engine struct {
 	activeClient    acpclient.SessionRunner
 	activeSessionID string
 	activeMsgID     string
+	activeTurnEpoch uint64
 	turnCancel      context.CancelFunc
 	lastError       string
+
+	// sendDedupMu serializes CmdSendMessage deduplication when Command.ID is supplied.
+	sendDedupMu sync.Mutex
 
 	// dreamMu serializes background dream passes; dreamQueued deduplicates
 	// periodic scheduler enqueues.
@@ -293,16 +301,25 @@ func (e *Engine) start(ctx context.Context, store *storage.Store) error {
 		if item.Kind != model.QueueMasterMessage || strings.TrimSpace(item.RefID) == "" || history == nil {
 			return false, ""
 		}
-		msgs, err := history.Since(item.RefID, 10)
+		msgs, err := history.Since(item.RefID, 1000)
 		if err != nil {
 			return false, ""
 		}
+		// Pass 1: exact explicit ReplyToMsgID correlation (immune to interleaved
+		// back-to-back master messages like M1 -> M2 -> D1(reply_to=M1)).
 		for _, m := range msgs {
-			if m.Speaker == model.SpeakerDot {
+			if m.Speaker == model.SpeakerDot && m.ReplyToMsgID == item.RefID {
 				return true, m.ID
 			}
+		}
+		// Pass 2: legacy fallback only for Dot messages written without ReplyToMsgID
+		// that immediately follow item.RefID before any subsequent master message.
+		for _, m := range msgs {
 			if m.Speaker == model.SpeakerMaster && m.ID != item.RefID {
 				break
+			}
+			if m.Speaker == model.SpeakerDot && m.ReplyToMsgID == "" {
+				return true, m.ID
 			}
 		}
 		return false, ""
@@ -311,8 +328,17 @@ func (e *Engine) start(ctx context.Context, store *storage.Store) error {
 		e.lifeMu.Unlock()
 		return fmt.Errorf("core: recover processing queue items: %w", err)
 	}
-	if seg, segErr := store.GetSegmentState(); segErr == nil && seg.DriverEpoch > e.driverEpoch.Load() {
-		e.driverEpoch.Store(seg.DriverEpoch)
+	if seg, segErr := store.GetSegmentState(); segErr == nil {
+		if seg.DriverEpoch > e.driverEpoch.Load() {
+			e.driverEpoch.Store(seg.DriverEpoch)
+		}
+		if seg.TurnPhase != "" && seg.TurnPhase != model.TurnPhaseIdle {
+			seg.TurnPhase = model.TurnPhaseIdle
+			_ = store.SaveSegmentState(seg)
+		}
+	}
+	if !e.standalone {
+		_, _ = store.ResumeWaitingQueueItems()
 	}
 
 	e.store = store
@@ -485,7 +511,19 @@ func (e *Engine) Snapshot() model.StateSnapshot {
 
 	if e.history != nil {
 		if msgs, err := e.history.Recent(defaultSnapshotMessages); err == nil && msgs != nil {
-			snap.Messages = msgs
+			withdrawn := e.withdrawnRefIDs()
+			if len(withdrawn) > 0 {
+				filtered := make([]model.HistoryMessage, 0, len(msgs))
+				for _, m := range msgs {
+					if _, isWithdrawn := withdrawn[m.ID]; isWithdrawn {
+						continue
+					}
+					filtered = append(filtered, m)
+				}
+				snap.Messages = filtered
+			} else {
+				snap.Messages = msgs
+			}
 		}
 	}
 	if e.store != nil {
@@ -520,10 +558,21 @@ func (e *Engine) Send(cmd model.Command) error {
 		if text == "" {
 			return errors.New("core: message text must not be empty")
 		}
+		cmdID := strings.TrimSpace(cmd.ID)
+		if cmdID != "" {
+			e.sendDedupMu.Lock()
+			defer e.sendDedupMu.Unlock()
+			if existingMsgID, ok, err := e.store.GetCommandDedup(cmdID); err == nil && ok && existingMsgID != "" {
+				return nil
+			}
+		}
 		seg, _ := e.store.GetSegmentState()
 		msg, err := e.history.Append(model.SpeakerMaster, cmd.Text, seg.SegmentID, "")
 		if err != nil {
 			return fmt.Errorf("core: append master message: %w", err)
+		}
+		if cmdID != "" {
+			_ = e.store.RecordCommandDedup(cmdID, msg.ID)
 		}
 		e.broadcast(model.Event{
 			Kind:      model.EventMessageAdded,
@@ -756,7 +805,16 @@ func (e *Engine) applyConfigUpdate(next model.AppConfig, reason string) error {
 	e.cfg = cloneAppConfig(next)
 	e.cfgMu.Unlock()
 
-	harnessChanged := !reflect.DeepEqual(oldCfg.Harness, next.Harness) || oldCfg.WorkspaceDir != next.WorkspaceDir
+	// Only driver/model/command/env/workspace changes switch the running ACP
+	// process and bump driverEpoch; next-turn-only fields such as Harness.Effort
+	// must not cancel an active turn (V2-37).
+	harnessChanged := oldCfg.Harness.Kind != next.Harness.Kind ||
+		oldCfg.Harness.Model != next.Harness.Model ||
+		!reflect.DeepEqual(oldCfg.Harness.Command, next.Harness.Command) ||
+		!reflect.DeepEqual(oldCfg.Harness.ExtraEnv, next.Harness.ExtraEnv) ||
+		oldCfg.Harness.MagpieURL != next.Harness.MagpieURL ||
+		oldCfg.Harness.MagpieKeyEnv != next.Harness.MagpieKeyEnv ||
+		oldCfg.WorkspaceDir != next.WorkspaceDir
 	if harnessChanged {
 		rotReason := reason
 		if oldCfg.Harness.Kind != next.Harness.Kind {
@@ -764,20 +822,26 @@ func (e *Engine) applyConfigUpdate(next model.AppConfig, reason string) error {
 		}
 		newEpoch := e.driverEpoch.Add(1)
 		if _, err := e.updateSegmentState(func(st *model.SegmentState) {
+			st.ACPSessionID = ""
 			st.NeedsRotation = true
 			st.RotationReason = rotReason
 			st.DriverEpoch = newEpoch
 		}); err != nil {
 			return err
 		}
-		// Cancel any in-flight turn from the superseded driver epoch immediately
-		// without blocking config acknowledgement (V2-37).
-		e.cancelCurrentTurn()
+		// Cancel only an in-flight turn from a superseded driver epoch without
+		// blocking config acknowledgement (V2-37).
+		e.cancelTurnForOlderEpoch(newEpoch)
 		if e.acpMu.TryLock() {
-			_ = e.closeACPClientLocked()
+			if e.acpClient != nil && e.acpClientEpoch < newEpoch {
+				if seg, segErr := e.store.GetSegmentState(); segErr == nil && seg.SegmentID != "" && e.auth != nil {
+					e.auth.RevokeAttempt(seg.SegmentID, "")
+				}
+				_ = e.closeACPClientLocked()
+			}
 			e.acpMu.Unlock()
 		} else {
-			_ = e.enqueueSwitchHarness(rotReason)
+			_ = e.enqueueSwitchHarness(rotReason, newEpoch)
 		}
 		if e.store != nil {
 			if resumed, rErr := e.store.ResumeWaitingQueueItems(); rErr == nil && resumed > 0 {
@@ -1003,9 +1067,10 @@ func (e *Engine) CanPreemptActiveTurn(role model.WakeupRole) bool {
 	return e.TurnPhase() == model.TurnPhaseStreamingDebounce
 }
 
-// WithdrawPendingMessage cancels a queued or waiting master message by its
-// msg_id without blocking on any active model turn (V2-36). If the active turn
-// is currently processing msgID, it is cancelled immediately.
+// WithdrawPendingMessage cancels a queued, waiting, or in-flight master message
+// by its msg_id without blocking on any active model turn (V2-36). Returns
+// storage.ErrNotFound for unknown IDs and ErrMessageNotWithdrawable if the
+// message was already delivered.
 func (e *Engine) WithdrawPendingMessage(msgID string) error {
 	if err := e.ensureRunning(); err != nil {
 		return err
@@ -1014,17 +1079,52 @@ func (e *Engine) WithdrawPendingMessage(msgID string) error {
 	if msgID == "" {
 		return errors.New("core: target_id (msg_id) is required")
 	}
-	if _, err := e.store.CancelQueueItemByRef(msgID, "withdrawn_by_master"); err != nil {
+	cancelled, err := e.store.CancelQueueItemByRef(msgID, "withdrawn_by_master")
+	if err != nil {
 		return err
 	}
 	e.turnMu.RLock()
 	matchesActive := e.activeMsgID == msgID
 	e.turnMu.RUnlock()
+	if cancelled == 0 && !matchesActive {
+		status, found, sErr := e.store.QueueStatusByRef(msgID)
+		if sErr != nil {
+			return sErr
+		}
+		if !found {
+			return storage.ErrNotFound
+		}
+		if status == model.QueueCancelled {
+			return nil
+		}
+		return ErrMessageNotWithdrawable
+	}
 	if matchesActive {
 		e.cancelCurrentTurn()
 	}
 	e.emitStatusChanged()
 	return nil
+}
+
+func (e *Engine) withdrawnRefIDs() map[string]struct{} {
+	if e.store == nil {
+		return nil
+	}
+	refs, err := e.store.CancelledRefIDs()
+	if err != nil {
+		return nil
+	}
+	return refs
+}
+
+func (e *Engine) isMessageWithdrawn(msgID string) bool {
+	msgID = strings.TrimSpace(msgID)
+	if msgID == "" {
+		return false
+	}
+	refs := e.withdrawnRefIDs()
+	_, ok := refs[msgID]
+	return ok
 }
 
 // NotifyDriverAvailable resumes all queue items parked in waiting_driver state
@@ -1045,15 +1145,17 @@ func (e *Engine) NotifyDriverAvailable() (int, error) {
 }
 
 // BeginWriteIntent records a durable write intent before dispatch and advances
-// an active streaming_debounce turn into constructing phase (V2-12, D163).
+// an active streaming_debounce turn into constructing phase only once persisted (V2-12, D163).
 func (e *Engine) BeginWriteIntent(rec model.WriteIntentRecord) (model.WriteIntentRecord, error) {
 	if err := e.ensureRunning(); err != nil {
 		return model.WriteIntentRecord{}, err
 	}
-	if e.TurnPhase() == model.TurnPhaseStreamingDebounce {
-		e.setTurnPhase(model.TurnPhaseConstructing)
+	created, err := e.store.BeginWriteIntent(rec)
+	if err != nil {
+		return model.WriteIntentRecord{}, err
 	}
-	return e.store.BeginWriteIntent(rec)
+	e.transitionTurnPhase(model.TurnPhaseStreamingDebounce, model.TurnPhaseConstructing)
+	return created, nil
 }
 
 // MarkWriteIntentDispatched transitions a pending write intent to dispatched_unverified.

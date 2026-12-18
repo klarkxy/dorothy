@@ -57,6 +57,7 @@ type HistoryMessage struct {
 	Tools          []ToolStep  `json:"tools,omitempty"`
 	ReminderID     string      `json:"reminder_id,omitempty"`
 	RotationReason string      `json:"rotation_reason,omitempty"`
+	ReplyToMsgID   string      `json:"reply_to_msg_id,omitempty"`
 }
 
 // HistorySearchHit represents a match returned by history search across daily markdown files.

@@ -248,6 +248,9 @@ func (e *Engine) registerIPCRoutes(mux *http.ServeMux) {
 		}
 		e.invokeHTTPAction(w, r, caller, model.ActionConfigSet, "", raw, http.StatusOK, false)
 	}))
+	mux.HandleFunc("POST /v1/messages/{id}/withdraw", e.withCallerAuth(func(w http.ResponseWriter, r *http.Request, caller model.CallerIdentity) {
+		e.invokeHTTPAction(w, r, caller, model.ActionMessageWithdraw, r.PathValue("id"), nil, http.StatusOK, false)
+	}))
 
 	mux.HandleFunc("GET /v1/agreements", e.withCallerAuth(func(w http.ResponseWriter, r *http.Request, caller model.CallerIdentity) {
 		e.invokeHTTPAction(w, r, caller, model.ActionAgreementList, "", map[string]bool{"all": parseBoolQuery(r, "all")}, http.StatusOK, true)

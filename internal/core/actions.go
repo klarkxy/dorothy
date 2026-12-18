@@ -198,6 +198,31 @@ func (e *Engine) ExecuteAction(ctx context.Context, caller model.CallerIdentity,
 			ID: req.ID, Action: req.Action, Source: source, Changed: true, Effective: effective, Data: view,
 		}, nil
 
+	case model.ActionMessageWithdraw:
+		if targetID == "" {
+			return model.ActionInvokeResponse{}, &ActionExecError{Status: http.StatusBadRequest, Code: "invalid_request", Message: "message id is required"}
+		}
+		if err := e.WithdrawPendingMessage(targetID); err != nil {
+			switch {
+			case errors.Is(err, storage.ErrNotFound):
+				return model.ActionInvokeResponse{}, &ActionExecError{Status: http.StatusNotFound, Code: "not_found", Message: "message not found in queue"}
+			case errors.Is(err, ErrMessageNotWithdrawable):
+				return model.ActionInvokeResponse{}, &ActionExecError{Status: http.StatusConflict, Code: "not_withdrawable", Message: err.Error()}
+			default:
+				return model.ActionInvokeResponse{}, &ActionExecError{Status: http.StatusInternalServerError, Code: "withdraw_error", Message: err.Error()}
+			}
+		}
+		return model.ActionInvokeResponse{
+			ID:      req.ID,
+			Action:  req.Action,
+			Source:  source,
+			Changed: true,
+			Data: map[string]any{
+				"msg_id": targetID,
+				"status": "withdrawn",
+			},
+		}, nil
+
 	case model.ActionHistoryRecent:
 		var p struct {
 			Limit int `json:"limit"`
@@ -214,8 +239,12 @@ func (e *Engine) ExecuteAction(ctx context.Context, caller model.CallerIdentity,
 		if err != nil {
 			return model.ActionInvokeResponse{}, &ActionExecError{Status: http.StatusInternalServerError, Code: "history_error", Message: err.Error()}
 		}
+		withdrawn := e.withdrawnRefIDs()
 		filtered := make([]model.HistoryMessage, 0, len(msgs))
 		for _, m := range msgs {
+			if _, isWithdrawn := withdrawn[m.ID]; isWithdrawn {
+				continue
+			}
 			if e.messageAllowedForCaller(caller, m.ID, targetWS) {
 				filtered = append(filtered, m)
 			}
@@ -244,8 +273,12 @@ func (e *Engine) ExecuteAction(ctx context.Context, caller model.CallerIdentity,
 		if err != nil {
 			return model.ActionInvokeResponse{}, &ActionExecError{Status: http.StatusInternalServerError, Code: "history_error", Message: err.Error()}
 		}
+		withdrawn := e.withdrawnRefIDs()
 		filtered := make([]model.HistorySearchHit, 0, len(hits))
 		for _, h := range hits {
+			if _, isWithdrawn := withdrawn[h.MsgID]; isWithdrawn {
+				continue
+			}
 			if e.messageAllowedForCaller(caller, h.MsgID, targetWS) {
 				filtered = append(filtered, h)
 				if len(filtered) >= limit {
@@ -261,6 +294,9 @@ func (e *Engine) ExecuteAction(ctx context.Context, caller model.CallerIdentity,
 		}
 		if !e.messageAllowedForCaller(caller, targetID, targetWS) {
 			return model.ActionInvokeResponse{}, &ActionExecError{Status: http.StatusForbidden, Code: "workspace_out_of_scope", Message: "history message belongs to an unauthorized workspace"}
+		}
+		if e.isMessageWithdrawn(targetID) {
+			return model.ActionInvokeResponse{}, &ActionExecError{Status: http.StatusNotFound, Code: "not_found", Message: "history message was withdrawn"}
 		}
 		msg, found, err := e.history.GetByID(targetID)
 		if err != nil {
@@ -296,6 +332,9 @@ func (e *Engine) ExecuteAction(ctx context.Context, caller model.CallerIdentity,
 		sourceID := strings.TrimSpace(in.SourceMsgID)
 		if sourceID == "" {
 			return model.ActionInvokeResponse{}, &ActionExecError{Status: http.StatusBadRequest, Code: "invalid_source_msg", Message: "source_msg_id is required"}
+		}
+		if e.isMessageWithdrawn(sourceID) {
+			return model.ActionInvokeResponse{}, &ActionExecError{Status: http.StatusBadRequest, Code: "invalid_source_msg", Message: "source_msg_id was withdrawn and cannot back an agreement"}
 		}
 		srcMsg, err := e.history.VerifyMasterMessage(sourceID)
 		if err != nil {
