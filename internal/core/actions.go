@@ -144,15 +144,15 @@ func (e *Engine) ExecuteAction(ctx context.Context, caller model.CallerIdentity,
 		}
 	}
 
+	authTargetID := targetID
 	if spec.Object == "app" {
 		var capAuthErr *ActionExecError
-		targetID, targetWS, capAuthErr = e.resolveCapabilityAuthContext(caller, req, targetID, targetWS)
+		authTargetID, targetWS, capAuthErr = e.resolveCapabilityAuthContext(caller, req, targetID, targetWS)
 		if capAuthErr != nil {
 			return model.ActionInvokeResponse{}, capAuthErr
 		}
 	}
 
-	authTargetID := targetID
 	if req.Action == model.ActionReminderAck && targetID != "" &&
 		(caller.Kind == model.CallerAppView || caller.Kind == model.CallerReflexRule) &&
 		len(caller.AllowedObjects) > 0 && !slices.Contains(caller.AllowedObjects, targetID) {
