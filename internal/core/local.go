@@ -111,13 +111,14 @@ func (e *Engine) registerLocalRoutes(mux *http.ServeMux, ownerToken string) {
 		}
 	}
 	mux.HandleFunc("GET /v1/local/settings", owner(func(w http.ResponseWriter, r *http.Request) {
-		cfg := e.getConfig()
-		// Don't return the full config: harness environment may contain secrets.
-		writeIPCJSON(w, http.StatusOK, map[string]any{
-			"harness": cfg.Harness.Kind, "model": cfg.Harness.Model,
-			"effort": cfg.Harness.Effort, "model_available": false,
-			"standalone": true,
+		resp, execErr := e.ExecuteAction(r.Context(), model.CallerIdentity{Kind: model.CallerOwnerClient, ID: "owner_cli"}, model.ActionInvokeRequest{
+			Action: model.ActionConfigGet,
 		})
+		if execErr != nil {
+			writeIPCError(w, execErr.Status, execErr.Code, execErr.Message)
+			return
+		}
+		writeIPCJSON(w, http.StatusOK, resp.Data)
 	}))
 	mux.HandleFunc("POST /v1/local/messages", owner(func(w http.ResponseWriter, r *http.Request) {
 		var req struct {
