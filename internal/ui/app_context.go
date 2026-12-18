@@ -29,6 +29,7 @@ var (
 const (
 	defaultAppContextTimeout  = 1500 * time.Millisecond
 	defaultMaxExcerptBytes    = 16 * 1024
+	maxSourceTagBytes         = 256
 	maxAppContextAuditEntries = 256
 )
 
@@ -432,8 +433,32 @@ func (c *AppContextCoordinator) FreezeTargetForRequest(ctx context.Context, req 
 		Ephemeral:       true,
 	}
 
-	// Reference-only and universal-selection modes strictly skip optional App Context (V2-23).
+	explicitQuoteObj := ""
+	if req.ExplicitQuote != nil {
+		explicitQuoteObj = strings.TrimSpace(req.ExplicitQuote.ObjectID)
+	}
+	expectedObj := firstNonEmpty(explicitQuoteObj, strings.TrimSpace(pinned.ObjectID))
+
+	// Reference-only and universal-selection modes strictly skip optional App Context (V2-23),
+	// while still enforcing live view binding and fail-closed object allowlists.
 	if req.Need == AppContextNeedReferenceOnly || req.Need == AppContextNeedUniversalSelection || req.Need == "" {
+		liveBinding, err := c.verifyLiveBindingWithCopy(pinned.ViewID, pinned.NavEpoch, pinned.Origin)
+		if err != nil {
+			c.observer.ReleaseRequest(pinned.RequestID)
+			c.mu.Lock()
+			c.metrics.InvalidatedRejections++
+			c.mu.Unlock()
+			c.recordAudit(pinned.RequestID, pinned.ViewID, pinned.ObjectID, "freeze_target", false, err.Error())
+			return nil, err
+		}
+		if err := c.checkObjectAllowlists(liveBinding, target.ObjectID); err != nil {
+			c.observer.ReleaseRequest(pinned.RequestID)
+			c.mu.Lock()
+			c.metrics.InvalidatedRejections++
+			c.mu.Unlock()
+			c.recordAudit(pinned.RequestID, pinned.ViewID, target.ObjectID, "freeze_target", false, ErrViewObjectForbidden.Error())
+			return nil, err
+		}
 		if req.Need == AppContextNeedReferenceOnly {
 			c.mu.Lock()
 			c.metrics.ReferenceOnlyStops++
@@ -471,6 +496,14 @@ func (c *AppContextCoordinator) FreezeTargetForRequest(ctx context.Context, req 
 			c.recordAudit(pinned.RequestID, pinned.ViewID, pinned.ObjectID, "freeze_summary", false, "timeout")
 			return nil, fmt.Errorf("%w: 查询当前视图上下文超时，请重新选择或手动附加", ErrAppContextTimeout)
 		}
+		if errors.Is(qErr, ErrViewObjectForbidden) {
+			c.observer.ReleaseRequest(pinned.RequestID)
+			c.mu.Lock()
+			c.metrics.InvalidatedRejections++
+			c.mu.Unlock()
+			c.recordAudit(pinned.RequestID, pinned.ViewID, pinned.ObjectID, "freeze_summary", false, ErrViewObjectForbidden.Error())
+			return nil, qErr
+		}
 		if status == BridgeStatusStaleTarget || status == BridgeStatusDenied || errors.Is(qErr, ErrViewChannelRevoked) {
 			c.observer.ReleaseRequest(pinned.RequestID)
 			c.mu.Lock()
@@ -481,7 +514,7 @@ func (c *AppContextCoordinator) FreezeTargetForRequest(ctx context.Context, req 
 		}
 		if qErr == nil && status == BridgeStatusOK {
 			// Verify live view binding did not close, reload, or change origin during the query,
-			// and fail-closed if the provider returns an object outside GrantedObjects.
+			// and fail-closed on cross-object drift, empty object, or ungranted objects.
 			liveBinding, err := c.verifyLiveBindingWithCopy(pinned.ViewID, pinned.NavEpoch, pinned.Origin)
 			if err != nil {
 				c.observer.ReleaseRequest(pinned.RequestID)
@@ -492,27 +525,38 @@ func (c *AppContextCoordinator) FreezeTargetForRequest(ctx context.Context, req 
 				return nil, err
 			}
 			respObj := strings.TrimSpace(qRes.Object)
-			if len(liveBinding.GrantedObjects) > 0 && respObj != "" && !liveBinding.GrantedObjects[respObj] {
+			// Guard against silent cross-object drift (including empty respObj) whenever an
+			// explicit quote or pinned local focus already anchored a specific object.
+			if expectedObj != "" && respObj != expectedObj {
+				c.observer.ReleaseRequest(pinned.RequestID)
+				c.mu.Lock()
+				c.metrics.InvalidatedRejections++
+				c.mu.Unlock()
+				c.recordAudit(pinned.RequestID, pinned.ViewID, respObj, "freeze_summary", false, "pinned_object_mismatch")
+				return nil, fmt.Errorf("%w: 视图当前对象 (%s) 与已固定对象 (%s) 不一致，请重新选择", ErrAppContextTargetInvalidated, respObj, expectedObj)
+			}
+			// Fail closed if the provider omits Object even when no local focus object was pinned.
+			if respObj == "" {
+				c.observer.ReleaseRequest(pinned.RequestID)
+				c.mu.Lock()
+				c.metrics.InvalidatedRejections++
+				c.mu.Unlock()
+				if err := c.checkObjectAllowlists(liveBinding, respObj); err != nil {
+					c.recordAudit(pinned.RequestID, pinned.ViewID, respObj, "freeze_summary", false, ErrViewObjectForbidden.Error())
+					return nil, err
+				}
+				c.recordAudit(pinned.RequestID, pinned.ViewID, respObj, "freeze_summary", false, "empty_object")
+				return nil, fmt.Errorf("%w: 视图上下文未返回有效对象标识，请重新选择", ErrAppContextTargetInvalidated)
+			}
+			if err := c.checkObjectAllowlists(liveBinding, respObj); err != nil {
 				c.observer.ReleaseRequest(pinned.RequestID)
 				c.mu.Lock()
 				c.metrics.InvalidatedRejections++
 				c.mu.Unlock()
 				c.recordAudit(pinned.RequestID, pinned.ViewID, respObj, "freeze_summary", false, ErrViewObjectForbidden.Error())
-				return nil, fmt.Errorf("%w: object %q not granted to view %s", ErrViewObjectForbidden, respObj, pinned.ViewID)
+				return nil, err
 			}
-			// Guard against silent object drift when an explicit quote pinned a specific object.
-			if req.ExplicitQuote != nil && strings.TrimSpace(req.ExplicitQuote.ObjectID) != "" &&
-				respObj != "" && respObj != strings.TrimSpace(req.ExplicitQuote.ObjectID) {
-				c.observer.ReleaseRequest(pinned.RequestID)
-				c.mu.Lock()
-				c.metrics.InvalidatedRejections++
-				c.mu.Unlock()
-				c.recordAudit(pinned.RequestID, pinned.ViewID, respObj, "freeze_summary", false, "explicit_object_mismatch")
-				return nil, fmt.Errorf("%w: 视图当前对象 (%s) 与显式引用对象 (%s) 不一致，请重新选择", ErrAppContextTargetInvalidated, respObj, req.ExplicitQuote.ObjectID)
-			}
-			if respObj != "" {
-				target.ObjectID = respObj
-			}
+			target.ObjectID = respObj
 			savedRev, draftRev, tc := parseStructuredRevisionAndTimecode(qRes.Revision, qRes.Selection)
 			if draftRev != "" {
 				target.DraftRevision = draftRev
@@ -565,14 +609,24 @@ func (c *AppContextCoordinator) FreezeTargetForRequest(ctx context.Context, req 
 		}
 	}
 
-	// Re-verify live view binding right before storing so a close/navigation/crash
-	// during async fallback or timecodeTool never stores an already-dead target.
-	if err := c.verifyLiveBinding(pinned.ViewID, pinned.NavEpoch, pinned.Origin); err != nil {
+	// Re-verify live view binding and fail-closed object allowlists right before
+	// storing so close/navigation/crash or ungranted objects in universal fallback /
+	// timecode paths are never stored.
+	liveBinding, err := c.verifyLiveBindingWithCopy(pinned.ViewID, pinned.NavEpoch, pinned.Origin)
+	if err != nil {
 		c.observer.ReleaseRequest(pinned.RequestID)
 		c.mu.Lock()
 		c.metrics.InvalidatedRejections++
 		c.mu.Unlock()
 		c.recordAudit(pinned.RequestID, pinned.ViewID, pinned.ObjectID, "freeze_target", false, err.Error())
+		return nil, err
+	}
+	if err := c.checkObjectAllowlists(liveBinding, target.ObjectID); err != nil {
+		c.observer.ReleaseRequest(pinned.RequestID)
+		c.mu.Lock()
+		c.metrics.InvalidatedRejections++
+		c.mu.Unlock()
+		c.recordAudit(pinned.RequestID, pinned.ViewID, target.ObjectID, "freeze_target", false, ErrViewObjectForbidden.Error())
 		return nil, err
 	}
 
@@ -682,6 +736,7 @@ func (c *AppContextCoordinator) ReadFrozenSegment(ctx context.Context, requestID
 		c.mu.Unlock()
 		rawSummary := fmt.Sprintf("object=%s anchor=%s revision=%s dirty=%t", frozen.ObjectID, frozen.SelectionAnchor, frozen.DraftRevision, frozen.Dirty)
 		cleanSummary, redacted, truncated := sanitizeAndBoundExcerpt(rawSummary, maxBytes)
+		sourceTag, tagRedacted := sanitizeSourceTag(fmt.Sprintf("app-ref:%s/%s", frozen.AppID, frozen.ObjectID))
 		res := &FencedAppContextExcerpt{
 			RequestID:       frozen.RequestID,
 			ViewID:          frozen.ViewID,
@@ -696,9 +751,9 @@ func (c *AppContextCoordinator) ReadFrozenSegment(ctx context.Context, requestID
 			SelectionAnchor: frozen.SelectionAnchor,
 			ModeUsed:        "reference_only",
 			Truncated:       truncated,
-			RedactedSecrets: redacted,
+			RedactedSecrets: redacted || tagRedacted,
 			RawExcerpt:      cleanSummary,
-			FencedForModel:  persona.WrapExternalContent(fmt.Sprintf("app-ref:%s/%s", frozen.AppID, frozen.ObjectID), cleanSummary),
+			FencedForModel:  persona.WrapExternalContent(sourceTag, cleanSummary),
 			LimitationNote:  frozen.LimitationNote,
 		}
 		c.recordAudit(frozen.RequestID, frozen.ViewID, frozen.ObjectID, "read_reference", true, "reference_only")
@@ -753,7 +808,7 @@ func (c *AppContextCoordinator) ReadFrozenSegment(ctx context.Context, requestID
 		}
 
 		clean, redacted, truncated := sanitizeAndBoundExcerpt(qRes.Text, maxBytes)
-		sourceTag := fmt.Sprintf("app-context:%s/%s@rev=%s", frozen.AppID, frozen.ObjectID, frozen.DraftRevision)
+		sourceTag, tagRedacted := sanitizeSourceTag(fmt.Sprintf("app-context:%s/%s@rev=%s", frozen.AppID, frozen.ObjectID, frozen.DraftRevision))
 		c.recordAudit(frozen.RequestID, frozen.ViewID, frozen.ObjectID, "read_segment", true, "app_context")
 		return &FencedAppContextExcerpt{
 			RequestID:       frozen.RequestID,
@@ -769,7 +824,7 @@ func (c *AppContextCoordinator) ReadFrozenSegment(ctx context.Context, requestID
 			SelectionAnchor: frozen.SelectionAnchor,
 			ModeUsed:        "app_context",
 			Truncated:       truncated,
-			RedactedSecrets: redacted,
+			RedactedSecrets: redacted || tagRedacted,
 			RawExcerpt:      clean,
 			FencedForModel:  persona.WrapExternalContent(sourceTag, clean),
 		}, nil
@@ -814,7 +869,7 @@ func (c *AppContextCoordinator) ReadFrozenSegment(ctx context.Context, requestID
 		rawText = strings.TrimSpace(focusRes.BeforeContext + " " + focusRes.AfterContext)
 	}
 	clean, redacted, truncated := sanitizeAndBoundExcerpt(rawText, maxBytes)
-	sourceTag := fmt.Sprintf("webview-observe:%s/%s", frozen.AppID, frozen.Origin)
+	sourceTag, tagRedacted := sanitizeSourceTag(fmt.Sprintf("webview-observe:%s/%s", frozen.AppID, frozen.Origin))
 	c.recordAudit(frozen.RequestID, frozen.ViewID, frozen.ObjectID, "read_segment", true, "universal_observe")
 	return &FencedAppContextExcerpt{
 		RequestID:       frozen.RequestID,
@@ -830,7 +885,7 @@ func (c *AppContextCoordinator) ReadFrozenSegment(ctx context.Context, requestID
 		SelectionAnchor: frozen.SelectionAnchor,
 		ModeUsed:        "universal_observe",
 		Truncated:       truncated || focusRes.Truncated,
-		RedactedSecrets: redacted,
+		RedactedSecrets: redacted || tagRedacted,
 		RawExcerpt:      clean,
 		FencedForModel:  persona.WrapExternalContent(sourceTag, clean),
 		LimitationNote:  frozen.LimitationNote,
@@ -989,6 +1044,22 @@ func (c *AppContextCoordinator) verifyLiveBindingWithCopy(viewID string, expecte
 	return b, nil
 }
 
+// checkObjectAllowlists enforces both SideAppDescriptor.GrantedObjects and
+// TSBridgeGrant.AllowedObjects fail-closed (an empty objID never passes when
+// either allowlist is non-empty).
+func (c *AppContextCoordinator) checkObjectAllowlists(liveBinding ViewBinding, objID string) error {
+	obj := strings.TrimSpace(objID)
+	if len(liveBinding.GrantedObjects) > 0 && (obj == "" || !liveBinding.GrantedObjects[obj]) {
+		return fmt.Errorf("%w: object %q not granted to view %s", ErrViewObjectForbidden, obj, liveBinding.ViewID)
+	}
+	if c.tsBridge != nil {
+		if allowed := c.tsBridge.AllowedObjectsForView(liveBinding.ViewID); len(allowed) > 0 && (obj == "" || !allowed[obj]) {
+			return fmt.Errorf("%w: object %q not in bridge AllowedObjects for view %s", ErrViewObjectForbidden, obj, liveBinding.ViewID)
+		}
+	}
+	return nil
+}
+
 func (c *AppContextCoordinator) recordAudit(requestID, viewID, objectID, action string, allowed bool, reason string) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -1012,7 +1083,8 @@ func (c *AppContextCoordinator) recordAudit(requestID, viewID, objectID, action 
 // on a valid UTF-8 boundary so model inputs never contain secrets or blow context
 // budgets (V2-18).
 func sanitizeAndBoundExcerpt(raw string, maxBytes int) (clean string, redacted bool, truncated bool) {
-	s := raw
+	s, scrubbed := ScrubSensitiveTokens(raw)
+	redacted = scrubbed
 	for _, re := range []*regexp.Regexp{secretBearerRe, secretOwnerEnvRe, secretKeyAssignRe, secretPrefixRe} {
 		next := re.ReplaceAllString(s, "[REDACTED_SECRET]")
 		if next != s {
@@ -1029,6 +1101,14 @@ func sanitizeAndBoundExcerpt(raw string, maxBytes int) (clean string, redacted b
 		s = s[:cut]
 	}
 	return s, redacted, truncated
+}
+
+// sanitizeSourceTag scrubs credentials and strips attribute-breaking characters
+// from untrusted metadata before interpolating into WrapExternalContent's source attribute.
+func sanitizeSourceTag(raw string) (string, bool) {
+	clean, redacted, _ := sanitizeAndBoundExcerpt(raw, maxSourceTagBytes)
+	clean = strings.NewReplacer("\r", " ", "\n", " ", `"`, "'", "\x00", "").Replace(clean)
+	return clean, redacted
 }
 
 // parseStructuredRevisionAndTimecode parses optional metadata from a
