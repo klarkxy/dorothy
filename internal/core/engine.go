@@ -61,6 +61,9 @@ type EngineOptions struct {
 	DiscoverAgents           func([]model.CustomAgentConfig) []model.DiscoveredAgent
 	ProbeAgent               func(context.Context, acpclient.StartOptions) (acpclient.ProbeResult, error)
 	ReminderExternalNotifier func(context.Context, model.ReminderTrigger) (string, error)
+	TaskListSource           TaskListSource
+	ReflexWriteVerifier      ReflexWriteVerifier
+	ReflexAfterMutateHook    ReflexDispatchHook
 }
 
 // Engine is the central orchestration runtime for Dorothy Phase 1.
@@ -144,8 +147,16 @@ type Engine struct {
 
 	taskMu          sync.RWMutex
 	tasks           map[string]model.ManagedTask
+	taskListSource  TaskListSource
 	msgWorkspaces   map[string]string
 	dreamCandidates []map[string]any
+
+	reflexMu              sync.Mutex
+	reflexRunSeq          atomic.Uint64
+	reflexReqLocks        map[string]*reflexRequestLock
+	reflexWriteVerifier   ReflexWriteVerifier
+	reflexAfterMutateHook ReflexDispatchHook
+	reflexActionObserver  ReflexActionObserver
 
 	subMu       sync.RWMutex
 	subsClosed  bool
@@ -245,7 +256,11 @@ func NewEngine(opts EngineOptions) (*Engine, error) {
 		turnPhase:                model.TurnPhaseIdle,
 		probing:                  make(map[string]bool),
 		tasks:                    make(map[string]model.ManagedTask),
+		taskListSource:           opts.TaskListSource,
 		msgWorkspaces:            make(map[string]string),
+		reflexReqLocks:           make(map[string]*reflexRequestLock),
+		reflexWriteVerifier:      opts.ReflexWriteVerifier,
+		reflexAfterMutateHook:    opts.ReflexAfterMutateHook,
 		wakeQueue:                make(chan struct{}, 1),
 		wakeTurn:                 make(chan struct{}, 1),
 		subscribers:              make(map[uint64]chan model.Event),

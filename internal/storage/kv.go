@@ -48,6 +48,7 @@ var (
 	bucketReminderTriggers = []byte("reminder_triggers")
 	bucketQueue            = []byte("queue")
 	bucketIntents          = []byte("intents")
+	bucketReflexRuns       = []byte("reflex_runs")
 	bucketSegment          = []byte("segment")
 	bucketDream            = []byte("dream")
 	bucketMeta             = []byte("meta")
@@ -69,6 +70,7 @@ var allBuckets = [][]byte{
 	bucketReminderTriggers,
 	bucketQueue,
 	bucketIntents,
+	bucketReflexRuns,
 	bucketSegment,
 	bucketDream,
 	bucketMeta,
