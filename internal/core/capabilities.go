@@ -116,8 +116,8 @@ func (e *Engine) resolveCapabilityAuthContext(
 		connName = strings.ToLower(cleanTarget)
 		targetID = connName
 	case model.ActionAppRevoke, model.ActionAppInvoke, model.ActionAppRefresh:
-		if strings.Contains(cleanTarget, "/") {
-			c, o, _ := strings.Cut(cleanTarget, "/")
+		if cleanTarget != "" {
+			c, o := splitCapabilityTarget(cleanTarget)
 			connName = strings.ToLower(strings.TrimSpace(c))
 			opName = strings.ToLower(strings.TrimSpace(o))
 		}
@@ -145,6 +145,8 @@ func (e *Engine) resolveCapabilityAuthContext(
 		}
 		if connName != "" && opName != "" {
 			targetID = connName + "/" + opName
+		} else if connName != "" {
+			targetID = connName
 		}
 	case model.ActionAppWatch:
 		if len(req.Params) > 0 {
