@@ -1604,7 +1604,7 @@ func TestP208_Verifier2Regressions(t *testing.T) {
 	var conflicted atomic.Int32
 	for i := 0; i < racers; i++ {
 		wg.Add(1)
-		fs := 13 + i
+		fs := 15 + i
 		go func(fontSize int) {
 			defer wg.Done()
 			_, eErr := eng.ExecuteAction(context.Background(), owner, model.ActionInvokeRequest{
@@ -1666,5 +1666,3 @@ func TestP208_Verifier2Regressions(t *testing.T) {
 		t.Fatalf("expected RecordHarnessAvailability(claude, quota_exhausted), got %q", avail)
 	}
 }
-
-
