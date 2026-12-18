@@ -27,6 +27,7 @@ type CommandKind string
 
 const (
 	CmdSendMessage     CommandKind = "send_message"
+	CmdWithdrawMessage CommandKind = "withdraw_message"
 	CmdCancelTurn      CommandKind = "cancel_turn"
 	CmdRequestSnapshot CommandKind = "request_snapshot"
 	CmdUpdateConfig    CommandKind = "update_config"
@@ -113,6 +114,8 @@ type RuntimeStatus struct {
 	TurnCount        int         `json:"turn_count"`
 	EstimatedTokens  int         `json:"estimated_tokens"`
 	PendingQueue     int         `json:"pending_queue"`
+	WaitingQueue     int         `json:"waiting_queue,omitempty"`
+	TurnPhase        TurnPhase   `json:"turn_phase,omitempty"`
 	IPCAddr          string      `json:"ipc_addr,omitempty"`
 	LastError        string      `json:"last_error,omitempty"`
 }
