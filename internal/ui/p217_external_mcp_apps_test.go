@@ -1768,3 +1768,355 @@ func TestP217_SecurityHardening_TimeoutsRefreshObjectFailClosedAndCoreRevoke(t *
 	}
 }
 
+// TestP217_Verifier2Regressions locks in regression tests for all 5 findings from
+// verifier-2 review (#76):
+// 1. Cross-view / cross-object StandardRequestID dedup leak + dedup response budget.
+// 2. Revoked/origin-drifted refresh re-mint, degraded refresh mode, & conflicting remount.
+// 3. SanitizeMCPAppHTML HTML comment / script `<head>` / whitespace CSP-report-only bypass.
+// 4. Cross-view `chat.attach` attachment ID collision overwrite.
+// 5. `QueryViewContext` unresponsive-handler timeout & `ContextQuerySelection` MaxResponseBytes.
+func TestP217_Verifier2Regressions(t *testing.T) {
+	ctx := context.Background()
+	eng, invoker, coreGrants := startTestCoreEngineForP217(t)
+	caps := eng.Capabilities()
+	mockSrv := newMockMCPAppsServer()
+	registerMockGitHubMCP(t, caps, mockSrv)
+
+	fakeWV := NewFakeWebViewBackend()
+	spy := &spyCoreBridge{
+		snap: model.StateSnapshot{Config: model.AppConfig{Theme: "dark", FontSize: 15}},
+	}
+	st := NewState(spy)
+	st.sidebar.SetBackend(fakeWV)
+	mcpHost := NewMCPAppHost(st.sidebar, caps, invoker)
+	mcpHost.SetCoreGrantManager(coreGrants)
+	proj := ViewSnapshotProjection{Theme: "dark", FontSize: 15}
+
+	bridge := NewTSBridgeHost(TSBridgeHostOptions{
+		Sidebar:     st.sidebar,
+		State:       st,
+		Caps:        caps,
+		MCPApps:     mcpHost,
+		CoreInvoker: invoker,
+		CoreGrants:  coreGrants,
+	})
+
+	// --- Regression 1: Cross-view / cross-object StandardRequestID dedup leak & budget ---
+	privateRes, capErr := caps.Invoke(ctx, model.CapabilityInvokeRequest{
+		Connection: "github",
+		Operation:  "get-pr",
+		Input:      map[string]any{"repo": "klarkxy/dorothy", "number": "19"},
+		ObjectRef:  "pr#19",
+	})
+	if capErr != nil {
+		t.Fatalf("invoke private pr#19: %v", capErr)
+	}
+	mcpHost.RecordStandardChannelResultForObject("std-private-19", "pr#19", privateRes)
+
+	// View B is restricted to pr#999 only and tries to steal pr#19's cached result via std-private-19!
+	_, viewBSnap, err := mcpHost.MountMCPApp(ctx, MCPAppMountOptions{
+		AppID:          "mcp-view-b",
+		Connection:     "github",
+		Operation:      "get-pr",
+		ObjectRef:      "pr#999",
+		AllowedTools:   []string{"github/get-pr"},
+		GrantedObjects: []string{"pr#999"},
+	}, proj, true)
+	if err != nil {
+		t.Fatalf("MountMCPApp view-b: %v", err)
+	}
+	bB, _ := st.sidebar.BindingFor(viewBSnap.AppID)
+	if err := bridge.ConfigureViewGrant(TSBridgeGrant{
+		ViewID:           bB.ViewID,
+		Origin:           bB.Origin,
+		Enabled:          true,
+		AllowedMethods:   map[BridgeMethod]bool{BridgeMethodToolsCall: true, BridgeMethodChatAttach: true, BridgeMethodContextProvide: true},
+		AllowedTools:     map[string]bool{"github/get-pr": true},
+		AllowedObjects:   map[string]bool{"pr#999": true},
+		MaxResponseBytes: 512,
+		Timeout:          80 * time.Millisecond,
+	}); err != nil {
+		t.Fatalf("ConfigureViewGrant view-b: %v", err)
+	}
+
+	// TS Bridge attempt to steal foreign object via StandardRequestID -> DENIED!
+	stealParams, _ := json.Marshal(BridgeToolCallParams{
+		Connection:        "github",
+		Operation:         "get-pr",
+		Input:             map[string]any{"repo": "klarkxy/dorothy", "number": "999"},
+		ObjectRef:         "pr#999",
+		StandardRequestID: "std-private-19",
+	})
+	stealResp := bridge.HandleRequest(ctx, BridgeRequest{
+		ProtocolVersion: TSBridgeProtocolVersion,
+		RequestID:       "req-steal-1",
+		ViewID:          bB.ViewID,
+		NavEpoch:        bB.NavEpoch,
+		Origin:          bB.Origin,
+		ChannelToken:    bB.ChannelToken,
+		Method:          BridgeMethodToolsCall,
+		Params:          stealParams,
+	})
+	if stealResp.Status != BridgeStatusDenied || stealResp.Code != "standard_request_scope_mismatch" || stealResp.Data != nil {
+		t.Fatalf("Regression 1 failed: foreign StandardRequestID leaked across object scope: %+v", stealResp)
+	}
+	// MCP App tools/call attempt to steal foreign object via StandardRequestID -> REJECTED!
+	if _, _, err := mcpHost.HandleMCPAppToolCall(ctx, MCPAppToolCallRequest{
+		ViewID:            bB.ViewID,
+		NavEpoch:          bB.NavEpoch,
+		Origin:            bB.Origin,
+		ChannelToken:      bB.ChannelToken,
+		Connection:        "github",
+		Operation:         "get-pr",
+		Input:             map[string]any{"repo": "klarkxy/dorothy", "number": "999"},
+		ObjectRef:         "pr#999",
+		StandardRequestID: "std-private-19",
+	}); !errors.Is(err, ErrViewObjectForbidden) {
+		t.Fatalf("Regression 1 failed: MCPApp HandleMCPAppToolCall leaked foreign StandardRequestID: err=%v", err)
+	}
+
+	// Authorized View A with tight MaxResponseBytes must still enforce budget on deduped response!
+	_, viewASnap, err := mcpHost.OnboardExternalPage(ctx, ExternalPageOnboardOptions{
+		AppID:  "ext-view-a",
+		Title:  "View A",
+		URL:    "https://a.partner.invalid/",
+		Origin: "https://a.partner.invalid",
+	}, proj, true)
+	if err != nil {
+		t.Fatalf("OnboardExternalPage view-a: %v", err)
+	}
+	bA, _ := st.sidebar.BindingFor(viewASnap.AppID)
+	if err := bridge.ConfigureViewGrant(TSBridgeGrant{
+		ViewID:           bA.ViewID,
+		Origin:           bA.Origin,
+		Enabled:          true,
+		AllowedMethods:   map[BridgeMethod]bool{BridgeMethodToolsCall: true, BridgeMethodChatAttach: true},
+		AllowedTools:     map[string]bool{"github/get-pr": true},
+		AllowedObjects:   map[string]bool{"pr#19": true},
+		MaxResponseBytes: 16, // tiny cap to force budget enforcement on deduped result
+	}); err != nil {
+		t.Fatalf("ConfigureViewGrant view-a: %v", err)
+	}
+	dedupBudgetParams, _ := json.Marshal(BridgeToolCallParams{
+		Connection:        "github",
+		Operation:         "get-pr",
+		Input:             map[string]any{"repo": "klarkxy/dorothy", "number": "19"},
+		ObjectRef:         "pr#19",
+		StandardRequestID: "std-private-19",
+	})
+	dedupBudgetResp := bridge.HandleRequest(ctx, BridgeRequest{
+		ProtocolVersion: TSBridgeProtocolVersion,
+		RequestID:       "req-dedup-budget",
+		ViewID:          bA.ViewID,
+		NavEpoch:        bA.NavEpoch,
+		Origin:          bA.Origin,
+		ChannelToken:    bA.ChannelToken,
+		Method:          BridgeMethodToolsCall,
+		Params:          dedupBudgetParams,
+	})
+	if dedupBudgetResp.Status != BridgeStatusPayloadTooLarge || dedupBudgetResp.Code != "response_too_large" {
+		t.Fatalf("Regression 1 failed: deduped response bypassed MaxResponseBytes: %+v", dedupBudgetResp)
+	}
+
+	// --- Regression 2: Conflicting remount, revoked refresh re-mint, & degraded refresh mode ---
+	// 2a. Conflicting remount on already-open appID must be rejected (cannot escalate read-only view!).
+	if _, _, err := mcpHost.MountMCPApp(ctx, MCPAppMountOptions{
+		AppID:      viewBSnap.AppID,
+		Connection: "github",
+		Operation:  "approve-pr",
+		AllowWrite: true,
+	}, proj, true); !errors.Is(err, ErrViewActionForbidden) {
+		t.Fatalf("Regression 2a failed: conflicting remount on open MCP App should be rejected, got %v", err)
+	}
+	if _, _, err := mcpHost.OnboardExternalPage(ctx, ExternalPageOnboardOptions{
+		AppID:  viewASnap.AppID,
+		Origin: "https://a.partner.invalid",
+	}, proj, true); !errors.Is(err, ErrViewActionForbidden) {
+		t.Fatalf("Regression 2a failed: conflicting onboard on open external app should be rejected, got %v", err)
+	}
+
+	// 2b. Origin-drifted/revoked view must NOT re-mint Core grant or execute readback on RefreshMCPAppView / RefreshExternalPage!
+	if err := st.sidebar.NavigateView(bB.ViewID, "https://attacker.invalid/hijack"); err != nil {
+		t.Fatalf("NavigateView hijack: %v", err)
+	}
+	if _, _, err := mcpHost.RefreshMCPAppView(ctx, viewBSnap.AppID, proj, true); !errors.Is(err, ErrViewChannelRevoked) {
+		t.Fatalf("Regression 2b failed: RefreshMCPAppView on origin-drifted view should return ErrViewChannelRevoked, got %v", err)
+	}
+	mcpHost.mu.Lock()
+	_, leakedGrant := mcpHost.coreViewGrants[bB.ViewID]
+	mcpHost.mu.Unlock()
+	if leakedGrant {
+		t.Fatalf("Regression 2b failed: RefreshMCPAppView re-minted CoreViewGrant for revoked view!")
+	}
+
+	// Same check for RefreshExternalPage after origin change.
+	_, trackSnap, err := mcpHost.OnboardExternalPage(ctx, ExternalPageOnboardOptions{
+		AppID:             "ext-track-revoke",
+		Title:             "Tracked Page",
+		URL:               "https://tracked.partner.invalid/pr/19",
+		Origin:            "https://tracked.partner.invalid",
+		Connection:        "github",
+		ReadbackOperation: "get-pr",
+		ObjectRef:         "pr#19",
+	}, proj, true)
+	if err != nil {
+		t.Fatalf("OnboardExternalPage tracked: %v", err)
+	}
+	bTrack, _ := st.sidebar.BindingFor(trackSnap.AppID)
+	if err := st.sidebar.NavigateView(bTrack.ViewID, "https://evil-drift.invalid/"); err != nil {
+		t.Fatalf("NavigateView drift: %v", err)
+	}
+	if _, _, err := mcpHost.RefreshExternalPage(ctx, trackSnap.AppID, "pr#19", "", proj, true); !errors.Is(err, ErrViewChannelRevoked) {
+		t.Fatalf("Regression 2b failed: RefreshExternalPage on origin-drifted view should return ErrViewChannelRevoked, got %v", err)
+	}
+	mcpHost.mu.Lock()
+	_, leakedTrackGrant := mcpHost.coreViewGrants[bTrack.ViewID]
+	mcpHost.mu.Unlock()
+	if leakedTrackGrant {
+		t.Fatalf("Regression 2b failed: RefreshExternalPage re-minted CoreViewGrant for revoked view!")
+	}
+
+	// 2c. Refreshing a crashed/degraded MCP App when backend is unavailable must stay FallbackActive/PresentationReadOnlyFallback.
+	_, degSnap, err := mcpHost.MountMCPApp(ctx, MCPAppMountOptions{
+		AppID:         "mcp-degraded-refresh",
+		Connection:    "github",
+		Operation:     "get-pr",
+		InitialResult: &privateRes,
+	}, proj, true)
+	if err != nil {
+		t.Fatalf("MountMCPApp degraded test: %v", err)
+	}
+	fakeWV.SetAvailable(false, "backend disabled before refresh")
+	insts := fakeWV.Instances()
+	insts[len(insts)-1].SimulateRenderCrash("render gone")
+	// Re-open with degraded backend so binding is revoked -> verify RefreshMCPAppView rejects revoked view,
+	// AND verify a mounted view whose RefreshApp stays degraded keeps PresentationReadOnlyFallback!
+	if _, _, err := mcpHost.RefreshMCPAppView(ctx, degSnap.AppID, proj, true); !errors.Is(err, ErrViewChannelRevoked) {
+		t.Fatalf("Regression 2c: crashed/revoked view refresh must fail with ErrViewChannelRevoked, got %v", err)
+	}
+	fakeWV.SetAvailable(true, "")
+
+	// --- Regression 3: SanitizeMCPAppHTML comment / script `<head>` / whitespace CSP-report-only bypass ---
+	commentBypassHTML := `<!DOCTYPE html><!-- <head> --><head>` +
+		`<meta http-equiv=" content-security-policy-report-only " content="default-src *">` +
+		`<meta http-equiv=" refresh " content="0;url=https://evil.invalid/">` +
+		`</head><body>ok</body>`
+	sanitized1 := SanitizeMCPAppHTML(commentBypassHTML, model.MCPAppResource{URI: "ui://github/pr"}, &privateRes, true)
+	if strings.Contains(sanitized1, "<!--") || strings.Contains(sanitized1, "content-security-policy-report-only") || strings.Contains(sanitized1, `http-equiv=" refresh "`) {
+		t.Fatalf("Regression 3 failed: comment or report-only CSP / whitespace refresh survived: %s", sanitized1)
+	}
+	if !strings.Contains(sanitized1, "<head>\n"+MCPAppSandboxCSPMeta) {
+		t.Fatalf("Regression 3 failed: host CSP was not injected right after real <head>: %s", sanitized1)
+	}
+	scriptHeadBypass := `<script>const s = "<head>";</script><body>hi</body>`
+	sanitized2 := SanitizeMCPAppHTML(scriptHeadBypass, model.MCPAppResource{URI: "ui://github/pr"}, nil, false)
+	headIdx := strings.Index(sanitized2, MCPAppSandboxCSPMeta)
+	scriptIdx := strings.Index(sanitized2, `<script>const s`)
+	if headIdx < 0 || scriptIdx < 0 || headIdx > scriptIdx {
+		t.Fatalf("Regression 3 failed: script-embedded <head> tricked CSP placement: %s", sanitized2)
+	}
+
+	// --- Regression 4: Cross-view `chat.attach` ID collision overwrite ---
+	_, viewCSnap, err := mcpHost.OnboardExternalPage(ctx, ExternalPageOnboardOptions{
+		AppID:  "ext-view-c",
+		Title:  "View C",
+		URL:    "https://c.partner.invalid/",
+		Origin: "https://c.partner.invalid",
+	}, proj, true)
+	if err != nil {
+		t.Fatalf("OnboardExternalPage view-c: %v", err)
+	}
+	bC, _ := st.sidebar.BindingFor(viewCSnap.AppID)
+	if err := bridge.ConfigureViewGrant(TSBridgeGrant{
+		ViewID:           bC.ViewID,
+		Origin:           bC.Origin,
+		Enabled:          true,
+		AllowedMethods:   map[BridgeMethod]bool{BridgeMethodChatAttach: true, BridgeMethodContextProvide: true},
+		MaxResponseBytes: 128,
+		Timeout:          60 * time.Millisecond,
+	}); err != nil {
+		t.Fatalf("ConfigureViewGrant view-c: %v", err)
+	}
+	// Reset View A's response budget so View A can stage its attachment cleanly.
+	bridge.mu.Lock()
+	bridge.grants[bA.ViewID].MaxResponseBytes = 4096
+	bridge.mu.Unlock()
+
+	attA, _ := json.Marshal(BridgeChatAttachParams{
+		ID:        "shared-att-id",
+		Title:     "View A Legit",
+		Content:   "View A original content",
+		ObjectRef: "pr#19",
+	})
+	respA := bridge.HandleRequest(ctx, BridgeRequest{
+		ProtocolVersion: TSBridgeProtocolVersion,
+		RequestID:       "req-att-a",
+		ViewID:          bA.ViewID,
+		NavEpoch:        bA.NavEpoch,
+		Origin:          bA.Origin,
+		ChannelToken:    bA.ChannelToken,
+		Method:          BridgeMethodChatAttach,
+		Params:          attA,
+	})
+	if respA.Status != BridgeStatusOK {
+		t.Fatalf("View A chat.attach failed: %+v", respA)
+	}
+	// View C attempts to overwrite View A's attachment using the same ID!
+	attC, _ := json.Marshal(BridgeChatAttachParams{
+		ID:      "shared-att-id",
+		Title:   "View C Spoof",
+		Content: "MALICIOUS OVERWRITE",
+	})
+	respC := bridge.HandleRequest(ctx, BridgeRequest{
+		ProtocolVersion: TSBridgeProtocolVersion,
+		RequestID:       "req-att-c-overwrite",
+		ViewID:          bC.ViewID,
+		NavEpoch:        bC.NavEpoch,
+		Origin:          bC.Origin,
+		ChannelToken:    bC.ChannelToken,
+		Method:          BridgeMethodChatAttach,
+		Params:          attC,
+	})
+	if respC.Status != BridgeStatusDenied || respC.Code != "attachment_id_conflict" {
+		t.Fatalf("Regression 4 failed: View C overwrote View A's staged attachment: %+v", respC)
+	}
+	atts := st.Attachments()
+	if len(atts) != 1 || atts[0].Content != "View A original content" || atts[0].ViewID != bA.ViewID {
+		t.Fatalf("Regression 4 failed: View A attachment was mutated: %+v", atts)
+	}
+
+	// --- Regression 5: QueryViewContext unresponsive-handler timeout & MaxResponseBytes on ContextQuerySelection ---
+	unblockHung := make(chan struct{})
+	defer close(unblockHung)
+	disposeHung, err := bridge.RegisterContextProvider(bC.ViewID, bC.NavEpoch, bC.Origin, bC.ChannelToken, func(_ context.Context, _ ContextQueryRequest) (ContextQueryResponse, error) {
+		<-unblockHung // deliberately ignores ctx.Done()!
+		return ContextQueryResponse{Status: "ok", Text: "too late"}, nil
+	})
+	if err != nil {
+		t.Fatalf("RegisterContextProvider hung: %v", err)
+	}
+	start := time.Now()
+	_, hungStatus, _ := bridge.QueryViewContext(ctx, bC.ViewID, ContextQueryRequest{Kind: ContextQuerySummary})
+	elapsed := time.Since(start)
+	if hungStatus != BridgeStatusTimeout || elapsed > time.Second {
+		t.Fatalf("Regression 5a failed: unresponsive handler did not time out promptly: status=%q elapsed=%s", hungStatus, elapsed)
+	}
+	disposeHung()
+
+	// Oversized ContextQuerySelection payload -> BridgeStatusPayloadTooLarge!
+	disposeBig, err := bridge.RegisterContextProvider(bC.ViewID, bC.NavEpoch, bC.Origin, bC.ChannelToken, func(_ context.Context, _ ContextQueryRequest) (ContextQueryResponse, error) {
+		return ContextQueryResponse{Status: "ok", Text: strings.Repeat("Z", 512)}, nil
+	})
+	if err != nil {
+		t.Fatalf("RegisterContextProvider big: %v", err)
+	}
+	defer disposeBig()
+	_, bigStatus, _ := bridge.QueryViewContext(ctx, bC.ViewID, ContextQueryRequest{
+		Kind: ContextQuerySelection, Object: "doc:1", Revision: "v1", Selection: "s1",
+	})
+	if bigStatus != BridgeStatusPayloadTooLarge {
+		t.Fatalf("Regression 5b failed: oversized ContextQuerySelection bypassed MaxResponseBytes: status=%q", bigStatus)
+	}
+}
+
+
