@@ -150,6 +150,36 @@ func (e *Engine) resolveCapabilityAuthContext(
 				}
 			}
 		}
+	case model.ActionAppRegister:
+		if len(req.Params) > 0 {
+			var probe struct {
+				Workspace string `json:"workspace"`
+			}
+			if json.Unmarshal(req.Params, &probe) == nil {
+				if ws := strings.TrimSpace(probe.Workspace); ws != "" {
+					if targetWS != "" && targetWS != ws {
+						return targetID, targetWS, &ActionExecError{
+							Status:  http.StatusForbidden,
+							Code:    "workspace_out_of_scope",
+							Message: fmt.Sprintf("registration workspace %q conflicts with requested workspace %q", ws, targetWS),
+						}
+					}
+					targetWS = ws
+				}
+			}
+		}
+	case model.ActionAppWatchList:
+		if len(req.Params) > 0 {
+			var probe struct {
+				Connection string `json:"connection"`
+			}
+			if json.Unmarshal(req.Params, &probe) == nil {
+				connName = strings.ToLower(strings.TrimSpace(probe.Connection))
+				if targetID == "" && connName != "" {
+					targetID = connName
+				}
+			}
+		}
 	case model.ActionAppEvent:
 		if len(req.Params) > 0 {
 			var probe struct {
@@ -291,6 +321,9 @@ func (e *Engine) executeCapabilityAction(
 		if err := decodeRawParams(req.Params, &in, false); err != nil {
 			return model.ActionInvokeResponse{}, err
 		}
+		if strings.TrimSpace(in.FilePath) != "" {
+			return model.ActionInvokeResponse{}, &ActionExecError{Status: http.StatusBadRequest, Code: "file_path_not_allowed", Message: "server-side file_path is forbidden; read files client-side and pass via stdin or input"}
+		}
 		c, o := splitCapabilityTarget(targetID)
 		if c != "" && in.Connection != "" && !strings.EqualFold(c, strings.TrimSpace(in.Connection)) {
 			return model.ActionInvokeResponse{}, &ActionExecError{Status: http.StatusBadRequest, Code: "target_mismatch", Message: "request body connection does not match target connection"}
@@ -317,6 +350,9 @@ func (e *Engine) executeCapabilityAction(
 		var in model.CapabilityInvokeRequest
 		if err := decodeRawParams(req.Params, &in, false); err != nil {
 			return model.ActionInvokeResponse{}, err
+		}
+		if strings.TrimSpace(in.FilePath) != "" {
+			return model.ActionInvokeResponse{}, &ActionExecError{Status: http.StatusBadRequest, Code: "file_path_not_allowed", Message: "server-side file_path is forbidden; read files client-side and pass via stdin or input"}
 		}
 		c, o := splitCapabilityTarget(targetID)
 		if c != "" && in.Connection != "" && !strings.EqualFold(c, strings.TrimSpace(in.Connection)) {
@@ -357,23 +393,39 @@ func (e *Engine) executeCapabilityAction(
 		}
 		_ = decodeRawParams(req.Params, &p, false)
 		waits := e.caps.ListWaits(p.Connection)
-		if (caller.Kind == model.CallerAppView || caller.Kind == model.CallerReflexRule) && len(caller.AllowedObjects) > 0 {
-			filtered := make([]model.CapabilityWaitRecord, 0, len(waits))
-			for _, w := range waits {
-				addr := w.Connection + "/" + w.Operation
-				for _, obj := range caller.AllowedObjects {
-					if obj == w.Connection || obj == addr || obj == w.ID {
-						filtered = append(filtered, w)
-						break
+		reqWS := strings.TrimSpace(targetWS)
+		filtered := make([]model.CapabilityWaitRecord, 0, len(waits))
+		for _, w := range waits {
+			connWS, _ := e.caps.ConnectionWorkspace(w.Connection)
+			if reqWS != "" && connWS != "" && connWS != reqWS {
+				continue
+			}
+			switch caller.Kind {
+			case model.CallerSegmentAttempt:
+				if caller.Scope.IsProjectRestricted() && connWS != "" && !caller.Scope.AllowsProject(connWS) {
+					continue
+				}
+			case model.CallerAppView, model.CallerReflexRule:
+				if callerWS := strings.TrimSpace(caller.Workspace); callerWS != "" && connWS != "" && connWS != callerWS {
+					continue
+				}
+				if len(caller.AllowedObjects) > 0 {
+					addr := w.Connection + "/" + w.Operation
+					allowed := false
+					for _, obj := range caller.AllowedObjects {
+						if obj == w.Connection || obj == addr || obj == w.ID {
+							allowed = true
+							break
+						}
+					}
+					if !allowed {
+						continue
 					}
 				}
 			}
-			waits = filtered
+			filtered = append(filtered, w)
 		}
-		if waits == nil {
-			waits = []model.CapabilityWaitRecord{}
-		}
-		return model.ActionInvokeResponse{ID: req.ID, Action: req.Action, Source: source, Data: waits}, nil
+		return model.ActionInvokeResponse{ID: req.ID, Action: req.Action, Source: source, Data: filtered}, nil
 
 	case model.ActionAppEvent:
 		var evt model.CapabilityExternalEvent

@@ -289,7 +289,7 @@ func handleAppInvokeOrRefresh(
 		if json.Unmarshal(raw, &inputMap) == nil && inputMap != nil {
 			req.Input = inputMap
 		} else {
-			req.FilePath = filePath
+			req.Stdin = string(raw)
 		}
 	}
 

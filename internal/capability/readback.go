@@ -210,8 +210,23 @@ func (m *Manager) RegisterWait(spec model.CapabilityWaitSpec) (model.CapabilityW
 	}
 
 	id := strings.TrimSpace(spec.ID)
-	if id == "" {
-		id = fmt.Sprintf("wait-%04d", m.nextWaitSeq.Add(1))
+	if id != "" {
+		if _, exists := m.waits[id]; exists {
+			m.mu.Unlock()
+			return model.CapabilityWaitRecord{}, &Error{
+				Status:  http.StatusConflict,
+				Code:    "wait_already_exists",
+				Message: fmt.Sprintf("wait %q already exists", id),
+			}
+		}
+	} else {
+		for {
+			cand := fmt.Sprintf("wait-%04d", m.nextWaitSeq.Add(1))
+			if _, exists := m.waits[cand]; !exists {
+				id = cand
+				break
+			}
+		}
 	}
 	now := m.nowFn().UTC()
 	source := fmt.Sprintf("app:%s/%s", cKey, oKey)
@@ -631,6 +646,23 @@ func (m *Manager) EvaluateWaitPoll(ctx context.Context, waitID string) (model.Ca
 		ExpectedRevision: snap.TargetRevision,
 	}, true)
 	if execErr != nil {
+		now := m.nowFn().UTC()
+		m.mu.Lock()
+		var toSave *model.CapabilityWaitRecord
+		if w, exists := m.waits[snap.ID]; exists {
+			if execErr.Code == "action_revoked" || execErr.Code == "operation_incompatible" || execErr.Code == "capability_disabled" {
+				w.Status = "blocked"
+				w.BlockedReason = execErr.Message
+				w.NextCheckAt = nil
+			}
+			w.UpdatedAt = now
+			cp := cloneWaitRecord(*w)
+			toSave = &cp
+		}
+		m.mu.Unlock()
+		if toSave != nil && m.persistence.SaveWait != nil {
+			_ = m.persistence.SaveWait(*toSave)
+		}
 		return model.CapabilityEventOutcome{
 			Action:     "wait_blocked",
 			WaitID:     snap.ID,
@@ -754,8 +786,27 @@ func (m *Manager) applyReadbackToWait(waitID, evID, evRev string, res model.Capa
 		}
 	}
 
-	// Verify revision matches target_revision (V2-11: never count old commit approval as current commit!).
+	// Verify revision matches target_revision (V2-11: never count old or unconfirmed revision as current commit!).
 	actualRev := strings.TrimSpace(res.TargetRevision)
+	if w.TargetRevision != "" && actualRev == "" {
+		cp := cloneWaitRecord(*w)
+		m.mu.Unlock()
+		if m.persistence.SaveWait != nil {
+			_ = m.persistence.SaveWait(cp)
+		}
+		return model.CapabilityEventOutcome{
+			EventID:        evID,
+			Action:         "wait_still_pending",
+			WaitID:         waitID,
+			Connection:     cp.Connection,
+			ObjectRef:      cp.ObjectRef,
+			TargetRevision: w.TargetRevision,
+			Notified:       false,
+			WokeModel:      false,
+			Result:         &resCopy,
+			Reason:         fmt.Sprintf("readback omitted target revision; cannot confirm pinned target_revision %q (revision_unconfirmed)", w.TargetRevision),
+		}
+	}
 	if evRev != "" && actualRev != "" && evRev != actualRev {
 		w.IgnoredStaleEvents++
 		cp := cloneWaitRecord(*w)
@@ -776,7 +827,7 @@ func (m *Manager) applyReadbackToWait(waitID, evID, evRev string, res model.Capa
 			Reason:         fmt.Sprintf("event revision %q is stale relative to live revision %q", evRev, actualRev),
 		}
 	}
-	if w.TargetRevision != "" && actualRev != "" && actualRev != w.TargetRevision {
+	if w.TargetRevision != "" && actualRev != w.TargetRevision {
 		w.IgnoredStaleEvents++
 		cp := cloneWaitRecord(*w)
 		m.mu.Unlock()
