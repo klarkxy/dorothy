@@ -912,7 +912,7 @@ func (m *Manager) buildHealthLocked(mc *managedConnection) model.CapabilityHealt
 			incompat = mc.opIncompatible[op.Name]
 		}
 		avail := cfg.Enabled && !op.Revoked && op.Exposure != model.ExposureDisabled && incompat == ""
-		if cfg.Kind == model.CapabilityKindCLI && !mc.lastProbedAt.IsZero() && !mc.available {
+		if (cfg.Kind == model.CapabilityKindCLI || cfg.Kind == model.CapabilityKindMCP) && !mc.lastProbedAt.IsZero() && !mc.available {
 			avail = false
 		}
 		ops = append(ops, model.CapabilityOperationStatus{
@@ -1070,6 +1070,13 @@ func normalizeAndValidateConnection(in model.CapabilityConnectionConfig) (model.
 		if cfg.Ownership == "" {
 			cfg.Ownership = model.OwnershipManaged
 		}
+		if cfg.Ownership == model.OwnershipExternal {
+			return model.CapabilityConnectionConfig{}, &Error{
+				Status:  http.StatusBadRequest,
+				Code:    "invalid_ownership",
+				Message: "cli capabilities spawn local child processes and must use ownership=managed",
+			}
+		}
 		if cfg.Readback == "" {
 			cfg.Readback = model.ReadbackPostWriteReadback
 		}
@@ -1092,6 +1099,13 @@ func normalizeAndValidateConnection(in model.CapabilityConnectionConfig) (model.
 			}
 			if cfg.Ownership == "" {
 				cfg.Ownership = model.OwnershipManaged
+			}
+			if cfg.Ownership == model.OwnershipExternal {
+				return model.CapabilityConnectionConfig{}, &Error{
+					Status:  http.StatusBadRequest,
+					Code:    "invalid_ownership",
+					Message: "stdio mcp capabilities spawn local child processes and must use ownership=managed",
+				}
 			}
 		case "streamable_http", "sse":
 			if cfg.Endpoint == "" {
