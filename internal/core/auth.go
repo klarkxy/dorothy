@@ -391,8 +391,12 @@ func (a *AuthRegistry) AuthorizeAction(
 		return nil
 
 	case model.CallerLocalCLI:
-		// In standalone mode, global config writes and master message withdrawals require the out-of-band DORO_OWNER_TOKEN.
-		if a.standalone && (spec.Name == model.ActionConfigSet || spec.Name == model.ActionMessageWithdraw) {
+		// In standalone mode, global config writes, master message withdrawals, and
+		// segment takeover/release require the out-of-band DORO_OWNER_TOKEN.
+		if a.standalone && (spec.Name == model.ActionConfigSet ||
+			spec.Name == model.ActionMessageWithdraw ||
+			spec.Name == model.ActionSegmentTakeover ||
+			spec.Name == model.ActionSegmentRelease) {
 			return &AuthError{
 				Status:  http.StatusForbidden,
 				Code:    "owner_capability_required",
@@ -410,6 +414,20 @@ func (a *AuthRegistry) AuthorizeAction(
 
 	case model.CallerSegmentAttempt:
 		scope := caller.Scope
+		if spec.Name == model.ActionSegmentTakeover || spec.Name == model.ActionSegmentRelease {
+			return &AuthError{
+				Status:  http.StatusForbidden,
+				Code:    "takeover_owner_only",
+				Message: fmt.Sprintf("%s is restricted to master clients", spec.Name),
+			}
+		}
+		if spec.Name == model.ActionSegmentFork && !scope.AllowFork {
+			return &AuthError{
+				Status:  http.StatusForbidden,
+				Code:    "fork_forbidden",
+				Message: fmt.Sprintf("%s segment %q is not authorized to fork child segments", scope.Role, caller.SegmentID),
+			}
+		}
 		if spec.Name == model.ActionConfigSet && !scope.AllowConfigWrite {
 			return &AuthError{
 				Status:  http.StatusForbidden,

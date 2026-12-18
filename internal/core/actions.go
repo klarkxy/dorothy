@@ -957,6 +957,7 @@ func (e *Engine) executeAuthorizedAction(
 		if err != nil {
 			return model.ActionInvokeResponse{}, translateStorageError(err)
 		}
+		e.revokeTaskSegmentCredentials(updated.ID)
 		e.syncTaskCache(updated)
 		tCopy := updated
 		e.broadcast(model.Event{
@@ -982,6 +983,7 @@ func (e *Engine) executeAuthorizedAction(
 		if err != nil {
 			return model.ActionInvokeResponse{}, translateStorageError(err)
 		}
+		e.revokeTaskSegmentCredentials(updated.ID)
 		e.syncTaskCache(updated)
 		tCopy := updated
 		e.broadcast(model.Event{
@@ -1014,6 +1016,21 @@ func (e *Engine) executeAuthorizedAction(
 			return model.ActionInvokeResponse{}, &ActionExecError{Status: http.StatusBadRequest, Code: "browser_error", Message: err.Error()}
 		}
 		return model.ActionInvokeResponse{ID: req.ID, Action: req.Action, Source: source, Changed: true, Data: resp}, nil
+
+	case model.ActionSegmentList,
+		model.ActionSegmentTree,
+		model.ActionSegmentRead,
+		model.ActionSegmentFork,
+		model.ActionSegmentMessage,
+		model.ActionSegmentSteer,
+		model.ActionSegmentTakeover,
+		model.ActionSegmentRelease,
+		model.ActionSegmentPause,
+		model.ActionSegmentResume,
+		model.ActionSegmentCancel,
+		model.ActionSegmentSeal,
+		model.ActionSegmentMerge:
+		return e.executeSegmentAction(ctx, caller, req, targetID, targetWS)
 
 	case model.ActionSegmentRotate:
 		if e.standalone {

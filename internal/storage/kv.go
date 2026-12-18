@@ -53,6 +53,24 @@ var (
 
 	// ErrTaskNeedsVerification is returned when a task requiring worktree verification is advanced before verification completes (V2-49).
 	ErrTaskNeedsVerification = errors.New("storage: task requires verification before status transition")
+
+	// ErrSegmentSealed is returned when attempting to write to, take over, steer, or re-seal a sealed/cancelled segment (D160, D162, V2-61, V2-70).
+	ErrSegmentSealed = errors.New("storage: segment is sealed or cancelled")
+
+	// ErrSegmentNotSealed is returned when attempting to merge a segment before it has been sealed with a handoff (D161).
+	ErrSegmentNotSealed = errors.New("storage: segment must be sealed before merge")
+
+	// ErrControlConflict is returned when a segment control transition is invalid for the current controller state (V2-61).
+	ErrControlConflict = errors.New("storage: segment control state conflict")
+
+	// ErrTakeoverActive is returned when parent dispatch, auto-merge, or steer is blocked by an active master takeover (V2-61).
+	ErrTakeoverActive = errors.New("storage: branch is currently taken over by master")
+
+	// ErrPendingSteers is returned when attempting to seal a segment that still has unconsumed soft/interrupt steering entries (D164, V2-61).
+	ErrPendingSteers = errors.New("storage: segment has unconsumed pending steer instructions")
+
+	// ErrDreamReadOnly is returned when attempting to mutate, fork from, or take over the read-only dream ref (D159).
+	ErrDreamReadOnly = errors.New("storage: dream ref is read-only")
 )
 
 var (
@@ -62,6 +80,7 @@ var (
 	bucketQueue         = []byte("queue")
 	bucketIntents       = []byte("intents")
 	bucketSegment       = []byte("segment")
+	bucketSegments      = []byte("segments")
 	bucketDream         = []byte("dream")
 	bucketMeta          = []byte("meta")
 	bucketWorkspaces    = []byte("workspaces")
@@ -75,6 +94,7 @@ var (
 	keySeqReminder     = []byte("seq:reminder")
 	keySeqQueue        = []byte("seq:queue")
 	keySeqSegment      = []byte("seq:segment")
+	keySeqSteer        = []byte("seq:steer")
 	keySeqWorkspace    = []byte("seq:workspace")
 	keySeqTask         = []byte("seq:task")
 	keySeqNotification = []byte("seq:notification")
@@ -90,6 +110,7 @@ var allBuckets = [][]byte{
 	bucketQueue,
 	bucketIntents,
 	bucketSegment,
+	bucketSegments,
 	bucketDream,
 	bucketMeta,
 	bucketWorkspaces,

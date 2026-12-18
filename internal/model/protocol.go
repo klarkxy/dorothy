@@ -89,11 +89,14 @@ const (
 	EventReminderNotification EventKind = "reminder_notification"
 	EventConfigChanged        EventKind = "config_changed"
 	EventAgentsUpdated        EventKind = "agents_updated"
-	EventBranchHeadChanged    EventKind = "branch_head_changed"
-	EventWorkspaceChanged     EventKind = "workspace_changed"
-	EventTaskChanged          EventKind = "task_changed"
-	EventNotificationPending  EventKind = "notification_pending"
-	EventError                EventKind = "error"
+	EventBranchHeadChanged     EventKind = "branch_head_changed"
+	EventWorkspaceChanged      EventKind = "workspace_changed"
+	EventTaskChanged           EventKind = "task_changed"
+	EventNotificationPending   EventKind = "notification_pending"
+	EventSegmentChanged        EventKind = "segment_changed"
+	EventSegmentControlChanged EventKind = "segment_control_changed"
+	EventSegmentSteered        EventKind = "segment_steered"
+	EventError                 EventKind = "error"
 )
 
 // Event is a serializable event pushed from Dorothy Core to subscribers with a monotonic cursor Seq.
@@ -116,6 +119,8 @@ type Event struct {
 	BranchChange        *BranchHeadChange    `json:"branch_change,omitempty"`
 	Workspace           *Workspace           `json:"workspace,omitempty"`
 	Task                *ManagedTask         `json:"task,omitempty"`
+	Segment             *SegmentNode         `json:"segment,omitempty"`
+	Steer               *SteerEntry          `json:"steer,omitempty"`
 	PendingNotification *PendingNotification `json:"pending_notification,omitempty"`
 	Error               string               `json:"error,omitempty"`
 }
