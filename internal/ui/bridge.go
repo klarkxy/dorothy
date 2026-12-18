@@ -38,22 +38,27 @@ const (
 	OverlayAgentPicker OverlayKind = TabAgents
 )
 
-// WindowControls binds the frameless header's minimal window buttons and native
-// OS path pickers to the host window.
+// WindowControls binds the frameless header's minimal window buttons, native
+// OS path pickers, and responsive side-pane resize hooks to the host window.
 type WindowControls struct {
 	Minimize   func()
 	Close      func()
+	Resize     func(width, height int)
+	Size       func() (width, height int)
+	Invalidate func()
 	PickImages func(onPick func([]string))
 	PickFiles  func(onPick func([]string))
 	PickFolder func(onPick func([]string))
 }
 
-// RunOptions configures the desktop application window, data isolation, and
-// optional automated verification hooks.
+// RunOptions configures the desktop application window, data isolation,
+// WebView host adapter, and optional automated verification hooks.
 type RunOptions struct {
-	DataDir     string
-	Title       string
-	Width       int
-	Height      int
-	SmokeScript func(app *mygo.Application, win *mygo.Window, st *State)
+	DataDir        string
+	Title          string
+	Width          int
+	Height         int
+	WebViewBackend WebViewBackend
+	DisableWebView bool
+	SmokeScript    func(app *mygo.Application, win *mygo.Window, st *State)
 }
