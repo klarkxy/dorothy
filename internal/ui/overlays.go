@@ -160,73 +160,52 @@ func (s *State) renderAgentPickerPopover(c *ui.Context, colors palette, enqueue 
 	}
 
 	_, winH := c.Size()
-	maxPopH := max(float32(260), winH-52-132-16)
-	footerReserve := float32(0)
-	if s.pickerShowAddCustom {
-		footerReserve = 48
-	} else if len(efforts) > 0 {
-		footerReserve = 82
+	// Keep the panel in one place as search results shrink or effort appears.
+	// The composer can be any height (wrapped drafts, paths), so do not anchor
+	// the dialog to an assumed composer height.
+	panelH := min(float32(492), winH-40)
+	colsH := panelH - 50
+	if len(efforts) > 0 {
+		colsH -= 108
 	}
-	colsH := min(float32(360), max(float32(180), maxPopH-footerReserve))
-
 	ui.Overlay(c, func() {
 		scrim := ui.Column(c.Key("picker-scrim")).
-			Absolute().
-			Left(0).
-			Top(52).
-			Right(0).
-			Bottom(0).
-			Background(colors.Scrim).
-			Justify(ui.End).
-			Padding(12, 12, 128, 12).
-			Modal()
-
+			Absolute().Left(0).Top(0).Right(0).Bottom(0).
+			Background(colors.Scrim).Center().Padding(12).Modal()
 		scrim.Children(func() {
 			panel := ui.Column(c.Key("picker-panel")).
-				FillWidth().
-				MaxHeight(maxPopH).
-				Background(colors.Surface).
-				Border(1, colors.Line).
-				Radius(14).
-				Clip().
-				Role(ui.RoleDialog).
-				Label("Agent 与模型")
-
-			if !colors.Dark {
-				panel.Shadow(0, 2, 6, 0, ui.Hex("#2B2127").Alpha(0.06))
-			}
-			panel.Shadow(0, 18, 40, 0, colors.ShadowPop)
+				FillWidth().MaxWidth(580).
+				Background(colors.Surface).Border(1, colors.Line).
+				Radius(16).Clip().Role(ui.RoleDialog).Label("Agent 与模型").
+				Shadow(0, 12, 32, 0, colors.ShadowPop)
 
 			panel.Children(func() {
 				if s.pickerShowAddCustom {
 					s.renderAddCustomAgentForm(c, colors, enqueue)
-					ui.Row(c).
-						FillWidth().
-						BorderWidth(1, 0, 0, 0).
-						BorderColor(colors.Line).
-						Padding(8, 10).
-						Justify(ui.End).
-						Shrink(0).
-						Children(func() {
-							if uiButton(c, "toggle-add-custom", "取消", nil, btnGhost, colors, false).Clicked() {
-								s.pickerShowAddCustom = false
-								s.customFormError = ""
-							}
-						})
-				} else {
-					s.renderAgentPickerColumns(c, installed, uninstalled, activeID, selectedAgent, hasSelected, currentModel, currentEffort, colsH, colors, enqueue)
-
-					// Effort slider appears ONLY after a concrete model is selected and
-					// the CLI advertises reasoning effort options for it.
-					if hasConcreteModel && len(efforts) > 0 {
-						s.renderEffortSliderFooter(c, selectedAgent, efforts, currentEffort, colors, enqueue)
+					return
+				}
+				ui.Row(c).FillWidth().Height(48).Shrink(0).Padding(0, 10, 0, 14).
+					BorderWidth(0, 0, 1, 0).BorderColor(colors.Line).
+					AlignItems(ui.Center).Gap(8).Children(func() {
+					ui.Icon(c, iconCPU).FontSize(17).TextColor(colors.Accent)
+					ui.Text(c, "Agent 与模型").FontSize(14).FontWeight(600).TextColor(colors.Text)
+					ui.Spacer(c)
+					if uiButton(c, "picker-done", "完成", nil, btnQuiet, colors, false).Clicked() {
+						s.closePickerLocked()
 					}
+				})
+				s.renderAgentPickerColumns(c, installed, uninstalled, activeID, selectedAgent, hasSelected, currentModel, currentEffort, colsH, colors, enqueue)
+				if len(efforts) > 0 {
+					s.renderEffortSliderFooter(c, selectedAgent, efforts, currentEffort, colors, enqueue)
 				}
 			})
 
 			if panel.PressedOutside() || scrim.OverlayShortcut(0, ui.KeyEscape) {
-				s.activeOverlay = OverlayNone
-				s.pickerShowAddCustom = false
+				if s.pickerShowAddCustom {
+					s.pickerShowAddCustom = false
+				} else {
+					s.closePickerLocked()
+				}
 			}
 		})
 	})
@@ -270,8 +249,9 @@ func (s *State) renderEffortSliderFooter(
 		FillWidth().
 		BorderWidth(1, 0, 0, 0).
 		BorderColor(colors.Line).
-		Padding(10, 14, 10, 14).
-		Gap(6).
+		Padding(12, 14).
+		Gap(8).
+		Height(108).
 		Shrink(0).
 		Children(func() {
 			ui.Row(c).
@@ -284,11 +264,7 @@ func (s *State) renderEffortSliderFooter(
 						FontSize(12).
 						FontWeight(600).
 						TextColor(colors.Accent).
-						NoWrap()
-					ui.Spacer(c)
-					if uiButton(c, "picker-done", "完成", nil, btnGhost, colors, false).Clicked() {
-						s.activeOverlay = OverlayNone
-					}
+						MaxLines(1).Ellipsis("…")
 				})
 
 			if len(efforts) >= 2 {
@@ -391,6 +367,9 @@ func (s *State) renderAddCustomAgentForm(c *ui.Context, colors palette, enqueue 
 		}
 
 		ui.Row(c).FillWidth().Justify(ui.End).Gap(8).Children(func() {
+			if uiButton(c, "cancel-custom", "取消", nil, btnGhost, colors, false).Clicked() {
+				s.pickerShowAddCustom = false
+			}
 			if uiButton(c, "submit-custom-agent", "添加", nil, btnPrimary, colors, false).Clicked() {
 				name := strings.TrimSpace(s.customNameInput)
 				cmdStr := strings.TrimSpace(s.customCmdInput)
@@ -432,9 +411,11 @@ func (s *State) renderAgentPickerColumns(
 	colors palette,
 	enqueue func(model.Command),
 ) {
-	ui.Row(c).FillWidth().MaxHeight(colsH).AlignItems(ui.Stretch).Children(func() {
+	winW, _ := c.Size()
+	agentW := min(float32(172), (winW-24)*0.36)
+	ui.Row(c).FillWidth().Height(colsH).AlignItems(ui.Stretch).Children(func() {
 		// Left column: installed agents + collapsible uninstalled
-		ui.Column(c).Width(172).MaxHeight(colsH).Shrink(0).Children(func() {
+		ui.Column(c).Width(agentW).Height(colsH).Background(colors.Canvas).Shrink(0).Children(func() {
 			ui.Row(c).
 				FillWidth().
 				Padding(10, 14, 6, 14).
@@ -453,7 +434,7 @@ func (s *State) renderAgentPickerColumns(
 			ui.Scroll(c).Grow(1).Shrink(1).FillWidth().MinHeight(0).MaxHeight(colsH - 70).Children(func() {
 				ui.Column(c).FillWidth().Padding(0, 6, 6, 6).Gap(1).Children(func() {
 					if len(installed) == 0 {
-						ui.Text(c, "未检测到已安装的 Agent，可点击右下角自定义添加。").
+						ui.Text(c, "未检测到 Agent，可在下方添加。").
 							FontSize(12).
 							TextColor(colors.Text3).
 							Padding(8, 8)
@@ -481,20 +462,20 @@ func (s *State) renderAgentPickerColumns(
 
 									switch {
 									case isFocused:
-										row.Background(colors.Surface2)
+										row.Background(colors.AccentSoft)
 									case row.Hovered():
 										row.Background(colors.Hover)
 									}
 
 									row.Children(func() {
-										nameEl := ui.Text(c, agent.Name).
+										nameEl := ui.Text(c, agent.Name).Tooltip(agent.Name).MinWidth(0).
 											FontSize(13).
 											TextColor(colors.Text).
 											Grow(1).
 											MaxLines(1).
 											Ellipsis("…")
 										if isFocused {
-											nameEl.FontWeight(500)
+											nameEl.FontWeight(600).TextColor(colors.Accent)
 										}
 										if isActive {
 											ui.Icon(c, iconCheck).FontSize(14).TextColor(colors.Accent).Shrink(0)
@@ -599,7 +580,11 @@ func (s *State) renderAgentPickerColumns(
 		ui.Column(c).Grow(1).MinWidth(0).MaxHeight(colsH).Children(func() {
 			if !hasSelected || !selectedAgent.Installed {
 				ui.Box(c).Fill().Center().Padding(16).Children(func() {
-					ui.Text(c, "选择一个已安装的 Agent").FontSize(12.5).TextColor(colors.Text3)
+					hint := "选择左侧的 Agent，再选择模型。"
+					if len(installed) == 0 {
+						hint = "安装支持 ACP 的命令行工具，或点「自定义」填写本机命令。"
+					}
+					ui.Text(c, hint).FontSize(12.5).LineHeight(1.6).TextAlign(ui.Center).TextColor(colors.Text2)
 				})
 				return
 			}
@@ -647,7 +632,7 @@ func (s *State) renderAgentPickerColumns(
 					if strings.TrimSpace(s.pickerModelQuery) != "" {
 						hdr = fmt.Sprintf("匹配 %d / %d", len(filtered), len(models))
 					}
-					ui.Text(c, hdr).
+					ui.Text(c, hdr).MinWidth(0).
 						FontSize(11.5).
 						TextColor(colors.Text3).
 						Grow(1).
@@ -732,7 +717,7 @@ func (s *State) renderAgentPickerColumns(
 
 						switch {
 						case selected:
-							btn.Background(colors.Surface2)
+							btn.Background(colors.AccentSoft)
 						case btn.Hovered():
 							btn.Background(colors.Hover)
 						}
@@ -748,7 +733,7 @@ func (s *State) renderAgentPickerColumns(
 										MaxLines(1).
 										Ellipsis("…")
 									if selected {
-										lbl.FontWeight(500)
+										lbl.FontWeight(600).TextColor(colors.Accent)
 									}
 									for _, bdg := range info.Badges {
 										ui.Box(c).
@@ -806,7 +791,7 @@ func (s *State) renderAgentPickerColumns(
 							}
 							s.config.Harness = next
 							if m.ID == defaultModelID || len(effs) == 0 {
-								s.activeOverlay = OverlayNone
+								s.closePickerLocked()
 							}
 							enqueue(model.Command{
 								Kind:    model.CmdSwitchHarness,
@@ -1407,16 +1392,11 @@ func (s *State) renderSettingsPage(c *ui.Context, colors palette, enqueue func(m
 								})
 								box.Border(1, border)
 								s.addressFocused = nowFocused
-								if wasFocused && !nowFocused && addrDirty {
-									nextAddr := model.NormalizeAddress(s.addressInput)
-									s.sendConfigPatch(func(cfg *model.AppConfig) {
-										cfg.Address = nextAddr
-									}, enqueue)
-								}
-
 								if addrDirty {
-									if uiButton(c, "settings-save-address", "保存称呼", nil, btnQuiet, colors, false).Clicked() {
+									save := uiButton(c, "settings-save-address", "保存称呼", nil, btnQuiet, colors, false)
+									if (wasFocused && !nowFocused) || save.Clicked() {
 										nextAddr := model.NormalizeAddress(s.addressInput)
+										s.addressInput = nextAddr
 										s.sendConfigPatch(func(cfg *model.AppConfig) {
 											cfg.Address = nextAddr
 										}, enqueue)
@@ -1433,6 +1413,10 @@ func (s *State) renderSettingsPage(c *ui.Context, colors palette, enqueue func(m
 						personaStatusColor := colors.Text3
 						if isCustomPersona {
 							personaStatus = "已自定义"
+							personaStatusColor = colors.Accent
+						}
+						if strings.TrimSpace(s.personaInput) != strings.TrimSpace(effectivePersona(s.config)) {
+							personaStatus = "未保存"
 							personaStatusColor = colors.Accent
 						}
 						personaChev := iconChevronRight
@@ -1462,14 +1446,11 @@ func (s *State) renderSettingsPage(c *ui.Context, colors palette, enqueue func(m
 
 						if s.settingsPersonaOpen {
 							uiRowDivider(c, colors)
-							savedEffective := strings.TrimSpace(s.config.Persona)
-							if savedEffective == "" {
-								savedEffective = strings.TrimSpace(persona.DefaultPersona)
-							}
+							savedEffective := strings.TrimSpace(effectivePersona(s.config))
 							draftNorm := model.NormalizePersona(s.personaInput)
-							personaDirty := draftNorm != savedEffective
-							canReset := isCustomPersona || draftNorm != strings.TrimSpace(persona.DefaultPersona)
 							runeCount := len([]rune(s.personaInput))
+							canSave := draftNorm != savedEffective && runeCount <= model.MaxPersonaRunes
+							canReset := isCustomPersona || draftNorm != strings.TrimSpace(persona.DefaultPersona)
 
 							ui.Column(c).FillWidth().Padding(10, 14, 12, 14).Gap(8).Children(func() {
 								ui.Text(c, "决定桃乐丝的性格、口吻与和你相处的方式，保存后会同步写入工作区。").
@@ -1517,7 +1498,7 @@ func (s *State) renderSettingsPage(c *ui.Context, colors palette, enqueue func(m
 											cfg.Persona = ""
 										}, enqueue)
 									}
-									if uiButton(c, "settings-persona-save", "保存人设", nil, btnPrimary, colors, !personaDirty).Clicked() && personaDirty {
+									if uiButton(c, "settings-persona-save", "保存人设", nil, btnPrimary, colors, !canSave).Clicked() && canSave {
 										nextPersona := draftNorm
 										if nextPersona == strings.TrimSpace(persona.DefaultPersona) {
 											nextPersona = ""
@@ -1525,6 +1506,7 @@ func (s *State) renderSettingsPage(c *ui.Context, colors palette, enqueue func(m
 										s.sendConfigPatch(func(cfg *model.AppConfig) {
 											cfg.Persona = nextPersona
 										}, enqueue)
+										s.personaInput = effectivePersona(s.config)
 									}
 								})
 							})
@@ -1596,7 +1578,7 @@ func (s *State) renderSettingsPage(c *ui.Context, colors palette, enqueue func(m
 
 						uiRowDivider(c, colors)
 
-						// 对话字体 selector (click cycles through options)
+						// Preview each typeface before applying a choice.
 						fontBtn := ui.ButtonBase(c.Key("settings-font-family")).
 							FillWidth().
 							MinHeight(46).
@@ -1611,14 +1593,39 @@ func (s *State) renderSettingsPage(c *ui.Context, colors palette, enqueue func(m
 						}
 						fontBtn.Children(func() {
 							ui.Text(c, "对话字体").FontSize(13.5).TextColor(colors.Text).Grow(1).NoWrap()
-							ui.Text(c, fontLabel).FontSize(12.5).TextColor(colors.Text2).NoWrap()
-							ui.Icon(c, iconChevronRight).FontSize(16).TextColor(colors.Text3).Shrink(0)
+							ui.Text(c, fontLabel).Font(resolveChatFontStack(s.config.FontFamily)).FontSize(12.5).TextColor(colors.Text2).MaxLines(1).Ellipsis("…")
+							chev := iconChevronRight
+							if s.settingsFontsOpen {
+								chev = iconChevronDown
+							}
+							ui.Icon(c, chev).FontSize(16).TextColor(colors.Text3).Shrink(0)
 						})
 						if fontBtn.Clicked() {
-							nextFont := nextChatFontFamily(s.config.FontFamily)
-							s.sendConfigPatch(func(cfg *model.AppConfig) {
-								cfg.FontFamily = nextFont
-							}, enqueue)
+							s.settingsFontsOpen = !s.settingsFontsOpen
+						}
+						if s.settingsFontsOpen {
+							uiRowDivider(c, colors)
+							for _, opt := range chatFontOptions {
+								active := opt.label == fontLabel
+								row := ui.ButtonBase(c.Key("font-" + opt.id)).FillWidth().Height(38).PaddingX(14).
+									AlignItems(ui.Center).Gap(10).Label("选择字体 " + opt.label).Cursor(ui.CursorPointer)
+								if row.Hovered() || active {
+									row.Background(colors.AccentSoft)
+								}
+								row.Children(func() {
+									ui.Text(c, opt.label).FontSize(12).TextColor(colors.Text2).Width(68)
+									ui.Text(c, "你好，桃乐丝").Font(opt.stack).FontSize(float32(fontSize)).TextColor(colors.Text).Grow(1).MaxLines(1)
+									if active {
+										ui.Icon(c, iconCheck).FontSize(16).TextColor(colors.Accent)
+									}
+								})
+								if row.Clicked() {
+									s.settingsFontsOpen = false
+									if !active {
+										s.sendConfigPatch(func(cfg *model.AppConfig) { cfg.FontFamily = opt.id }, enqueue)
+									}
+								}
+							}
 						}
 					})
 				})
@@ -1687,12 +1694,7 @@ func (s *State) renderSettingsPage(c *ui.Context, colors palette, enqueue func(m
 							ui.Icon(c, iconChevronRight).FontSize(16).TextColor(colors.Text3).Shrink(0)
 						})
 						if brainBtn.Clicked() {
-							s.activeOverlay = OverlayAgentPicker
-							s.pickerAgentID = s.activeAgentIDLocked()
-							s.pickerModelQuery = ""
-							s.pickerEffortDraft = strings.TrimSpace(s.config.Harness.Effort)
-							s.pickerShowAddCustom = false
-							s.triggerLazyProbeLocked(s.pickerAgentID, enqueue)
+							s.openPickerLocked(enqueue)
 						}
 
 						uiRowDivider(c, colors)
@@ -1753,7 +1755,7 @@ func (s *State) renderSettingsPage(c *ui.Context, colors palette, enqueue func(m
 										ui.Text(c, "网关地址").FontSize(12.5).TextColor(colors.Text).NoWrap()
 										ui.Text(c, "可选").FontSize(11.5).TextColor(colors.Text3).NoWrap()
 										ui.Spacer(c)
-										if s.settingsSaved != "" {
+										if s.settingsSaved != "" && s.magpieURLInput == s.config.Harness.MagpieURL {
 											ui.Text(c, s.settingsSaved).FontSize(11.5).TextColor(colors.Success).NoWrap()
 										}
 									})
@@ -1766,6 +1768,7 @@ func (s *State) renderSettingsPage(c *ui.Context, colors palette, enqueue func(m
 											next := s.config.Harness
 											next.MagpieURL = strings.TrimSpace(s.magpieURLInput)
 											s.config.Harness = next
+											s.magpieURLInput = next.MagpieURL
 											s.settingsSaved = "已保存"
 											enqueue(model.Command{
 												Kind:    model.CmdSwitchHarness,

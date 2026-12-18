@@ -96,12 +96,14 @@ type State struct {
 	memorySubTab        int // 0 = 约定, 1 = 认知
 	expandedCognitionID string
 	settingsPersonaOpen bool
+	settingsFontsOpen   bool
 	settingsAdvanced    bool
 	errorBanner         string
 	reminderBanner      string
 	reminderBannerAt    time.Time
 
 	// Agent & model picker sheet state
+	pickerOrigin          OverlayKind
 	pickerAgentID         string
 	pickerModelQuery      string
 	pickerEffortDraft     string
@@ -176,7 +178,7 @@ func NewStateFromSnapshot(snap model.StateSnapshot, view OverlayKind) *State {
 	st := NewState(nil)
 	st.Hydrate(snap)
 	if view != "" {
-		st.activeOverlay = view
+		st.SetOverlay(view)
 	}
 	return st
 }
@@ -197,7 +199,6 @@ func (s *State) Hydrate(snap model.StateSnapshot) {
 
 func (s *State) applySnapshotLocked(snap model.StateSnapshot) {
 	s.status = snap.Status
-	s.config = snap.Config
 	s.agents = cloneDiscoveredAgents(snap.Agents)
 	s.messages = append([]model.HistoryMessage(nil), snap.Messages...)
 	s.agreements = append([]model.Agreement(nil), snap.Agreements...)
@@ -208,7 +209,7 @@ func (s *State) applySnapshotLocked(snap model.StateSnapshot) {
 	if snap.Status.LastError != "" && s.errorBanner == "" {
 		s.errorBanner = snap.Status.LastError
 	}
-	s.syncSettingsDraftLocked(snap.Config)
+	s.applyConfigLocked(snap.Config)
 	if s.pickerAgentID == "" {
 		s.pickerAgentID = s.activeAgentIDLocked()
 	}
@@ -258,37 +259,38 @@ func cloneDiscoveredAgents(in []model.DiscoveredAgent) []model.DiscoveredAgent {
 	return out
 }
 
-func (s *State) syncSettingsDraftLocked(cfg model.AppConfig) {
-	s.config.Address = model.NormalizeAddress(cfg.Address)
-	s.config.Persona = model.NormalizePersona(cfg.Persona)
-	s.config.FontSize = model.ClampFontSize(cfg.FontSize)
-	s.config.FontFamily = strings.TrimSpace(cfg.FontFamily)
-	s.addressInput = s.config.Address
-	if s.config.Persona != "" {
-		s.personaInput = s.config.Persona
-	} else {
-		s.personaInput = persona.DefaultPersona
+func effectivePersona(cfg model.AppConfig) string {
+	if cfg.Persona == "" {
+		return persona.DefaultPersona
 	}
-	s.magpieURLInput = cfg.Harness.MagpieURL
-	if s.pickerEffortDraft == "" {
-		s.pickerEffortDraft = strings.TrimSpace(cfg.Harness.Effort)
+	return cfg.Persona
+}
+
+// A theme change, harness switch or snapshot must not replace unrelated edits.
+// Clean fields follow the incoming config. An explicit save normalizes its own input.
+func (s *State) applyConfigLocked(cfg model.AppConfig) {
+	cfg.Address = model.NormalizeAddress(cfg.Address)
+	cfg.Persona = model.NormalizePersona(cfg.Persona)
+	cfg.FontSize = model.ClampFontSize(cfg.FontSize)
+	cfg.FontFamily = strings.TrimSpace(cfg.FontFamily)
+	if s.addressInput == model.NormalizeAddress(s.config.Address) {
+		s.addressInput = cfg.Address
 	}
+	if s.personaInput == effectivePersona(s.config) {
+		s.personaInput = effectivePersona(cfg)
+	}
+	if s.magpieURLInput == s.config.Harness.MagpieURL {
+		s.magpieURLInput = cfg.Harness.MagpieURL
+	}
+	s.config = cfg
 }
 
 func (s *State) sendConfigPatch(mut func(*model.AppConfig), enqueue func(model.Command)) {
+	next := s.config
 	if mut != nil {
-		mut(&s.config)
+		mut(&next)
 	}
-	s.config.Address = model.NormalizeAddress(s.config.Address)
-	s.config.Persona = model.NormalizePersona(s.config.Persona)
-	s.config.FontSize = model.ClampFontSize(s.config.FontSize)
-	s.config.FontFamily = strings.TrimSpace(s.config.FontFamily)
-	s.addressInput = s.config.Address
-	if s.config.Persona != "" {
-		s.personaInput = s.config.Persona
-	} else {
-		s.personaInput = persona.DefaultPersona
-	}
+	s.applyConfigLocked(next)
 	updated := s.config
 	if enqueue != nil {
 		enqueue(model.Command{
@@ -546,8 +548,7 @@ func (s *State) ApplyEvent(ev model.Event) bool {
 
 	case model.EventConfigChanged:
 		if ev.Config != nil {
-			s.config = *ev.Config
-			s.syncSettingsDraftLocked(*ev.Config)
+			s.applyConfigLocked(*ev.Config)
 		} else {
 			return true
 		}
@@ -609,11 +610,31 @@ func (s *State) SetOverlay(kind OverlayKind) {
 	if kind == "" {
 		kind = OverlayNone
 	}
-	s.activeOverlay = kind
 	if kind == OverlayAgentPicker {
-		s.pickerAgentID = s.activeAgentIDLocked()
-		s.pickerEffortDraft = strings.TrimSpace(s.config.Harness.Effort)
+		s.openPickerLocked(nil)
+		return
 	}
+	s.activeOverlay = kind
+}
+
+func (s *State) openPickerLocked(enqueue func(model.Command)) {
+	if s.activeOverlay != OverlayAgentPicker {
+		s.pickerOrigin = s.activeOverlay
+	}
+	s.activeOverlay = OverlayAgentPicker
+	s.pickerAgentID = s.activeAgentIDLocked()
+	s.pickerModelQuery = ""
+	s.pickerEffortDraft = strings.TrimSpace(s.config.Harness.Effort)
+	s.pickerShowAddCustom = false
+	s.customFormError = ""
+	if enqueue != nil {
+		s.triggerLazyProbeLocked(s.pickerAgentID, enqueue)
+	}
+}
+
+func (s *State) closePickerLocked() {
+	s.activeOverlay = s.pickerOrigin
+	s.pickerShowAddCustom = false
 }
 
 // ActiveOverlay returns the currently open modal overlay sheet.
@@ -745,7 +766,7 @@ func (s *State) uninstalledAgentsLocked() []model.DiscoveredAgent {
 }
 
 func (s *State) activeAgentInstalledLocked() bool {
-	if len(s.agents) == 0 {
+	if len(s.agents) == 0 || len(s.config.Harness.Command) > 0 {
 		return true
 	}
 	agent, ok := s.findAgentLocked(s.activeAgentIDLocked())
@@ -767,7 +788,7 @@ func (s *State) currentAgentChipPartsLocked() (agentName, modelName string) {
 	agentID := s.activeAgentIDLocked()
 	agentName = compactAgentName(s.activeAgentDisplayNameLocked())
 	rawModel := strings.TrimSpace(s.config.Harness.Model)
-	if rawModel == "" {
+	if rawModel == "" && strings.EqualFold(agentID, string(s.status.Harness)) {
 		rawModel = strings.TrimSpace(s.status.Model)
 	}
 	if rawModel != "" && !strings.EqualFold(rawModel, defaultModelID) {
