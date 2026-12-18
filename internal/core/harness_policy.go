@@ -703,6 +703,9 @@ func (e *Engine) SyncDiscoveredModelsToPolicy(harnessID string, probe acpclient.
 	now := e.now().UTC()
 	e.RecordHarnessAvailability(normID, model.AvailabilityAvailable, "")
 
+	e.configWriteMu.Lock()
+	defer e.configWriteMu.Unlock()
+
 	e.cfgMu.Lock()
 	if e.cfg.HarnessPolicies == nil {
 		e.cfg.HarnessPolicies = make(map[string]model.HarnessPolicy)
@@ -812,9 +815,17 @@ func (e *Engine) RecomputeLoginIsolation(agents []model.DiscoveredAgent) []model
 		if binKey == "" {
 			binKey = strings.TrimSpace(out[i].Command)
 		}
-		// Only claim isolated login when distinct fingerprints exist across probed instances
-		// of the same binary OR explicitly isolated profile fingerprint was verified via probe.
-		if out[i].Probed && fp != "" && len(byBin[binKey]) > 1 {
+		// Only claim isolated login when every peer sharing the same binary has been
+		// probed with a non-empty, distinct login fingerprint (never against unprobed peers).
+		sameBin := byBin[binKey]
+		allSameBinProbed := len(sameBin) > 1
+		for _, idx := range sameBin {
+			if !out[idx].Probed || strings.TrimSpace(out[idx].LoginEnvFingerprint) == "" {
+				allSameBinProbed = false
+				break
+			}
+		}
+		if out[i].Probed && fp != "" && allSameBinProbed {
 			out[i].LoginIsolation = model.LoginIsolationIsolated
 			out[i].SharedLoginWith = nil
 			out[i].ClaimsSeparateAccount = true
@@ -869,6 +880,12 @@ func (e *Engine) EnforcePolicyRevocation(harnessID string) {
 				})
 				_, _ = e.store.ParkPendingMatching(isInferenceQueueItem, dec.Reason)
 			}
+		}
+		// Also cancel any in-flight background dream if autonomous/dream usage was revoked
+		// even when main manual chat remains allowed (V2-59).
+		dreamDec := e.EvaluateModelInvocation(normID, checkModel, model.CallPurposeDream, nil, "", "", nil)
+		if !dreamDec.Allowed {
+			e.cancelActiveDream()
 		}
 	}
 
