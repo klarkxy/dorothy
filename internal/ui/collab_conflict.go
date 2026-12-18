@@ -293,16 +293,22 @@ func (c *CollabEditCoordinator) ApplyProposal(ctx context.Context, req CollabApp
 		}, nil
 	}
 
-	// Refuse silent whole-file overwrite — protect unsaved edits and return diff (V2-18).
-	if req.Target.Capabilities() == WriteCapWholeFileOverwriteOnly {
+	// Refuse silent whole-file overwrite or unrecognized capability — fail closed to protect unsaved edits (V2-18).
+	if cap := req.Target.Capabilities(); cap != WriteCapScopedRevisionPatch {
 		diff := BuildUnifiedDiff("当前稿件", "建议修改", req.OriginalExcerpt, req.ProposedText)
 		conflictID := c.recordConflict(req, frozen, frozen.DraftRevision, req.OriginalExcerpt, diff)
 		c.bumpMetric(func(m *CollabEditMetrics) { m.ConflictCount++; m.DraftPreservedCount++ })
+		reason := ConflictUnsavedDraftInvisible
+		msg := fmt.Sprintf("目标写入能力 (%q) 不支持版本校验局部写入，已保留主人现稿并生成差异建议。", cap)
+		if cap == WriteCapWholeFileOverwriteOnly {
+			reason = ConflictWholeFileOnly
+			msg = "该工具仅支持整篇覆盖且无法保护未保存草稿，已保留主人现稿并生成差异建议。"
+		}
 		return &CollabApplyResult{
 			Status:            CollabStatusConflict,
 			ConflictID:        conflictID,
-			ConflictReason:    ConflictWholeFileOnly,
-			UserMessage:       "该工具仅支持整篇覆盖且无法保护未保存草稿，已保留主人现稿并生成差异建议。",
+			ConflictReason:    reason,
+			UserMessage:       msg,
 			ObjectID:          frozen.ObjectID,
 			ViewID:            frozen.ViewID,
 			AnchorID:          frozen.SelectionAnchor,
@@ -454,7 +460,11 @@ func (c *CollabEditCoordinator) ResolveConflict(ctx context.Context, req CollabR
 		c.mu.Unlock()
 		return nil, ErrCollabConflictResolved
 	}
-	if req.Action == ResolutionRebaseAndReapply {
+	switch req.Action {
+	case ResolutionKeepLocalDraft, ResolutionApplyAsSuggestion:
+		// Atomically claim terminal resolution under c.mu so concurrent calls cannot both succeed.
+		rec.resolved = true
+	case ResolutionRebaseAndReapply:
 		rec.resolving = true
 	}
 	recCopy := *rec
@@ -474,20 +484,19 @@ func (c *CollabEditCoordinator) ResolveConflict(ctx context.Context, req CollabR
 	switch req.Action {
 	case ResolutionPreviewDiff:
 		return &CollabApplyResult{
-			Status:           CollabStatusConflict,
-			ConflictID:       recCopy.id,
-			UserMessage:      "正在预览现稿与建议差异（未执行任何写入）。",
-			ObjectID:         recCopy.frozen.ObjectID,
-			ViewID:           recCopy.frozen.ViewID,
-			AnchorID:         recCopy.frozen.SelectionAnchor,
-			CurrentRevision:  recCopy.currentRev,
-			DraftPreserved:   true,
-			UnifiedDiff:      recCopy.diff,
+			Status:            CollabStatusConflict,
+			ConflictID:        recCopy.id,
+			UserMessage:       "正在预览现稿与建议差异（未执行任何写入）。",
+			ObjectID:          recCopy.frozen.ObjectID,
+			ViewID:            recCopy.frozen.ViewID,
+			AnchorID:          recCopy.frozen.SelectionAnchor,
+			CurrentRevision:   recCopy.currentRev,
+			DraftPreserved:    true,
+			UnifiedDiff:       recCopy.diff,
 			ResolutionOptions: []CollabResolutionAction{ResolutionKeepLocalDraft, ResolutionRebaseAndReapply, ResolutionApplyAsSuggestion},
 		}, nil
 
 	case ResolutionKeepLocalDraft:
-		c.markConflictResolved(recCopy.id)
 		return &CollabApplyResult{
 			Status:          CollabStatusSuggestionOnly,
 			ConflictID:      recCopy.id,
@@ -499,7 +508,6 @@ func (c *CollabEditCoordinator) ResolveConflict(ctx context.Context, req CollabR
 		}, nil
 
 	case ResolutionApplyAsSuggestion:
-		c.markConflictResolved(recCopy.id)
 		return &CollabApplyResult{
 			Status:          CollabStatusSuggestionOnly,
 			ConflictID:      recCopy.id,
@@ -526,9 +534,15 @@ func (c *CollabEditCoordinator) ResolveConflict(ctx context.Context, req CollabR
 		if err != nil {
 			return nil, err
 		}
-		if res.Status == CollabStatusAppliedToDraft || res.Status == CollabStatusSaved {
+		switch res.Status {
+		case CollabStatusAppliedToDraft, CollabStatusSaved:
 			c.markConflictResolved(recCopy.id)
 			c.bumpMetric(func(m *CollabEditMetrics) { m.RebaseSucceededCount++ })
+		case CollabStatusConflict:
+			// A fresh conflict record supersedes the old one so stale conflicts cannot be double-resolved.
+			if res.ConflictID != "" && res.ConflictID != recCopy.id {
+				c.markConflictResolved(recCopy.id)
+			}
 		}
 		return res, nil
 
@@ -575,8 +589,12 @@ func (c *CollabEditCoordinator) bumpMetric(fn func(*CollabEditMetrics)) {
 	c.mu.Unlock()
 }
 
-// BuildUnifiedDiff builds a deterministic, human-readable line-level unified
-// diff between baseText and proposedText without external dependencies.
+const maxDiffLinesPerSide = 512
+
+// BuildUnifiedDiff builds a deterministic, bounded line-level unified diff
+// between baseText and proposedText without external dependencies. Inputs are
+// capped at maxDiffLinesPerSide lines per side so untrusted large payloads
+// cannot trigger unbounded O(m*n) memory allocation.
 func BuildUnifiedDiff(baseLabel, proposedLabel, baseText, proposedText string) string {
 	if baseLabel == "" {
 		baseLabel = "current"
@@ -586,6 +604,15 @@ func BuildUnifiedDiff(baseLabel, proposedLabel, baseText, proposedText string) s
 	}
 	a := splitDiffLines(baseText)
 	b := splitDiffLines(proposedText)
+	truncated := false
+	if len(a) > maxDiffLinesPerSide {
+		a = a[:maxDiffLinesPerSide]
+		truncated = true
+	}
+	if len(b) > maxDiffLinesPerSide {
+		b = b[:maxDiffLinesPerSide]
+		truncated = true
+	}
 
 	// Compute LCS table for concise, accurate line diffing.
 	m, n := len(a), len(b)
@@ -621,6 +648,9 @@ func BuildUnifiedDiff(baseLabel, proposedLabel, baseText, proposedText string) s
 			out.WriteString("-" + a[i] + "\n")
 			i++
 		}
+	}
+	if truncated {
+		fmt.Fprintf(&out, "... (diff truncated at %d lines per side)\n", maxDiffLinesPerSide)
 	}
 	return strings.TrimRight(out.String(), "\n")
 }

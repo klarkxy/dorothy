@@ -1232,3 +1232,277 @@ func TestP219_ConcurrentFreezeReadConflictAndLifecycleRaceSafety(t *testing.T) {
 	ctxCoord.ReleaseRequest(f0.RequestID)
 	st.Shutdown()
 }
+
+func TestP219_Verifier2Regressions(t *testing.T) {
+	t.Run("onSidebarLifecycle_invalidates_on_navigate_and_origin_changed", func(t *testing.T) {
+		// Same-origin navigation ("navigate")
+		_, _, fakeWV1, _, ctxCoord1, _, _, _, _ := setupP219WritingHarness(t, true)
+		f1, err := ctxCoord1.FreezeTargetForRequest(context.Background(), FreezeTargetRequest{
+			RequestID:        "req-nav-same",
+			MessageText:      "改这里",
+			Source:           TriggerMasterMessage,
+			Need:             AppContextNeedBusinessRevision,
+			AutoDetectDeixis: true,
+		})
+		if err != nil {
+			t.Fatalf("FreezeTargetForRequest same-origin: %v", err)
+		}
+		fakeWV1.Instances()[0].SimulateNavigation("https://writer.sample.invalid/doc/other")
+		got1, ok := ctxCoord1.FrozenTarget(f1.RequestID)
+		if !ok || !got1.ViewInvalidated || got1.InvalidatedReason != "navigate" {
+			t.Fatalf("expected ViewInvalidated=true reason=navigate on same-origin nav, got %+v", got1)
+		}
+
+		// Cross-origin navigation ("origin_changed")
+		_, _, fakeWV2, _, ctxCoord2, _, _, _, _ := setupP219WritingHarness(t, true)
+		f2, err := ctxCoord2.FreezeTargetForRequest(context.Background(), FreezeTargetRequest{
+			RequestID:        "req-nav-cross",
+			MessageText:      "改这里",
+			Source:           TriggerMasterMessage,
+			Need:             AppContextNeedBusinessRevision,
+			AutoDetectDeixis: true,
+		})
+		if err != nil {
+			t.Fatalf("FreezeTargetForRequest cross-origin: %v", err)
+		}
+		fakeWV2.Instances()[0].SimulateNavigation("https://evil.example.invalid/phish")
+		got2, ok := ctxCoord2.FrozenTarget(f2.RequestID)
+		if !ok || !got2.ViewInvalidated || got2.InvalidatedReason != "origin_changed" {
+			t.Fatalf("expected ViewInvalidated=true reason=origin_changed on cross-origin nav, got %+v", got2)
+		}
+	})
+
+	t.Run("ReadFrozenSegment_fails_closed_on_omitted_object_or_revision_and_redacts_reference_only", func(t *testing.T) {
+		st, _, _, tsHost, ctxCoord, _, _, _, _ := setupP219WritingHarness(t, false)
+		sb := st.Sidebar()
+		b, _ := sb.BindingFor("ext-writer")
+		if err := tsHost.ConfigureViewGrant(TSBridgeGrant{
+			ViewID:         b.ViewID,
+			Origin:         b.Origin,
+			Enabled:        true,
+			AllowedMethods: map[BridgeMethod]bool{BridgeMethodContextProvide: true},
+			AllowedObjects: map[string]bool{"doc:article-a": true},
+		}); err != nil {
+			t.Fatalf("ConfigureViewGrant: %v", err)
+		}
+
+		var mode atomic.Int32 // 0=ok summary, 1=omit object, 2=omit revision
+		if _, err := tsHost.RegisterContextProvider(b.ViewID, b.NavEpoch, b.Origin, b.ChannelToken, func(ctx context.Context, req ContextQueryRequest) (ContextQueryResponse, error) {
+			if req.Kind == ContextQuerySummary {
+				return ContextQueryResponse{Status: "ok", Object: "doc:article-a", Revision: "15", Selection: "para-2", Dirty: true}, nil
+			}
+			switch mode.Load() {
+			case 1:
+				return ContextQueryResponse{Status: "ok", Object: "", Revision: "15", Text: "missing object body"}, nil
+			default:
+				return ContextQueryResponse{Status: "ok", Object: "doc:article-a", Revision: "", Text: "missing revision body"}, nil
+			}
+		}); err != nil {
+			t.Fatalf("RegisterContextProvider: %v", err)
+		}
+
+		frozen, err := ctxCoord.FreezeTargetForRequest(context.Background(), FreezeTargetRequest{
+			RequestID:        "req-omit-meta",
+			MessageText:      "读这里",
+			Source:           TriggerMasterMessage,
+			Need:             AppContextNeedBusinessRevision,
+			AutoDetectDeixis: true,
+		})
+		if err != nil {
+			t.Fatalf("FreezeTargetForRequest: %v", err)
+		}
+
+		mode.Store(1)
+		if _, err := ctxCoord.ReadFrozenSegment(context.Background(), frozen.RequestID, ReadSegmentOptions{NeedExcerpt: true}); !errors.Is(err, ErrAppContextStale) {
+			t.Fatalf("omitted Object must fail closed with ErrAppContextStale, got %v", err)
+		}
+		mode.Store(2)
+		if _, err := ctxCoord.ReadFrozenSegment(context.Background(), frozen.RequestID, ReadSegmentOptions{NeedExcerpt: true}); !errors.Is(err, ErrAppContextStale) {
+			t.Fatalf("omitted Revision must fail closed with ErrAppContextStale, got %v", err)
+		}
+
+		// reference_only must still scrub secrets from SelectionAnchor/ObjectID.
+		if _, err := sb.Observer().RecordLocalFocus("ext-writer", LocalFocusInput{
+			ControlKind:   ControlCard,
+			Role:          "listitem",
+			ObjectID:      "doc:article-a",
+			NodeID:        "node-sec",
+			SelectionKind: SelectionObject,
+			RangeLabel:    "Bearer supersecretref987654321",
+		}); err != nil {
+			t.Fatalf("RecordLocalFocus secret ref: %v", err)
+		}
+		refFrozen, err := ctxCoord.FreezeTargetForRequest(context.Background(), FreezeTargetRequest{
+			RequestID:        "req-ref-redact",
+			MessageText:      "查看这里",
+			Source:           TriggerMasterMessage,
+			Need:             AppContextNeedReferenceOnly,
+			AutoDetectDeixis: true,
+		})
+		if err != nil {
+			t.Fatalf("FreezeTargetForRequest ref: %v", err)
+		}
+		refOut, err := ctxCoord.ReadFrozenSegment(context.Background(), refFrozen.RequestID, ReadSegmentOptions{NeedExcerpt: false})
+		if err != nil {
+			t.Fatalf("ReadFrozenSegment reference_only: %v", err)
+		}
+		if !refOut.RedactedSecrets || strings.Contains(refOut.RawExcerpt, "supersecretref987654321") || strings.Contains(refOut.FencedForModel, "supersecretref987654321") {
+			t.Fatalf("reference_only failed to redact secret: %+v", refOut)
+		}
+	})
+
+	t.Run("freeze_and_observe_timeline_reverify_binding_and_timeout_blocking_timecode_tool", func(t *testing.T) {
+		st, _, _, _, ctxCoord, _, _, _, _ := setupP219WritingHarness(t, false)
+		sb := st.Sidebar()
+
+		// 1. Unresponsive timecodeTool that ignores ctx must NOT stall FreezeTargetForRequest.
+		releaseHang := make(chan struct{})
+		defer close(releaseHang)
+		ctxCoord.SetTimecodeTool(func(_ context.Context, _ TimecodeQueryRequest) (TimelineTimecodeInfo, error) {
+			<-releaseHang
+			return TimelineTimecodeInfo{PlayheadMS: 999, ExactTimecodeVerified: true}, nil
+		})
+		start := time.Now()
+		fHang, err := ctxCoord.FreezeTargetForRequest(context.Background(), FreezeTargetRequest{
+			RequestID:        "req-tc-hang",
+			MessageText:      "查看这里的时间码",
+			Source:           TriggerMasterMessage,
+			Need:             AppContextNeedTimelineTimecode,
+			AutoDetectDeixis: true,
+			Timeout:          40 * time.Millisecond,
+		})
+		if err != nil {
+			t.Fatalf("FreezeTargetForRequest with hanging timecode tool should degrade cleanly after timeout, got %v", err)
+		}
+		if elapsed := time.Since(start); elapsed > 500*time.Millisecond {
+			t.Fatalf("FreezeTargetForRequest stalled on hanging timecodeTool (%v)", elapsed)
+		}
+		if fHang.Timecode != nil && fHang.Timecode.ExactTimecodeVerified {
+			t.Fatalf("timed-out timecodeTool must not mark ExactTimecodeVerified, got %+v", fHang.Timecode)
+		}
+
+		// 2. View closes during timecodeTool in ObserveTimeline -> returns ErrAppContextTargetInvalidated.
+		ctxCoord.SetTimecodeTool(func(_ context.Context, _ TimecodeQueryRequest) (TimelineTimecodeInfo, error) {
+			sb.CloseApp("ext-writer")
+			return TimelineTimecodeInfo{PlayheadMS: 5000, ExactTimecodeVerified: true}, nil
+		})
+		if _, err := ctxCoord.ObserveTimeline(context.Background(), fHang.RequestID, TimelineObserveRequest{
+			Caller:  ContextCallerMainTurn,
+			Timeout: 100 * time.Millisecond,
+		}); !errors.Is(err, ErrAppContextTargetInvalidated) {
+			t.Fatalf("expected ErrAppContextTargetInvalidated when view closes during ObserveTimeline, got %v", err)
+		}
+
+		// 3. View closes during timecodeTool inside FreezeTargetForRequest -> does NOT store dead target.
+		st2, _, _, _, ctxCoord2, _, _, _, _ := setupP219WritingHarness(t, false)
+		sb2 := st2.Sidebar()
+		ctxCoord2.SetTimecodeTool(func(_ context.Context, _ TimecodeQueryRequest) (TimelineTimecodeInfo, error) {
+			sb2.CloseApp("ext-writer")
+			return TimelineTimecodeInfo{PlayheadMS: 5000, ExactTimecodeVerified: true}, nil
+		})
+		if _, err := ctxCoord2.FreezeTargetForRequest(context.Background(), FreezeTargetRequest{
+			RequestID:        "req-freeze-close-during-tc",
+			MessageText:      "看这里",
+			Source:           TriggerMasterMessage,
+			Need:             AppContextNeedTimelineTimecode,
+			AutoDetectDeixis: true,
+		}); !errors.Is(err, ErrAppContextTargetInvalidated) {
+			t.Fatalf("expected ErrAppContextTargetInvalidated when view closes during FreezeTargetForRequest, got %v", err)
+		}
+		if _, stillStored := ctxCoord2.FrozenTarget("req-freeze-close-during-tc"); stillStored {
+			t.Fatal("dead target must not be stored in ctxCoord.frozen")
+		}
+	})
+
+	t.Run("collab_unknown_cap_fail_closed_concurrent_terminal_resolve_supersede_and_bounded_diff", func(t *testing.T) {
+		_, _, _, _, ctxCoord, collabCoord, ed, _, _ := setupP219WritingHarness(t, true)
+		target := editorTargetAdapter{ed: ed}
+
+		frozen, err := ctxCoord.FreezeTargetForRequest(context.Background(), FreezeTargetRequest{
+			RequestID:        "req-v2-reg-collab",
+			MessageText:      "改这里",
+			Source:           TriggerMasterMessage,
+			Need:             AppContextNeedBusinessRevision,
+			AutoDetectDeixis: true,
+		})
+		if err != nil {
+			t.Fatalf("FreezeTargetForRequest: %v", err)
+		}
+
+		// 1. Unknown CollabWriteCapability fails closed with 0 target writes.
+		ed.SetCapability(CollabWriteCapability("unknown_unsafe_mode"))
+		unkRes, err := collabCoord.ApplyProposal(context.Background(), CollabApplyRequest{
+			RequestID:    frozen.RequestID,
+			Target:       target,
+			ProposedText: "不应写入",
+		})
+		if err != nil || unkRes.Status != CollabStatusConflict || !unkRes.DraftPreserved || ed.WriteCalls() != 0 {
+			t.Fatalf("unrecognized capability must fail closed with 0 writes: res=%+v writes=%d err=%v", unkRes, ed.WriteCalls(), err)
+		}
+
+		// 2. Concurrent terminal ResolutionKeepLocalDraft -> strictly 1 succeeds, others get ErrCollabConflictResolved.
+		var wg sync.WaitGroup
+		var okCount atomic.Int32
+		var resolvedErrCount atomic.Int32
+		for i := 0; i < 8; i++ {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				_, rErr := collabCoord.ResolveConflict(context.Background(), CollabResolveRequest{
+					ConflictID: unkRes.ConflictID,
+					Action:     ResolutionKeepLocalDraft,
+				})
+				if rErr == nil {
+					okCount.Add(1)
+				} else if errors.Is(rErr, ErrCollabConflictResolved) {
+					resolvedErrCount.Add(1)
+				}
+			}()
+		}
+		wg.Wait()
+		if okCount.Load() != 1 || resolvedErrCount.Load() != 7 {
+			t.Fatalf("expected strictly 1 terminal resolution success and 7 ErrCollabConflictResolved, got ok=%d resolvedErr=%d", okCount.Load(), resolvedErrCount.Load())
+		}
+
+		// 3. Rebase producing a second conflict supersedes the first conflict ID.
+		ed.SetCapability(WriteCapScopedRevisionPatch)
+		ed.HumanEdit("doc:article-a", "para-2", "rev 16 draft", "16")
+		c1, err := collabCoord.ApplyProposal(context.Background(), CollabApplyRequest{
+			RequestID:    frozen.RequestID,
+			Target:       target,
+			ProposedText: "proposal 1",
+		})
+		if err != nil || c1.Status != CollabStatusConflict {
+			t.Fatalf("expected conflict-1, got res=%+v err=%v", c1, err)
+		}
+		// Master edits AGAIN to rev 17 before rebase runs with rev 16 -> produces conflict-2 and supersedes conflict-1!
+		ed.HumanEdit("doc:article-a", "para-2", "rev 17 draft", "17")
+		c2, err := collabCoord.ResolveConflict(context.Background(), CollabResolveRequest{
+			ConflictID:      c1.ConflictID,
+			Action:          ResolutionRebaseAndReapply,
+			RebasedRevision: "16",
+			RebasedProposal: "proposal 2",
+		})
+		if err != nil || c2.Status != CollabStatusConflict || c2.ConflictID == c1.ConflictID {
+			t.Fatalf("expected new conflict-2 superseding conflict-1, got c1=%s c2=%+v err=%v", c1.ConflictID, c2, err)
+		}
+		if _, err := collabCoord.ResolveConflict(context.Background(), CollabResolveRequest{
+			ConflictID: c1.ConflictID,
+			Action:     ResolutionKeepLocalDraft,
+		}); !errors.Is(err, ErrCollabConflictResolved) {
+			t.Fatalf("superseded conflict-1 must be marked resolved, got %v", err)
+		}
+
+		// 4. BuildUnifiedDiff caps huge inputs at maxDiffLinesPerSide with explicit truncation marker.
+		var bigA, bigB strings.Builder
+		for i := 0; i < 1200; i++ {
+			fmt.Fprintf(&bigA, "old-line-%d\n", i)
+			fmt.Fprintf(&bigB, "new-line-%d\n", i)
+		}
+		diff := BuildUnifiedDiff("a", "b", bigA.String(), bigB.String())
+		if !strings.Contains(diff, "diff truncated at 512 lines per side") {
+			t.Fatalf("expected BuildUnifiedDiff truncation marker on 1200-line inputs, got tail: %q", diff[max(0, len(diff)-120):])
+		}
+	})
+}
+

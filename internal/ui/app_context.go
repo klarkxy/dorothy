@@ -339,7 +339,7 @@ func (c *AppContextCoordinator) now() time.Time {
 
 func (c *AppContextCoordinator) onSidebarLifecycle(event, viewID, _ string, _ uint64) {
 	switch event {
-	case "close", "refresh", "origin_change", "same_origin_nav", "crash", "close_all":
+	case "close", "refresh", "origin_changed", "navigate", "crash", "close_all":
 	default:
 		return
 	}
@@ -545,13 +545,17 @@ func (c *AppContextCoordinator) FreezeTargetForRequest(ctx context.Context, req 
 			c.mu.Lock()
 			c.metrics.TimecodeToolQueries++
 			c.mu.Unlock()
-			tc, tErr := timecodeTool(qCtx, TimecodeQueryRequest{
+			tc, tErr := invokeTimecodeTool(qCtx, timecodeTool, TimecodeQueryRequest{
 				ViewID:   target.ViewID,
 				AppID:    target.AppID,
 				Origin:   target.Origin,
 				ObjectID: target.ObjectID,
 			})
-			if tErr == nil && tc.ExactTimecodeVerified {
+			if errors.Is(tErr, context.DeadlineExceeded) {
+				c.mu.Lock()
+				c.metrics.TimeoutFailures++
+				c.mu.Unlock()
+			} else if tErr == nil && tc.ExactTimecodeVerified {
 				tc.Source = "tool"
 				target.Timecode = &tc
 			}
@@ -561,9 +565,38 @@ func (c *AppContextCoordinator) FreezeTargetForRequest(ctx context.Context, req 
 		}
 	}
 
+	// Re-verify live view binding right before storing so a close/navigation/crash
+	// during async fallback or timecodeTool never stores an already-dead target.
+	if err := c.verifyLiveBinding(pinned.ViewID, pinned.NavEpoch, pinned.Origin); err != nil {
+		c.observer.ReleaseRequest(pinned.RequestID)
+		c.mu.Lock()
+		c.metrics.InvalidatedRejections++
+		c.mu.Unlock()
+		c.recordAudit(pinned.RequestID, pinned.ViewID, pinned.ObjectID, "freeze_target", false, err.Error())
+		return nil, err
+	}
+
 	c.storeFrozen(target)
 	c.recordAudit(target.RequestID, target.ViewID, target.ObjectID, "freeze_target", true, "frozen")
 	return target.Clone(), nil
+}
+
+func invokeTimecodeTool(ctx context.Context, fn TimecodeToolFunc, req TimecodeQueryRequest) (TimelineTimecodeInfo, error) {
+	type tcResult struct {
+		tc  TimelineTimecodeInfo
+		err error
+	}
+	ch := make(chan tcResult, 1)
+	go func() {
+		tc, err := fn(ctx, req)
+		ch <- tcResult{tc: tc, err: err}
+	}()
+	select {
+	case <-ctx.Done():
+		return TimelineTimecodeInfo{}, ctx.Err()
+	case out := <-ch:
+		return out.tc, out.err
+	}
 }
 
 func (c *AppContextCoordinator) storeFrozen(t *FrozenAppTarget) {
@@ -642,12 +675,13 @@ func (c *AppContextCoordinator) ReadFrozenSegment(ctx context.Context, requestID
 		return nil, err
 	}
 
-	// Reference-only mode: return object/anchor metadata without reading any body (V2-23).
+	// Reference-only mode: return redacted object/anchor metadata without reading any body (V2-23).
 	if !opts.NeedExcerpt || frozen.Need == AppContextNeedReferenceOnly {
 		c.mu.Lock()
 		c.metrics.ReferenceOnlyStops++
 		c.mu.Unlock()
-		summaryLine := fmt.Sprintf("object=%s anchor=%s revision=%s dirty=%t", frozen.ObjectID, frozen.SelectionAnchor, frozen.DraftRevision, frozen.Dirty)
+		rawSummary := fmt.Sprintf("object=%s anchor=%s revision=%s dirty=%t", frozen.ObjectID, frozen.SelectionAnchor, frozen.DraftRevision, frozen.Dirty)
+		cleanSummary, redacted, truncated := sanitizeAndBoundExcerpt(rawSummary, maxBytes)
 		res := &FencedAppContextExcerpt{
 			RequestID:       frozen.RequestID,
 			ViewID:          frozen.ViewID,
@@ -661,8 +695,10 @@ func (c *AppContextCoordinator) ReadFrozenSegment(ctx context.Context, requestID
 			Dirty:           frozen.Dirty,
 			SelectionAnchor: frozen.SelectionAnchor,
 			ModeUsed:        "reference_only",
-			RawExcerpt:      summaryLine,
-			FencedForModel:  persona.WrapExternalContent(fmt.Sprintf("app-ref:%s/%s", frozen.AppID, frozen.ObjectID), summaryLine),
+			Truncated:       truncated,
+			RedactedSecrets: redacted,
+			RawExcerpt:      cleanSummary,
+			FencedForModel:  persona.WrapExternalContent(fmt.Sprintf("app-ref:%s/%s", frozen.AppID, frozen.ObjectID), cleanSummary),
 			LimitationNote:  frozen.LimitationNote,
 		}
 		c.recordAudit(frozen.RequestID, frozen.ViewID, frozen.ObjectID, "read_reference", true, "reference_only")
@@ -706,11 +742,13 @@ func (c *AppContextCoordinator) ReadFrozenSegment(ctx context.Context, requestID
 		if err := c.verifyLiveBinding(frozen.ViewID, frozen.NavEpoch, frozen.Origin); err != nil {
 			return nil, err
 		}
-		// Reject silent object or revision drift when reading the frozen segment (V2-17, V2-18).
-		if respObj := strings.TrimSpace(qRes.Object); respObj != "" && frozen.ObjectID != "" && respObj != frozen.ObjectID {
+		// Fail closed on missing or mismatched object/revision when reading a frozen segment (V2-17, V2-18).
+		respObj := strings.TrimSpace(qRes.Object)
+		if frozen.ObjectID != "" && respObj != frozen.ObjectID {
 			return nil, fmt.Errorf("%w: expected object %q got %q", ErrAppContextStale, frozen.ObjectID, respObj)
 		}
-		if _, respDraftRev, _ := parseStructuredRevisionAndTimecode(qRes.Revision, qRes.Selection); respDraftRev != "" && frozen.DraftRevision != "" && respDraftRev != frozen.DraftRevision {
+		_, respDraftRev, _ := parseStructuredRevisionAndTimecode(qRes.Revision, qRes.Selection)
+		if frozen.DraftRevision != "" && respDraftRev != frozen.DraftRevision {
 			return nil, fmt.Errorf("%w: expected revision %q got %q", ErrAppContextStale, frozen.DraftRevision, respDraftRev)
 		}
 
@@ -878,18 +916,30 @@ func (c *AppContextCoordinator) ObserveTimeline(ctx context.Context, requestID s
 		c.mu.Lock()
 		c.metrics.TimecodeToolQueries++
 		c.mu.Unlock()
-		tc, err := timecodeTool(qCtx, TimecodeQueryRequest{
+		tc, err := invokeTimecodeTool(qCtx, timecodeTool, TimecodeQueryRequest{
 			ViewID:   frozen.ViewID,
 			AppID:    frozen.AppID,
 			Origin:   frozen.Origin,
 			ObjectID: frozen.ObjectID,
 		})
-		if err == nil && tc.ExactTimecodeVerified {
+		if errors.Is(err, context.DeadlineExceeded) {
+			c.mu.Lock()
+			c.metrics.TimeoutFailures++
+			c.mu.Unlock()
+		} else if err == nil && tc.ExactTimecodeVerified {
 			tc.Source = "tool"
 			out.Timecode = &tc
 			out.ExactTimecodeVerified = true
 			out.MotionAudioVerified = tc.MotionAudioVerified
 		}
+	}
+
+	// Re-verify live view binding after screenshot / timecodeTool I/O.
+	if err := c.verifyLiveBinding(frozen.ViewID, frozen.NavEpoch, frozen.Origin); err != nil {
+		c.mu.Lock()
+		c.metrics.InvalidatedRejections++
+		c.mu.Unlock()
+		return nil, err
 	}
 
 	if !out.ExactTimecodeVerified {
