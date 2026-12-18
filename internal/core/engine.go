@@ -56,6 +56,7 @@ type EngineOptions struct {
 // It satisfies the UI layer's CoreBridge boundary (Send, Subscribe, Snapshot).
 type Engine struct {
 	standalone        bool
+	ownerToken        string
 	doroBinDir        string
 	newACPClient      func() acpclient.SessionRunner
 	browser           browser.BrowserController
@@ -288,11 +289,14 @@ func (e *Engine) start(ctx context.Context, store *storage.Store) error {
 	}
 	e.started = true
 
-	e.wg.Add(2)
-	go func() {
-		defer e.wg.Done()
-		e.queueLoop(runCtx)
-	}()
+	if !e.standalone {
+		e.wg.Add(1)
+		go func() {
+			defer e.wg.Done()
+			e.queueLoop(runCtx)
+		}()
+	}
+	e.wg.Add(1)
 	go func() {
 		defer e.wg.Done()
 		e.schedulerLoop(runCtx)
@@ -300,12 +304,11 @@ func (e *Engine) start(ctx context.Context, store *storage.Store) error {
 
 	e.lifeMu.Unlock()
 
-	// Discover locally installed ACP CLIs and custom agents on startup.
-	agents := e.refreshAgents()
-	e.emitAgentsUpdated(agents)
-
-	// Wake the queue worker immediately so recovered/pending items are processed.
-	e.signalQueue()
+	if !e.standalone {
+		// Discover ACP and wake the queue only in the desktop/runtime mode.
+		e.emitAgentsUpdated(e.refreshAgents())
+		e.signalQueue()
+	}
 	e.emitStatusChanged()
 	return nil
 }

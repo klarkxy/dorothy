@@ -596,3 +596,10 @@ func TestConfigPersonaNormalizeAndRoundTrip(t *testing.T) {
 		t.Fatalf("Persona round-trip mismatch: got %q want %q", loaded.Persona, cfg.Persona)
 	}
 }
+
+func TestLocalOwnerTokenIsNotInherited(t *testing.T) {
+	got := WithoutLocalOwnerToken([]string{"DORO_TOKEN=agent", "DORO_OWNER_TOKEN=a", "doro_owner_token=b"})
+	if len(got) != 1 || got[0] != "DORO_TOKEN=agent" {
+		t.Fatalf("child environment contains unexpected entries: %v", got)
+	}
+}
