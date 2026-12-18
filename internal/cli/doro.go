@@ -77,6 +77,13 @@ Commands:
   doro reflex run (--file <path> | --json-stdin | --stdin) [--request-id <id>] [--continue-independent] [--dry-run]
   doro reflex status --request-id <id>
   doro task list [--workspace <ws>] [--status <s>] [--page <n>] [--page-size <n>]
+
+  doro app list [--all]
+  doro app register (--json-stdin | --file <path>)
+  doro app probe <connection>
+  doro app revoke <connection> <operation> [--reason <r>]
+  doro app remove <connection>
+  doro app <connection> <operation> [--object <ref>] [--revision <rev>] [--stdin | --json-stdin | --file <path>] [-- <args...>]
 `
 
 type parsedFlags struct {
@@ -354,6 +361,8 @@ func dispatch(ctx context.Context, cmd string, args []string, global ClientConfi
 		return handleReflex(ctx, args, global, stdin, stdout, stderr)
 	case "task":
 		return handleTask(ctx, args, global, stdout, stderr)
+	case "app":
+		return handleApp(ctx, args, global, stdin, stdout, stderr)
 	default:
 		fmt.Fprintf(stderr, "doro: unknown command %q (run `doro --help` for usage)\n", cmd)
 		return 2
@@ -811,7 +820,7 @@ func handleReminder(ctx context.Context, args []string, global ClientConfig, std
 		return callAndPrint(ctx, global, http.MethodPost, "/v1/reminders/"+url.PathEscape(id)+"/"+sub, nil, stdout, stderr)
 
 	case "triggers":
-		pf, help, err := parseFlags(rest, map[string]bool{"pending-view": true}, map[string]bool{"reminder": true, "id": true, "limit": true}, &global)
+		pf, help, err := parseFlags(rest, map[string]bool{"pending-view": true}, map[string]bool{"reminder": true, "id": true}, &global)
 		if err != nil {
 			return usageErr(stderr, err)
 		}
@@ -832,13 +841,6 @@ func handleReminder(ctx context.Context, args []string, global ClientConfig, std
 		}
 		if pf.boolVal("pending-view") {
 			params.Set("pending_view", "true")
-		}
-		if pf.has("limit") {
-			limit, err := parsePositiveInt(pf.strVal("limit"), "limit")
-			if err != nil {
-				return usageErr(stderr, err)
-			}
-			params.Set("limit", strconv.Itoa(limit))
 		}
 		path := "/v1/reminders/triggers"
 		if encoded := params.Encode(); encoded != "" {
