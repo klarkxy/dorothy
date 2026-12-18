@@ -28,7 +28,11 @@ Global Flags:
   -h, --help         Show this help message
 
 Commands:
+  doro serve
   doro status
+  doro stop
+  doro settings
+  doro message (--text <text> | --stdin | --file <path>)
   doro agreement list [--all]
   doro agreement add --source-msg <id> (--text <text> | --stdin | --file <path> | --json-stdin)
   doro agreement remove --id <id>
@@ -285,6 +289,8 @@ func parseFlags(args []string, boolFlags, valueFlags map[string]bool, global *Cl
 
 func dispatch(ctx context.Context, cmd string, args []string, global ClientConfig, stdin io.Reader, stdout, stderr io.Writer) int {
 	switch cmd {
+	case "serve", "stop", "settings", "message":
+		return handleLocalCore(ctx, cmd, args, global, stdin, stdout, stderr)
 	case "status":
 		return handleStatus(ctx, args, global, stdout, stderr)
 	case "agreement":

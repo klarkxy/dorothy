@@ -92,31 +92,22 @@ func run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 		return 1
 	}
 
-	cfg, err := loadAndPrepareConfig(dataDir, opts)
-	if err != nil {
-		fmt.Fprintf(stderr, "dorothy: %v\n", err)
-		return 1
-	}
-
 	doroBinDir := strings.TrimSpace(opts.doroBinDir)
 	if doroBinDir == "" {
 		doroBinDir = defaultDoroBinDir()
 	}
 
-	engine, err := core.NewEngine(core.EngineOptions{
-		Config:     cfg,
-		ConfigPath: filepath.Join(dataDir, "config.json"),
-		DoroBinDir: doroBinDir,
-	})
-	if err != nil {
-		fmt.Fprintf(stderr, "dorothy: initialize core engine: %v\n", err)
-		return 1
-	}
-
 	ctx, stopSignals := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stopSignals()
 
-	if err := engine.Start(ctx); err != nil {
+	engine, cfg, err := core.StartLocal(ctx, core.LocalOptions{
+		DataDir:    dataDir,
+		DoroBinDir: doroBinDir,
+		PrepareConfig: func() (model.AppConfig, error) {
+			return loadAndPrepareConfig(dataDir, opts)
+		},
+	})
+	if err != nil {
 		fmt.Fprintf(stderr, "dorothy: start core engine: %v\n", err)
 		return 1
 	}

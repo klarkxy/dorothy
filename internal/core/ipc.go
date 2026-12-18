@@ -21,9 +21,9 @@ import (
 )
 
 const (
-	ipcTokenBytes        = 32
-	maxIPCRequestBytes   = 2 << 20 // 2 MiB
-	defaultHistoryLimit  = 20
+	ipcTokenBytes       = 32
+	maxIPCRequestBytes  = 2 << 20 // 2 MiB
+	defaultHistoryLimit = 20
 )
 
 func (e *Engine) startIPCLocked(dataDir string) error {
@@ -109,9 +109,13 @@ func (e *Engine) registerIPCRoutes(mux *http.ServeMux, token string) {
 	mux.HandleFunc("POST /v1/reminders/{id}/resume", auth(e.handleIPCRemindersResume))
 	mux.HandleFunc("POST /v1/reminders/{id}/delete", auth(e.handleIPCRemindersDelete))
 
-	mux.HandleFunc("POST /v1/browser/action", auth(e.handleIPCBrowserAction))
-	mux.HandleFunc("POST /v1/segment/rotate", auth(e.handleIPCSegmentRotate))
-	mux.HandleFunc("POST /v1/dream/trigger", auth(e.handleIPCDreamTrigger))
+	if e.standalone {
+		e.registerLocalRoutes(mux, e.ownerToken)
+	} else {
+		mux.HandleFunc("POST /v1/browser/action", auth(e.handleIPCBrowserAction))
+		mux.HandleFunc("POST /v1/segment/rotate", auth(e.handleIPCSegmentRotate))
+		mux.HandleFunc("POST /v1/dream/trigger", auth(e.handleIPCDreamTrigger))
+	}
 }
 
 func (e *Engine) handleIPCHealth(w http.ResponseWriter, r *http.Request) {

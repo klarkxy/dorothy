@@ -122,6 +122,9 @@ func (e *Engine) removeCustomAgent(targetID string) error {
 }
 
 func (e *Engine) probeAgentAsync(targetID string) error {
+	if e.standalone {
+		return ErrStandaloneInference
+	}
 	id := strings.TrimSpace(targetID)
 	if id == "" {
 		return fmt.Errorf("core: target agent id is required")

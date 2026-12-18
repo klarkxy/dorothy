@@ -36,8 +36,10 @@ func (e *Engine) runSchedulerTick(ctx context.Context) {
 	}
 	now := e.now()
 	e.checkDueReminders(now)
-	e.reapIdleAgent(now)
-	e.checkPeriodicDream(now)
+	if !e.standalone {
+		e.reapIdleAgent(now)
+		e.checkPeriodicDream(now)
+	}
 }
 
 func (e *Engine) checkDueReminders(now time.Time) {
