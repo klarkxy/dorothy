@@ -233,7 +233,8 @@ func (c *BrowserAppCoordinator) handleSidebarLifecycle(event, viewID, appID stri
 
 	case "crash", "render_process_gone":
 		c.mu.Lock()
-		if c.viewID == viewID {
+		matches := c.viewID != "" && c.viewID == viewID
+		if matches {
 			c.focused = false
 			c.captureStopped = true
 			c.captureStopReason = CaptureStopRenderProcessGone
@@ -242,10 +243,15 @@ func (c *BrowserAppCoordinator) handleSidebarLifecycle(event, viewID, appID stri
 			c.degradeReason = "sidebar webview render process exited; independent browser remains active in read-only fallback"
 		}
 		c.mu.Unlock()
+		if matches {
+			c.browser.UnbindSideView(viewID)
+		}
 
 	case "origin_changed":
 		c.mu.Lock()
-		if c.viewID == viewID {
+		matches := c.viewID != "" && c.viewID == viewID
+		if matches {
+			c.focused = false
 			c.captureStopped = true
 			c.captureStopReason = CaptureStopOriginChanged
 			c.mode = BrowserModeReadOnlyStatus
@@ -253,6 +259,9 @@ func (c *BrowserAppCoordinator) handleSidebarLifecycle(event, viewID, appID stri
 			c.degradeReason = "sidebar view origin changed; capture halted until re-authorized"
 		}
 		c.mu.Unlock()
+		if matches {
+			c.browser.UnbindSideView(viewID)
+		}
 	}
 }
 
@@ -296,15 +305,14 @@ func (c *BrowserAppCoordinator) OpenForTab(
 
 	c.mu.Lock()
 	prevViewID := c.viewID
-	prevOrigin := c.boundOrigin
-	prevOpen := c.sideViewOpen
 	c.mu.Unlock()
 	if prevViewID != "" {
 		c.browser.UnbindSideView(prevViewID)
 	}
-	if prevOpen && prevOrigin != "" && prevOrigin != normOrigin {
-		c.sidebar.CloseApp(c.appID)
-	}
+	// Always tear down any existing sidebar panel before reopening so same-origin tab/path switches,
+	// revoked cross-origin views, or crashed render processes rebuild a fresh WebView instance
+	// with rotated ViewID/NavEpoch and updated GrantedObjects instead of reusing stale panel state.
+	c.sidebar.CloseApp(c.appID)
 
 	desc := SideAppDescriptor{
 		AppID:         c.appID,
@@ -331,12 +339,18 @@ func (c *BrowserAppCoordinator) OpenForTab(
 	}
 
 	viewID := panelSnap.ViewID
-	if panelSnap.Status == ViewStatusDegraded || !c.sidebar.Backend().Available() {
+	binding, hasBinding := c.sidebar.BindingFor(c.appID)
+	if panelSnap.Status == ViewStatusDegraded || (hasBinding && binding.Revoked) || !c.sidebar.Backend().Available() {
 		effectiveMode = BrowserModeReadOnlyStatus
 		degraded = true
-		degradeReason = "desktop webview unavailable; independent managed browser remains active with read-only status"
+		if hasBinding && binding.Revoked {
+			degradeReason = "sidebar view binding revoked; independent managed browser remains active in read-only fallback"
+			stopReason = CaptureStopOriginChanged
+		} else {
+			degradeReason = "desktop webview unavailable; independent managed browser remains active with read-only status"
+			stopReason = CaptureStopWebViewUnavailable
+		}
 		captureStopped = true
-		stopReason = CaptureStopWebViewUnavailable
 	}
 
 	boundTab, bindErr := c.browser.BindSideView(tabID, viewID)
@@ -505,9 +519,21 @@ func (c *BrowserAppCoordinator) MasterSwitchTab(newTabID, newURL, newTitle strin
 		return browser.ManagedTabState{}, err
 	}
 	c.mu.Lock()
-	if tab.Origin != "" && c.boundOrigin != "" && tab.Origin != c.boundOrigin {
+	hasBinding := c.sideViewOpen || c.boundOrigin != "" || c.tabID != ""
+	originMismatch := tab.Origin == "" || (c.boundOrigin != "" && tab.Origin != c.boundOrigin)
+	tabChanged := c.tabID != "" && tab.TabID != c.tabID
+	if hasBinding && (originMismatch || tabChanged) {
+		c.focused = false
 		c.captureStopped = true
-		c.captureStopReason = CaptureStopOriginChanged
+		c.mode = BrowserModeReadOnlyStatus
+		c.degraded = true
+		if originMismatch {
+			c.captureStopReason = CaptureStopOriginChanged
+			c.degradeReason = fmt.Sprintf("master switched to tab %s with origin %q outside bound origin %q; capture halted in read-only fallback", tab.TabID, tab.Origin, c.boundOrigin)
+		} else {
+			c.captureStopReason = CaptureStopFocusLost
+			c.degradeReason = fmt.Sprintf("master switched active tab from %s to %s; capture halted in read-only fallback", c.tabID, tab.TabID)
+		}
 	}
 	c.mu.Unlock()
 	return tab, nil
