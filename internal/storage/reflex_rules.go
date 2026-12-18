@@ -663,6 +663,70 @@ func (s *Store) ClaimEventReflexRunIdempotent(
 	return out, created, err
 }
 
+// RecordNonExecutingReflexRun durably persists a terminal non-executing run record
+// (such as blocked_loop, blocked_conflict, blocked_auth, blocked_dependency, or
+// blocked_needs_model) to bucketReflexRuleRuns without requiring cur.Status == ReflexRuleEnabled.
+// This ensures loop/conflict circuit breakers that pause the rule still durably record their run.
+func (s *Store) RecordNonExecutingReflexRun(
+	ruleID string,
+	expectedVersion int,
+	run model.ReflexRuleRun,
+) (model.ReflexRuleRun, bool, error) {
+	ruleID = strings.TrimSpace(ruleID)
+	run.ID = strings.TrimSpace(run.ID)
+	if ruleID == "" || run.ID == "" {
+		return model.ReflexRuleRun{}, false, errors.New("storage: rule_id and run.id are required")
+	}
+
+	var out model.ReflexRuleRun
+	var created bool
+	err := s.db.Update(func(tx *bbolt.Tx) error {
+		rb := tx.Bucket(bucketReflexRules)
+		lb := tx.Bucket(bucketReflexRuleRuns)
+		cur, ok, err := getJSON[model.ReflexRule](rb, []byte(ruleID))
+		if err != nil {
+			return err
+		}
+		if !ok {
+			return ErrNotFound
+		}
+		if existing, exists, err := getJSON[model.ReflexRuleRun](lb, []byte(run.ID)); err != nil {
+			return err
+		} else if exists {
+			out = existing
+			return nil
+		}
+		seq, err := nextCounter(tx, keySeqReflexRuleRun)
+		if err != nil {
+			return err
+		}
+		now := s.now()
+		run.RuleID = ruleID
+		if run.RuleVersion <= 0 {
+			if expectedVersion > 0 {
+				run.RuleVersion = expectedVersion
+			} else {
+				run.RuleVersion = cur.Version
+			}
+		}
+		if strings.TrimSpace(run.RunID) == "" {
+			run.RunID = fmt.Sprintf("rrun-%04d", seq)
+		}
+		if run.Status == "" {
+			run.Status = model.ReflexRuleRunSkipped
+		}
+		run.CreatedAt = now
+		run.UpdatedAt = now
+		if err := putJSON(lb, []byte(run.ID), run); err != nil {
+			return err
+		}
+		out = run
+		created = true
+		return nil
+	})
+	return out, created, err
+}
+
 func (s *Store) UpdateReflexRuleRun(run model.ReflexRuleRun) (model.ReflexRuleRun, error) {
 	var out model.ReflexRuleRun
 	err := s.db.Update(func(tx *bbolt.Tx) error {

@@ -578,14 +578,20 @@ var forbiddenEphemeralTokens = []string{
 	"doro_owner_token",
 	"doro_token",
 	"bearer ",
-	"seg_",
-	"view_",
-	"reflex_",
 	"session_token",
 	"attempt_token",
 	"ephemeral_ref",
 	"temp_ref",
 	"selection_ref",
+}
+
+// forbiddenEphemeralPrefixes must match at a token boundary (start of string or preceded
+// by a non-word character) so benign identifiers like "review_state" or "preview_text"
+// are not falsely flagged for containing "view_".
+var forbiddenEphemeralPrefixes = []string{
+	"seg_",
+	"view_",
+	"reflex_",
 }
 
 var forbiddenUnresolvedTargets = []string{
@@ -778,15 +784,49 @@ func isUnresolvedRelativeRef(val string) bool {
 	return slices.Contains(forbiddenUnresolvedTargets, norm)
 }
 
+func isTokenWordChar(b byte) bool {
+	return (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_'
+}
+
+func containsPrefixAtTokenBoundary(s, prefix string) bool {
+	if prefix == "" || len(s) < len(prefix) {
+		return false
+	}
+	offset := 0
+	for {
+		idx := strings.Index(s[offset:], prefix)
+		if idx < 0 {
+			return false
+		}
+		abs := offset + idx
+		if abs == 0 || !isTokenWordChar(s[abs-1]) {
+			return true
+		}
+		offset = abs + 1
+	}
+}
+
+func matchForbiddenEphemeralPattern(lower string) (string, bool) {
+	for _, pat := range forbiddenEphemeralTokens {
+		if strings.Contains(lower, pat) {
+			return pat, true
+		}
+	}
+	for _, pref := range forbiddenEphemeralPrefixes {
+		if containsPrefixAtTokenBoundary(lower, pref) {
+			return pref, true
+		}
+	}
+	return "", false
+}
+
 func scanStringForEphemeralCreds(val string) string {
 	lower := strings.ToLower(strings.TrimSpace(val))
 	if lower == "" {
 		return ""
 	}
-	for _, pat := range forbiddenEphemeralTokens {
-		if strings.Contains(lower, pat) {
-			return fmt.Sprintf("contains ephemeral credential or temporary reference pattern %q", pat)
-		}
+	if pat, matched := matchForbiddenEphemeralPattern(lower); matched {
+		return fmt.Sprintf("contains ephemeral credential or temporary reference pattern %q", pat)
 	}
 	if strings.HasPrefix(lower, "#!/") {
 		return "contains executable shell script shebang"
@@ -810,10 +850,8 @@ func scanValueForForbiddenContent(v any, keyPath string) string {
 			if slices.Contains(forbiddenScriptKeys, kl) {
 				return fmt.Sprintf("forbidden script/code key %q", k)
 			}
-			for _, pat := range forbiddenEphemeralTokens {
-				if strings.Contains(kl, strings.TrimSpace(pat)) {
-					return fmt.Sprintf("forbidden ephemeral credential/ref key %q", k)
-				}
+			if _, matched := matchForbiddenEphemeralPattern(kl); matched {
+				return fmt.Sprintf("forbidden ephemeral credential/ref key %q", k)
 			}
 			if msg := scanValueForForbiddenContent(sub, k); msg != "" {
 				return msg
