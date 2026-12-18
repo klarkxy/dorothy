@@ -404,6 +404,29 @@ func (e *Engine) CreateReflexCandidate(caller model.CallerIdentity, req model.Re
 			Message: strings.Join(elig.Reasons, "; "),
 		}
 	}
+	if !callerAllowsReflexWorkspace(caller, req.Scope.Workspace) {
+		return model.ReflexCandidate{}, &ActionExecError{
+			Status:  http.StatusForbidden,
+			Code:    "workspace_out_of_scope",
+			Message: fmt.Sprintf("candidate scope workspace %q is outside caller scope", req.Scope.Workspace),
+		}
+	}
+	if planWS := strings.TrimSpace(req.Plan.Workspace); planWS != "" && !callerAllowsReflexWorkspace(caller, planWS) {
+		return model.ReflexCandidate{}, &ActionExecError{
+			Status:  http.StatusForbidden,
+			Code:    "workspace_out_of_scope",
+			Message: fmt.Sprintf("candidate plan workspace %q is outside caller scope", planWS),
+		}
+	}
+	for _, st := range req.Plan.Steps {
+		if stWS := strings.TrimSpace(st.Workspace); stWS != "" && !callerAllowsReflexWorkspace(caller, stWS) {
+			return model.ReflexCandidate{}, &ActionExecError{
+				Status:  http.StatusForbidden,
+				Code:    "workspace_out_of_scope",
+				Message: fmt.Sprintf("candidate step %q workspace %q is outside caller scope", st.ID, stWS),
+			}
+		}
+	}
 
 	origin := req.Origin
 	if origin == "" {
@@ -1092,7 +1115,11 @@ func (e *Engine) RollbackReflexRule(caller model.CallerIdentity, ruleID string, 
 		candidate.WaitState = nil
 	}
 	candidate.Notification = cloneNotificationSpec(target.Notification)
-	candidate.GrantID = target.GrantID
+	if strings.TrimSpace(target.GrantID) != "" {
+		candidate.GrantID = strings.TrimSpace(target.GrantID)
+	} else {
+		candidate.GrantID = strings.TrimSpace(rule.GrantID)
+	}
 	candidate.ExitCondition = target.ExitCondition
 	candidate.MaxConsecutiveTriggers = clampCausalDepth(target.MaxConsecutiveTriggers)
 
@@ -1276,12 +1303,18 @@ func (e *Engine) evaluateDryRun(
 	}
 
 	grantID := firstNonEmpty(overrideGrantID, rule.GrantID)
+	var verifiedGrant *model.ReflexAuthGrant
+	var verifiedActions []model.ActionName
+	allowLiveReadPreview := true
 	if grantID != "" {
-		if _, _, gErr := e.verifyRuleGrant(rule, grantID, now); gErr != nil {
+		if g, effActs, gErr := e.verifyRuleGrant(rule, grantID, now); gErr != nil {
 			report.AuthOK = false
 			report.AuthError = gErr.Error()
+			allowLiveReadPreview = false
 		} else {
 			report.AuthOK = true
+			verifiedGrant = &g
+			verifiedActions = effActs
 		}
 	} else {
 		report.AuthOK = false
@@ -1289,7 +1322,7 @@ func (e *Engine) evaluateDryRun(
 	}
 
 	// Build predicted actions & read-only summary preview with STRICT ZERO side effects.
-	predicted, summaryPreview := e.previewPlanActionsReadOnly(ctx, caller, rule, nil)
+	predicted, summaryPreview := e.previewPlanActionsReadOnly(ctx, caller, rule, nil, allowLiveReadPreview, verifiedGrant, verifiedActions)
 	report.PredictedActions = predicted
 	report.SummaryPreview = summaryPreview
 
@@ -1321,18 +1354,22 @@ func (e *Engine) evaluateDryRun(
 					Checks:         make(map[string]string),
 				}
 			}
-			matched, skipReason, _, _ := evaluateEventAgainstRuleDry(rule, ev, wsCopy)
+			var grantTargets []string
+			if verifiedGrant != nil {
+				grantTargets = verifiedGrant.AllowedTargets
+			}
+			matched, skipReason, _, _ := evaluateEventAgainstRuleDry(rule, ev, wsCopy, grantTargets)
 			sr.ActualMatch = matched
 			sr.SkipReason = skipReason
 			if matched {
-				sr.PredictedActions, sr.SummaryPreview = e.previewPlanActionsReadOnly(ctx, caller, rule, sample.Tasks)
+				sr.PredictedActions, sr.SummaryPreview = e.previewPlanActionsReadOnly(ctx, caller, rule, sample.Tasks, allowLiveReadPreview, verifiedGrant, verifiedActions)
 			} else if skipReason != "" {
 				report.SkippedReasons = append(report.SkippedReasons, fmt.Sprintf("%s: %s", sampleID, skipReason))
 			}
 		} else {
 			// Schedule or task-snapshot sample: evaluate read-only summary preview in memory.
 			sr.ActualMatch = true
-			sr.PredictedActions, sr.SummaryPreview = e.previewPlanActionsReadOnly(ctx, caller, rule, sample.Tasks)
+			sr.PredictedActions, sr.SummaryPreview = e.previewPlanActionsReadOnly(ctx, caller, rule, sample.Tasks, allowLiveReadPreview, verifiedGrant, verifiedActions)
 		}
 
 		if (sample.IsCounterExample || !sample.ExpectedMatch) && sr.ActualMatch {
@@ -1354,6 +1391,9 @@ func (e *Engine) previewPlanActionsReadOnly(
 	caller model.CallerIdentity,
 	rule model.ReflexRule,
 	sampleTasks []model.ManagedTask,
+	allowLiveReadPreview bool,
+	verifiedGrant *model.ReflexAuthGrant,
+	verifiedActions []model.ActionName,
 ) ([]model.ReflexPredictedAction, any) {
 	predicted := make([]model.ReflexPredictedAction, 0, len(rule.Plan.Steps)+1)
 	var summaryPreview any
@@ -1366,17 +1406,56 @@ func (e *Engine) previewPlanActionsReadOnly(
 				summaryPreview = summarizeTasksInMemory(sampleTasks, rule.Scope.Workspace, st.Transform)
 			}
 		}
-	} else if len(rule.Plan.Steps) > 0 && !planHasMutatingSteps(rule.Plan) {
-		// Purely read-only plan: run read-only preview safely (no writes, no persistent run record).
-		planCopy := sanitizePlanForPersistence(rule.Plan, rule.Scope.Workspace)
-		planCopy = resolvePlanRelativeWindow(planCopy, rule.Scope.RelativeWindow, e.now().UTC())
-		planCopy.RequestID = ""
-		planCopy.DryRun = false
-		if res, err := e.ExecuteTemporaryReflex(ctx, caller, planCopy); err == nil {
-			for i := len(res.Steps) - 1; i >= 0; i-- {
-				if res.Steps[i].Data != nil {
-					summaryPreview = res.Steps[i].Data
-					break
+	} else if allowLiveReadPreview && len(rule.Plan.Steps) > 0 && !planHasMutatingSteps(rule.Plan) {
+		// Purely read-only plan: run under a freshly minted scoped read-only capability
+		// bounded by the rule/candidate workspace and permitted targets (NEVER raw caller),
+		// with RequestID="" so ExecuteTemporaryReflex writes zero records to reflex_runs.
+		if planActions, hasMutating, collectErr := model.CollectRulePlanActions(rule.Plan); collectErr == nil && !hasMutating {
+			readOnlyActions := make([]model.ActionName, 0, len(planActions))
+			for _, act := range planActions {
+				spec, ok := model.LookupActionSpec(act)
+				if !ok || !spec.Composable || spec.Mutating {
+					continue
+				}
+				if verifiedGrant != nil && !slices.Contains(verifiedActions, act) {
+					continue
+				}
+				readOnlyActions = append(readOnlyActions, act)
+			}
+			previewWS := strings.TrimSpace(rule.Scope.Workspace)
+			if previewWS == "" && verifiedGrant != nil {
+				if gws := strings.TrimSpace(verifiedGrant.Workspace); gws != "" {
+					previewWS = gws
+				} else if len(verifiedGrant.AllowedWorkspaces) == 1 {
+					previewWS = strings.TrimSpace(verifiedGrant.AllowedWorkspaces[0])
+				}
+			}
+			if previewWS == "" {
+				if cws := strings.TrimSpace(caller.Workspace); cws != "" {
+					previewWS = cws
+				} else if caller.Kind == model.CallerSegmentAttempt && caller.Scope.IsProjectRestricted() && len(caller.Scope.AllowedProjects) == 1 {
+					previewWS = strings.TrimSpace(caller.Scope.AllowedProjects[0])
+				}
+			}
+			var previewTargets []string
+			if verifiedGrant != nil {
+				previewTargets = intersectGrantAndRuleTargets(verifiedGrant.AllowedTargets, rule.Scope.TargetObjects)
+			} else {
+				previewTargets = slices.Clone(rule.Scope.TargetObjects)
+			}
+			if scopedGrant, issueErr := e.auth.IssueReflexGrant("preview:"+firstNonEmpty(rule.ID, "candidate"), previewWS, readOnlyActions, previewTargets); issueErr == nil {
+				defer e.auth.RevokeScopedToken(scopedGrant.Token)
+				planCopy := sanitizePlanForPersistence(rule.Plan, previewWS)
+				planCopy = resolvePlanRelativeWindow(planCopy, rule.Scope.RelativeWindow, e.now().UTC())
+				planCopy.RequestID = ""
+				planCopy.DryRun = false
+				if res, err := e.ExecuteTemporaryReflex(ctx, scopedGrant.Identity, planCopy); err == nil {
+					for i := len(res.Steps) - 1; i >= 0; i-- {
+						if res.Steps[i].Data != nil {
+							summaryPreview = res.Steps[i].Data
+							break
+						}
+					}
 				}
 			}
 		}
@@ -1826,8 +1905,8 @@ func (e *Engine) dispatchReflexEventLocked(ctx context.Context, event model.Refl
 				Detail:     fmt.Sprintf("chain=%v depth=%d max=%d", event.CausalChain, event.CausalDepth, maxDepth),
 			})
 			_ = e.store.SaveReflexRule(rule)
-			e.emitReflexRuleChanged(&rule, nil)
 			run := e.recordNonExecutingRun(rule, event, "loop:cycle:"+event.EventID, model.ReflexRuleRunBlockedLoop, "causal_loop_detected", rule.BlockedNextStep)
+			e.emitReflexRuleChanged(&rule, &run)
 			out.Runs = append(out.Runs, run)
 			continue
 		}
@@ -1851,12 +1930,16 @@ func (e *Engine) dispatchReflexEventLocked(ctx context.Context, event model.Refl
 		}
 
 		// 3. Live grant verification BEFORE mutating wait state or executing actions (V2-40, V2-78).
-		if _, _, authErr := e.verifyRuleGrant(rule, rule.GrantID, now); authErr != nil {
+		grant, _, authErr := e.verifyRuleGrant(rule, rule.GrantID, now)
+		if authErr != nil {
 			rule.BlockedReason = authErr.Code
 			rule.BlockedNextStep = "re-authorize with a valid owner grant before resuming"
 			_ = e.store.SaveReflexRule(rule)
 			run := e.recordNonExecutingRun(rule, event, "auth:"+authErr.Code+":"+event.EventID, model.ReflexRuleRunBlockedAuth, authErr.Code+": "+authErr.Message, rule.BlockedNextStep)
 			out.Runs = append(out.Runs, run)
+			continue
+		}
+		if evTarget := strings.TrimSpace(event.TargetID); evTarget != "" && len(grant.AllowedTargets) > 0 && !grant.AllowsTarget(evTarget) {
 			continue
 		}
 
@@ -1945,8 +2028,8 @@ func (e *Engine) dispatchReflexEventLocked(ctx context.Context, event model.Refl
 				Detail:     "target=" + targetConflict,
 			})
 			_ = e.store.SaveReflexRule(rule)
-			e.emitReflexRuleChanged(&rule, nil)
 			run := e.recordNonExecutingRun(rule, event, "conflict:"+targetConflict+":"+event.EventID, model.ReflexRuleRunBlockedConflict, "conflicting_writes_on_same_target", nextStep)
+			e.emitReflexRuleChanged(&rule, &run)
 			out.Runs = append(out.Runs, run)
 			continue
 		}
@@ -2020,7 +2103,7 @@ func (e *Engine) recordNonExecutingRun(
 	nextStep string,
 ) model.ReflexRuleRun {
 	runKey := storage.ReflexRuleEventRunID(rule.ID, businessKey)
-	rec, created, err := e.store.ClaimEventReflexRunIdempotent(rule.ID, rule.Version, model.ReflexRuleRun{
+	rec, _, err := e.store.RecordNonExecutingReflexRun(rule.ID, rule.Version, model.ReflexRuleRun{
 		ID:          runKey,
 		RuleID:      rule.ID,
 		RuleVersion: rule.Version,
@@ -2034,10 +2117,9 @@ func (e *Engine) recordNonExecutingRun(
 		CausalChain: slices.Clone(event.CausalChain),
 		CausalDepth: event.CausalDepth,
 	})
-	if err == nil && created {
+	if err == nil {
 		return rec
 	}
-	// If rule was just paused by loop/conflict breaker, return in-memory receipt.
 	now := e.now().UTC()
 	return model.ReflexRuleRun{
 		ID:          runKey,
@@ -2410,6 +2492,22 @@ func formatReflexNotificationText(rule model.ReflexRule, run model.ReflexRuleRun
 
 // --- Pure-Data Trigger & Structured Condition Evaluators (V2-11, V2-38, V2-41) ---
 
+func targetObjectsAllow(allowed []string, target string) bool {
+	if len(allowed) == 0 {
+		return true
+	}
+	target = strings.TrimSpace(target)
+	if target == "" {
+		return true
+	}
+	for _, item := range allowed {
+		if strings.TrimSpace(item) == target {
+			return true
+		}
+	}
+	return false
+}
+
 func eventMatchesRuleTrigger(rule model.ReflexRule, ev model.ReflexEvent) bool {
 	wantType := strings.TrimSpace(rule.Trigger.EventType)
 	if wantType != "" && wantType != "*" {
@@ -2425,7 +2523,10 @@ func eventMatchesRuleTrigger(rule model.ReflexRule, ev model.ReflexEvent) bool {
 	if wantSrc := strings.TrimSpace(rule.Trigger.Source); wantSrc != "" && strings.TrimSpace(ev.Source) != wantSrc {
 		return false
 	}
-	if ruleWS := strings.TrimSpace(rule.Scope.Workspace); ruleWS != "" && strings.TrimSpace(ev.Workspace) != "" && strings.TrimSpace(ev.Workspace) != ruleWS {
+	if ruleWS := strings.TrimSpace(rule.Scope.Workspace); ruleWS != "" && strings.TrimSpace(ev.Workspace) != ruleWS {
+		return false
+	}
+	if evTarget := strings.TrimSpace(ev.TargetID); evTarget != "" && len(rule.Scope.TargetObjects) > 0 && !targetObjectsAllow(rule.Scope.TargetObjects, evTarget) {
 		return false
 	}
 	for _, f := range rule.Trigger.Filters {
@@ -2436,9 +2537,12 @@ func eventMatchesRuleTrigger(rule model.ReflexRule, ev model.ReflexEvent) bool {
 	return true
 }
 
-func evaluateEventAgainstRuleDry(rule model.ReflexRule, ev model.ReflexEvent, ws *model.ReflexWaitState) (matched bool, skipReason string, needsModel bool, bKey string) {
+func evaluateEventAgainstRuleDry(rule model.ReflexRule, ev model.ReflexEvent, ws *model.ReflexWaitState, grantTargets []string) (matched bool, skipReason string, needsModel bool, bKey string) {
 	if !eventMatchesRuleTrigger(rule, ev) {
 		return false, "trigger_not_matched", false, ""
+	}
+	if evTarget := strings.TrimSpace(ev.TargetID); evTarget != "" && len(grantTargets) > 0 && !targetObjectsAllow(grantTargets, evTarget) {
+		return false, "target_out_of_scope", false, ""
 	}
 	if ev.RemoteDisconnected {
 		return false, "remote_disconnected", false, ""
@@ -2491,16 +2595,51 @@ func evaluatePRReadyCondition(cond *model.ReflexConditionSpec, ev model.ReflexEv
 		ws.Checks = make(map[string]string)
 	}
 
-	evRepo := strings.TrimSpace(stringField(ev.Data, "repo"))
-	evPR := intField(ev.Data, "pr_number")
-	if (evRepo != "" && evRepo != strings.TrimSpace(cond.Repo)) || (evPR > 0 && evPR != cond.PRNumber) {
+	wantRepo := strings.TrimSpace(cond.Repo)
+	wantPR := cond.PRNumber
+	if wantRepo == "" || wantPR <= 0 {
 		return false, "unrelated_target", false, ""
 	}
-	if evRepo == "" && evPR == 0 && strings.TrimSpace(ev.TargetID) != "" {
-		wantTarget := fmt.Sprintf("pr:%s#%d", strings.TrimSpace(cond.Repo), cond.PRNumber)
-		if strings.TrimSpace(ev.TargetID) != wantTarget {
-			return false, "unrelated_target", false, ""
+	wantTarget := fmt.Sprintf("pr:%s#%d", wantRepo, wantPR)
+	targetID := strings.TrimSpace(ev.TargetID)
+	if targetID != "" && targetID != wantTarget {
+		return false, "unrelated_target", false, ""
+	}
+	targetRepo, targetPR, hasParsedTarget := parsePRTargetID(targetID)
+
+	evRepo := ""
+	if ev.Data != nil {
+		if rawRepo, exists := ev.Data["repo"]; exists {
+			if s, ok := rawRepo.(string); ok {
+				evRepo = strings.TrimSpace(s)
+			}
+			if evRepo == "" {
+				return false, "unrelated_target", false, ""
+			}
+		} else if hasParsedTarget {
+			evRepo = targetRepo
 		}
+	} else if hasParsedTarget {
+		evRepo = targetRepo
+	}
+
+	evPR := 0
+	if ev.Data != nil {
+		if _, exists := ev.Data["pr_number"]; exists {
+			n, ok := parsePositiveIntField(ev.Data, "pr_number")
+			if !ok {
+				return false, "unrelated_target", false, ""
+			}
+			evPR = n
+		} else if hasParsedTarget {
+			evPR = targetPR
+		}
+	} else if hasParsedTarget {
+		evPR = targetPR
+	}
+
+	if evRepo == "" || evRepo != wantRepo || evPR <= 0 || evPR != wantPR {
+		return false, "unrelated_target", false, ""
 	}
 
 	evSHA := strings.TrimSpace(stringField(ev.Data, "head_sha"))
@@ -2776,7 +2915,10 @@ func (e *Engine) registerReflexRuleRoutes(mux *http.ServeMux) {
 	}))
 	mux.HandleFunc("POST /v1/reflex/grants/{id}/revoke", e.withReflexCallerAuth(func(w http.ResponseWriter, r *http.Request, caller model.CallerIdentity) {
 		var req model.ReflexRuleReasonRequest
-		_ = decodeIPCJSONOptional(r, &req)
+		if decodeErr := decodeIPCJSONOptional(r, &req); decodeErr != nil {
+			writeIPCError(w, decodeErr.Status, decodeErr.Code, decodeErr.Message)
+			return
+		}
 		g, execErr := e.RevokeReflexGrant(caller, r.PathValue("id"), req.Reason)
 		if execErr != nil {
 			writeIPCError(w, execErr.Status, execErr.Code, execErr.Message)
@@ -2822,7 +2964,10 @@ func (e *Engine) registerReflexRuleRoutes(mux *http.ServeMux) {
 	}))
 	mux.HandleFunc("POST /v1/reflex/candidates/{id}/test-run", e.withReflexCallerAuth(func(w http.ResponseWriter, r *http.Request, caller model.CallerIdentity) {
 		var req model.ReflexTrialRequest
-		_ = decodeIPCJSONOptional(r, &req)
+		if decodeErr := decodeIPCJSONOptional(r, &req); decodeErr != nil {
+			writeIPCError(w, decodeErr.Status, decodeErr.Code, decodeErr.Message)
+			return
+		}
 		rep, execErr := e.TestRunReflexCandidate(r.Context(), caller, r.PathValue("id"), req)
 		if execErr != nil {
 			writeIPCError(w, execErr.Status, execErr.Code, execErr.Message)
@@ -2832,7 +2977,10 @@ func (e *Engine) registerReflexRuleRoutes(mux *http.ServeMux) {
 	}))
 	mux.HandleFunc("POST /v1/reflex/candidates/{id}/promote", e.withReflexCallerAuth(func(w http.ResponseWriter, r *http.Request, caller model.CallerIdentity) {
 		var req model.ReflexCandidatePromoteRequest
-		_ = decodeIPCJSONOptional(r, &req)
+		if decodeErr := decodeIPCJSONOptional(r, &req); decodeErr != nil {
+			writeIPCError(w, decodeErr.Status, decodeErr.Code, decodeErr.Message)
+			return
+		}
 		rule, execErr := e.PromoteReflexCandidate(caller, r.PathValue("id"), req)
 		if execErr != nil {
 			writeIPCError(w, execErr.Status, execErr.Code, execErr.Message)
@@ -2873,7 +3021,10 @@ func (e *Engine) registerReflexRuleRoutes(mux *http.ServeMux) {
 	}))
 	mux.HandleFunc("POST /v1/reflex/rules/{id}/test-run", e.withReflexCallerAuth(func(w http.ResponseWriter, r *http.Request, caller model.CallerIdentity) {
 		var req model.ReflexTrialRequest
-		_ = decodeIPCJSONOptional(r, &req)
+		if decodeErr := decodeIPCJSONOptional(r, &req); decodeErr != nil {
+			writeIPCError(w, decodeErr.Status, decodeErr.Code, decodeErr.Message)
+			return
+		}
 		rep, execErr := e.TestRunReflexRule(r.Context(), caller, r.PathValue("id"), req)
 		if execErr != nil {
 			writeIPCError(w, execErr.Status, execErr.Code, execErr.Message)
@@ -2883,7 +3034,10 @@ func (e *Engine) registerReflexRuleRoutes(mux *http.ServeMux) {
 	}))
 	mux.HandleFunc("POST /v1/reflex/rules/{id}/enable", e.withReflexCallerAuth(func(w http.ResponseWriter, r *http.Request, caller model.CallerIdentity) {
 		var req model.ReflexRuleEnableRequest
-		_ = decodeIPCJSONOptional(r, &req)
+		if decodeErr := decodeIPCJSONOptional(r, &req); decodeErr != nil {
+			writeIPCError(w, decodeErr.Status, decodeErr.Code, decodeErr.Message)
+			return
+		}
 		rule, execErr := e.EnableReflexRule(caller, r.PathValue("id"), req)
 		if execErr != nil {
 			writeIPCError(w, execErr.Status, execErr.Code, execErr.Message)
@@ -2906,7 +3060,10 @@ func (e *Engine) registerReflexRuleRoutes(mux *http.ServeMux) {
 	}))
 	mux.HandleFunc("POST /v1/reflex/rules/{id}/pause", e.withReflexCallerAuth(func(w http.ResponseWriter, r *http.Request, caller model.CallerIdentity) {
 		var req model.ReflexRuleReasonRequest
-		_ = decodeIPCJSONOptional(r, &req)
+		if decodeErr := decodeIPCJSONOptional(r, &req); decodeErr != nil {
+			writeIPCError(w, decodeErr.Status, decodeErr.Code, decodeErr.Message)
+			return
+		}
 		rule, execErr := e.PauseReflexRule(caller, r.PathValue("id"), req.Reason)
 		if execErr != nil {
 			writeIPCError(w, execErr.Status, execErr.Code, execErr.Message)
@@ -2916,7 +3073,10 @@ func (e *Engine) registerReflexRuleRoutes(mux *http.ServeMux) {
 	}))
 	mux.HandleFunc("POST /v1/reflex/rules/{id}/resume", e.withReflexCallerAuth(func(w http.ResponseWriter, r *http.Request, caller model.CallerIdentity) {
 		var req model.ReflexRuleReasonRequest
-		_ = decodeIPCJSONOptional(r, &req)
+		if decodeErr := decodeIPCJSONOptional(r, &req); decodeErr != nil {
+			writeIPCError(w, decodeErr.Status, decodeErr.Code, decodeErr.Message)
+			return
+		}
 		rule, execErr := e.ResumeReflexRule(caller, r.PathValue("id"), req.Reason)
 		if execErr != nil {
 			writeIPCError(w, execErr.Status, execErr.Code, execErr.Message)
@@ -2939,7 +3099,10 @@ func (e *Engine) registerReflexRuleRoutes(mux *http.ServeMux) {
 	}))
 	mux.HandleFunc("POST /v1/reflex/rules/{id}/revoke", e.withReflexCallerAuth(func(w http.ResponseWriter, r *http.Request, caller model.CallerIdentity) {
 		var req model.ReflexRuleReasonRequest
-		_ = decodeIPCJSONOptional(r, &req)
+		if decodeErr := decodeIPCJSONOptional(r, &req); decodeErr != nil {
+			writeIPCError(w, decodeErr.Status, decodeErr.Code, decodeErr.Message)
+			return
+		}
 		rule, execErr := e.RevokeReflexRule(caller, r.PathValue("id"), req.Reason)
 		if execErr != nil {
 			writeIPCError(w, execErr.Status, execErr.Code, execErr.Message)
@@ -3000,12 +3163,22 @@ func (e *Engine) emitReflexRuleChanged(rule *model.ReflexRule, run *model.Reflex
 	e.broadcast(ev)
 }
 
-func decodeIPCJSONOptional(r *http.Request, dst any) error {
+func decodeIPCJSONOptional(r *http.Request, dst any) *ActionExecError {
 	raw, rawErr := readRawIPCBody(r, false)
-	if rawErr != nil || len(raw) == 0 {
+	if rawErr != nil {
+		return rawErr
+	}
+	if len(raw) == 0 {
 		return nil
 	}
-	return json.Unmarshal(raw, dst)
+	if err := json.Unmarshal(raw, dst); err != nil {
+		return &ActionExecError{
+			Status:  http.StatusBadRequest,
+			Code:    "invalid_json",
+			Message: fmt.Sprintf("parse json: %v", err),
+		}
+	}
+	return nil
 }
 
 func clampCausalDepth(v int) int {
@@ -3162,6 +3335,60 @@ func stringField(data map[string]any, key string) string {
 		return tv
 	default:
 		return fmt.Sprintf("%v", tv)
+	}
+}
+
+func parsePRTargetID(targetID string) (string, int, bool) {
+	targetID = strings.TrimSpace(targetID)
+	if !strings.HasPrefix(targetID, "pr:") {
+		return "", 0, false
+	}
+	rest := strings.TrimPrefix(targetID, "pr:")
+	idx := strings.LastIndex(rest, "#")
+	if idx <= 0 || idx == len(rest)-1 {
+		return "", 0, false
+	}
+	repo := strings.TrimSpace(rest[:idx])
+	numStr := strings.TrimSpace(rest[idx+1:])
+	n, err := strconv.Atoi(numStr)
+	if repo == "" || err != nil || n <= 0 {
+		return "", 0, false
+	}
+	return repo, n, true
+}
+
+func parsePositiveIntField(data map[string]any, key string) (int, bool) {
+	if data == nil {
+		return 0, false
+	}
+	v, ok := data[key]
+	if !ok || v == nil {
+		return 0, false
+	}
+	switch tv := v.(type) {
+	case int:
+		return tv, tv > 0
+	case int64:
+		return int(tv), tv > 0
+	case float64:
+		if tv <= 0 || tv != float64(int(tv)) {
+			return 0, false
+		}
+		return int(tv), true
+	case json.Number:
+		n, err := tv.Int64()
+		if err != nil || n <= 0 {
+			return 0, false
+		}
+		return int(n), true
+	case string:
+		n, err := strconv.Atoi(strings.TrimSpace(tv))
+		if err != nil || n <= 0 {
+			return 0, false
+		}
+		return n, true
+	default:
+		return 0, false
 	}
 }
 
