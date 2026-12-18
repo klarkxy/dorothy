@@ -177,6 +177,7 @@ func memoryAccessRank(m MemoryAccess) int {
 type SegmentScope struct {
 	Role             SegmentRole    `json:"role"`
 	Workspace        string         `json:"workspace,omitempty"`
+	RestrictProjects bool           `json:"restrict_projects,omitempty"`
 	AllowedProjects  []string       `json:"allowed_projects,omitempty"`
 	TaskID           string         `json:"task_id,omitempty"`
 	ParentSegmentID  string         `json:"parent_segment_id,omitempty"`
@@ -186,11 +187,28 @@ type SegmentScope struct {
 	AllowConfigWrite bool           `json:"allow_config_write"`
 }
 
+// IsProjectRestricted reports whether this segment scope is confined to AllowedProjects
+// (even when AllowedProjects is empty after a disjoint child-scope attenuation).
+func (s SegmentScope) IsProjectRestricted() bool {
+	return s.RestrictProjects || len(s.AllowedProjects) > 0
+}
+
+// AllowsProject checks whether targetWorkspace is permitted by this scope.
+func (s SegmentScope) AllowsProject(targetWorkspace string) bool {
+	if !s.IsProjectRestricted() {
+		return true
+	}
+	ws := strings.TrimSpace(targetWorkspace)
+	return ws != "" && slices.Contains(s.AllowedProjects, ws)
+}
+
 func DefaultSegmentScope(role SegmentRole, workspace, taskID string) SegmentScope {
 	ws := strings.TrimSpace(workspace)
 	var projects []string
+	restrictProjects := false
 	if ws != "" && role != SegmentRoleMain {
 		projects = []string{ws}
+		restrictProjects = true
 	}
 	switch role {
 	case SegmentRoleMain:
@@ -208,7 +226,7 @@ func DefaultSegmentScope(role SegmentRole, workspace, taskID string) SegmentScop
 		}
 	case SegmentRoleBranch:
 		return SegmentScope{
-			Role: SegmentRoleBranch, Workspace: ws, AllowedProjects: projects, Memory: MemoryAccessProject, AllowFork: true,
+			Role: SegmentRoleBranch, Workspace: ws, RestrictProjects: restrictProjects, AllowedProjects: projects, Memory: MemoryAccessProject, AllowFork: true,
 			AllowedActions: []ActionName{
 				ActionList, ActionStatusGet, ActionConfigGet,
 				ActionHistoryRecent, ActionHistorySearch, ActionHistoryGet,
@@ -221,7 +239,7 @@ func DefaultSegmentScope(role SegmentRole, workspace, taskID string) SegmentScop
 		}
 	case SegmentRoleTask:
 		return SegmentScope{
-			Role: SegmentRoleTask, Workspace: ws, AllowedProjects: projects, TaskID: strings.TrimSpace(taskID),
+			Role: SegmentRoleTask, Workspace: ws, RestrictProjects: restrictProjects, AllowedProjects: projects, TaskID: strings.TrimSpace(taskID),
 			Memory: MemoryAccessReadOnly, AllowFork: false,
 			AllowedActions: []ActionName{
 				ActionList, ActionStatusGet,
@@ -261,10 +279,15 @@ func AttenuateSegmentScope(parent, requested SegmentScope, parentSegmentID strin
 	if parent.TaskID != "" {
 		out.TaskID = parent.TaskID
 	}
-	if len(parent.AllowedProjects) > 0 {
-		if len(out.AllowedProjects) == 0 {
-			if out.Workspace != "" && slices.Contains(parent.AllowedProjects, out.Workspace) {
-				out.AllowedProjects = []string{out.Workspace}
+	if parent.IsProjectRestricted() {
+		out.RestrictProjects = true
+		if !requested.RestrictProjects && len(requested.AllowedProjects) == 0 {
+			if out.Workspace != "" {
+				if slices.Contains(parent.AllowedProjects, out.Workspace) {
+					out.AllowedProjects = []string{out.Workspace}
+				} else {
+					out.AllowedProjects = nil
+				}
 			} else {
 				out.AllowedProjects = slices.Clone(parent.AllowedProjects)
 			}
@@ -280,6 +303,8 @@ func AttenuateSegmentScope(parent, requested SegmentScope, parentSegmentID strin
 		if out.Workspace != "" && !slices.Contains(out.AllowedProjects, out.Workspace) {
 			out.Workspace = ""
 		}
+	} else if len(out.AllowedProjects) > 0 {
+		out.RestrictProjects = true
 	}
 	interActions := make([]ActionName, 0, len(out.AllowedActions))
 	for _, act := range out.AllowedActions {

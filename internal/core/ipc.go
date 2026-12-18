@@ -171,19 +171,26 @@ func (e *Engine) registerIPCRoutes(mux *http.ServeMux) {
 		e.invokeHTTPAction(w, r, caller, model.ActionList, "", nil, http.StatusOK, true)
 	}))
 	mux.HandleFunc("POST /v1/actions/invoke", e.withCallerAuth(func(w http.ResponseWriter, r *http.Request, caller model.CallerIdentity) {
+		hdrCaller := r.Header.Get("X-Doro-Caller")
+		hdrSegment := r.Header.Get("X-Doro-Segment")
+		hdrWorkspace := strings.TrimSpace(r.Header.Get("X-Doro-Workspace"))
+		if spoofErr := e.auth.VerifyIdentityClaims(caller, hdrCaller, hdrSegment); spoofErr != nil {
+			writeIPCError(w, spoofErr.Status, spoofErr.Code, spoofErr.Message)
+			return
+		}
 		var req model.ActionInvokeRequest
 		if err := decodeIPCJSON(r, &req); err != nil {
 			writeIPCError(w, http.StatusBadRequest, "invalid_json", err.Error())
 			return
 		}
 		if req.ClaimedCaller == "" {
-			req.ClaimedCaller = r.Header.Get("X-Doro-Caller")
+			req.ClaimedCaller = hdrCaller
 		}
 		if req.ClaimedSegment == "" {
-			req.ClaimedSegment = r.Header.Get("X-Doro-Segment")
+			req.ClaimedSegment = hdrSegment
 		}
 		if req.Workspace == "" {
-			req.Workspace = r.Header.Get("X-Doro-Workspace")
+			req.Workspace = hdrWorkspace
 		}
 		resp, execErr := e.ExecuteAction(r.Context(), caller, req)
 		if execErr != nil {
@@ -193,6 +200,13 @@ func (e *Engine) registerIPCRoutes(mux *http.ServeMux) {
 		writeIPCJSON(w, http.StatusOK, resp)
 	}))
 	mux.HandleFunc("POST /v1/actions/batch", e.withCallerAuth(func(w http.ResponseWriter, r *http.Request, caller model.CallerIdentity) {
+		hdrCaller := r.Header.Get("X-Doro-Caller")
+		hdrSegment := r.Header.Get("X-Doro-Segment")
+		hdrWorkspace := strings.TrimSpace(r.Header.Get("X-Doro-Workspace"))
+		if spoofErr := e.auth.VerifyIdentityClaims(caller, hdrCaller, hdrSegment); spoofErr != nil {
+			writeIPCError(w, spoofErr.Status, spoofErr.Code, spoofErr.Message)
+			return
+		}
 		var req struct {
 			Steps           []model.ActionInvokeRequest `json:"steps"`
 			ContinueOnError bool                        `json:"continue_on_error"`
@@ -200,6 +214,17 @@ func (e *Engine) registerIPCRoutes(mux *http.ServeMux) {
 		if err := decodeIPCJSON(r, &req); err != nil {
 			writeIPCError(w, http.StatusBadRequest, "invalid_json", err.Error())
 			return
+		}
+		for i := range req.Steps {
+			if req.Steps[i].ClaimedCaller == "" {
+				req.Steps[i].ClaimedCaller = hdrCaller
+			}
+			if req.Steps[i].ClaimedSegment == "" {
+				req.Steps[i].ClaimedSegment = hdrSegment
+			}
+			if strings.TrimSpace(req.Steps[i].Workspace) == "" && hdrWorkspace != "" {
+				req.Steps[i].Workspace = hdrWorkspace
+			}
 		}
 		results := e.ExecuteActionSteps(r.Context(), caller, req.Steps, req.ContinueOnError)
 		writeIPCJSON(w, http.StatusOK, results)
