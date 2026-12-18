@@ -197,16 +197,39 @@ func (c *CollabEditCoordinator) ApplyProposal(ctx context.Context, req CollabApp
 	if req.Caller != "" && req.Caller != ContextCallerMainTurn {
 		return nil, ErrAppContextCallerForbidden
 	}
-
-	c.mu.Lock()
-	c.metrics.ApplyAttempts++
-	c.mu.Unlock()
-
 	if c.ctxCoord == nil {
 		return nil, ErrAppContextUnavailable
 	}
 	frozen, ok := c.ctxCoord.FrozenTarget(req.RequestID)
 	if !ok || frozen == nil || frozen.Released {
+		c.bumpMetric(func(m *CollabEditMetrics) { m.ApplyAttempts++; m.TargetInvalidCount++; m.DraftPreservedCount++ })
+		return &CollabApplyResult{
+			Status:         CollabStatusTargetInvalid,
+			ConflictReason: ConflictViewReloadedOrClosed,
+			UserMessage:    "目标尚未固定或已释放，未执行修改，请重新选择目标。",
+			DraftPreserved: true,
+			ResolutionOptions: []CollabResolutionAction{
+				ResolutionKeepLocalDraft,
+				ResolutionApplyAsSuggestion,
+			},
+		}, nil
+	}
+	return c.applyProposalAgainstFrozen(ctx, frozen, req)
+}
+
+func (c *CollabEditCoordinator) applyProposalAgainstFrozen(ctx context.Context, frozen *FrozenAppTarget, req CollabApplyRequest) (*CollabApplyResult, error) {
+	if req.Caller != "" && req.Caller != ContextCallerMainTurn {
+		return nil, ErrAppContextCallerForbidden
+	}
+	if c.ctxCoord == nil {
+		return nil, ErrAppContextUnavailable
+	}
+
+	c.mu.Lock()
+	c.metrics.ApplyAttempts++
+	c.mu.Unlock()
+
+	if frozen == nil {
 		c.bumpMetric(func(m *CollabEditMetrics) { m.TargetInvalidCount++; m.DraftPreservedCount++ })
 		return &CollabApplyResult{
 			Status:         CollabStatusTargetInvalid,
@@ -309,6 +332,30 @@ func (c *CollabEditCoordinator) ApplyProposal(ctx context.Context, req CollabApp
 			ConflictID:        conflictID,
 			ConflictReason:    reason,
 			UserMessage:       msg,
+			ObjectID:          frozen.ObjectID,
+			ViewID:            frozen.ViewID,
+			AnchorID:          frozen.SelectionAnchor,
+			ExpectedRevision:  firstNonEmpty(req.ExpectedRevisionOverride, frozen.DraftRevision),
+			CurrentRevision:   frozen.DraftRevision,
+			DraftPreserved:    true,
+			UnifiedDiff:       diff,
+			ResolutionOptions: []CollabResolutionAction{ResolutionKeepLocalDraft, ResolutionPreviewDiff, ResolutionApplyAsSuggestion},
+		}, nil
+	}
+
+	// Block mutating writes on UniversalFallback or non-revision freeze modes:
+	// without an authoritative App Context provider, unsaved in-page drafts are
+	// invisible and must never be overwritten (app-context.md §5-6, V2-18).
+	if frozen.UniversalFallback || !frozen.ProviderUsed ||
+		frozen.Need == AppContextNeedReferenceOnly || frozen.Need == AppContextNeedUniversalSelection {
+		diff := BuildUnifiedDiff("当前稿件", "建议修改", req.OriginalExcerpt, req.ProposedText)
+		conflictID := c.recordConflict(req, frozen, frozen.DraftRevision, req.OriginalExcerpt, diff)
+		c.bumpMetric(func(m *CollabEditMetrics) { m.ConflictCount++; m.DraftPreservedCount++ })
+		return &CollabApplyResult{
+			Status:            CollabStatusConflict,
+			ConflictID:        conflictID,
+			ConflictReason:    ConflictUnsavedDraftInvisible,
+			UserMessage:       "当前目标处于通用只读观察或未接入业务版本上下文，无法核实未保存草稿，已保留主人现稿并仅生成差异建议。",
 			ObjectID:          frozen.ObjectID,
 			ViewID:            frozen.ViewID,
 			AnchorID:          frozen.SelectionAnchor,
@@ -520,17 +567,25 @@ func (c *CollabEditCoordinator) ResolveConflict(ctx context.Context, req CollabR
 		}, nil
 
 	case ResolutionRebaseAndReapply:
-		rebasedRev := strings.TrimSpace(firstNonEmpty(req.RebasedRevision, recCopy.currentRev))
+		rebasedRev := strings.TrimSpace(req.RebasedRevision)
 		if rebasedRev == "" {
-			return nil, errors.New("rebased revision is required to reapply")
+			return nil, errors.New("explicit rebased revision is required to reapply")
+		}
+		if strings.TrimSpace(req.RebasedProposal) == "" {
+			return nil, errors.New("explicit rebased proposal is required to reapply")
+		}
+		if recCopy.frozen == nil {
+			return nil, ErrAppContextNotFound
 		}
 		nextReq := recCopy.req
+		nextReq.Caller = req.Caller
 		nextReq.ExpectedRevisionOverride = rebasedRev
-		if strings.TrimSpace(req.RebasedProposal) != "" {
-			nextReq.ProposedText = req.RebasedProposal
+		nextReq.ProposedText = req.RebasedProposal
+		if recCopy.currentTxt != "" {
+			nextReq.OriginalExcerpt = recCopy.currentTxt
 		}
 		nextReq.PersistSave = req.PersistSave
-		res, err := c.ApplyProposal(ctx, nextReq)
+		res, err := c.applyProposalAgainstFrozen(ctx, recCopy.frozen, nextReq)
 		if err != nil {
 			return nil, err
 		}
