@@ -107,3 +107,107 @@ func startInlinePipeClient(t *testing.T, advertiseFork bool, forkRPCCount *atomi
 	})
 	return c
 }
+
+func TestClientForkSessionIsolatesPerSessionMetadata(t *testing.T) {
+	clientToAgentR, clientToAgentW := io.Pipe()
+	agentToClientR, agentToClientW := io.Pipe()
+
+	agentConn := acp.NewConnection(func(ctx context.Context, method string, params json.RawMessage) (any, *acp.RequestError) {
+		switch method {
+		case acp.AgentMethodInitialize:
+			return acp.InitializeResponse{
+				ProtocolVersion: acp.ProtocolVersionNumber,
+				AgentCapabilities: acp.AgentCapabilities{
+					SessionCapabilities: acp.SessionCapabilities{
+						Fork: &acp.SessionForkCapabilities{},
+					},
+				},
+			}, nil
+		case acp.AgentMethodSessionNew:
+			return map[string]any{
+				"sessionId": "sess-parent-1",
+				"modes": map[string]any{
+					"currentModeId": "mode-parent",
+					"availableModes": []map[string]any{
+						{"id": "mode-parent", "name": "Parent"},
+					},
+				},
+				"models": map[string]any{
+					"currentModelId": "model-parent",
+					"availableModels": []map[string]any{
+						{"modelId": "model-parent", "name": "Parent Model"},
+					},
+				},
+			}, nil
+		case "session/fork":
+			return map[string]any{
+				"sessionId": "sess-fork-2",
+				"modes": map[string]any{
+					"currentModeId": "mode-fork",
+					"availableModes": []map[string]any{
+						{"id": "mode-fork", "name": "Fork"},
+					},
+				},
+				"models": map[string]any{
+					"currentModelId": "model-fork",
+					"availableModels": []map[string]any{
+						{"modelId": "model-fork", "name": "Fork Model"},
+					},
+				},
+			}, nil
+		default:
+			return map[string]any{}, nil
+		}
+	}, agentToClientW, clientToAgentR)
+	_ = agentConn
+
+	adapter := &acpClientAdapter{}
+	conn := newACPConn(adapter, clientToAgentW, agentToClientR)
+	c := &Client{
+		cwd:          t.TempDir(),
+		conn:         conn,
+		adapter:      adapter,
+		stdin:        clientToAgentW,
+		sessionMetas: make(map[string]ProbeResult),
+	}
+	adapter.onConfigUpdate = c.handleConfigOptionUpdate
+	adapter.onModeUpdate = c.handleCurrentModeUpdate
+	c.alive.Store(true)
+	t.Cleanup(func() {
+		_ = clientToAgentW.Close()
+		_ = agentToClientW.Close()
+		_ = clientToAgentR.Close()
+		_ = agentToClientR.Close()
+	})
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	initRes, err := conn.Initialize(ctx, acp.InitializeRequest{ProtocolVersion: acp.ProtocolVersionNumber})
+	if err != nil {
+		t.Fatalf("Initialize: %v", err)
+	}
+	c.caps = Capabilities{
+		ProtocolVersion: int(initRes.ProtocolVersion),
+		CanFork:         initRes.AgentCapabilities.SessionCapabilities.Fork != nil,
+	}
+
+	parentID, err := c.NewSession(ctx, t.TempDir(), "", "")
+	if err != nil || parentID != "sess-parent-1" {
+		t.Fatalf("NewSession: id=%q err=%v", parentID, err)
+	}
+	forkID, err := c.ForkSession(ctx, parentID, t.TempDir(), "", "")
+	if err != nil || forkID != "sess-fork-2" {
+		t.Fatalf("ForkSession: id=%q err=%v", forkID, err)
+	}
+
+	// Primary client SessionMetadata() and parent's per-session metadata must remain untouched.
+	if got := c.SessionMetadata(); got.CurrentModel != "model-parent" || got.CurrentMode != "mode-parent" {
+		t.Fatalf("ForkSession clobbered primary SessionMetadata: %+v", got)
+	}
+	if got := c.SessionMetadataFor(parentID); got.CurrentModel != "model-parent" || got.CurrentMode != "mode-parent" {
+		t.Fatalf("ForkSession clobbered parent SessionMetadataFor: %+v", got)
+	}
+	if got := c.SessionMetadataFor(forkID); got.CurrentModel != "model-fork" || got.CurrentMode != "mode-fork" {
+		t.Fatalf("expected isolated fork metadata, got %+v", got)
+	}
+}
