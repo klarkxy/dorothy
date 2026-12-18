@@ -1,12 +1,12 @@
 # 阶段 2 开发顺序与验收分工
 
-[设计总览](README.md) · [验收场景](validation.md) · [GitHub 开发清单](https://github.com/klarkxy/dorothy/issues?q=is%3Aissue+in%3Atitle+%22P2%22)
+[设计总览](README.md) · [验收场景](validation.md) · [GitHub 开发清单](https://github.com/klarkxy/dorothy/issues/2)
 
-本页是开发计划。点选 P2 编号查找对应 Issue，点选交付内容查看设计依据。V2 编号定位可观察的结果。实现进度、失败证据与平台差异记录在对应 Issue。每项可以拆成多个小 PR，先让一条路径可验证，再切换正式入口。
+本阶段共 19 项开发任务、78 个验收场景。保留原任务编号，直接从 P2-02 开始。点选 P2 编号查找对应 Issue，点选交付内容查看设计依据。V2 编号定位可观察的结果。实现进度、失败证据与平台差异记录在对应 Issue。每项可以拆成多个小 PR，先让一条路径可验证，再切换正式入口。
 
 ## 1. 从一次早晨提醒开始
 
-第一批沿 **P2-01 → 02 → 03 → 04 → 05** 推进。用空数据目录和阶段 1 副本各跑一遍。主人从 CLI 创建一条提醒，关闭客户端，断开全部模型。时间到后重启 Core，再从另一个终端查看。应有一条已确认的系统记录、正确的下次时间和零次推理请求。没有可达客户端时标记待查看。另跑一次提前取消，确认没有通知。
+第一批沿 **P2-02 → 03 → 04 → 05** 推进。从空数据目录启动 Core。主人从 CLI 创建一条提醒，关闭客户端，断开全部模型。时间到后重启 Core，再从另一个终端查看。应有一条已确认的系统记录、正确的下次时间和零次推理请求。没有可达客户端时标记待查看。另跑一次提前取消，确认没有通知。
 
 这条路径先解决现有实现中三个会影响后续所有功能的问题。
 
@@ -22,26 +22,25 @@
 
 | 工作 | 交付内容 | 前置 P2 编号 | 重点 V2 编号 |
 |---|---|---|---|
-| [P2-01](https://github.com/klarkxy/dorothy/issues?q=is%3Aissue+in%3Atitle+%22P2-01%22) | [建立阶段 1 数据副本、迁移与回退测试](../p1-single-bot/acceptance.md) | 无 | 79、80 |
-| [P2-02](https://github.com/klarkxy/dorothy/issues?q=is%3Aissue+in%3Atitle+%22P2-02%22) | [让单个本地 Core 脱离桌面和模型启动](workspaces.md) | 01 | 33、45 |
-| [P2-03](https://github.com/klarkxy/dorothy/issues?q=is%3Aissue+in%3Atitle+%22P2-03%22) | [统一 doro 动作定义与调用者授权](operations.md) | 02 | 69、70、72 |
-| [P2-04](https://github.com/klarkxy/dorothy/issues?q=is%3Aissue+in%3Atitle+%22P2-04%22) | [拆开事件确认与模型轮次，恢复中断中的工作](runtime.md) | 03 | 12、36、37 |
-| [P2-05](https://github.com/klarkxy/dorothy/issues?q=is%3Aissue+in%3Atitle+%22P2-05%22) | [打通无需推理的提醒、取消与重启恢复](reflex.md) | 04 | 33、34、35、46 |
-| [P2-06](https://github.com/klarkxy/dorothy/issues?q=is%3Aissue+in%3Atitle+%22P2-06%22) | [接入多个本地客户端、工作空间与断线补读](workspaces.md) | 02、04 | 45、46、47、48、49 |
-| [P2-11](https://github.com/klarkxy/dorothy/issues?q=is%3Aissue+in%3Atitle+%22P2-11%22) | [让 Batch 与 PTC 复用临时反射执行路径](operations.md) | 03、05 | 72、73、74、75、76 |
-| [P2-13](https://github.com/klarkxy/dorothy/issues?q=is%3Aissue+in%3Atitle+%22P2-13%22) | [验证现成 CLI 和 MCP 的显式接入与状态回读](capabilities.md) | 03、05 | 02、03、04、05、11、19、71 |
-| [P2-07](https://github.com/klarkxy/dorothy/issues?q=is%3Aissue+in%3Atitle+%22P2-07%22) | [统一四类会话，支持查看、接管与交还](sessions.md) | 03、06 | 48、60、61、69、70 |
-| [P2-14](https://github.com/klarkxy/dorothy/issues?q=is%3Aissue+in%3Atitle+%22P2-14%22) | [验证桌面 WebView 容器并接通侧边导航](apps.md) | 06 | 07、08、14 |
-| [P2-12](https://github.com/klarkxy/dorothy/issues?q=is%3Aissue+in%3Atitle+%22P2-12%22) | [将临时汇总保存为可试跑、可撤销的持久反射](reflex.md) | 05、11 | 11、38、39、40、41、76、77、78 |
-| [P2-08](https://github.com/klarkxy/dorothy/issues?q=is%3Aissue+in%3Atitle+%22P2-08%22) | [落实底座与模型许可、设置命令和实际值核对](handoff.md) | 03、07 | 43、50、51、57、58、59 |
-| [P2-17](https://github.com/klarkxy/dorothy/issues?q=is%3Aissue+in%3Atitle+%22P2-17%22) | [接入外部页面、标准 MCP Apps 与可选 TS Bridge](apps.md) | 13、14 | 06、07、19、24、25 |
-| [P2-18](https://github.com/klarkxy/dorothy/issues?q=is%3Aissue+in%3Atitle+%22P2-18%22) | [按需读取焦点、选区、可见结构与局部截图](webview.md) | 14 | 22、23、26、27、28、29、30、31 |
-| [P2-09](https://github.com/klarkxy/dorothy/issues?q=is%3Aissue+in%3Atitle+%22P2-09%22) | [实现按需换段、检查点与记忆恢复](segments.md) | 04、07、08 | 09、10、37、62、63、64、65、66、68 |
-| [P2-19](https://github.com/klarkxy/dorothy/issues?q=is%3Aissue+in%3Atitle+%22P2-19%22) | [补齐可选 App Context 与协作编辑冲突处理](app-context.md) | 17、18 | 17、18、22、23、25、26、32 |
-| [P2-10](https://github.com/klarkxy/dorothy/issues?q=is%3Aissue+in%3Atitle+%22P2-10%22) | [建立任务尝试、有限重试和跨底座接手](tasks.md) | 07、08、09 | 12、13、49、52、53、54、55、56、67 |
-| [P2-15](https://github.com/klarkxy/dorothy/issues?q=is%3Aissue+in%3Atitle+%22P2-15%22) | [迁移设置、记忆和日程到系统 App](apps.md) | 08、09、12、14 | 08、09、10、15、16、21、42、43、44、72 |
-| [P2-16](https://github.com/klarkxy/dorothy/issues?q=is%3Aissue+in%3Atitle+%22P2-16%22) | [把看板接到任务事实、接管和取消流程](tasks.md) | 10、12、14 | 13、14、16、20、23、61、77 |
-| [P2-20](https://github.com/klarkxy/dorothy/issues?q=is%3Aissue+in%3Atitle+%22P2-20%22) | [整体验收、迁移回退演练与平台证据归档](validation.md) | 01、09、15、16、19 | 01、02、33、45、67、75、79、80 |
+| [P2-02](https://github.com/klarkxy/dorothy/issues/4) | [让单个本地 Core 脱离桌面和模型启动](workspaces.md) | 无 | 33、45 |
+| [P2-03](https://github.com/klarkxy/dorothy/issues/5) | [统一 doro 动作定义与调用者授权](operations.md) | 02 | 69、70、72 |
+| [P2-04](https://github.com/klarkxy/dorothy/issues/6) | [拆开事件确认与模型轮次，恢复中断中的工作](runtime.md) | 03 | 12、36、37 |
+| [P2-05](https://github.com/klarkxy/dorothy/issues/7) | [打通无需推理的提醒、取消与重启恢复](reflex.md) | 04 | 33、34、35、46 |
+| [P2-06](https://github.com/klarkxy/dorothy/issues/8) | [接入多个本地客户端、工作空间与断线补读](workspaces.md) | 02、04 | 45、46、47、48、49 |
+| [P2-11](https://github.com/klarkxy/dorothy/issues/13) | [让 Batch 与 PTC 复用临时反射执行路径](operations.md) | 03、05 | 72、73、74、75、76 |
+| [P2-13](https://github.com/klarkxy/dorothy/issues/15) | [验证现成 CLI 和 MCP 的显式接入与状态回读](capabilities.md) | 03、05 | 02、03、04、05、11、19、71 |
+| [P2-07](https://github.com/klarkxy/dorothy/issues/9) | [统一四类会话，支持查看、接管与交还](sessions.md) | 03、06 | 48、60、61、69、70 |
+| [P2-14](https://github.com/klarkxy/dorothy/issues/16) | [验证桌面 WebView 容器并接通侧边导航](apps.md) | 06 | 07、08、14 |
+| [P2-12](https://github.com/klarkxy/dorothy/issues/14) | [将临时汇总保存为可试跑、可撤销的持久反射](reflex.md) | 05、11 | 11、38、39、40、41、76、77、78 |
+| [P2-08](https://github.com/klarkxy/dorothy/issues/10) | [落实底座与模型许可、设置命令和实际值核对](handoff.md) | 03、07 | 43、50、51、57、58、59 |
+| [P2-17](https://github.com/klarkxy/dorothy/issues/19) | [接入外部页面、标准 MCP Apps 与可选 TS Bridge](apps.md) | 13、14 | 06、07、19、24、25 |
+| [P2-18](https://github.com/klarkxy/dorothy/issues/20) | [按需读取焦点、选区、可见结构与局部截图](webview.md) | 14 | 22、23、26、27、28、29、30、31 |
+| [P2-09](https://github.com/klarkxy/dorothy/issues/11) | [实现按需换段、检查点与记忆恢复](segments.md) | 04、07、08 | 09、10、37、62、63、64、65、66、68 |
+| [P2-19](https://github.com/klarkxy/dorothy/issues/21) | [补齐可选 App Context 与协作编辑冲突处理](app-context.md) | 17、18 | 17、18、22、23、25、26、32 |
+| [P2-10](https://github.com/klarkxy/dorothy/issues/12) | [建立任务尝试、有限重试和跨底座接手](tasks.md) | 07、08、09 | 12、13、49、52、53、54、55、56、67 |
+| [P2-15](https://github.com/klarkxy/dorothy/issues/17) | [迁移设置、记忆和日程到系统 App](apps.md) | 08、09、12、14 | 08、09、10、15、16、21、42、43、44、72 |
+| [P2-16](https://github.com/klarkxy/dorothy/issues/18) | [把看板接到任务事实、接管和取消流程](tasks.md) | 10、12、14 | 13、14、16、20、23、61、77 |
+| [P2-20](https://github.com/klarkxy/dorothy/issues/22) | [整体验收、重启恢复与平台证据归档](validation.md) | 09、15、16、19 | 01、02、33、45、67、75 |
 
 - **Core 与会话。** P2-04 后可同时准备提醒与多端续接。P2-06 后，工作空间的稳定 ID 和请求游标供会话与桌面两边复用。模型许可先于换段，检查点先于跨底座接手。
 - **反射与能力接入。** P2-05 后可并行做 P2-11 和 P2-13。先用固定任务样本验证汇总，不等待完整看板。到 P2-16 再用真实任务接口复跑。PR 跟踪先用固定证据，后用选定的只读工具核验。
@@ -55,22 +54,20 @@
 | P2-02、03 | 实例、可信调用者、动作、目标、参数、预期版本、请求 ID | 主人客户端和受限会话不共用授权。重复 ID 对应不同参数时拒绝，不能复用旧结果 |
 | P2-04、05 | 运行 ID、步骤 ID、触发依据、状态、实际结果、待查引用 | 本地确认、远端受理和最终完成分开。写入结果未知时先核对，禁止整批重放 |
 | P2-06、07 | 工作空间、会话、当前段、任务、尝试、控制者、事件游标 | 切换控制者后旧请求不能推进状态。缺失事件用快照补齐，草稿与选区留在本端 |
-| P2-08、09、10 | 请求与实际组合、已确认位置、未决动作、失败分类、剩余预算 | 检查点仅含有依据的事实，主会话不自动迁移。交接继承限制和重试次数 |
+| P2-08、09、10 | 请求与实际组合、已确认位置、未决动作、失败分类、剩余预算 | 检查点仅含有依据的事实，主会话不自动切换底座或模型。交接继承限制和重试次数 |
 | P2-11、12 | 可重用步骤、输入范围、授权依据、触发条件、版本和退出条件 | 临时执行无长期调度权。试跑无真实副作用，启用时重新核对权限 |
 | P2-13、14 | 来源、视图、对象引用、可见版本、可回读能力 | 刷新与唤醒分开，旧页面不能继续调用，新页面不能继承旧选区 |
 
 这些是内部需要表达的事实。优先沿用现有数据、业务函数和协议，按第一个实际用例增加字段。每个动作只定义一次。无需先设计通用工作流语言、独立服务集群或插件接口。
 
-## 4. 迁移、恢复与回退
+## 4. 首次启动与重启恢复
 
-1. **迁移前停写。** 确认唯一实例已停止调度，在隔离目录复制配置、数据库和历史日文件。记录数据版本、消息与约定 ID、认知版本、梦游标、在途请求及提醒的计划时点。测试仅用脱敏或合成数据。
-2. **先只读核对。** 将旧主对话映射到唯一的主会话，保留历史、已有段与原始引用。为旧提醒建立稳定的触发依据。缺少会话或任务证据的记录保持未归属，不能猜测已完成。中断后可重复运行，不产生第二条规则。
-3. **再切换一条写入路径。** 按功能切换入口。新旧路径可比对读取结果，同一对象只能有一个写入者、一个调度者。对时间触发在同一存储事务内登记责任与下次时点。跨历史文件、通知端和外部服务的效果按稳定 ID 另行核对。
-4. **按证据恢复。** 模拟在领取、派发、写历史、收到回执和确认之间退出。未派发且仍获授权的步骤可继续，已确认不重做，状态不明先查。没有回读证据时保留待核对状态，不能承诺外部系统恰好执行一次。
-5. **回退前保住新进度。** 停止新调度，导出新增记录与未决动作，核对已送达的通知和外部写入。仅在能防止重复触发且已确认无新增数据丢失时切回兼容副本。否则保留新库只读，列出待恢复项。旧版本不得直接写入未知格式。
+1. **首次启动。** 使用独立空目录，按当前版本初始化配置、存储和唯一主会话。用 CLI 创建消息、提醒和任务作为测试数据。存储结构可随开发直接调整，无需导入阶段 1 数据。
+2. **记录动作。** 同一实例只保留一个写入者和调度者。在同一存储事务内登记本次触发责任与下次时点。跨历史文件、通知端和外部服务的效果按稳定 ID 另行核对。
+3. **同版本重启。** 保留本次测试目录，模拟在领取、派发、写历史、收到回执和确认之间退出。未派发且仍获授权的步骤可继续，已确认的不重做，状态不明的先查证。无法确认的外部写入保留为待核对。
 
 ## 5. 完成条件
 
-每项 PR 引用对应 Issue 和 V2 编号，说明实际入口、正常流程、一次失败或中断、历史数据影响与撤回方式。对 Go 变更先跑受影响包，再按平台运行全量回归。会话与队列变更在支持的环境补并发检查。对 UI 记录平台、缩放、交互步骤与降级结果。通过、失败、未验证和仅模拟分别标记。
+每项 PR 引用对应 Issue 和 V2 编号，说明实际入口、正常流程、一次失败或中断及恢复结果。对 Go 变更先跑受影响包，再按平台运行全量回归。会话与队列变更在支持的环境补并发检查。对 UI 记录平台、缩放、交互步骤与降级结果。通过、失败、未验证和仅模拟分别标记。
 
 P2-20 汇总所有场景和[阶段 1 的 AC-1 至 AC-8](../p1-single-bot/acceptance.md)。不得将仅模拟的远端 Worker、账号隔离和真实并发调度写成已交付能力。P2 不开放远程监听，不提供第三方脚本宿主，不承诺控制底座自带工具。
