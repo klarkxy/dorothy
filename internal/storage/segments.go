@@ -1023,6 +1023,7 @@ type SegmentModelStatePatch struct {
 	WaitingReason           string
 	SetRequested            bool
 	SetActual               bool
+	RevokeModelAuthGrant    bool
 }
 
 // UpdateSegmentModelStateAtomic reloads the latest SegmentNode inside a single bbolt
@@ -1057,6 +1058,9 @@ func (s *Store) UpdateSegmentModelStateAtomic(segID string, patch SegmentModelSt
 		node.ModelVerificationStatus = patch.ModelVerificationStatus
 		node.ModelVerificationReason = patch.ModelVerificationReason
 		node.WaitingReason = patch.WaitingReason
+		if patch.RevokeModelAuthGrant && node.ModelAuthGrant != nil {
+			node.ModelAuthGrant.Revoked = true
+		}
 		node.UpdatedAt = time.Now().UTC()
 		if err := putJSON(bs, []byte(node.SegmentID), node); err != nil {
 			return err

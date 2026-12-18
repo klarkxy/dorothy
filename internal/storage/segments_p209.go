@@ -1,6 +1,7 @@
 package storage
 
 import (
+	"encoding/json"
 	"fmt"
 	"slices"
 	"sort"
@@ -557,4 +558,237 @@ func (s *Store) AdvanceMainSegmentForRotationAtomic(
 		return nil
 	})
 	return sealedPrev, createdNew, br, change, err
+}
+
+// TransitionWorktreeLeasesNeedsVerificationForSegment marks any active worktree write lease
+// held by segmentID (and its bound ManagedTask) as needs_verification when an in-flight
+// construction turn is forcibly interrupted during cancel or force-seal.
+func (s *Store) TransitionWorktreeLeasesNeedsVerificationForSegment(segmentID, reason string) error {
+	segID := strings.TrimSpace(segmentID)
+	if segID == "" {
+		return nil
+	}
+	reason = strings.TrimSpace(reason)
+	if reason == "" {
+		reason = "segment_interrupted_during_construction"
+	}
+	return s.db.Update(func(tx *bbolt.Tx) error {
+		bw := tx.Bucket(bucketWorkspaces)
+		bt := tx.Bucket(bucketTasks)
+		if bw == nil {
+			return nil
+		}
+		now := time.Now().UTC()
+		var toUpdate []model.Workspace
+		if err := bw.ForEach(func(_, v []byte) error {
+			var ws model.Workspace
+			if uErr := json.Unmarshal(v, &ws); uErr != nil {
+				return uErr
+			}
+			if ws.WriteLease != nil &&
+				ws.WriteLease.Status == model.WorktreeLeaseActive &&
+				ws.WriteLease.SegmentID == segID {
+				ws.WriteLease.Status = model.WorktreeLeaseNeedsVerification
+				ws.WriteLease.Reason = reason
+				ws.WriteLease.UpdatedAt = now
+				ws.Version++
+				ws.UpdatedAt = now
+				toUpdate = append(toUpdate, ws)
+			}
+			return nil
+		}); err != nil {
+			return err
+		}
+		for _, ws := range toUpdate {
+			if err := putJSON(bw, []byte(ws.ID), ws); err != nil {
+				return err
+			}
+			if bt != nil && ws.WriteLease != nil && strings.TrimSpace(ws.WriteLease.TaskID) != "" {
+				taskID := strings.TrimSpace(ws.WriteLease.TaskID)
+				if t, ok, tErr := getJSON[model.ManagedTask](bt, []byte(taskID)); tErr == nil && ok {
+					t.NeedsVerification = true
+					t.VerificationReason = reason
+					if t.Status != "completed" && t.Status != "cancelled" {
+						t.Status = "needs_verification"
+					}
+					t.Version++
+					t.UpdatedAt = now
+					if err := putJSON(bt, []byte(t.ID), t); err != nil {
+						return err
+					}
+				}
+			}
+		}
+		return nil
+	})
+}
+
+// RollbackFailedForkAtomic cancels an orphaned forked child segment and restores (or deletes)
+// the target branch ref when ACP startup or session initialization fails after ForkSegmentWithGrant.
+func (s *Store) RollbackFailedForkAtomic(
+	childSegID string,
+	branchRef string,
+	prevBr model.BranchRefState,
+	prevBrExisted bool,
+	reason string,
+) error {
+	childSegID = strings.TrimSpace(childSegID)
+	branchRef = model.NormalizeBranchRef(branchRef)
+	return s.db.Update(func(tx *bbolt.Tx) error {
+		bs := tx.Bucket(bucketSegments)
+		bb := tx.Bucket(bucketBranches)
+		now := time.Now().UTC()
+
+		if childSegID != "" {
+			if node, ok, err := getJSON[model.SegmentNode](bs, []byte(childSegID)); err == nil && ok {
+				node.Status = model.SegmentStatusCancelled
+				node.CancelReason = strings.TrimSpace(reason)
+				node.TakenOver = false
+				node.TakenOverBy = ""
+				node.WriteLeaseHeld = false
+				node.ControlVersion++
+				node.UpdatedAt = now
+				if err := putJSON(bs, []byte(node.SegmentID), node); err != nil {
+					return err
+				}
+			}
+		}
+
+		if branchRef != "" && bb != nil {
+			curBr, exists, err := getJSON[model.BranchRefState](bb, []byte(branchRef))
+			if err != nil {
+				return err
+			}
+			if exists && curBr.HeadSegmentID == childSegID {
+				if prevBrExisted {
+					restored := prevBr
+					restored.RefVersion = curBr.RefVersion + 1
+					if curBr.ControlVersion > restored.ControlVersion {
+						restored.ControlVersion = curBr.ControlVersion
+					}
+					restored.UpdatedAt = now
+					if err := putJSON(bb, []byte(branchRef), restored); err != nil {
+						return err
+					}
+				} else {
+					if err := bb.Delete([]byte(branchRef)); err != nil {
+						return err
+					}
+				}
+			}
+		}
+		return nil
+	})
+}
+
+// RotateFallbackSegmentAtomic allocates the rotated successor segment on restore fallback:
+//   - If sealedOldID was the branch's foreground head (wasForegroundHead), advances HeadSegmentID.
+//   - If sealedOldID was a passive-demoted background segment, preserves foreground HeadSegmentID
+//     untouched, marks newNode.Background = true, and replaces sealedOldID in br.BackgroundSegments.
+func (s *Store) RotateFallbackSegmentAtomic(
+	sealedOldID string,
+	newNode model.SegmentNode,
+	wasForegroundHead bool,
+) (model.SegmentNode, model.BranchRefState, error) {
+	var outNode model.SegmentNode
+	var outBranch model.BranchRefState
+
+	err := s.db.Update(func(tx *bbolt.Tx) error {
+		bs := tx.Bucket(bucketSegments)
+		bb := tx.Bucket(bucketBranches)
+		now := time.Now().UTC()
+
+		if strings.TrimSpace(newNode.SegmentID) == "" {
+			seq, err := nextCounter(tx, keySeqSegment)
+			if err != nil {
+				return err
+			}
+			newNode.SegmentID = fmt.Sprintf("seg-%04d", seq)
+		}
+
+		ref := model.NormalizeBranchRef(newNode.Ref)
+		if ref == "" {
+			ref = "main"
+		}
+		newNode.Ref = ref
+		newNode.FullRef = model.FullBranchRef(ref)
+		if newNode.Role == "" {
+			newNode.Role = model.InferSegmentRole(ref)
+		}
+		newNode.Status = model.SegmentStatusActive
+		newNode.ForkTrigger = model.ForkTriggerRotate
+		if newNode.Controller == "" {
+			if newNode.Role == model.SegmentRoleDream {
+				newNode.Controller = "core"
+			} else {
+				newNode.Controller = "dot"
+			}
+		}
+		if newNode.ControlVersion <= 0 {
+			newNode.ControlVersion = 1
+		}
+		if newNode.CreatedAt.IsZero() {
+			newNode.CreatedAt = now
+		}
+		newNode.UpdatedAt = now
+
+		br, exists, err := getJSON[model.BranchRefState](bb, []byte(ref))
+		if err != nil {
+			return err
+		}
+		if !exists {
+			newNode.Background = false
+			br = model.BranchRefState{
+				Ref:            ref,
+				FullRef:        model.FullBranchRef(ref),
+				Role:           newNode.Role,
+				HeadSegmentID:  newNode.SegmentID,
+				RefVersion:     1,
+				ControlVersion: newNode.ControlVersion,
+				WorkspaceID:    newNode.WorkspaceID,
+				TaskID:         newNode.TaskID,
+				Controller:     newNode.Controller,
+				ReadOnly:       newNode.Role == model.SegmentRoleDream,
+				UpdatedAt:      now,
+			}
+		} else if wasForegroundHead && br.HeadSegmentID == strings.TrimSpace(sealedOldID) {
+			newNode.Background = newNode.Role == model.SegmentRoleTask
+			br.HeadSegmentID = newNode.SegmentID
+			br.RefVersion++
+			if br.ControlVersion <= 0 {
+				br.ControlVersion = 1
+			}
+			newNode.ControlVersion = br.ControlVersion
+			if newNode.WorkspaceID != "" {
+				br.WorkspaceID = newNode.WorkspaceID
+			}
+			if newNode.TaskID != "" {
+				br.TaskID = newNode.TaskID
+			}
+			br.UpdatedAt = now
+		} else {
+			// Background segment rotation: NEVER clobber foreground HeadSegmentID!
+			newNode.Background = true
+			nextBg := make([]string, 0, len(br.BackgroundSegments)+1)
+			for _, id := range br.BackgroundSegments {
+				if id != "" && id != sealedOldID && id != newNode.SegmentID {
+					nextBg = append(nextBg, id)
+				}
+			}
+			nextBg = append(nextBg, newNode.SegmentID)
+			br.BackgroundSegments = nextBg
+			br.UpdatedAt = now
+		}
+
+		if err := putJSON(bs, []byte(newNode.SegmentID), newNode); err != nil {
+			return err
+		}
+		if err := putJSON(bb, []byte(ref), br); err != nil {
+			return err
+		}
+		outNode = newNode
+		outBranch = br
+		return nil
+	})
+	return outNode, outBranch, err
 }
