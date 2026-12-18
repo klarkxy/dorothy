@@ -17,7 +17,6 @@ import (
 	"time"
 
 	"dorothy/internal/model"
-	"dorothy/internal/storage"
 )
 
 const (
@@ -50,20 +49,24 @@ func (e *Engine) startIPCLocked(dataDir string) error {
 		return fmt.Errorf("core: write ipc.json: %w", err)
 	}
 
+	e.ipcListener = ln
+	e.ipcPath = ipcPath
+	e.ipcInfoMu.Lock()
+	e.ipcInfo = info
+	e.ipcInfoMu.Unlock()
+	if e.auth == nil {
+		e.auth = newAuthRegistry(e.standalone, e.ownerToken)
+	}
+	e.auth.setIPCToken(token)
+
 	mux := http.NewServeMux()
-	e.registerIPCRoutes(mux, token)
+	e.registerIPCRoutes(mux)
 
 	srv := &http.Server{
 		Handler:           mux,
 		ReadHeaderTimeout: 10 * time.Second,
 	}
-
-	e.ipcListener = ln
 	e.ipcServer = srv
-	e.ipcPath = ipcPath
-	e.ipcInfoMu.Lock()
-	e.ipcInfo = info
-	e.ipcInfoMu.Unlock()
 
 	go func() {
 		_ = srv.Serve(ln)
@@ -72,49 +75,275 @@ func (e *Engine) startIPCLocked(dataDir string) error {
 	return nil
 }
 
-func (e *Engine) registerIPCRoutes(mux *http.ServeMux, token string) {
-	// Public health probe (no auth required per architecture.md §8.1).
-	mux.HandleFunc("GET /v1/health", e.handleIPCHealth)
+type authedIPCHandler func(w http.ResponseWriter, r *http.Request, caller model.CallerIdentity)
 
-	auth := func(next http.HandlerFunc) http.HandlerFunc {
-		return func(w http.ResponseWriter, r *http.Request) {
-			if !authorizeBearer(r.Header.Get("Authorization"), token) {
-				writeIPCError(w, http.StatusUnauthorized, "unauthorized", "missing or invalid bearer token")
+func (e *Engine) withCallerAuth(next authedIPCHandler) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		caller, authErr := e.auth.AuthenticateBearer(r.Header.Get("Authorization"))
+		if authErr != nil {
+			writeIPCError(w, authErr.Status, authErr.Code, authErr.Message)
+			return
+		}
+		next(w, r, caller)
+	}
+}
+
+func (e *Engine) invokeHTTPAction(
+	w http.ResponseWriter,
+	r *http.Request,
+	caller model.CallerIdentity,
+	action model.ActionName,
+	targetID string,
+	params any,
+	successStatus int,
+	unwrapData bool,
+) {
+	var rawParams json.RawMessage
+	if params != nil {
+		switch v := params.(type) {
+		case json.RawMessage:
+			rawParams = v
+		case []byte:
+			rawParams = json.RawMessage(v)
+		default:
+			encoded, err := json.Marshal(v)
+			if err != nil {
+				writeIPCError(w, http.StatusBadRequest, "invalid_json", err.Error())
 				return
 			}
-			next(w, r)
+			rawParams = encoded
 		}
 	}
 
-	mux.HandleFunc("GET /v1/status", auth(e.handleIPCStatus))
-	mux.HandleFunc("GET /v1/agents", auth(e.handleIPCAgentsList))
+	ws := strings.TrimSpace(r.Header.Get("X-Doro-Workspace"))
+	if ws == "" {
+		ws = strings.TrimSpace(r.URL.Query().Get("workspace"))
+	}
 
-	mux.HandleFunc("GET /v1/agreements", auth(e.handleIPCAgreementsList))
-	mux.HandleFunc("POST /v1/agreements", auth(e.handleIPCAgreementsAdd))
-	mux.HandleFunc("POST /v1/agreements/{id}/remove", auth(e.handleIPCAgreementsRemove))
+	resp, execErr := e.ExecuteAction(r.Context(), caller, model.ActionInvokeRequest{
+		Action:         action,
+		TargetID:       targetID,
+		Workspace:      ws,
+		ClaimedCaller:  r.Header.Get("X-Doro-Caller"),
+		ClaimedSegment: r.Header.Get("X-Doro-Segment"),
+		Params:         rawParams,
+	})
+	if execErr != nil {
+		writeIPCError(w, execErr.Status, execErr.Code, execErr.Message)
+		return
+	}
+	if unwrapData {
+		writeIPCJSON(w, successStatus, resp.Data)
+		return
+	}
+	writeIPCJSON(w, successStatus, resp)
+}
 
-	mux.HandleFunc("GET /v1/cognitions", auth(e.handleIPCCognitionsList))
-	mux.HandleFunc("GET /v1/cognitions/{id}/history", auth(e.handleIPCCognitionsHistory))
-	mux.HandleFunc("POST /v1/cognitions", auth(e.handleIPCCognitionsAdd))
-	mux.HandleFunc("POST /v1/cognitions/{id}", auth(e.handleIPCCognitionsUpdate))
-	mux.HandleFunc("POST /v1/cognitions/{id}/remove", auth(e.handleIPCCognitionsRemove))
+func readRawIPCBody(r *http.Request, required bool) (json.RawMessage, *ActionExecError) {
+	if r.Body == nil {
+		if required {
+			return nil, &ActionExecError{Status: http.StatusBadRequest, Code: "invalid_json", Message: "request body is empty"}
+		}
+		return nil, nil
+	}
+	defer r.Body.Close()
+	body, err := io.ReadAll(io.LimitReader(r.Body, maxIPCRequestBytes))
+	if err != nil {
+		return nil, &ActionExecError{Status: http.StatusBadRequest, Code: "invalid_json", Message: fmt.Sprintf("read body: %v", err)}
+	}
+	if len(strings.TrimSpace(string(body))) == 0 {
+		if required {
+			return nil, &ActionExecError{Status: http.StatusBadRequest, Code: "invalid_json", Message: "request body is empty"}
+		}
+		return nil, nil
+	}
+	var probe any
+	if err := json.Unmarshal(body, &probe); err != nil {
+		return nil, &ActionExecError{Status: http.StatusBadRequest, Code: "invalid_json", Message: fmt.Sprintf("parse json: %v", err)}
+	}
+	return json.RawMessage(body), nil
+}
 
-	mux.HandleFunc("GET /v1/history/recent", auth(e.handleIPCHistoryRecent))
-	mux.HandleFunc("GET /v1/history/search", auth(e.handleIPCHistorySearch))
-	mux.HandleFunc("GET /v1/history/msg/{id}", auth(e.handleIPCHistoryGetByID))
+func (e *Engine) registerIPCRoutes(mux *http.ServeMux) {
+	mux.HandleFunc("GET /v1/health", e.handleIPCHealth)
 
-	mux.HandleFunc("GET /v1/reminders", auth(e.handleIPCRemindersList))
-	mux.HandleFunc("POST /v1/reminders", auth(e.handleIPCRemindersAdd))
-	mux.HandleFunc("POST /v1/reminders/{id}/pause", auth(e.handleIPCRemindersPause))
-	mux.HandleFunc("POST /v1/reminders/{id}/resume", auth(e.handleIPCRemindersResume))
-	mux.HandleFunc("POST /v1/reminders/{id}/delete", auth(e.handleIPCRemindersDelete))
+	mux.HandleFunc("GET /v1/actions", e.withCallerAuth(func(w http.ResponseWriter, r *http.Request, caller model.CallerIdentity) {
+		e.invokeHTTPAction(w, r, caller, model.ActionList, "", nil, http.StatusOK, true)
+	}))
+	mux.HandleFunc("POST /v1/actions/invoke", e.withCallerAuth(func(w http.ResponseWriter, r *http.Request, caller model.CallerIdentity) {
+		var req model.ActionInvokeRequest
+		if err := decodeIPCJSON(r, &req); err != nil {
+			writeIPCError(w, http.StatusBadRequest, "invalid_json", err.Error())
+			return
+		}
+		if req.ClaimedCaller == "" {
+			req.ClaimedCaller = r.Header.Get("X-Doro-Caller")
+		}
+		if req.ClaimedSegment == "" {
+			req.ClaimedSegment = r.Header.Get("X-Doro-Segment")
+		}
+		if req.Workspace == "" {
+			req.Workspace = r.Header.Get("X-Doro-Workspace")
+		}
+		resp, execErr := e.ExecuteAction(r.Context(), caller, req)
+		if execErr != nil {
+			writeIPCError(w, execErr.Status, execErr.Code, execErr.Message)
+			return
+		}
+		writeIPCJSON(w, http.StatusOK, resp)
+	}))
+	mux.HandleFunc("POST /v1/actions/batch", e.withCallerAuth(func(w http.ResponseWriter, r *http.Request, caller model.CallerIdentity) {
+		var req struct {
+			Steps           []model.ActionInvokeRequest `json:"steps"`
+			ContinueOnError bool                        `json:"continue_on_error"`
+		}
+		if err := decodeIPCJSON(r, &req); err != nil {
+			writeIPCError(w, http.StatusBadRequest, "invalid_json", err.Error())
+			return
+		}
+		results := e.ExecuteActionSteps(r.Context(), caller, req.Steps, req.ContinueOnError)
+		writeIPCJSON(w, http.StatusOK, results)
+	}))
+
+	mux.HandleFunc("GET /v1/status", e.withCallerAuth(func(w http.ResponseWriter, r *http.Request, caller model.CallerIdentity) {
+		e.invokeHTTPAction(w, r, caller, model.ActionStatusGet, "", nil, http.StatusOK, true)
+	}))
+	mux.HandleFunc("GET /v1/agents", e.withCallerAuth(func(w http.ResponseWriter, r *http.Request, caller model.CallerIdentity) {
+		e.invokeHTTPAction(w, r, caller, model.ActionAgentList, "", nil, http.StatusOK, true)
+	}))
+
+	mux.HandleFunc("GET /v1/config", e.withCallerAuth(func(w http.ResponseWriter, r *http.Request, caller model.CallerIdentity) {
+		e.invokeHTTPAction(w, r, caller, model.ActionConfigGet, "", nil, http.StatusOK, true)
+	}))
+	mux.HandleFunc("POST /v1/config", e.withCallerAuth(func(w http.ResponseWriter, r *http.Request, caller model.CallerIdentity) {
+		raw, err := readRawIPCBody(r, true)
+		if err != nil {
+			writeIPCError(w, err.Status, err.Code, err.Message)
+			return
+		}
+		e.invokeHTTPAction(w, r, caller, model.ActionConfigSet, "", raw, http.StatusOK, false)
+	}))
+
+	mux.HandleFunc("GET /v1/agreements", e.withCallerAuth(func(w http.ResponseWriter, r *http.Request, caller model.CallerIdentity) {
+		e.invokeHTTPAction(w, r, caller, model.ActionAgreementList, "", map[string]bool{"all": parseBoolQuery(r, "all")}, http.StatusOK, true)
+	}))
+	mux.HandleFunc("POST /v1/agreements", e.withCallerAuth(func(w http.ResponseWriter, r *http.Request, caller model.CallerIdentity) {
+		raw, err := readRawIPCBody(r, true)
+		if err != nil {
+			writeIPCError(w, err.Status, err.Code, err.Message)
+			return
+		}
+		e.invokeHTTPAction(w, r, caller, model.ActionAgreementAdd, "", raw, http.StatusCreated, true)
+	}))
+	mux.HandleFunc("POST /v1/agreements/{id}/remove", e.withCallerAuth(func(w http.ResponseWriter, r *http.Request, caller model.CallerIdentity) {
+		e.invokeHTTPAction(w, r, caller, model.ActionAgreementRemove, r.PathValue("id"), nil, http.StatusOK, true)
+	}))
+
+	mux.HandleFunc("GET /v1/cognitions", e.withCallerAuth(func(w http.ResponseWriter, r *http.Request, caller model.CallerIdentity) {
+		e.invokeHTTPAction(w, r, caller, model.ActionCognitionList, "", map[string]bool{"all": parseBoolQuery(r, "all")}, http.StatusOK, true)
+	}))
+	mux.HandleFunc("GET /v1/cognitions/{id}/history", e.withCallerAuth(func(w http.ResponseWriter, r *http.Request, caller model.CallerIdentity) {
+		e.invokeHTTPAction(w, r, caller, model.ActionCognitionHistory, r.PathValue("id"), nil, http.StatusOK, true)
+	}))
+	mux.HandleFunc("POST /v1/cognitions", e.withCallerAuth(func(w http.ResponseWriter, r *http.Request, caller model.CallerIdentity) {
+		raw, err := readRawIPCBody(r, true)
+		if err != nil {
+			writeIPCError(w, err.Status, err.Code, err.Message)
+			return
+		}
+		e.invokeHTTPAction(w, r, caller, model.ActionCognitionAdd, "", raw, http.StatusCreated, true)
+	}))
+	mux.HandleFunc("POST /v1/cognitions/{id}", e.withCallerAuth(func(w http.ResponseWriter, r *http.Request, caller model.CallerIdentity) {
+		raw, err := readRawIPCBody(r, true)
+		if err != nil {
+			writeIPCError(w, err.Status, err.Code, err.Message)
+			return
+		}
+		e.invokeHTTPAction(w, r, caller, model.ActionCognitionUpdate, r.PathValue("id"), raw, http.StatusOK, true)
+	}))
+	mux.HandleFunc("POST /v1/cognitions/{id}/remove", e.withCallerAuth(func(w http.ResponseWriter, r *http.Request, caller model.CallerIdentity) {
+		e.invokeHTTPAction(w, r, caller, model.ActionCognitionRemove, r.PathValue("id"), nil, http.StatusOK, true)
+	}))
+
+	mux.HandleFunc("GET /v1/history/recent", e.withCallerAuth(func(w http.ResponseWriter, r *http.Request, caller model.CallerIdentity) {
+		e.invokeHTTPAction(w, r, caller, model.ActionHistoryRecent, "", map[string]int{"limit": parseLimitQuery(r, defaultHistoryLimit)}, http.StatusOK, true)
+	}))
+	mux.HandleFunc("GET /v1/history/search", e.withCallerAuth(func(w http.ResponseWriter, r *http.Request, caller model.CallerIdentity) {
+		e.invokeHTTPAction(w, r, caller, model.ActionHistorySearch, "", map[string]any{
+			"query": r.URL.Query().Get("q"),
+			"limit": parseLimitQuery(r, defaultHistoryLimit),
+		}, http.StatusOK, true)
+	}))
+	mux.HandleFunc("GET /v1/history/msg/{id}", e.withCallerAuth(func(w http.ResponseWriter, r *http.Request, caller model.CallerIdentity) {
+		e.invokeHTTPAction(w, r, caller, model.ActionHistoryGet, r.PathValue("id"), nil, http.StatusOK, true)
+	}))
+
+	mux.HandleFunc("GET /v1/reminders", e.withCallerAuth(func(w http.ResponseWriter, r *http.Request, caller model.CallerIdentity) {
+		e.invokeHTTPAction(w, r, caller, model.ActionReminderList, "", map[string]bool{"all": parseBoolQuery(r, "all")}, http.StatusOK, true)
+	}))
+	mux.HandleFunc("POST /v1/reminders", e.withCallerAuth(func(w http.ResponseWriter, r *http.Request, caller model.CallerIdentity) {
+		raw, err := readRawIPCBody(r, true)
+		if err != nil {
+			writeIPCError(w, err.Status, err.Code, err.Message)
+			return
+		}
+		e.invokeHTTPAction(w, r, caller, model.ActionReminderAdd, "", raw, http.StatusCreated, true)
+	}))
+	mux.HandleFunc("POST /v1/reminders/{id}/pause", e.withCallerAuth(func(w http.ResponseWriter, r *http.Request, caller model.CallerIdentity) {
+		e.invokeHTTPAction(w, r, caller, model.ActionReminderPause, r.PathValue("id"), nil, http.StatusOK, true)
+	}))
+	mux.HandleFunc("POST /v1/reminders/{id}/resume", e.withCallerAuth(func(w http.ResponseWriter, r *http.Request, caller model.CallerIdentity) {
+		e.invokeHTTPAction(w, r, caller, model.ActionReminderResume, r.PathValue("id"), nil, http.StatusOK, true)
+	}))
+	mux.HandleFunc("POST /v1/reminders/{id}/delete", e.withCallerAuth(func(w http.ResponseWriter, r *http.Request, caller model.CallerIdentity) {
+		e.invokeHTTPAction(w, r, caller, model.ActionReminderDelete, r.PathValue("id"), nil, http.StatusOK, true)
+	}))
+
+	mux.HandleFunc("GET /v1/tasks/{id}", e.withCallerAuth(func(w http.ResponseWriter, r *http.Request, caller model.CallerIdentity) {
+		e.invokeHTTPAction(w, r, caller, model.ActionTaskGet, r.PathValue("id"), nil, http.StatusOK, true)
+	}))
+	mux.HandleFunc("POST /v1/tasks/{id}/report", e.withCallerAuth(func(w http.ResponseWriter, r *http.Request, caller model.CallerIdentity) {
+		raw, err := readRawIPCBody(r, true)
+		if err != nil {
+			writeIPCError(w, err.Status, err.Code, err.Message)
+			return
+		}
+		e.invokeHTTPAction(w, r, caller, model.ActionTaskReport, r.PathValue("id"), raw, http.StatusOK, true)
+	}))
+	mux.HandleFunc("POST /v1/tasks/{id}/complete", e.withCallerAuth(func(w http.ResponseWriter, r *http.Request, caller model.CallerIdentity) {
+		e.invokeHTTPAction(w, r, caller, model.ActionTaskComplete, r.PathValue("id"), nil, http.StatusOK, true)
+	}))
+	mux.HandleFunc("POST /v1/dream/candidates", e.withCallerAuth(func(w http.ResponseWriter, r *http.Request, caller model.CallerIdentity) {
+		raw, err := readRawIPCBody(r, true)
+		if err != nil {
+			writeIPCError(w, err.Status, err.Code, err.Message)
+			return
+		}
+		e.invokeHTTPAction(w, r, caller, model.ActionDreamCandidate, "", raw, http.StatusCreated, true)
+	}))
 
 	if e.standalone {
 		e.registerLocalRoutes(mux, e.ownerToken)
 	} else {
-		mux.HandleFunc("POST /v1/browser/action", auth(e.handleIPCBrowserAction))
-		mux.HandleFunc("POST /v1/segment/rotate", auth(e.handleIPCSegmentRotate))
-		mux.HandleFunc("POST /v1/dream/trigger", auth(e.handleIPCDreamTrigger))
+		mux.HandleFunc("POST /v1/browser/action", e.withCallerAuth(func(w http.ResponseWriter, r *http.Request, caller model.CallerIdentity) {
+			raw, err := readRawIPCBody(r, true)
+			if err != nil {
+				writeIPCError(w, err.Status, err.Code, err.Message)
+				return
+			}
+			e.invokeHTTPAction(w, r, caller, model.ActionBrowserAction, "", raw, http.StatusOK, true)
+		}))
+		mux.HandleFunc("POST /v1/segment/rotate", e.withCallerAuth(func(w http.ResponseWriter, r *http.Request, caller model.CallerIdentity) {
+			raw, err := readRawIPCBody(r, false)
+			if err != nil {
+				writeIPCError(w, err.Status, err.Code, err.Message)
+				return
+			}
+			e.invokeHTTPAction(w, r, caller, model.ActionSegmentRotate, "", raw, http.StatusOK, true)
+		}))
+		mux.HandleFunc("POST /v1/dream/trigger", e.withCallerAuth(func(w http.ResponseWriter, r *http.Request, caller model.CallerIdentity) {
+			e.invokeHTTPAction(w, r, caller, model.ActionDreamTrigger, "", nil, http.StatusOK, true)
+		}))
 	}
 }
 
@@ -123,379 +352,6 @@ func (e *Engine) handleIPCHealth(w http.ResponseWriter, r *http.Request) {
 		"ok":  true,
 		"pid": os.Getpid(),
 	})
-}
-
-func (e *Engine) handleIPCStatus(w http.ResponseWriter, r *http.Request) {
-	seg, _ := e.store.GetSegmentState()
-	dream, _ := e.store.GetDreamState()
-	ags, _ := e.store.ListAgreements(false)
-	cogs, _ := e.store.ListCognitions(false)
-	rems, _ := e.store.ListReminders(false)
-
-	activeReminders := 0
-	for _, rem := range rems {
-		if rem.Status == model.ReminderActive {
-			activeReminders++
-		}
-	}
-
-	writeIPCJSON(w, http.StatusOK, model.StatusResponse{
-		Status:           e.runtimeStatus(),
-		Segment:          seg,
-		Dream:            dream,
-		ActiveAgreements: len(ags),
-		ActiveCognitions: len(cogs),
-		ActiveReminders:  activeReminders,
-	})
-}
-
-func (e *Engine) handleIPCAgentsList(w http.ResponseWriter, r *http.Request) {
-	items := e.listAgents()
-	if items == nil {
-		items = []model.DiscoveredAgent{}
-	}
-	writeIPCJSON(w, http.StatusOK, items)
-}
-
-func (e *Engine) handleIPCAgreementsList(w http.ResponseWriter, r *http.Request) {
-	includeAll := parseBoolQuery(r, "all")
-	items, err := e.store.ListAgreements(includeAll)
-	if err != nil {
-		writeIPCError(w, http.StatusInternalServerError, "storage_error", err.Error())
-		return
-	}
-	if items == nil {
-		items = []model.Agreement{}
-	}
-	writeIPCJSON(w, http.StatusOK, items)
-}
-
-func (e *Engine) handleIPCAgreementsAdd(w http.ResponseWriter, r *http.Request) {
-	var req model.AgreementAddRequest
-	if err := decodeIPCJSON(r, &req); err != nil {
-		writeIPCError(w, http.StatusBadRequest, "invalid_json", err.Error())
-		return
-	}
-	if strings.TrimSpace(req.Text) == "" {
-		writeIPCError(w, http.StatusBadRequest, "invalid_request", "agreement text is required")
-		return
-	}
-
-	// D41 provenance enforcement: source_msg_id must exist in history and belong to master.
-	sourceID := strings.TrimSpace(req.SourceMsgID)
-	if sourceID == "" {
-		writeIPCError(w, http.StatusBadRequest, "invalid_source_msg", "source_msg_id is required")
-		return
-	}
-	srcMsg, err := e.history.VerifyMasterMessage(sourceID)
-	if err != nil {
-		if errors.Is(err, storage.ErrInvalidSourceMessage) {
-			writeIPCError(w, http.StatusBadRequest, "invalid_source_msg", "source_msg_id must reference an existing master message")
-			return
-		}
-		writeIPCError(w, http.StatusInternalServerError, "history_error", err.Error())
-		return
-	}
-
-	sourceQuote := strings.TrimSpace(req.SourceQuote)
-	if sourceQuote == "" {
-		sourceQuote = srcMsg.Text
-	}
-
-	created, err := e.store.AddAgreement(req.Text, srcMsg.ID, sourceQuote)
-	if err != nil {
-		writeIPCError(w, http.StatusInternalServerError, "storage_error", err.Error())
-		return
-	}
-
-	// Broadcast to UI immediately; do NOT flag NeedsRotation for Dot's own
-	// in-segment doro write (Spike 3 §5.4).
-	e.emitMemoryChanged()
-	writeIPCJSON(w, http.StatusCreated, created)
-}
-
-func (e *Engine) handleIPCAgreementsRemove(w http.ResponseWriter, r *http.Request) {
-	id := strings.TrimSpace(r.PathValue("id"))
-	updated, err := e.store.RemoveAgreement(id)
-	if err != nil {
-		if errors.Is(err, storage.ErrNotFound) {
-			writeIPCError(w, http.StatusNotFound, "not_found", "agreement not found")
-			return
-		}
-		writeIPCError(w, http.StatusInternalServerError, "storage_error", err.Error())
-		return
-	}
-	e.emitMemoryChanged()
-	writeIPCJSON(w, http.StatusOK, updated)
-}
-
-func (e *Engine) handleIPCCognitionsList(w http.ResponseWriter, r *http.Request) {
-	includeAll := parseBoolQuery(r, "all")
-	items, err := e.store.ListCognitions(includeAll)
-	if err != nil {
-		writeIPCError(w, http.StatusInternalServerError, "storage_error", err.Error())
-		return
-	}
-	if items == nil {
-		items = []model.Cognition{}
-	}
-	writeIPCJSON(w, http.StatusOK, items)
-}
-
-func (e *Engine) handleIPCCognitionsHistory(w http.ResponseWriter, r *http.Request) {
-	id := strings.TrimSpace(r.PathValue("id"))
-	cog, found, err := e.store.GetCognition(id)
-	if err != nil {
-		writeIPCError(w, http.StatusInternalServerError, "storage_error", err.Error())
-		return
-	}
-	if !found {
-		writeIPCError(w, http.StatusNotFound, "not_found", "cognition not found")
-		return
-	}
-	history := cog.History
-	if history == nil {
-		history = []model.CognitionVersion{}
-	}
-	writeIPCJSON(w, http.StatusOK, history)
-}
-
-func (e *Engine) handleIPCCognitionsAdd(w http.ResponseWriter, r *http.Request) {
-	var req model.CognitionAddRequest
-	if err := decodeIPCJSON(r, &req); err != nil {
-		writeIPCError(w, http.StatusBadRequest, "invalid_json", err.Error())
-		return
-	}
-	if strings.TrimSpace(req.Text) == "" {
-		writeIPCError(w, http.StatusBadRequest, "invalid_request", "cognition text is required")
-		return
-	}
-	source := strings.TrimSpace(req.Source)
-	if source == "" {
-		source = "dot"
-	}
-	created, err := e.store.AddCognition(req.Text, req.Reason, source, req.Pinned)
-	if err != nil {
-		writeIPCError(w, http.StatusInternalServerError, "storage_error", err.Error())
-		return
-	}
-	e.emitMemoryChanged()
-	writeIPCJSON(w, http.StatusCreated, created)
-}
-
-func (e *Engine) handleIPCCognitionsUpdate(w http.ResponseWriter, r *http.Request) {
-	id := strings.TrimSpace(r.PathValue("id"))
-	var req model.CognitionUpdateRequest
-	if err := decodeIPCJSON(r, &req); err != nil {
-		writeIPCError(w, http.StatusBadRequest, "invalid_json", err.Error())
-		return
-	}
-	if strings.TrimSpace(req.Text) == "" && req.Pinned == nil {
-		writeIPCError(w, http.StatusBadRequest, "invalid_request", "text or pinned is required")
-		return
-	}
-	source := strings.TrimSpace(req.Source)
-	if source == "" {
-		source = "dot"
-	}
-	updated, err := e.store.UpdateCognition(id, req.Text, req.Reason, source, req.Pinned)
-	if err != nil {
-		if errors.Is(err, storage.ErrNotFound) {
-			writeIPCError(w, http.StatusNotFound, "not_found", "cognition not found")
-			return
-		}
-		writeIPCError(w, http.StatusInternalServerError, "storage_error", err.Error())
-		return
-	}
-	e.emitMemoryChanged()
-	writeIPCJSON(w, http.StatusOK, updated)
-}
-
-func (e *Engine) handleIPCCognitionsRemove(w http.ResponseWriter, r *http.Request) {
-	id := strings.TrimSpace(r.PathValue("id"))
-	updated, err := e.store.RemoveCognition(id)
-	if err != nil {
-		if errors.Is(err, storage.ErrNotFound) {
-			writeIPCError(w, http.StatusNotFound, "not_found", "cognition not found")
-			return
-		}
-		writeIPCError(w, http.StatusInternalServerError, "storage_error", err.Error())
-		return
-	}
-	e.emitMemoryChanged()
-	writeIPCJSON(w, http.StatusOK, updated)
-}
-
-func (e *Engine) handleIPCHistoryRecent(w http.ResponseWriter, r *http.Request) {
-	limit := parseLimitQuery(r, defaultHistoryLimit)
-	msgs, err := e.history.Recent(limit)
-	if err != nil {
-		writeIPCError(w, http.StatusInternalServerError, "history_error", err.Error())
-		return
-	}
-	if msgs == nil {
-		msgs = []model.HistoryMessage{}
-	}
-	writeIPCJSON(w, http.StatusOK, msgs)
-}
-
-func (e *Engine) handleIPCHistorySearch(w http.ResponseWriter, r *http.Request) {
-	query := r.URL.Query().Get("q")
-	limit := parseLimitQuery(r, defaultHistoryLimit)
-	hits, err := e.history.Search(query, limit)
-	if err != nil {
-		writeIPCError(w, http.StatusInternalServerError, "history_error", err.Error())
-		return
-	}
-	if hits == nil {
-		hits = []model.HistorySearchHit{}
-	}
-	writeIPCJSON(w, http.StatusOK, hits)
-}
-
-func (e *Engine) handleIPCHistoryGetByID(w http.ResponseWriter, r *http.Request) {
-	id := strings.TrimSpace(r.PathValue("id"))
-	msg, found, err := e.history.GetByID(id)
-	if err != nil {
-		writeIPCError(w, http.StatusInternalServerError, "history_error", err.Error())
-		return
-	}
-	if !found {
-		writeIPCError(w, http.StatusNotFound, "not_found", "history message not found")
-		return
-	}
-	writeIPCJSON(w, http.StatusOK, msg)
-}
-
-func (e *Engine) handleIPCRemindersList(w http.ResponseWriter, r *http.Request) {
-	includeAll := parseBoolQuery(r, "all")
-	items, err := e.store.ListReminders(includeAll)
-	if err != nil {
-		writeIPCError(w, http.StatusInternalServerError, "storage_error", err.Error())
-		return
-	}
-	if items == nil {
-		items = []model.Reminder{}
-	}
-	writeIPCJSON(w, http.StatusOK, items)
-}
-
-func (e *Engine) handleIPCRemindersAdd(w http.ResponseWriter, r *http.Request) {
-	var req model.ReminderAddRequest
-	if err := decodeIPCJSON(r, &req); err != nil {
-		writeIPCError(w, http.StatusBadRequest, "invalid_json", err.Error())
-		return
-	}
-	if strings.TrimSpace(req.Text) == "" {
-		writeIPCError(w, http.StatusBadRequest, "invalid_request", "reminder text is required")
-		return
-	}
-
-	fireAt, err := e.resolveReminderSchedule(req.FireAt, req.When, req.CronExpr)
-	if err != nil {
-		writeIPCError(w, http.StatusBadRequest, "invalid_schedule", err.Error())
-		return
-	}
-
-	created, err := e.store.AddReminder(req.Text, fireAt, req.CronExpr)
-	if err != nil {
-		writeIPCError(w, http.StatusInternalServerError, "storage_error", err.Error())
-		return
-	}
-	e.emitReminderChanged(&created)
-	writeIPCJSON(w, http.StatusCreated, created)
-}
-
-func (e *Engine) handleIPCRemindersPause(w http.ResponseWriter, r *http.Request) {
-	id := strings.TrimSpace(r.PathValue("id"))
-	updated, err := e.store.SetReminderStatus(id, model.ReminderPaused)
-	if err != nil {
-		if errors.Is(err, storage.ErrNotFound) {
-			writeIPCError(w, http.StatusNotFound, "not_found", "reminder not found")
-			return
-		}
-		writeIPCError(w, http.StatusInternalServerError, "storage_error", err.Error())
-		return
-	}
-	e.emitReminderChanged(&updated)
-	writeIPCJSON(w, http.StatusOK, updated)
-}
-
-func (e *Engine) handleIPCRemindersResume(w http.ResponseWriter, r *http.Request) {
-	id := strings.TrimSpace(r.PathValue("id"))
-	updated, err := e.resumeReminder(id)
-	if err != nil {
-		if errors.Is(err, storage.ErrNotFound) {
-			writeIPCError(w, http.StatusNotFound, "not_found", "reminder not found")
-			return
-		}
-		writeIPCError(w, http.StatusBadRequest, "invalid_schedule", err.Error())
-		return
-	}
-	e.emitReminderChanged(&updated)
-	writeIPCJSON(w, http.StatusOK, updated)
-}
-
-func (e *Engine) handleIPCRemindersDelete(w http.ResponseWriter, r *http.Request) {
-	id := strings.TrimSpace(r.PathValue("id"))
-	updated, err := e.store.SetReminderStatus(id, model.ReminderCancelled)
-	if err != nil {
-		if errors.Is(err, storage.ErrNotFound) {
-			writeIPCError(w, http.StatusNotFound, "not_found", "reminder not found")
-			return
-		}
-		writeIPCError(w, http.StatusInternalServerError, "storage_error", err.Error())
-		return
-	}
-	e.emitReminderChanged(&updated)
-	writeIPCJSON(w, http.StatusOK, updated)
-}
-
-func (e *Engine) handleIPCBrowserAction(w http.ResponseWriter, r *http.Request) {
-	var req model.BrowserActionRequest
-	if err := decodeIPCJSON(r, &req); err != nil {
-		writeIPCError(w, http.StatusBadRequest, "invalid_json", err.Error())
-		return
-	}
-	if strings.TrimSpace(req.Action) == "" {
-		writeIPCError(w, http.StatusBadRequest, "invalid_request", "browser action is required")
-		return
-	}
-	if e.browser == nil {
-		writeIPCError(w, http.StatusServiceUnavailable, "browser_unavailable", "browser controller is not configured")
-		return
-	}
-
-	resp, err := e.browser.Execute(r.Context(), req)
-	e.emitStatusChanged()
-	if err != nil {
-		writeIPCError(w, http.StatusBadRequest, "browser_error", err.Error())
-		return
-	}
-	writeIPCJSON(w, http.StatusOK, resp)
-}
-
-func (e *Engine) handleIPCSegmentRotate(w http.ResponseWriter, r *http.Request) {
-	var req model.RotateRequest
-	if err := decodeOptionalIPCJSON(r, &req); err != nil {
-		writeIPCError(w, http.StatusBadRequest, "invalid_json", err.Error())
-		return
-	}
-	seg, err := e.RotateNow(r.Context(), req.Reason, req.Force)
-	if err != nil {
-		writeIPCError(w, http.StatusInternalServerError, "rotate_error", err.Error())
-		return
-	}
-	writeIPCJSON(w, http.StatusOK, seg)
-}
-
-func (e *Engine) handleIPCDreamTrigger(w http.ResponseWriter, r *http.Request) {
-	resp, err := e.TriggerDream(r.Context(), true)
-	if err != nil {
-		writeIPCError(w, http.StatusInternalServerError, "dream_error", err.Error())
-		return
-	}
-	writeIPCJSON(w, http.StatusOK, resp)
 }
 
 func authorizeBearer(header, expectedToken string) bool {
@@ -566,24 +422,6 @@ func decodeIPCJSON(r *http.Request, dst any) error {
 	}
 	if len(strings.TrimSpace(string(body))) == 0 {
 		return errors.New("request body is empty")
-	}
-	if err := json.Unmarshal(body, dst); err != nil {
-		return fmt.Errorf("parse json: %w", err)
-	}
-	return nil
-}
-
-func decodeOptionalIPCJSON(r *http.Request, dst any) error {
-	if r.Body == nil {
-		return nil
-	}
-	defer r.Body.Close()
-	body, err := io.ReadAll(io.LimitReader(r.Body, maxIPCRequestBytes))
-	if err != nil {
-		return fmt.Errorf("read body: %w", err)
-	}
-	if len(strings.TrimSpace(string(body))) == 0 {
-		return nil
 	}
 	if err := json.Unmarshal(body, dst); err != nil {
 		return fmt.Errorf("parse json: %w", err)

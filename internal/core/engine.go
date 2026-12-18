@@ -6,6 +6,7 @@ package core
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net"
@@ -57,6 +58,7 @@ type EngineOptions struct {
 type Engine struct {
 	standalone        bool
 	ownerToken        string
+	auth              *AuthRegistry
 	doroBinDir        string
 	newACPClient      func() acpclient.SessionRunner
 	browser           browser.BrowserController
@@ -112,6 +114,11 @@ type Engine struct {
 	dreamQueued atomic.Bool
 
 	wakeQueue chan struct{}
+
+	taskMu          sync.RWMutex
+	tasks           map[string]model.ManagedTask
+	msgWorkspaces   map[string]string
+	dreamCandidates []map[string]any
 
 	subMu       sync.RWMutex
 	subsClosed  bool
@@ -206,7 +213,10 @@ func NewEngine(opts EngineOptions) (*Engine, error) {
 		probeAgent:        probeFn,
 		cfg:               cloneAppConfig(cfg),
 		configPath:        cfgPath,
+		auth:              newAuthRegistry(false, ""),
 		probing:           make(map[string]bool),
+		tasks:             make(map[string]model.ManagedTask),
+		msgWorkspaces:     make(map[string]string),
 		wakeQueue:         make(chan struct{}, 1),
 		subscribers:       make(map[uint64]chan model.Event),
 	}, nil
@@ -271,6 +281,7 @@ func (e *Engine) start(ctx context.Context, store *storage.Store) error {
 
 	e.store = store
 	e.history = history
+	e.auth = newAuthRegistry(e.standalone, e.ownerToken)
 
 	baseCtx := ctx
 	if baseCtx == nil {
@@ -336,6 +347,9 @@ func (e *Engine) Close() error {
 		}
 	}
 
+	if e.auth != nil {
+		e.auth.SealAll()
+	}
 	if runCancel != nil {
 		runCancel()
 	}
@@ -374,6 +388,11 @@ func (e *Engine) Close() error {
 
 	e.closeSubscribers()
 	return firstErr
+}
+
+// Auth returns Core's runtime capability registry for issuing/revoking scoped tokens.
+func (e *Engine) Auth() *AuthRegistry {
+	return e.auth
 }
 
 // IPCInfo returns the active HTTP IPC connection info (address, bearer token, PID).
@@ -526,13 +545,12 @@ func (e *Engine) Send(cmd model.Command) error {
 		return nil
 
 	case model.CmdRemoveAgreement:
-		if _, err := e.store.RemoveAgreement(cmd.TargetID); err != nil {
-			return err
+		_, execErr := e.ExecuteAction(context.Background(), model.CallerIdentity{Kind: model.CallerOwnerClient, ID: "ui"}, model.ActionInvokeRequest{
+			Action: model.ActionAgreementRemove, TargetID: cmd.TargetID,
+		})
+		if execErr != nil {
+			return errors.New(execErr.Message)
 		}
-		if _, err := e.markNeedsRotation("memory_updated"); err != nil {
-			return err
-		}
-		e.emitMemoryChanged()
 		return nil
 
 	case model.CmdUpdateAgreement:
@@ -547,33 +565,32 @@ func (e *Engine) Send(cmd model.Command) error {
 
 	case model.CmdAddCognition:
 		pinned := cmd.Pinned != nil && *cmd.Pinned
-		if _, err := e.store.AddCognition(cmd.Text, cmd.Reason, "ui", pinned); err != nil {
-			return err
+		raw, _ := json.Marshal(model.CognitionAddRequest{Text: cmd.Text, Reason: cmd.Reason, Pinned: pinned})
+		_, execErr := e.ExecuteAction(context.Background(), model.CallerIdentity{Kind: model.CallerOwnerClient, ID: "ui"}, model.ActionInvokeRequest{
+			Action: model.ActionCognitionAdd, Params: raw,
+		})
+		if execErr != nil {
+			return errors.New(execErr.Message)
 		}
-		if _, err := e.markNeedsRotation("memory_updated"); err != nil {
-			return err
-		}
-		e.emitMemoryChanged()
 		return nil
 
 	case model.CmdUpdateCognition:
-		if _, err := e.store.UpdateCognition(cmd.TargetID, cmd.Text, cmd.Reason, "ui", cmd.Pinned); err != nil {
-			return err
+		raw, _ := json.Marshal(model.CognitionUpdateRequest{Text: cmd.Text, Reason: cmd.Reason, Pinned: cmd.Pinned})
+		_, execErr := e.ExecuteAction(context.Background(), model.CallerIdentity{Kind: model.CallerOwnerClient, ID: "ui"}, model.ActionInvokeRequest{
+			Action: model.ActionCognitionUpdate, TargetID: cmd.TargetID, Params: raw,
+		})
+		if execErr != nil {
+			return errors.New(execErr.Message)
 		}
-		if _, err := e.markNeedsRotation("memory_updated"); err != nil {
-			return err
-		}
-		e.emitMemoryChanged()
 		return nil
 
 	case model.CmdRemoveCognition:
-		if _, err := e.store.RemoveCognition(cmd.TargetID); err != nil {
-			return err
+		_, execErr := e.ExecuteAction(context.Background(), model.CallerIdentity{Kind: model.CallerOwnerClient, ID: "ui"}, model.ActionInvokeRequest{
+			Action: model.ActionCognitionRemove, TargetID: cmd.TargetID,
+		})
+		if execErr != nil {
+			return errors.New(execErr.Message)
 		}
-		if _, err := e.markNeedsRotation("memory_updated"); err != nil {
-			return err
-		}
-		e.emitMemoryChanged()
 		return nil
 
 	case model.CmdPinCognition:
@@ -612,27 +629,30 @@ func (e *Engine) Send(cmd model.Command) error {
 		return nil
 
 	case model.CmdPauseReminder:
-		rem, err := e.store.SetReminderStatus(cmd.TargetID, model.ReminderPaused)
-		if err != nil {
-			return err
+		_, execErr := e.ExecuteAction(context.Background(), model.CallerIdentity{Kind: model.CallerOwnerClient, ID: "ui"}, model.ActionInvokeRequest{
+			Action: model.ActionReminderPause, TargetID: cmd.TargetID,
+		})
+		if execErr != nil {
+			return errors.New(execErr.Message)
 		}
-		e.emitReminderChanged(&rem)
 		return nil
 
 	case model.CmdResumeReminder:
-		rem, err := e.resumeReminder(cmd.TargetID)
-		if err != nil {
-			return err
+		_, execErr := e.ExecuteAction(context.Background(), model.CallerIdentity{Kind: model.CallerOwnerClient, ID: "ui"}, model.ActionInvokeRequest{
+			Action: model.ActionReminderResume, TargetID: cmd.TargetID,
+		})
+		if execErr != nil {
+			return errors.New(execErr.Message)
 		}
-		e.emitReminderChanged(&rem)
 		return nil
 
 	case model.CmdDeleteReminder:
-		rem, err := e.store.SetReminderStatus(cmd.TargetID, model.ReminderCancelled)
-		if err != nil {
-			return err
+		_, execErr := e.ExecuteAction(context.Background(), model.CallerIdentity{Kind: model.CallerOwnerClient, ID: "ui"}, model.ActionInvokeRequest{
+			Action: model.ActionReminderDelete, TargetID: cmd.TargetID,
+		})
+		if execErr != nil {
+			return errors.New(execErr.Message)
 		}
-		e.emitReminderChanged(&rem)
 		return nil
 
 	case model.CmdProbeAgent:
