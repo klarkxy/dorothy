@@ -137,3 +137,133 @@ func TestP214_Round2ReviewRegressions(t *testing.T) {
 		}
 	})
 }
+
+func TestP214_Round3ReviewRegressions(t *testing.T) {
+	proj := ViewSnapshotProjection{
+		Tasks: []ViewTaskProjection{
+			{ID: "task:1", Title: "修登录", Status: "active"},
+		},
+	}
+
+	t.Run("refresh_live_revoked_local_html_restores_ready_and_unrevokes_sync_and_async", func(t *testing.T) {
+		fakeWV := NewFakeWebViewBackend()
+		sb := NewSidebarManager(fakeWV)
+		defer sb.CloseAll()
+
+		panel, err := sb.OpenApp(SampleAppBoardID, proj, false)
+		if err != nil {
+			t.Fatalf("OpenApp board: %v", err)
+		}
+		inst := fakeWV.Instances()[0]
+
+		// Simulate post-mount navigation into opaque origin (about:blank) so binding is revoked while instance stays alive.
+		inst.SimulateNavigation("about:blank")
+		bRevoked, ok := sb.BindingFor(SampleAppBoardID)
+		if !ok || !bRevoked.Revoked || bRevoked.ChannelToken != "" {
+			t.Fatalf("expected revoked binding after post-mount about:blank navigation, got %+v", bRevoked)
+		}
+
+		// Sync LoadHTML refresh on live revoked local HTML view must restore canonical origin, un-revoke, and converge to Ready.
+		refreshed, err := sb.RefreshApp(SampleAppBoardID, proj, false)
+		if err != nil {
+			t.Fatalf("RefreshApp on live revoked local HTML: %v", err)
+		}
+		if refreshed.Status != ViewStatusReady {
+			t.Fatalf("expected ViewStatusReady after sync refresh of revoked local HTML view, got %s", refreshed.Status)
+		}
+		if refreshed.Origin != "dorothy-app://sample-board" || refreshed.CurrentURL != "dorothy-app://sample-board/" {
+			t.Fatalf("expected canonical origin/URL restored, got origin=%q url=%q", refreshed.Origin, refreshed.CurrentURL)
+		}
+		bRestored, ok := sb.BindingFor(SampleAppBoardID)
+		if !ok || bRestored.Revoked || bRestored.ChannelToken == "" {
+			t.Fatalf("expected un-revoked binding with fresh token, got %+v", bRestored)
+		}
+		if _, err := sb.InvokeViewAction(ViewActionRequest{
+			ViewID:       panel.ViewID,
+			NavEpoch:     bRestored.NavEpoch,
+			Origin:       bRestored.Origin,
+			ChannelToken: bRestored.ChannelToken,
+			Action:       ViewActionSelectObject,
+			ObjectID:     "task:1",
+			Payload:      map[string]string{"preview": "修登录"},
+		}, proj); err != nil {
+			t.Fatalf("expected restored channel token to authorize SelectObject, got %v", err)
+		}
+
+		// Async native LoadHTML path: revoke again, switch backend to asyncFinishLoad, and verify Mounting -> about:blank preflight -> FinishLoad -> Ready.
+		inst.SimulateNavigation("about:blank")
+		fakeWV.SetAsyncFinishLoad(true)
+		mountingSnap, err := sb.RefreshApp(SampleAppBoardID, proj, false)
+		if err != nil {
+			t.Fatalf("async RefreshApp on live revoked local HTML: %v", err)
+		}
+		if mountingSnap.Status != ViewStatusMounting {
+			t.Fatalf("expected ViewStatusMounting while async LoadHTML is in flight, got %s", mountingSnap.Status)
+		}
+		if !inst.CheckWillNavigate("about:blank") {
+			t.Fatalf("expected initial about:blank preflight allowed on live local HTML Mounting refresh")
+		}
+		inst.SimulateNavigation("about:blank")
+		if gotURL := sb.Snapshot().ActivePanel.CurrentURL; gotURL != "dorothy-app://sample-board/" {
+			t.Fatalf("expected transient about:blank during Mounting not to overwrite CurrentURL, got %q", gotURL)
+		}
+		inst.TriggerFinishLoad()
+		afterAsync := sb.Snapshot().ActivePanel
+		if afterAsync == nil || afterAsync.Status != ViewStatusReady {
+			t.Fatalf("expected ViewStatusReady after async OnDidFinishLoad, got %+v", afterAsync)
+		}
+	})
+
+	t.Run("revoked_external_view_allows_will_navigate_browsing_and_blocks_system_or_degraded", func(t *testing.T) {
+		fakeWV := NewFakeWebViewBackend()
+		sb := NewSidebarManager(fakeWV)
+		defer sb.CloseAll()
+
+		extSnap, err := sb.OpenExternalApp(SideAppDescriptor{
+			AppID:      "ext-browse",
+			Title:      "External Docs",
+			Trust:      AppTrustExternal,
+			Origin:     "https://docs.example.invalid",
+			InitialURL: "https://docs.example.invalid/start",
+		}, proj, false)
+		if err != nil {
+			t.Fatalf("OpenExternalApp: %v", err)
+		}
+		inst := fakeWV.Instances()[0]
+
+		// Cross-origin navigation via LoadURL exercises OnWillNavigate -> OnDidNavigate and revokes channel.
+		if err := inst.LoadURL("https://second.example.invalid/a"); err != nil {
+			t.Fatalf("first cross-origin LoadURL: %v", err)
+		}
+		b1, _ := sb.BindingFor("ext-browse")
+		if !b1.Revoked || b1.ChannelToken != "" {
+			t.Fatalf("expected binding revoked on cross-origin jump, got %+v", b1)
+		}
+
+		// Subsequent navigation via OnWillNavigate (LoadURL / NavigateView) must still succeed while keeping binding revoked.
+		if err := sb.NavigateView(extSnap.ViewID, "https://third.example.invalid/b"); err != nil {
+			t.Fatalf("expected further external browsing allowed after revocation, got %v", err)
+		}
+		if got := sb.Snapshot().ActivePanel.CurrentURL; got != "https://third.example.invalid/b" {
+			t.Fatalf("expected CurrentURL updated to third origin, got %q", got)
+		}
+		b2, _ := sb.BindingFor("ext-browse")
+		if !b2.Revoked || b2.ChannelToken != "" {
+			t.Fatalf("expected external binding to remain revoked after further navigation, got %+v", b2)
+		}
+
+		// Navigation from revoked external view into dorothy-app:// system protocol must still be blocked.
+		if err := sb.NavigateView(extSnap.ViewID, "dorothy-app://sample-settings/"); !errors.Is(err, ErrViewOriginMismatch) {
+			t.Fatalf("expected navigation to dorothy-app:// blocked, got %v", err)
+		}
+
+		// RefreshApp on URL-backed revoked external view reloads in-place without un-revoking.
+		if _, err := sb.RefreshApp("ext-browse", proj, false); err != nil {
+			t.Fatalf("RefreshApp url-backed external: %v", err)
+		}
+		b3, _ := sb.BindingFor("ext-browse")
+		if !b3.Revoked || b3.ChannelToken != "" {
+			t.Fatalf("expected url-backed external view to stay revoked on reload, got %+v", b3)
+		}
+	})
+}

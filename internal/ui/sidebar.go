@@ -836,10 +836,13 @@ func (m *SidebarManager) RefreshApp(appID string, proj ViewSnapshotProjection, d
 			panel.CurrentURL = origin + "/"
 		}
 	} else if inst != nil && !inst.IsDestroyed() && !urlBacked {
-		// Reset to Mounting before LoadHTML so async engines stay Mounting until
-		// OnDidFinishLoad fires while sync backends flip back to Ready inside LoadHTML.
+		// Reset to Mounting and restore canonical origin/URL before LoadHTML so async
+		// engines stay Mounting until OnDidFinishLoad fires and preflight/load callbacks
+		// match canonical local HTML state even when recovering from prior revocation.
 		panel.Status = ViewStatusMounting
 		panel.loadFinished = false
+		panel.Binding.Origin = origin
+		panel.CurrentURL = origin + "/"
 	}
 
 	if panel.Binding.Revoked {
@@ -870,9 +873,32 @@ func (m *SidebarManager) RefreshApp(appID string, proj ViewSnapshotProjection, d
 		if urlBacked {
 			_ = inst.Reload()
 		} else {
-			_ = inst.LoadHTML(htmlDoc, origin+"/")
+			loadErr := inst.LoadHTML(htmlDoc, origin+"/")
 			m.mu.Lock()
 			if cur, stillOpen := m.panels[appID]; stillOpen && cur.Binding.ViewID == viewID {
+				if loadErr != nil {
+					cur.Status = ViewStatusDegraded
+					cur.DegradedReason = loadErr.Error()
+					m.revokeBindingLocked(cur)
+				} else {
+					cur.DegradedReason = ""
+					descNorm, okDesc := NormalizeOrigin(cur.Descriptor.Origin)
+					if okDesc && cur.Binding.Origin == descNorm && cur.Binding.Revoked {
+						cur.Binding.Revoked = false
+						cur.Binding.AllowedActions = cur.Descriptor.clone().AllowedActions
+						cur.Binding.GrantedObjects = cur.Descriptor.clone().GrantedObjects
+						if appID == SampleAppBoardID {
+							cur.Binding.GrantedObjects = syncBoardTaskGrants(cur.Binding.GrantedObjects, proj.Tasks)
+						}
+						cur.Binding.ChannelToken = generateChannelToken()
+						bc := cur.Binding.Clone()
+						m.bindings[cur.Binding.ViewID] = &bc
+					}
+					if cur.loadFinished && cur.Status == ViewStatusMounting && !cur.Binding.Revoked {
+						cur.Status = ViewStatusReady
+						cur.LastError = ""
+					}
+				}
 				snap = m.panelSnapshotLocked(cur)
 			}
 			m.mu.Unlock()
@@ -1418,13 +1444,12 @@ func (m *SidebarManager) handleWillNavigate(viewID, targetURL string) bool {
 	if panel == nil {
 		return false
 	}
-	recoveringRemount := panel.Status == ViewStatusMounting && panel.instance == nil
-	if panel.Binding.Revoked && !recoveringRemount {
+	if panel.Status == ViewStatusDegraded || panel.Status == ViewStatusClosed {
 		return false
 	}
 	trimmed := strings.TrimSpace(targetURL)
-	// Allow initial about:blank preflight while a local HTML-backed WebView is mounting
-	// (including during crash recovery remount before post-create un-revocation completes).
+	// Allow initial about:blank preflight while any local HTML-backed WebView is mounting
+	// (initial mount, live local HTML refresh, or crash recovery remount).
 	if panel.Status == ViewStatusMounting && strings.TrimSpace(panel.Descriptor.InitialURL) == "" &&
 		(trimmed == "" || strings.EqualFold(trimmed, "about:blank")) {
 		return true
@@ -1455,18 +1480,18 @@ func (m *SidebarManager) handleDidNavigate(viewID, currentURL string) {
 		return
 	}
 	trimmedURL := strings.TrimSpace(currentURL)
+	// Ignore transient initial about:blank emitted while a WebView is mounting
+	// (initial mount, live local HTML refresh, or crash recovery remount).
+	if panel.Status == ViewStatusMounting && (trimmedURL == "" || strings.EqualFold(trimmedURL, "about:blank")) {
+		m.mu.Unlock()
+		return
+	}
 	if panel.Binding.Revoked {
 		if trimmedURL != "" {
 			panel.CurrentURL = currentURL
 		}
 		m.mu.Unlock()
 		m.notifyInvalidate()
-		return
-	}
-	// Ignore the transient initial about:blank emitted while a brand-new
-	// WebView is still mounting before LoadHTML finishes.
-	if panel.Status == ViewStatusMounting && (trimmedURL == "" || strings.EqualFold(trimmedURL, "about:blank")) {
-		m.mu.Unlock()
 		return
 	}
 	prevURL := strings.TrimSpace(panel.CurrentURL)
