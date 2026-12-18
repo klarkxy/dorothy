@@ -11,7 +11,6 @@ import (
 
 	"go.etcd.io/bbolt"
 
-	"dorothy/internal/acpclient"
 	"dorothy/internal/model"
 	"dorothy/internal/storage"
 )
@@ -22,6 +21,7 @@ type LocalOptions struct {
 	DataDir       string
 	DoroBinDir    string
 	Standalone    bool
+	OwnerToken    string // out-of-band, must never go into Core discovery
 	PrepareConfig func() (model.AppConfig, error)
 }
 
@@ -31,6 +31,10 @@ type LocalOptions struct {
 func StartLocal(ctx context.Context, opts LocalOptions) (*Engine, model.AppConfig, error) {
 	if strings.TrimSpace(opts.DataDir) == "" {
 		return nil, model.AppConfig{}, errors.New("core: data directory is required")
+	}
+	if (opts.Standalone && len(opts.OwnerToken) != 2*ipcTokenBytes) ||
+		(!opts.Standalone && opts.OwnerToken != "") {
+		return nil, model.AppConfig{}, errors.New("core: standalone mode requires a dedicated owner credential")
 	}
 	dataDir, err := filepath.Abs(opts.DataDir)
 	if err != nil {
@@ -65,6 +69,7 @@ func StartLocal(ctx context.Context, opts LocalOptions) (*Engine, model.AppConfi
 		return nil, model.AppConfig{}, err
 	}
 	engine.standalone = opts.Standalone
+	engine.ownerToken = opts.OwnerToken
 	release = false // start owns the lock from this point
 	if err := engine.start(ctx, store); err != nil {
 		return nil, model.AppConfig{}, err
@@ -91,20 +96,9 @@ func loadLocalConfig(dir, path string) (model.AppConfig, error) {
 // Done closes when the standalone service has been asked to stop.
 func (e *Engine) Done() <-chan struct{} { return e.runCtx.Done() }
 
-func (e *Engine) localModelAvailable() bool {
-	cfg := e.getConfig()
-	// Loading defaults selects a harness kind even in a fresh home. Do
-	// not treat discovery of that executable as permission to start it.
-	if e.standalone && strings.TrimSpace(cfg.Harness.Model) == "" && len(cfg.Harness.Command) == 0 {
-		return false
-	}
-	profile, err := acpclient.ResolveProfileWithCustom(cfg.Harness, cfg.CustomAgents)
-	if err != nil {
-		return false
-	}
-	_, _, err = acpclient.ResolveCommand(profile)
-	return err == nil
-}
+// ErrStandaloneInference marks operations that would run a model in the
+// local owner-only service before runtime authorization ships in P2-03.
+var ErrStandaloneInference = errors.New("core: model execution is disabled in doro serve")
 
 func (e *Engine) registerLocalRoutes(mux *http.ServeMux, ownerToken string) {
 	owner := func(next http.HandlerFunc) http.HandlerFunc {
@@ -121,8 +115,8 @@ func (e *Engine) registerLocalRoutes(mux *http.ServeMux, ownerToken string) {
 		// Don't return the full config: harness environment may contain secrets.
 		writeIPCJSON(w, http.StatusOK, map[string]any{
 			"harness": cfg.Harness.Kind, "model": cfg.Harness.Model,
-			"effort": cfg.Harness.Effort, "model_available": e.localModelAvailable(),
-			"standalone": e.standalone,
+			"effort": cfg.Harness.Effort, "model_available": false,
+			"standalone": true,
 		})
 	}))
 	mux.HandleFunc("POST /v1/local/messages", owner(func(w http.ResponseWriter, r *http.Request) {
@@ -144,10 +138,6 @@ func (e *Engine) registerLocalRoutes(mux *http.ServeMux, ownerToken string) {
 		writeIPCJSON(w, http.StatusAccepted, map[string]string{"status": "accepted"})
 	}))
 	mux.HandleFunc("POST /v1/local/stop", owner(func(w http.ResponseWriter, r *http.Request) {
-		if !e.standalone {
-			writeIPCError(w, http.StatusConflict, "desktop_core", "stop the desktop-hosted Core from the desktop")
-			return
-		}
 		writeIPCJSON(w, http.StatusAccepted, map[string]string{"status": "stopping"})
 		e.runCancel()
 	}))

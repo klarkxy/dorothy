@@ -1,6 +1,24 @@
 package model
 
-import "time"
+import (
+	"strings"
+	"time"
+)
+
+// LocalOwnerTokenEnv is used only by local owner-shell commands. Never
+// inherit it into Dorothy-managed subprocesses.
+const LocalOwnerTokenEnv = "DORO_OWNER_TOKEN"
+
+func WithoutLocalOwnerToken(env []string) []string {
+	out := make([]string, 0, len(env))
+	for _, entry := range env {
+		k, _, _ := strings.Cut(entry, "=")
+		if !strings.EqualFold(k, LocalOwnerTokenEnv) {
+			out = append(out, entry)
+		}
+	}
+	return out
+}
 
 // --- UI <-> Core serializable boundary (D32) ---
 
@@ -232,11 +250,4 @@ type DreamTriggerResponse struct {
 	SkippedReason string       `json:"skipped_reason,omitempty"`
 	Result        *DreamResult `json:"result,omitempty"`
 	State         DreamState   `json:"state"`
-}
-
-// LocalIPCInfo is the owner-facing discovery file. IPCInfo itself remains the
-// narrower credential supplied to an ACP child.
-type LocalIPCInfo struct {
-	IPCInfo
-	OwnerToken string `json:"owner_token"`
 }

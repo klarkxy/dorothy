@@ -1,21 +1,26 @@
 package core
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"dorothy/internal/model"
 )
 
+var testOwnerToken = strings.Repeat("a", 64)
+
 func TestLocalCoreDoesNotWriteWithoutStoreOwnership(t *testing.T) {
 	for _, endpointState := range []string{"healthy", "unreachable"} {
 		t.Run(endpointState, func(t *testing.T) {
 			dir := t.TempDir()
-			first, _, err := StartLocal(t.Context(), LocalOptions{DataDir: dir, Standalone: true})
+			first, _, err := StartLocal(t.Context(), LocalOptions{DataDir: dir, Standalone: true, OwnerToken: testOwnerToken})
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -27,7 +32,7 @@ func TestLocalCoreDoesNotWriteWithoutStoreOwnership(t *testing.T) {
 			}
 			if endpointState == "unreachable" {
 				// Like a stale endpoint, the discovery file is not the lock.
-				var info model.LocalIPCInfo
+				var info model.IPCInfo
 				if err := json.Unmarshal(before, &info); err != nil {
 					t.Fatal(err)
 				}
@@ -67,7 +72,7 @@ func TestLocalCoreDoesNotWriteWithoutStoreOwnership(t *testing.T) {
 			if err := os.WriteFile(path, []byte("stale"), 0o600); err != nil {
 				t.Fatal(err)
 			}
-			restarted, _, err := StartLocal(t.Context(), LocalOptions{DataDir: dir, Standalone: true})
+			restarted, _, err := StartLocal(t.Context(), LocalOptions{DataDir: dir, Standalone: true, OwnerToken: testOwnerToken})
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -81,7 +86,7 @@ func TestLocalCoreDoesNotWriteWithoutStoreOwnership(t *testing.T) {
 
 func TestAgentCredentialCannotUseLocalOwnerRoutes(t *testing.T) {
 	dir := t.TempDir()
-	engine, _, err := StartLocal(t.Context(), LocalOptions{DataDir: dir, Standalone: true})
+	engine, _, err := StartLocal(t.Context(), LocalOptions{DataDir: dir, Standalone: true, OwnerToken: testOwnerToken})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -109,30 +114,38 @@ func TestAgentCredentialCannotUseLocalOwnerRoutes(t *testing.T) {
 	}
 }
 
-func TestStandaloneCoreCanPauseQueueWithoutModel(t *testing.T) {
+func TestStandaloneNeverStartsModelEvenWhenConfigured(t *testing.T) {
 	dir := t.TempDir()
 	init := func() (model.AppConfig, error) {
 		cfg := model.DefaultConfig(dir)
 		cfg.Harness.Kind = model.HarnessCustom
-		cfg.Harness.Command = []string{filepath.Join(dir, "no-such-agent")}
+		exe, err := os.Executable()
+		if err != nil {
+			return model.AppConfig{}, err
+		}
+		cfg.Harness.Command = []string{exe, "-test.run=^$"}
+		cfg.Harness.Model = "configured-model"
 		return cfg, nil
 	}
-	engine, _, err := StartLocal(context.Background(), LocalOptions{DataDir: dir, Standalone: true, PrepareConfig: init})
+	engine, _, err := StartLocal(context.Background(), LocalOptions{DataDir: dir, Standalone: true, OwnerToken: testOwnerToken, PrepareConfig: init})
 	if err != nil {
 		t.Fatal(err)
-	}
-	if engine.localModelAvailable() {
-		t.Fatal("nonexistent model command unexpectedly resolved")
 	}
 	defer engine.Close()
 	if err := engine.Send(model.Command{Kind: model.CmdSendMessage, Text: "owner note"}); err != nil {
 		t.Fatal(err)
 	}
+	if _, err := engine.TriggerDream(t.Context(), true); !errors.Is(err, ErrStandaloneInference) {
+		t.Fatalf("standalone accepted manual model inference: %v", err)
+	}
+	if err := engine.probeAgentAsync("custom"); !errors.Is(err, ErrStandaloneInference) {
+		t.Fatalf("standalone started model probing: %v", err)
+	}
 	// Verify the pending record after the same-directory restart.
 	if err := engine.Close(); err != nil {
 		t.Fatal(err)
 	}
-	restarted, _, err := StartLocal(t.Context(), LocalOptions{DataDir: dir, Standalone: true, PrepareConfig: init})
+	restarted, _, err := StartLocal(t.Context(), LocalOptions{DataDir: dir, Standalone: true, OwnerToken: testOwnerToken, PrepareConfig: init})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -144,5 +157,43 @@ func TestStandaloneCoreCanPauseQueueWithoutModel(t *testing.T) {
 	}
 	if status.AgentConnected || status.AgentStarting {
 		t.Fatal("an ACP process was started for an unavailable model")
+	}
+}
+
+func TestOwnerCapabilityNotInDiscoveryAndAbsentFromDesktop(t *testing.T) {
+	for _, standalone := range []bool{false, true} {
+		name := "desktop"
+		if standalone {
+			name = "standalone"
+		}
+		t.Run(name, func(t *testing.T) {
+			dir := t.TempDir()
+			opts := LocalOptions{DataDir: dir, Standalone: standalone}
+			if standalone {
+				opts.OwnerToken = testOwnerToken
+			}
+			engine, _, err := StartLocal(t.Context(), opts)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer engine.Close()
+			discovery, err := os.ReadFile(filepath.Join(dir, "ipc.json"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if bytes.Contains(discovery, []byte(testOwnerToken)) || bytes.Contains(discovery, []byte("owner_token")) {
+				t.Fatal("owner capability must not be present in discovery")
+			}
+			want := http.StatusNotFound
+			if standalone {
+				want = http.StatusOK
+			}
+			info := engine.IPCInfo()
+			info.Token = testOwnerToken
+			resp, _ := ipcDo(t, info, http.MethodGet, "/v1/local/settings", nil, true)
+			if resp.StatusCode != want {
+				t.Fatalf("owner route: status=%d, want %d", resp.StatusCode, want)
+			}
+		})
 	}
 }

@@ -113,11 +113,6 @@ func (e *Engine) queueLoop(ctx context.Context) {
 			if ctx.Err() != nil {
 				return
 			}
-			// A standalone Core can retain accepted messages without an
-			// available ACP executable. Do not claim and fail the pending work.
-			if e.standalone && !e.localModelAvailable() {
-				break
-			}
 			item, ok, err := e.store.ClaimNext()
 			if err != nil {
 				e.emitError(fmt.Sprintf("claim queue item: %v", err))

@@ -301,7 +301,7 @@ func (m *Manager) defaultConnect(ctx context.Context) (mcpSession, error) {
 
 	args := BuildLaunchArgs(cliJS, m.dataDir, m.cfg, chromePath)
 	cmd := exec.Command(nodeBin, args...)
-	cmd.Env = buildCommandEnv(os.Environ(), m.cfg)
+	cmd.Env = model.WithoutLocalOwnerToken(buildCommandEnv(os.Environ(), m.cfg))
 	if m.stderr != nil {
 		cmd.Stderr = m.stderr
 	}
@@ -416,6 +416,7 @@ func discoverGlobalNPMRoot() string {
 	defer cancel()
 
 	cmd := exec.CommandContext(ctx, npmBin, "root", "-g")
+	cmd.Env = model.WithoutLocalOwnerToken(os.Environ())
 	cmd.Stdin = nil
 	out, err := cmd.Output()
 	if err != nil {

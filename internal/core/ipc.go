@@ -32,11 +32,6 @@ func (e *Engine) startIPCLocked(dataDir string) error {
 		return fmt.Errorf("core: generate ipc token: %w", err)
 	}
 
-	ownerToken, err := generateHexToken(ipcTokenBytes)
-	if err != nil {
-		return fmt.Errorf("core: generate owner IPC token: %w", err)
-	}
-
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		return fmt.Errorf("core: listen ipc 127.0.0.1:0: %w", err)
@@ -50,13 +45,13 @@ func (e *Engine) startIPCLocked(dataDir string) error {
 	}
 
 	ipcPath := filepath.Join(dataDir, "ipc.json")
-	if err := writeIPCInfoAtomic(ipcPath, model.LocalIPCInfo{IPCInfo: info, OwnerToken: ownerToken}); err != nil {
+	if err := writeIPCInfoAtomic(ipcPath, info); err != nil {
 		_ = ln.Close()
 		return fmt.Errorf("core: write ipc.json: %w", err)
 	}
 
 	mux := http.NewServeMux()
-	e.registerIPCRoutes(mux, token, ownerToken)
+	e.registerIPCRoutes(mux, token)
 
 	srv := &http.Server{
 		Handler:           mux,
@@ -77,7 +72,7 @@ func (e *Engine) startIPCLocked(dataDir string) error {
 	return nil
 }
 
-func (e *Engine) registerIPCRoutes(mux *http.ServeMux, token, ownerToken string) {
+func (e *Engine) registerIPCRoutes(mux *http.ServeMux, token string) {
 	// Public health probe (no auth required per architecture.md §8.1).
 	mux.HandleFunc("GET /v1/health", e.handleIPCHealth)
 
@@ -114,10 +109,13 @@ func (e *Engine) registerIPCRoutes(mux *http.ServeMux, token, ownerToken string)
 	mux.HandleFunc("POST /v1/reminders/{id}/resume", auth(e.handleIPCRemindersResume))
 	mux.HandleFunc("POST /v1/reminders/{id}/delete", auth(e.handleIPCRemindersDelete))
 
-	mux.HandleFunc("POST /v1/browser/action", auth(e.handleIPCBrowserAction))
-	mux.HandleFunc("POST /v1/segment/rotate", auth(e.handleIPCSegmentRotate))
-	mux.HandleFunc("POST /v1/dream/trigger", auth(e.handleIPCDreamTrigger))
-	e.registerLocalRoutes(mux, ownerToken)
+	if e.standalone {
+		e.registerLocalRoutes(mux, e.ownerToken)
+	} else {
+		mux.HandleFunc("POST /v1/browser/action", auth(e.handleIPCBrowserAction))
+		mux.HandleFunc("POST /v1/segment/rotate", auth(e.handleIPCSegmentRotate))
+		mux.HandleFunc("POST /v1/dream/trigger", auth(e.handleIPCDreamTrigger))
+	}
 }
 
 func (e *Engine) handleIPCHealth(w http.ResponseWriter, r *http.Request) {
@@ -519,7 +517,7 @@ func generateHexToken(nBytes int) (string, error) {
 	return hex.EncodeToString(buf), nil
 }
 
-func writeIPCInfoAtomic(path string, info model.LocalIPCInfo) error {
+func writeIPCInfoAtomic(path string, info model.IPCInfo) error {
 	dir := filepath.Dir(path)
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return err

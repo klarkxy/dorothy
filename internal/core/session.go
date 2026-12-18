@@ -540,6 +540,9 @@ func (e *Engine) generateHandoffLocked(ctx context.Context, sessionID string) (s
 }
 
 func (e *Engine) startACPClientLocked(ctx context.Context, cfg model.AppConfig) (acpclient.SessionRunner, error) {
+	if e.standalone {
+		return nil, ErrStandaloneInference
+	}
 	if _, err := acpclient.ResolveProfileWithCustom(cfg.Harness, cfg.CustomAgents); err != nil {
 		return nil, err
 	}

@@ -1,9 +1,9 @@
 package cli
 
 import (
-	"bytes"
 	"context"
-	"encoding/json"
+	"crypto/rand"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
@@ -44,7 +44,7 @@ func handleLocalCore(ctx context.Context, cmd string, args []string, global Clie
 	}
 	dataDir := resolveDataDir(global.DataDir)
 	if cmd == "serve" {
-		return serveLocal(ctx, dataDir, stderr)
+		return serveLocal(ctx, dataDir, stdout, stderr)
 	}
 
 	client, err := discoverLocalOwner(dataDir)
@@ -79,16 +79,33 @@ func handleLocalCore(ctx context.Context, cmd string, args []string, global Clie
 	return 0
 }
 
-func serveLocal(ctx context.Context, dir string, stderr io.Writer) int {
+func serveLocal(ctx context.Context, dir string, stdout, stderr io.Writer) int {
 	ctx, stop := signal.NotifyContext(ctx, os.Interrupt, syscall.SIGTERM)
 	defer stop()
-	binDir := ""
-	if exe, err := os.Executable(); err == nil {
-		binDir = filepath.Dir(exe)
+	var random [32]byte
+	if _, err := rand.Read(random[:]); err != nil {
+		fmt.Fprintf(stderr, "doro: generate owner credential: %v\n", err)
+		return 1
 	}
-	engine, _, err := core.StartLocal(ctx, core.LocalOptions{DataDir: dir, DoroBinDir: binDir, Standalone: true})
+	token := hex.EncodeToString(random[:])
+	engine, _, err := core.StartLocal(ctx, core.LocalOptions{
+		DataDir: dir, Standalone: true, OwnerToken: token,
+	})
 	if err != nil {
 		fmt.Fprintf(stderr, "doro: start Core: %v\n", err)
+		return 1
+	}
+	// The capability is scoped to this listener. Keep it out of the
+	// discovery file and all managed subprocess environments.
+	endpoint, err := url.Parse(engine.IPCInfo().Addr)
+	if err != nil || endpoint.Port() == "" {
+		_ = engine.Close()
+		fmt.Fprintln(stderr, "doro: invalid owner listener address")
+		return 1
+	}
+	if _, err := fmt.Fprintf(stdout, "%s=%s.%s\n", model.LocalOwnerTokenEnv, endpoint.Port(), token); err != nil {
+		_ = engine.Close()
+		fmt.Fprintf(stderr, "doro: show owner credential: %v\n", err)
 		return 1
 	}
 	<-engine.Done()
@@ -100,25 +117,22 @@ func serveLocal(ctx context.Context, dir string, stderr io.Writer) int {
 }
 
 func discoverLocalOwner(dir string) (*IPCClient, error) {
-	raw, err := os.ReadFile(filepath.Join(dir, "ipc.json"))
+	port, token, valid := strings.Cut(strings.TrimSpace(os.Getenv(model.LocalOwnerTokenEnv)), ".")
+	if !valid || port == "" || len(token) != 64 {
+		return nil, errors.New("set DORO_OWNER_TOKEN from the current doro serve terminal")
+	}
+	info, err := readIPCInfo(filepath.Join(dir, "ipc.json"))
 	if err != nil {
 		return nil, fmt.Errorf("cannot read local Core discovery (start with doro serve): %w", err)
 	}
-	var info model.LocalIPCInfo
-	if err := json.Unmarshal(bytes.TrimPrefix(raw, []byte{0xef, 0xbb, 0xbf}), &info); err != nil {
-		return nil, fmt.Errorf("invalid local Core discovery: %w", err)
-	}
-	if strings.TrimSpace(info.OwnerToken) == "" {
-		return nil, errors.New("running Core does not provide an owner credential")
-	}
 	u, err := url.Parse(info.Addr)
-	if err != nil || u.Scheme != "http" || u.Hostname() != "127.0.0.1" || u.Port() == "" || u.User != nil ||
+	if err != nil || u.Scheme != "http" || u.Hostname() != "127.0.0.1" || u.Port() != port || u.User != nil ||
 		u.Path != "" || u.RawQuery != "" || u.Fragment != "" {
 		return nil, errors.New("invalid local Core address")
 	}
 	transport := http.DefaultTransport.(*http.Transport).Clone()
 	transport.Proxy = nil
-	return NewIPCClient(info.Addr, info.OwnerToken, &http.Client{
+	return NewIPCClient(info.Addr, token, &http.Client{
 		Timeout:       5 * time.Second,
 		Transport:     transport,
 		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
