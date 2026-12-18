@@ -1144,3 +1144,267 @@ func TestP205_StandaloneHeadlessReminderFiresZeroInference(t *testing.T) {
 		t.Fatalf("expected 1 reminder history message after restart, got %+v", msgs)
 	}
 }
+
+func TestP205_DSTSpringForwardCronAndDaily(t *testing.T) {
+	newYork, err := time.LoadLocation("America/New_York")
+	if err != nil {
+		t.Fatalf("LoadLocation America/New_York: %v", err)
+	}
+
+	// 1. 5-field cron from non-zero minute (01:29 EST on spring-forward 2026-03-08)
+	// must land on 03:00 EDT, NOT jump to 03:30 EDT and skip 03:00.
+	refNY := time.Date(2026, 3, 8, 1, 29, 0, 0, newYork)
+	gotCron, err := nextCronFireInLocation("0 3 * * *", refNY, newYork)
+	if err != nil {
+		t.Fatalf("5-field cron across spring-forward: %v", err)
+	}
+	wantNY0300 := time.Date(2026, 3, 8, 3, 0, 0, 0, newYork)
+	if !gotCron.Equal(wantNY0300) {
+		t.Fatalf("0 3 * * * from 01:29 EST = %v, want %v", gotCron.In(newYork), wantNY0300)
+	}
+
+	// 2. Midnight spring-forward timezone (America/Havana 2026-03-08 00:00 -> 01:00 CDT):
+	// from 2026-03-07 23:30 CST with "0 1 * * 0" must land on 2026-03-08 01:00 CDT.
+	if havana, hErr := time.LoadLocation("America/Havana"); hErr == nil {
+		refHav := time.Date(2026, 3, 7, 23, 30, 0, 0, havana)
+		gotHav, err := nextCronFireInLocation("0 1 * * 0", refHav, havana)
+		if err != nil {
+			t.Fatalf("America/Havana midnight spring-forward cron: %v", err)
+		}
+		wantHav := time.Date(2026, 3, 8, 1, 0, 0, 0, havana)
+		if !gotHav.Equal(wantHav) {
+			t.Fatalf("America/Havana 0 1 * * 0 from 23:30 CST = %v, want %v", gotHav.In(havana), wantHav)
+		}
+	}
+
+	// 3. daily 02:30 on spring-forward day must NOT roll back to 01:30 EST or skip Mar 8;
+	// it advances to the first valid instant after the DST gap (03:00 EDT), and next day is 02:30 EDT.
+	for _, startTime := range []time.Time{
+		time.Date(2026, 3, 8, 1, 0, 0, 0, newYork),
+		time.Date(2026, 3, 8, 1, 45, 0, 0, newYork),
+	} {
+		gotDaily, err := nextCronFireInLocation("daily 02:30", startTime, newYork)
+		if err != nil {
+			t.Fatalf("daily 02:30 from %v: %v", startTime, err)
+		}
+		if !gotDaily.Equal(wantNY0300) {
+			t.Fatalf("daily 02:30 from %v = %v, want %v (first valid instant after gap)", startTime, gotDaily.In(newYork), wantNY0300)
+		}
+	}
+	nextDay, err := nextCronFireInLocation("daily 02:30", wantNY0300, newYork)
+	if err != nil {
+		t.Fatalf("daily 02:30 next day: %v", err)
+	}
+	wantMar9 := time.Date(2026, 3, 9, 2, 30, 0, 0, newYork)
+	if !nextDay.Equal(wantMar9) {
+		t.Fatalf("daily 02:30 after 03:00 EDT = %v, want %v", nextDay.In(newYork), wantMar9)
+	}
+}
+
+func TestP205_RecurringExternalUnverifiedDoesNotBlockNextSlotOrDropFollowUp(t *testing.T) {
+	dataDir := t.TempDir()
+	clock := newControllableClock(time.Date(2026, 12, 18, 7, 55, 0, 0, time.UTC))
+
+	var extCalls atomic.Int32
+	var failFirst atomic.Bool
+	failFirst.Store(true)
+	var promptCalls atomic.Int32
+
+	boot := func() *Engine {
+		cfg := model.DefaultConfig(dataDir)
+		cfg.Dream.Enabled = false
+		factory := &p204FakeFactory{
+			onPrompt: func(ctx context.Context, c *p204FakeClient, sessionID, text string, onEvent func(model.TurnEvent)) (string, error) {
+				promptCalls.Add(1)
+				if onEvent != nil {
+					onEvent(model.TurnEvent{Type: model.TurnEventTextDelta, Text: "已跟进"})
+				}
+				return "end_turn", nil
+			},
+		}
+		eng, err := NewEngine(EngineOptions{
+			Config:            cfg,
+			NewACPClient:      factory.New,
+			Browser:           &fakeBrowser{},
+			SchedulerInterval: time.Hour,
+			Now:               clock.Now,
+			ReminderExternalNotifier: func(ctx context.Context, tr model.ReminderTrigger) (string, error) {
+				n := extCalls.Add(1)
+				if n == 1 && failFirst.Load() {
+					return "", errors.New("webhook reset on day 1")
+				}
+				return "receipt-ok", nil
+			},
+		})
+		if err != nil {
+			t.Fatalf("NewEngine: %v", err)
+		}
+		if err := eng.Start(context.Background()); err != nil {
+			t.Fatalf("Start: %v", err)
+		}
+		return eng
+	}
+
+	eng1 := boot()
+	resp, raw := ipcDo(t, eng1.IPCInfo(), http.MethodPost, "/v1/reminders", model.ReminderAddRequest{
+		Text:           "每日带跟进外部提醒",
+		CronExpr:       "daily 08:00",
+		Timezone:       "UTC",
+		NeedsInference: true,
+	}, true)
+	if resp.StatusCode != http.StatusCreated {
+		t.Fatalf("POST /v1/reminders status=%d body=%s", resp.StatusCode, string(raw))
+	}
+	var rem model.Reminder
+	_ = json.Unmarshal(raw, &rem)
+
+	// Day 1: external notifier fails -> trigger 1 is unverified, YET local NeedsInference follow-up still runs!
+	clock.Set(time.Date(2026, 12, 18, 8, 0, 0, 0, time.UTC))
+	eng1.runSchedulerTick(context.Background())
+
+	deadline := time.Now().Add(3 * time.Second)
+	for promptCalls.Load() < 1 {
+		if time.Now().After(deadline) {
+			t.Fatalf("expected NeedsInference follow-up to execute despite external notifier failure; prompts=%d", promptCalls.Load())
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	trigs1, _ := eng1.store.ListReminderTriggers(rem.ID, false)
+	if len(trigs1) != 1 || trigs1[0].Status != model.ReminderTriggerUnverified || trigs1[0].FollowUpQueueID == "" {
+		t.Fatalf("expected day-1 trigger unverified with linked FollowUpQueueID, got %+v", trigs1)
+	}
+	_ = eng1.Close()
+
+	// Restart -> Day 1 unverified external call must NOT replay, and Day 2 must succeed cleanly!
+	failFirst.Store(false)
+	eng2 := boot()
+	defer eng2.Close()
+
+	if extCalls.Load() != 1 || promptCalls.Load() != 1 {
+		t.Fatalf("restart must not replay day-1 external call or follow-up: ext=%d prompts=%d", extCalls.Load(), promptCalls.Load())
+	}
+
+	// Day 2: 2026-12-19 08:00 UTC -> must NOT be blocked by day 1's unverified WriteIntent.
+	clock.Set(time.Date(2026, 12, 19, 8, 0, 0, 0, time.UTC))
+	eng2.runSchedulerTick(context.Background())
+
+	deadline = time.Now().Add(3 * time.Second)
+	for promptCalls.Load() < 2 {
+		if time.Now().After(deadline) {
+			t.Fatalf("expected day-2 follow-up prompt; prompts=%d", promptCalls.Load())
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	if extCalls.Load() != 2 {
+		t.Fatalf("expected day-2 external notifier to run (not blocked by day-1 intent), extCalls=%d", extCalls.Load())
+	}
+	trigs2, _ := eng2.store.ListReminderTriggers(rem.ID, false)
+	if len(trigs2) != 2 || trigs2[0].Status != model.ReminderTriggerUnverified || trigs2[1].Status != model.ReminderTriggerConfirmed {
+		t.Fatalf("expected [unverified, confirmed] triggers across days 1-2, got %+v", trigs2)
+	}
+}
+
+func TestP205_SnapshotAndActionTriggerResultLimits(t *testing.T) {
+	dataDir := t.TempDir()
+	base := time.Date(2026, 12, 1, 8, 0, 0, 0, time.UTC)
+	clock := newControllableClock(base)
+
+	cfg := model.DefaultConfig(dataDir)
+	cfg.Dream.Enabled = false
+	eng, err := NewEngine(EngineOptions{
+		Config:            cfg,
+		Browser:           &fakeBrowser{},
+		SchedulerInterval: time.Hour,
+		Now:               clock.Now,
+		DiscoverAgents:    func([]model.CustomAgentConfig) []model.DiscoveredAgent { return nil },
+	})
+	if err != nil {
+		t.Fatalf("NewEngine: %v", err)
+	}
+	if err := eng.Start(context.Background()); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	defer eng.Close()
+
+	// Seed 230 confirmed pending_view triggers for one recurring reminder.
+	rem, err := eng.store.AddReminderWithOptions(model.Reminder{
+		Text:     "批量触发测试",
+		FireAt:   base.Add(240 * time.Hour),
+		CronExpr: "every 1h",
+		Timezone: "UTC",
+	})
+	if err != nil {
+		t.Fatalf("AddReminderWithOptions: %v", err)
+	}
+	const total = 230
+	for i := 0; i < total; i++ {
+		slot := base.Add(time.Duration(i) * time.Hour)
+		trigID := storage.ReminderTriggerID(rem.ID, slot)
+		_, _, ok, err := eng.store.CommitReminderFire(storage.ReminderFirePlan{
+			ReminderID: rem.ID,
+			NextStatus: model.ReminderActive,
+			NextFireAt: base.Add(240 * time.Hour),
+			Triggers: []model.ReminderTrigger{{
+				ID:           trigID,
+				ReminderID:   rem.ID,
+				ReminderText: rem.Text,
+				ScheduledAt:  slot,
+				FiredAt:      slot,
+				Status:       model.ReminderTriggerRecorded,
+				Delivery:     model.ReminderDeliveryPendingView,
+				MissedCount:  1,
+			}},
+		})
+		if err != nil || !ok {
+			t.Fatalf("seed trigger %d: ok=%v err=%v", i, ok, err)
+		}
+		if _, err := eng.store.ConfirmReminderTrigger(trigID, "2026-12-01#001", model.ReminderDeliveryPendingView, 0, "", "", ""); err != nil {
+			t.Fatalf("confirm trigger %d: %v", i, err)
+		}
+	}
+
+	// Snapshot() must cap ReminderTriggers to defaultSnapshotReminderTriggers (200, newest entries)
+	// while keeping Status.PendingViewReminders accurate across all 230 triggers.
+	snap := eng.Snapshot()
+	if len(snap.ReminderTriggers) != defaultSnapshotReminderTriggers {
+		t.Fatalf("expected Snapshot().ReminderTriggers capped at %d, got %d", defaultSnapshotReminderTriggers, len(snap.ReminderTriggers))
+	}
+	if snap.Status.PendingViewReminders != total {
+		t.Fatalf("expected Status.PendingViewReminders=%d, got %d", total, snap.Status.PendingViewReminders)
+	}
+	wantFirstKept := base.Add(time.Duration(total-defaultSnapshotReminderTriggers) * time.Hour)
+	if !snap.ReminderTriggers[0].ScheduledAt.Equal(wantFirstKept) {
+		t.Fatalf("expected newest window starting at %v, got %v", wantFirstKept, snap.ReminderTriggers[0].ScheduledAt)
+	}
+
+	// GET /v1/reminders/triggers enforces ActionSpec.ResultLimit=200 and supports ?limit=N.
+	resp, raw := ipcDo(t, eng.IPCInfo(), http.MethodGet, "/v1/reminders/triggers", nil, true)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("GET /v1/reminders/triggers status=%d", resp.StatusCode)
+	}
+	var defTrigs []model.ReminderTrigger
+	_ = json.Unmarshal(raw, &defTrigs)
+	if len(defTrigs) != 200 {
+		t.Fatalf("expected default triggers API capped at 200, got %d", len(defTrigs))
+	}
+
+	resp, raw = ipcDo(t, eng.IPCInfo(), http.MethodGet, "/v1/reminders/triggers?limit=50", nil, true)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("GET /v1/reminders/triggers?limit=50 status=%d", resp.StatusCode)
+	}
+	var fiftyTrigs []model.ReminderTrigger
+	_ = json.Unmarshal(raw, &fiftyTrigs)
+	if len(fiftyTrigs) != 50 || !fiftyTrigs[49].ScheduledAt.Equal(base.Add(time.Duration(total-1)*time.Hour)) {
+		t.Fatalf("expected 50 newest triggers, got len=%d", len(fiftyTrigs))
+	}
+
+	resp, raw = ipcDo(t, eng.IPCInfo(), http.MethodGet, "/v1/reminders/triggers?limit=999", nil, true)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("GET /v1/reminders/triggers?limit=999 status=%d", resp.StatusCode)
+	}
+	var clampedTrigs []model.ReminderTrigger
+	_ = json.Unmarshal(raw, &clampedTrigs)
+	if len(clampedTrigs) != 200 {
+		t.Fatalf("expected limit=999 clamped to ResultLimit=200, got %d", len(clampedTrigs))
+	}
+}

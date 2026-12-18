@@ -27,10 +27,11 @@ import (
 )
 
 const (
-	defaultSchedulerInterval = time.Second
-	defaultSnapshotMessages  = 200
-	defaultSubscriberBuffer  = 64
-	defaultRecentTurns       = 4
+	defaultSchedulerInterval        = time.Second
+	defaultSnapshotMessages         = 200
+	defaultSnapshotReminderTriggers = 200
+	defaultSubscriberBuffer         = 64
+	defaultRecentTurns              = 4
 )
 
 var (
@@ -549,7 +550,7 @@ func (e *Engine) Snapshot() model.StateSnapshot {
 		if rems, err := e.store.ListReminders(true); err == nil && rems != nil {
 			snap.Reminders = rems
 		}
-		if trigs, err := e.store.ListReminderTriggers("", false); err == nil && trigs != nil {
+		if trigs, err := e.store.ListRecentReminderTriggers("", false, defaultSnapshotReminderTriggers); err == nil && trigs != nil {
 			snap.ReminderTriggers = trigs
 		}
 		if dream, err := e.store.GetDreamState(); err == nil {
