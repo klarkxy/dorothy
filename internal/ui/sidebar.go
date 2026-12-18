@@ -88,7 +88,8 @@ type SideAppPanel struct {
 	LastRefreshedAt time.Time
 	OpenedAt        time.Time
 
-	instance WebViewInstance
+	instance     WebViewInstance
+	loadFinished bool
 }
 
 // SideAppSnapshot is an immutable UI/test projection of one open SideAppPanel.
@@ -389,10 +390,30 @@ func (m *SidebarManager) OpenExternalApp(desc SideAppDescriptor, proj ViewSnapsh
 		m.mu.Unlock()
 		return nil, ErrUntrustedSystemClaim
 	}
-	if existingPanel, open := m.panels[appID]; open && existingPanel.Descriptor.Trust == AppTrustSystem {
-		m.recordAuditLocked(existingPanel.Binding.ViewID, appID, existingPanel.Binding.NavEpoch, normOrigin, ViewActionUpgradePrivilege, "", false, ErrUntrustedSystemClaim.Error())
+	if existingPanel, open := m.panels[appID]; open {
+		if existingPanel.Descriptor.Trust == AppTrustSystem {
+			m.recordAuditLocked(existingPanel.Binding.ViewID, appID, existingPanel.Binding.NavEpoch, normOrigin, ViewActionUpgradePrivilege, "", false, ErrUntrustedSystemClaim.Error())
+			m.mu.Unlock()
+			return nil, ErrUntrustedSystemClaim
+		}
+		if existingPanel.Descriptor.Origin != sanitized.Origin {
+			m.recordAuditLocked(existingPanel.Binding.ViewID, appID, existingPanel.Binding.NavEpoch, normOrigin, ViewActionUpgradePrivilege, "", false, "conflicting origin on already-open external app")
+			m.mu.Unlock()
+			return nil, fmt.Errorf("%w: app %q is already open with origin %q (cannot override with %q)", ErrViewOriginMismatch, appID, existingPanel.Descriptor.Origin, sanitized.Origin)
+		}
+		if !externalDescriptorsMatch(existingPanel.Descriptor, sanitized) {
+			m.recordAuditLocked(existingPanel.Binding.ViewID, appID, existingPanel.Binding.NavEpoch, normOrigin, ViewActionUpgradePrivilege, "", false, "conflicting descriptor on already-open external app")
+			m.mu.Unlock()
+			return nil, fmt.Errorf("%w: app %q is already open with a different descriptor; close it before reconfiguring", ErrViewActionForbidden, appID)
+		}
+		// Identical descriptor: activate existing panel without mutating catalog.
+		m.activeAppID = appID
+		m.narrowShowingSide = true
+		m.drawerOpen = false
+		m.syncActiveSelectionLocked(existingPanel)
+		snap := m.panelSnapshotLocked(existingPanel)
 		m.mu.Unlock()
-		return nil, ErrUntrustedSystemClaim
+		return &snap, nil
 	}
 	if _, exists := m.catalog[appID]; !exists {
 		m.catalogOrder = append(m.catalogOrder, appID)
@@ -401,6 +422,26 @@ func (m *SidebarManager) OpenExternalApp(desc SideAppDescriptor, proj ViewSnapsh
 	m.mu.Unlock()
 
 	return m.OpenApp(appID, proj, dark)
+}
+
+func externalDescriptorsMatch(a, b SideAppDescriptor) bool {
+	if a.Origin != b.Origin || a.InitialURL != b.InitialURL || a.ReadOnly != b.ReadOnly {
+		return false
+	}
+	if len(a.AllowedActions) != len(b.AllowedActions) || len(a.GrantedObjects) != len(b.GrantedObjects) {
+		return false
+	}
+	for k, v := range a.AllowedActions {
+		if b.AllowedActions[k] != v {
+			return false
+		}
+	}
+	for k, v := range a.GrantedObjects {
+		if b.GrantedObjects[k] != v {
+			return false
+		}
+	}
+	return true
 }
 
 func (m *SidebarManager) lookupBuiltinSystemLockedSafe(appID string) (SideAppDescriptor, bool) {
@@ -442,8 +483,20 @@ func (m *SidebarManager) OpenReadOnlyDetail(cardKey, title, summary string, proj
 
 	m.mu.Lock()
 	m.catalog[appID] = desc
+	existing, alreadyOpen := m.panels[appID]
+	needsContentRefresh := alreadyOpen && (existing.Descriptor.Title != desc.Title || existing.Descriptor.DetailSummary != desc.DetailSummary)
+	if needsContentRefresh {
+		existing.Descriptor.Title = desc.Title
+		existing.Descriptor.DetailSummary = desc.DetailSummary
+		m.activeAppID = appID
+		m.narrowShowingSide = true
+		m.drawerOpen = false
+	}
 	m.mu.Unlock()
 
+	if needsContentRefresh {
+		return m.RefreshApp(appID, proj, dark)
+	}
 	return m.OpenApp(appID, proj, dark)
 }
 
@@ -548,7 +601,7 @@ func (m *SidebarManager) OpenApp(appID string, proj ViewSnapshotProjection, dark
 
 	htmlDoc := ""
 	if !urlBacked {
-		htmlDoc = RenderSampleHTML(appID, proj, dark)
+		htmlDoc = RenderSideAppHTML(desc, proj, dark)
 	}
 	bg := "#FAF7F4"
 	if dark {
@@ -615,7 +668,10 @@ func (m *SidebarManager) OpenApp(appID string, proj ViewSnapshotProjection, dark
 		return &snap, nil
 	}
 	cur.instance = inst
-	if cur.Status == ViewStatusMounting {
+	// Keep ViewStatusMounting until OnDidFinishLoad fires so real async native
+	// WebViews (WebView2/WKWebView/WebKitGTK) don't prematurely exit mounting
+	// before initial about:blank preflight completes.
+	if cur.loadFinished && cur.Status == ViewStatusMounting && !cur.Binding.Revoked {
 		cur.Status = ViewStatusReady
 	}
 	snap := m.panelSnapshotLocked(cur)
@@ -748,6 +804,7 @@ func (m *SidebarManager) RefreshApp(appID string, proj ViewSnapshotProjection, d
 		// Transition to Mounting before unlocking so concurrent RefreshApp calls
 		// cannot race to create a second WebView instance.
 		panel.Status = ViewStatusMounting
+		panel.loadFinished = false
 	}
 
 	if panel.Binding.Revoked {
@@ -779,7 +836,7 @@ func (m *SidebarManager) RefreshApp(appID string, proj ViewSnapshotProjection, d
 
 	htmlDoc := ""
 	if !urlBacked {
-		htmlDoc = RenderSampleHTML(appID, proj, dark)
+		htmlDoc = RenderSideAppHTML(desc, proj, dark)
 	}
 
 	if inst != nil && !inst.IsDestroyed() {
@@ -848,7 +905,6 @@ func (m *SidebarManager) RefreshApp(appID string, proj ViewSnapshotProjection, d
 			return &snap, nil
 		} else {
 			cur.instance = newInst
-			cur.Status = ViewStatusReady
 			cur.DegradedReason = ""
 			descNorm, okDesc := NormalizeOrigin(cur.Descriptor.Origin)
 			if okDesc && cur.Binding.Origin == descNorm {
@@ -861,6 +917,10 @@ func (m *SidebarManager) RefreshApp(appID string, proj ViewSnapshotProjection, d
 				cur.Binding.ChannelToken = generateChannelToken()
 				bc := cur.Binding.Clone()
 				m.bindings[cur.Binding.ViewID] = &bc
+			}
+			// Keep ViewStatusMounting until OnDidFinishLoad has completed.
+			if cur.loadFinished && cur.Status == ViewStatusMounting && !cur.Binding.Revoked {
+				cur.Status = ViewStatusReady
 			}
 		}
 		snap = m.panelSnapshotLocked(cur)
@@ -1228,11 +1288,16 @@ func (m *SidebarManager) InvokeViewAction(req ViewActionRequest, proj ViewSnapsh
 
 	case ViewActionRefresh:
 		now := m.nowLocked()
+		if panel.Descriptor.AppID == SampleAppBoardID {
+			panel.Descriptor.GrantedObjects = syncBoardTaskGrants(panel.Descriptor.GrantedObjects, proj.Tasks)
+			panel.Binding.GrantedObjects = syncBoardTaskGrants(panel.Binding.GrantedObjects, proj.Tasks)
+		}
 		m.bumpEpochAndClearSelectionLocked(panel, panel.Binding.Origin, false)
 		panel.RefreshCount++
 		panel.LastRefreshedAt = now
 		m.refreshCount++
 		res.NavEpoch = panel.Binding.NavEpoch
+		res.ChannelToken = panel.Binding.ChannelToken
 		snapCopy := proj
 		res.Snapshot = &snapCopy
 
@@ -1321,6 +1386,12 @@ func (m *SidebarManager) handleWillNavigate(viewID, targetURL string) bool {
 	if panel == nil || panel.Binding.Revoked {
 		return false
 	}
+	trimmed := strings.TrimSpace(targetURL)
+	// Allow initial about:blank preflight while a local HTML-backed WebView is mounting.
+	if panel.Status == ViewStatusMounting && strings.TrimSpace(panel.Descriptor.InitialURL) == "" &&
+		(trimmed == "" || strings.EqualFold(trimmed, "about:blank")) {
+		return true
+	}
 	norm, ok := NormalizeOrigin(targetURL)
 	if !ok {
 		return false
@@ -1387,9 +1458,12 @@ func (m *SidebarManager) handleDidNavigate(viewID, currentURL string) {
 func (m *SidebarManager) handleDidFinishLoad(viewID string) {
 	m.mu.Lock()
 	panel := m.findPanelByViewIDLocked(viewID)
-	if panel != nil && !panel.Binding.Revoked && panel.Status != ViewStatusDegraded {
-		panel.Status = ViewStatusReady
-		panel.LastError = ""
+	if panel != nil {
+		panel.loadFinished = true
+		if !panel.Binding.Revoked && panel.Status != ViewStatusDegraded {
+			panel.Status = ViewStatusReady
+			panel.LastError = ""
+		}
 	}
 	m.mu.Unlock()
 	m.notifyInvalidate()
@@ -1742,8 +1816,10 @@ func (s *State) renderSideAppContainer(c *ui.Context, colors palette, sb Sidebar
 						if s.sidebar != nil {
 							appID := panel.AppID
 							controls := s.windowControls
-							s.restoreChatScrollPending = true
-							s.restoreComposerFocus = true
+							if narrow && len(sb.OpenTabs) <= 1 {
+								s.restoreChatScrollPending = true
+								s.restoreComposerFocus = true
+							}
 							deferAction(func() {
 								s.sidebar.CloseApp(appID)
 								if controls != nil && controls.Resize != nil {
@@ -1852,12 +1928,14 @@ func (s *State) renderSideDegradedFallback(c *ui.Context, colors palette, panel 
 					Font(fontMono).FontSize(11.5).TextColor(colors.Text2).Selectable()
 				ui.Row(c).Gap(8).Wrap().Margin(4, 0, 0, 0).Children(func() {
 					if uiButton(c, "degraded-open-settings", "打开原生设置", iconSettings, btnPrimary, colors, false).Clicked() {
+						s.restoreChatScrollPending = true
 						if s.sidebar != nil {
 							s.sidebar.BackToChat()
 						}
 						s.activeOverlay = OverlaySettings
 					}
 					if uiButton(c, "degraded-open-reminders", "打开原生提醒", iconBell, btnGhost, colors, false).Clicked() {
+						s.restoreChatScrollPending = true
 						if s.sidebar != nil {
 							s.sidebar.BackToChat()
 						}
@@ -1984,6 +2062,52 @@ func (s *State) renderAppsDrawerPopover(c *ui.Context, colors palette, sb Sideba
 				}
 				ui.Text(c, status).FontSize(11).TextColor(colors.Text3)
 			})
+			if sb.ActivePanel != nil && !sb.NarrowShowingSide {
+				activeTitle := sb.ActivePanel.Title
+				retBtn := ui.ButtonBase(c.Key("drawer-return-active")).
+					FillWidth().
+					Padding(8, 10).
+					Radius(9).
+					Background(colors.AccentSoft).
+					Cursor(ui.CursorPointer)
+				retBtn.Children(func() {
+					ui.Text(c, "回到已打开面板 · "+activeTitle).FontSize(12).FontWeight(500).TextColor(colors.Accent).MaxLines(1).Ellipsis("…")
+				})
+				if retBtn.Clicked() {
+					s.sidebar.ShowSidePane()
+				}
+			}
+			inCatalog := make(map[string]bool, len(catalog))
+			for _, item := range catalog {
+				inCatalog[item.AppID] = true
+			}
+			for _, openTab := range sb.OpenTabs {
+				if inCatalog[openTab.AppID] {
+					continue
+				}
+				tab := openTab
+				row := ui.ButtonBase(c.Key("drawer-open-live-"+tab.AppID)).
+					FillWidth().
+					Padding(8, 10).
+					Radius(9).
+					Background(colors.Surface2).
+					Cursor(ui.CursorPointer)
+				if row.Hovered() {
+					row.Background(colors.AccentSoft)
+				}
+				row.Children(func() {
+					ui.Column(c).FillWidth().Gap(2).Children(func() {
+						ui.Text(c, tab.Title).FontSize(12.5).FontWeight(500).TextColor(colors.Text)
+						ui.Text(c, tab.Subtitle).FontSize(11).TextColor(colors.Text2).MaxLines(1).Ellipsis("…")
+					})
+				})
+				if row.Clicked() {
+					appID := tab.AppID
+					deferAction(func() {
+						_, _ = s.sidebar.SwitchApp(appID, proj, dark)
+					})
+				}
+			}
 			for _, item := range catalog {
 				desc := item
 				row := ui.ButtonBase(c.Key("drawer-open-"+desc.AppID)).
