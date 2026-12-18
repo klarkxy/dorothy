@@ -55,16 +55,6 @@ func chatFontLabel(pref string) string {
 	return resolveChatFontOption(pref).label
 }
 
-func nextChatFontFamily(pref string) string {
-	cur := resolveChatFontOption(pref)
-	for i, opt := range chatFontOptions {
-		if strings.EqualFold(opt.id, cur.id) {
-			return chatFontOptions[(i+1)%len(chatFontOptions)].id
-		}
-	}
-	return chatFontOptions[0].id
-}
-
 // palette mirrors ds-dot's "玫瑰与信笺" (light) and "夜樱与梅紫" (dark) tokens:
 // warm ivory & rose-plum neutrals paired with rose-berry accents.
 type palette struct {
@@ -95,13 +85,13 @@ var lightPalette = palette{
 	Canvas:      ui.Hex("#FAF7F4"),
 	Surface:     ui.Hex("#FFFFFF"),
 	Surface2:    ui.Hex("#F3ECE7"),
-	Bubble:      ui.Hex("#F3ECE7"),
+	Bubble:      ui.Hex("#F5E5EB"),
 	Hover:       ui.Hex("#2B2127").Alpha(0.05),
 	Line:        ui.Hex("#E6DCE0"),
 	LineStrong:  ui.Hex("#D4C4CB"),
 	Text:        ui.Hex("#2B2127"),
 	Text2:       ui.Hex("#5D4E57"),
-	Text3:       ui.Hex("#867680"),
+	Text3:       ui.Hex("#74636E"),
 	Accent:      ui.Hex("#A83862"),
 	AccentHover: ui.Hex("#8C2B4F"),
 	AccentSoft:  ui.Hex("#F7EAEF"),
@@ -119,13 +109,13 @@ var darkPalette = palette{
 	Canvas:      ui.Hex("#161317"),
 	Surface:     ui.Hex("#1F1A20"),
 	Surface2:    ui.Hex("#282129"),
-	Bubble:      ui.Hex("#282129"),
+	Bubble:      ui.Hex("#372433"),
 	Hover:       ui.Hex("#F1E9ED").Alpha(0.06),
 	Line:        ui.Hex("#312832"),
 	LineStrong:  ui.Hex("#443846"),
 	Text:        ui.Hex("#F1E9ED"),
 	Text2:       ui.Hex("#C2B3BC"),
-	Text3:       ui.Hex("#8F7F89"),
+	Text3:       ui.Hex("#AB99A5"),
 	Accent:      ui.Hex("#E58AAA"),
 	AccentHover: ui.Hex("#F0A3BE"),
 	AccentSoft:  ui.Hex("#2D1F28"),
@@ -475,7 +465,7 @@ func uiRowDivider(c *ui.Context, colors palette) {
 // uiSectionLabel is the .label caption above a card, with an optional meta on the right.
 func uiSectionLabel(c *ui.Context, label, meta string, colors palette) {
 	ui.Row(c).FillWidth().AlignItems(ui.End).Justify(ui.SpaceBetween).Padding(0, 2).Gap(8).Children(func() {
-		ui.Text(c, label).FontSize(12).FontWeight(500).TextColor(colors.Text2).NoWrap()
+		ui.Text(c, label).FontSize(12.5).FontWeight(600).TextColor(colors.Text).NoWrap()
 		if meta != "" {
 			ui.Text(c, meta).FontSize(11.5).TextColor(colors.Text3).FontFeatures("tnum").NoWrap()
 		}
