@@ -55,6 +55,7 @@ type EngineOptions struct {
 // Engine is the central orchestration runtime for Dorothy Phase 1.
 // It satisfies the UI layer's CoreBridge boundary (Send, Subscribe, Snapshot).
 type Engine struct {
+	standalone        bool
 	doroBinDir        string
 	newACPClient      func() acpclient.SessionRunner
 	browser           browser.BrowserController
@@ -213,6 +214,11 @@ func NewEngine(opts EngineOptions) (*Engine, error) {
 // Start opens persistence, syncs workspace persona files, recovers stranded
 // queue work, starts the local HTTP IPC server, and launches background loops.
 func (e *Engine) Start(ctx context.Context) error {
+	return e.start(ctx, nil)
+}
+
+// start takes ownership of a pre-opened store (when supplied by StartLocal).
+func (e *Engine) start(ctx context.Context, store *storage.Store) error {
 	e.lifeMu.Lock()
 
 	if e.closed {
@@ -230,10 +236,13 @@ func (e *Engine) Start(ctx context.Context) error {
 		return fmt.Errorf("core: create data dir %q: %w", cfg.DataDir, err)
 	}
 
-	store, err := storage.Open(filepath.Join(cfg.DataDir, "dorothy.db"))
-	if err != nil {
-		e.lifeMu.Unlock()
-		return fmt.Errorf("core: open store: %w", err)
+	if store == nil {
+		var err error
+		store, err = storage.Open(filepath.Join(cfg.DataDir, "dorothy.db"))
+		if err != nil {
+			e.lifeMu.Unlock()
+			return fmt.Errorf("core: open store: %w", err)
+		}
 	}
 
 	history, err := storage.NewHistoryLog(filepath.Join(cfg.DataDir, "history"))
@@ -262,14 +271,6 @@ func (e *Engine) Start(ctx context.Context) error {
 	e.store = store
 	e.history = history
 
-	if err := e.startIPCLocked(cfg.DataDir); err != nil {
-		_ = store.Close()
-		e.store = nil
-		e.history = nil
-		e.lifeMu.Unlock()
-		return err
-	}
-
 	baseCtx := ctx
 	if baseCtx == nil {
 		baseCtx = context.Background()
@@ -277,6 +278,14 @@ func (e *Engine) Start(ctx context.Context) error {
 	runCtx, runCancel := context.WithCancel(baseCtx)
 	e.runCtx = runCtx
 	e.runCancel = runCancel
+	if err := e.startIPCLocked(cfg.DataDir); err != nil {
+		runCancel()
+		_ = store.Close()
+		e.store = nil
+		e.history = nil
+		e.lifeMu.Unlock()
+		return err
+	}
 	e.started = true
 
 	e.wg.Add(2)

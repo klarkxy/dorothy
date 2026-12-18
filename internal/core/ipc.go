@@ -21,15 +21,20 @@ import (
 )
 
 const (
-	ipcTokenBytes        = 32
-	maxIPCRequestBytes   = 2 << 20 // 2 MiB
-	defaultHistoryLimit  = 20
+	ipcTokenBytes       = 32
+	maxIPCRequestBytes  = 2 << 20 // 2 MiB
+	defaultHistoryLimit = 20
 )
 
 func (e *Engine) startIPCLocked(dataDir string) error {
 	token, err := generateHexToken(ipcTokenBytes)
 	if err != nil {
 		return fmt.Errorf("core: generate ipc token: %w", err)
+	}
+
+	ownerToken, err := generateHexToken(ipcTokenBytes)
+	if err != nil {
+		return fmt.Errorf("core: generate owner IPC token: %w", err)
 	}
 
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
@@ -45,13 +50,13 @@ func (e *Engine) startIPCLocked(dataDir string) error {
 	}
 
 	ipcPath := filepath.Join(dataDir, "ipc.json")
-	if err := writeIPCInfoAtomic(ipcPath, info); err != nil {
+	if err := writeIPCInfoAtomic(ipcPath, model.LocalIPCInfo{IPCInfo: info, OwnerToken: ownerToken}); err != nil {
 		_ = ln.Close()
 		return fmt.Errorf("core: write ipc.json: %w", err)
 	}
 
 	mux := http.NewServeMux()
-	e.registerIPCRoutes(mux, token)
+	e.registerIPCRoutes(mux, token, ownerToken)
 
 	srv := &http.Server{
 		Handler:           mux,
@@ -72,7 +77,7 @@ func (e *Engine) startIPCLocked(dataDir string) error {
 	return nil
 }
 
-func (e *Engine) registerIPCRoutes(mux *http.ServeMux, token string) {
+func (e *Engine) registerIPCRoutes(mux *http.ServeMux, token, ownerToken string) {
 	// Public health probe (no auth required per architecture.md §8.1).
 	mux.HandleFunc("GET /v1/health", e.handleIPCHealth)
 
@@ -112,6 +117,7 @@ func (e *Engine) registerIPCRoutes(mux *http.ServeMux, token string) {
 	mux.HandleFunc("POST /v1/browser/action", auth(e.handleIPCBrowserAction))
 	mux.HandleFunc("POST /v1/segment/rotate", auth(e.handleIPCSegmentRotate))
 	mux.HandleFunc("POST /v1/dream/trigger", auth(e.handleIPCDreamTrigger))
+	e.registerLocalRoutes(mux, ownerToken)
 }
 
 func (e *Engine) handleIPCHealth(w http.ResponseWriter, r *http.Request) {
@@ -513,7 +519,7 @@ func generateHexToken(nBytes int) (string, error) {
 	return hex.EncodeToString(buf), nil
 }
 
-func writeIPCInfoAtomic(path string, info model.IPCInfo) error {
+func writeIPCInfoAtomic(path string, info model.LocalIPCInfo) error {
 	dir := filepath.Dir(path)
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return err
