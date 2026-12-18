@@ -255,10 +255,9 @@ func (s SegmentScope) AllowsProject(targetWorkspace string) bool {
 func DefaultSegmentScope(role SegmentRole, workspace, taskID string) SegmentScope {
 	ws := strings.TrimSpace(workspace)
 	var projects []string
-	restrictProjects := false
+	restrictProjects := role == SegmentRoleBranch || role == SegmentRoleTask
 	if ws != "" && role != SegmentRoleMain {
 		projects = []string{ws}
-		restrictProjects = true
 	}
 	switch role {
 	case SegmentRoleMain:
