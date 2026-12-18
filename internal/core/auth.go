@@ -391,8 +391,12 @@ func (a *AuthRegistry) AuthorizeAction(
 		return nil
 
 	case model.CallerLocalCLI:
-		// In standalone mode, global config writes and master message withdrawals require the out-of-band DORO_OWNER_TOKEN.
-		if a.standalone && (spec.Name == model.ActionConfigSet || spec.Name == model.ActionMessageWithdraw) {
+		// In standalone mode, global config writes, master message withdrawals, and capability registry mutations require the out-of-band DORO_OWNER_TOKEN.
+		if a.standalone && (spec.Name == model.ActionConfigSet ||
+			spec.Name == model.ActionMessageWithdraw ||
+			spec.Name == model.ActionAppRegister ||
+			spec.Name == model.ActionAppRemove ||
+			spec.Name == model.ActionAppRevoke) {
 			return &AuthError{
 				Status:  http.StatusForbidden,
 				Code:    "owner_capability_required",

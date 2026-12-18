@@ -52,10 +52,12 @@ Commands:
   doro history get <msg-id>
 
   doro reminder list [--all]
-  doro reminder add (--when <time> | --cron <expr>) (--text <text> | --stdin | --file <path> | --json-stdin)
+  doro reminder add (--when <time> | --cron <expr>) [--tz <iana>] [--missed-policy coalesce|skip|catch_up] (--text <text> | --stdin | --file <path> | --json-stdin)
   doro reminder pause --id <id>
   doro reminder resume --id <id>
   doro reminder delete --id <id>
+  doro reminder triggers [--reminder <id>] [--pending-view]
+  doro reminder ack --id <trigger-id>
 
   doro browser navigate <url>
   doro browser snapshot
@@ -70,6 +72,13 @@ Commands:
 
   doro segment rotate [--reason <r>] [--force]
   doro dream trigger
+
+  doro app list [--all]
+  doro app register (--json-stdin | --file <path>)
+  doro app probe <connection>
+  doro app revoke <connection> <operation> [--reason <r>]
+  doro app remove <connection>
+  doro app <connection> <operation> [--object <ref>] [--revision <rev>] [--stdin | --json-stdin | --file <path>] [-- <args...>]
 `
 
 type parsedFlags struct {
@@ -365,6 +374,8 @@ func dispatch(ctx context.Context, cmd string, args []string, global ClientConfi
 		return handleSegment(ctx, args, global, stdout, stderr)
 	case "dream":
 		return handleDream(ctx, args, global, stdout, stderr)
+	case "app":
+		return handleApp(ctx, args, global, stdin, stdout, stderr)
 	default:
 		fmt.Fprintf(stderr, "doro: unknown command %q (run `doro --help` for usage)\n", cmd)
 		return 2
@@ -726,7 +737,7 @@ func handleHistory(ctx context.Context, args []string, global ClientConfig, stdo
 
 func handleReminder(ctx context.Context, args []string, global ClientConfig, stdin io.Reader, stdout, stderr io.Writer) int {
 	if len(args) == 0 {
-		return usageErr(stderr, errors.New("reminder requires a subcommand: list, add, pause, resume, or delete"))
+		return usageErr(stderr, errors.New("reminder requires a subcommand: list, add, pause, resume, delete, triggers, or ack"))
 	}
 	sub := args[0]
 	rest := args[1:]
@@ -753,7 +764,7 @@ func handleReminder(ctx context.Context, args []string, global ClientConfig, std
 	case "add":
 		pf, help, err := parseFlags(rest,
 			map[string]bool{"stdin": true, "json-stdin": true},
-			map[string]bool{"when": true, "cron": true, "text": true, "file": true},
+			map[string]bool{"when": true, "cron": true, "text": true, "file": true, "tz": true, "timezone": true, "missed-policy": true},
 			&global,
 		)
 		if err != nil {
@@ -788,6 +799,16 @@ func handleReminder(ctx context.Context, args []string, global ClientConfig, std
 		if body.CronExpr == "" && pf.has("cron") {
 			body.CronExpr = strings.TrimSpace(pf.strVal("cron"))
 		}
+		if body.Timezone == "" {
+			if pf.has("tz") {
+				body.Timezone = strings.TrimSpace(pf.strVal("tz"))
+			} else if pf.has("timezone") {
+				body.Timezone = strings.TrimSpace(pf.strVal("timezone"))
+			}
+		}
+		if body.MissedPolicy == "" && pf.has("missed-policy") {
+			body.MissedPolicy = model.ReminderMissedPolicy(strings.TrimSpace(pf.strVal("missed-policy")))
+		}
 		if strings.TrimSpace(body.When) == "" && body.FireAt == nil && strings.TrimSpace(body.CronExpr) == "" {
 			return usageErr(stderr, errors.New("reminder add requires --when <time> or --cron <expr>"))
 		}
@@ -810,6 +831,50 @@ func handleReminder(ctx context.Context, args []string, global ClientConfig, std
 			return usageErr(stderr, err)
 		}
 		return callAndPrint(ctx, global, http.MethodPost, "/v1/reminders/"+url.PathEscape(id)+"/"+sub, nil, stdout, stderr)
+
+	case "triggers":
+		pf, help, err := parseFlags(rest, map[string]bool{"pending-view": true}, map[string]bool{"reminder": true, "id": true}, &global)
+		if err != nil {
+			return usageErr(stderr, err)
+		}
+		if help {
+			_, _ = io.WriteString(stdout, helpText)
+			return 0
+		}
+		if len(pf.positionals) > 0 {
+			return usageErr(stderr, fmt.Errorf("unexpected arguments for reminder triggers: %v", pf.positionals))
+		}
+		params := url.Values{}
+		remID := strings.TrimSpace(pf.strVal("reminder"))
+		if remID == "" {
+			remID = strings.TrimSpace(pf.strVal("id"))
+		}
+		if remID != "" {
+			params.Set("reminder_id", remID)
+		}
+		if pf.boolVal("pending-view") {
+			params.Set("pending_view", "true")
+		}
+		path := "/v1/reminders/triggers"
+		if encoded := params.Encode(); encoded != "" {
+			path += "?" + encoded
+		}
+		return callAndPrint(ctx, global, http.MethodGet, path, nil, stdout, stderr)
+
+	case "ack":
+		pf, help, err := parseFlags(rest, nil, map[string]bool{"id": true}, &global)
+		if err != nil {
+			return usageErr(stderr, err)
+		}
+		if help {
+			_, _ = io.WriteString(stdout, helpText)
+			return 0
+		}
+		id, err := resolveIDArg(pf, "reminder ack")
+		if err != nil {
+			return usageErr(stderr, err)
+		}
+		return callAndPrint(ctx, global, http.MethodPost, "/v1/reminders/triggers/"+url.PathEscape(id)+"/ack", nil, stdout, stderr)
 
 	default:
 		return usageErr(stderr, fmt.Errorf("unknown reminder subcommand %q", sub))
