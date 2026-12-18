@@ -176,43 +176,102 @@ const (
 	QueueSystemEvent   QueueItemKind = "system_event"
 )
 
+// TurnPhase tracks the fine-grained lifecycle of an active foreground turn (D163).
+type TurnPhase string
+
+const (
+	TurnPhaseIdle              TurnPhase = "idle"
+	TurnPhaseStreamingDebounce TurnPhase = "streaming_debounce"
+	TurnPhaseConstructing      TurnPhase = "constructing"
+	TurnPhaseConfirming        TurnPhase = "confirming"
+)
+
+// WakeupRole distinguishes master-initiated messages from non-human background
+// triggers so non-human events never preempt or replace the foreground head segment (D163).
+type WakeupRole string
+
+const (
+	WakeupRoleMaster   WakeupRole = "master"
+	WakeupRoleNonHuman WakeupRole = "non_human"
+)
+
+// CanPreemptForeground reports whether a wakeup source is eligible to preempt
+// or replace the active foreground turn. Non-human triggers always return false.
+func (r WakeupRole) CanPreemptForeground() bool {
+	return r == WakeupRoleMaster
+}
+
+// WorkIntentStatus models the 4-state durable write-intent & evidence ledger (V2-12).
+type WorkIntentStatus string
+
+const (
+	WorkIntentPendingDispatch      WorkIntentStatus = "pending_dispatch"
+	WorkIntentDispatchedUnverified WorkIntentStatus = "dispatched_unverified"
+	WorkIntentConfirmed            WorkIntentStatus = "confirmed"
+	WorkIntentCancelled            WorkIntentStatus = "cancelled"
+)
+
+// WriteIntentRecord records durable intent before dispatch and verification
+// evidence after completion so interrupted work never silently duplicates writes.
+type WriteIntentRecord struct {
+	Key             string           `json:"key"`
+	SegmentID       string           `json:"segment_id,omitempty"`
+	AttemptID       string           `json:"attempt_id,omitempty"`
+	OpID            string           `json:"op_id"`
+	TargetID        string           `json:"target_id,omitempty"`
+	Action          string           `json:"action"`
+	ExpectedVersion int64            `json:"expected_version,omitempty"`
+	Status          WorkIntentStatus `json:"status"`
+	Evidence        string           `json:"evidence,omitempty"`
+	CreatedAt       time.Time        `json:"created_at"`
+	UpdatedAt       time.Time        `json:"updated_at"`
+}
+
 // QueueItemStatus identifies the processing state of a persistent queue item.
 type QueueItemStatus string
 
 const (
-	QueuePending    QueueItemStatus = "pending"
-	QueueProcessing QueueItemStatus = "processing"
-	QueueDone       QueueItemStatus = "done"
-	QueueFailed     QueueItemStatus = "failed"
+	QueuePending       QueueItemStatus = "pending"
+	QueueProcessing    QueueItemStatus = "processing"
+	QueueWaitingDriver QueueItemStatus = "waiting_driver"
+	QueueDone          QueueItemStatus = "done"
+	QueueFailed        QueueItemStatus = "failed"
+	QueueCancelled     QueueItemStatus = "cancelled"
 )
 
 // QueueItem is a persisted work item processed sequentially by the main conversation loop.
 type QueueItem struct {
-	ID        string          `json:"id"`
-	Kind      QueueItemKind   `json:"kind"`
-	Status    QueueItemStatus `json:"status"`
-	Payload   string          `json:"payload"`
-	RefID     string          `json:"ref_id,omitempty"`
-	CreatedAt time.Time       `json:"created_at"`
-	UpdatedAt time.Time       `json:"updated_at"`
-	Attempts  int             `json:"attempts"`
-	LastError string          `json:"last_error,omitempty"`
+	ID           string          `json:"id"`
+	Kind         QueueItemKind   `json:"kind"`
+	Status       QueueItemStatus `json:"status"`
+	Payload      string          `json:"payload"`
+	RefID        string          `json:"ref_id,omitempty"`
+	WakeupRole   WakeupRole      `json:"wakeup_role,omitempty"`
+	SegmentID    string          `json:"segment_id,omitempty"`
+	AttemptEpoch uint64          `json:"attempt_epoch,omitempty"`
+	CreatedAt    time.Time       `json:"created_at"`
+	UpdatedAt    time.Time       `json:"updated_at"`
+	Attempts     int             `json:"attempts"`
+	LastError    string          `json:"last_error,omitempty"`
 }
 
 // SegmentState tracks the active hidden ACP conversation segment and its handoff metadata (D8, D14, D40).
 type SegmentState struct {
-	SegmentID        string      `json:"segment_id"`
-	ACPSessionID     string      `json:"acp_session_id,omitempty"`
-	Harness          HarnessKind `json:"harness"`
-	Model            string      `json:"model,omitempty"`
-	CreatedAt        time.Time   `json:"created_at"`
-	LastReplyAt      time.Time   `json:"last_reply_at,omitempty"`
-	TurnCount        int         `json:"turn_count"`
-	EstimatedTokens  int         `json:"estimated_tokens"`
-	HandoffSummary   string      `json:"handoff_summary,omitempty"`
-	LastHistoryMsgID string      `json:"last_history_msg_id,omitempty"`
-	NeedsRotation    bool        `json:"needs_rotation"`
-	RotationReason   string      `json:"rotation_reason,omitempty"`
+	SegmentID          string      `json:"segment_id"`
+	ACPSessionID       string      `json:"acp_session_id,omitempty"`
+	Harness            HarnessKind `json:"harness"`
+	Model              string      `json:"model,omitempty"`
+	CreatedAt          time.Time   `json:"created_at"`
+	LastReplyAt        time.Time   `json:"last_reply_at,omitempty"`
+	TurnCount          int         `json:"turn_count"`
+	EstimatedTokens    int         `json:"estimated_tokens"`
+	HandoffSummary     string      `json:"handoff_summary,omitempty"`
+	LastHistoryMsgID   string      `json:"last_history_msg_id,omitempty"`
+	LastConfirmedMsgID string      `json:"last_confirmed_msg_id,omitempty"`
+	TurnPhase          TurnPhase   `json:"turn_phase,omitempty"`
+	DriverEpoch        uint64      `json:"driver_epoch,omitempty"`
+	NeedsRotation      bool        `json:"needs_rotation"`
+	RotationReason     string      `json:"rotation_reason,omitempty"`
 }
 
 // ModelOption represents a selectable model advertised by an ACP agent.
