@@ -43,6 +43,8 @@ var (
 	ErrNotStarted = errors.New("acp client is not running")
 	// ErrRestoreUnsupported indicates the agent advertises neither session/resume nor session/load.
 	ErrRestoreUnsupported = errors.New("acp agent supports neither session/resume nor session/load")
+	// ErrForkUnsupported indicates the agent does not advertise session/fork support (V2-64).
+	ErrForkUnsupported = errors.New("acp agent does not support session/fork")
 	// ErrModelApplyFailed indicates the ACP agent rejected the explicitly requested model selection.
 	ErrModelApplyFailed = errors.New("acp agent rejected requested model selection")
 )
@@ -58,6 +60,12 @@ type SessionRunner interface {
 	Capabilities() Capabilities
 	Alive() bool
 	Close() error
+}
+
+// SessionForker is implemented by ACP runners capable of native session/fork cloning
+// when the connected agent advertises SessionCapabilities.Fork (D160, V2-64, V2-65).
+type SessionForker interface {
+	ForkSession(ctx context.Context, sourceSessionID, cwd, modelID, effort string) (string, error)
 }
 
 // SessionMetadataProvider is implemented by ACP runners capable of reporting the
@@ -94,6 +102,7 @@ type Capabilities struct {
 	AgentVersion    string
 	CanLoad         bool
 	CanResume       bool
+	CanFork         bool
 	CanList         bool
 	CanSystemPrompt bool
 }
@@ -126,6 +135,7 @@ type Client struct {
 
 var (
 	_ SessionRunner           = (*Client)(nil)
+	_ SessionForker           = (*Client)(nil)
 	_ SessionMetadataProvider = (*Client)(nil)
 	_ EffortSetter            = (*Client)(nil)
 )
@@ -314,6 +324,7 @@ func (c *Client) Start(ctx context.Context, opts StartOptions) error {
 		ProtocolVersion: int(initRes.ProtocolVersion),
 		CanLoad:         initRes.AgentCapabilities.LoadSession,
 		CanResume:       initRes.AgentCapabilities.SessionCapabilities.Resume != nil,
+		CanFork:         initRes.AgentCapabilities.SessionCapabilities.Fork != nil,
 		CanList:         initRes.AgentCapabilities.SessionCapabilities.List != nil,
 		CanSystemPrompt: initRes.AgentCapabilities.SessionCapabilities.SystemPrompt != nil,
 	}
@@ -359,6 +370,52 @@ func (c *Client) NewSession(ctx context.Context, cwd, modelID, effort string) (s
 		return string(res.SessionId), optErr
 	}
 	return string(res.SessionId), nil
+}
+
+// ForkSession invokes native ACP session/fork ONLY when the agent explicitly advertised
+// SessionCapabilities.Fork during Initialize (V2-64, V2-65). Returns an independent new
+// session ID (strictly distinct from sourceSessionID) so concurrent segments never share state.
+func (c *Client) ForkSession(ctx context.Context, sourceSessionID, cwd, modelID, effort string) (string, error) {
+	srcID := strings.TrimSpace(sourceSessionID)
+	if srcID == "" {
+		return "", errors.New("sourceSessionID is required")
+	}
+	conn, profile, defaultCWD, _, err := c.snapshotConn()
+	if err != nil {
+		return "", err
+	}
+	if !c.Capabilities().CanFork {
+		return "", ErrForkUnsupported
+	}
+
+	absCWD, err := resolveSessionCWD(cwd, defaultCWD)
+	if err != nil {
+		return "", err
+	}
+
+	callCtx, cancel := withDefaultTimeout(ctx, defaultSessionTimeout)
+	defer cancel()
+
+	res, err := conn.ForkSession(callCtx, acp.UnstableForkSessionRequest{
+		SessionId:  acp.SessionId(srcID),
+		Cwd:        absCWD,
+		McpServers: []acp.McpServer{},
+	})
+	if err != nil {
+		return "", fmt.Errorf("acp session/fork failed: %w", err)
+	}
+	newID := strings.TrimSpace(string(res.SessionId))
+	if newID == "" || newID == srcID {
+		return "", fmt.Errorf("acp session/fork returned invalid or non-distinct session id %q", newID)
+	}
+
+	meta := parseSessionMetadata(res.ConfigOptions, res.Modes, res.Models)
+	c.setSessionMetadata(meta)
+
+	if optErr := c.applySessionOptions(callCtx, conn, res.SessionId, profile, meta, modelID, effort); optErr != nil {
+		return newID, optErr
+	}
+	return newID, nil
 }
 
 // RestoreSession implements D39 session restoration: prefer zero-replay
@@ -926,6 +983,10 @@ func (w *acpConn) ResumeSession(ctx context.Context, params acp.ResumeSessionReq
 
 func (w *acpConn) LoadSession(ctx context.Context, params acp.LoadSessionRequest) (sessionSetupPayload, error) {
 	return acp.SendRequest[sessionSetupPayload](w.raw, ctx, acp.AgentMethodSessionLoad, params)
+}
+
+func (w *acpConn) ForkSession(ctx context.Context, params acp.UnstableForkSessionRequest) (sessionSetupPayload, error) {
+	return acp.SendRequest[sessionSetupPayload](w.raw, ctx, "session/fork", params)
 }
 
 func (w *acpConn) Prompt(ctx context.Context, params acp.PromptRequest) (acp.PromptResponse, error) {

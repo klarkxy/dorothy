@@ -498,8 +498,8 @@ func (e *Engine) executeAuthorizedAction(
 			}
 			return model.ActionInvokeResponse{}, &ActionExecError{Status: http.StatusInternalServerError, Code: "storage_error", Message: err.Error()}
 		}
-		if isExternalCaller && caller.Kind != model.CallerLocalCLI {
-			_, _ = e.markNeedsRotation("memory_updated")
+		if updated.ID != "" {
+			_, _ = e.markNeedsRotation("agreement_revoked")
 		}
 		e.emitMemoryChanged()
 		return model.ActionInvokeResponse{ID: req.ID, Action: req.Action, Source: source, Changed: true, Data: updated}, nil

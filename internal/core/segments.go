@@ -28,6 +28,7 @@ type segmentSlot struct {
 	stateMu      sync.RWMutex
 	segmentID    string
 	acpClient    acpclient.SessionRunner
+	sharedClient bool // true when sharing a parent ACP process via native session/fork
 	acpSessionID string
 	attemptID    string
 	attemptToken string
@@ -132,7 +133,9 @@ func (e *Engine) closeSegmentSlot(segmentID string) error {
 	slot.stateMu.Lock()
 	cancel := slot.turnCancel
 	client := slot.acpClient
+	shared := slot.sharedClient
 	slot.acpClient = nil
+	slot.sharedClient = false
 	slot.acpSessionID = ""
 	slot.inFlight = false
 	slot.turnPhase = model.TurnPhaseIdle
@@ -142,7 +145,8 @@ func (e *Engine) closeSegmentSlot(segmentID string) error {
 	if cancel != nil {
 		cancel()
 	}
-	if client != nil {
+	// Never tear down the parent's shared ACP subprocess when only a native-forked child closes.
+	if client != nil && !shared {
 		return client.Close()
 	}
 	return nil
@@ -157,6 +161,7 @@ func (e *Engine) closeAllSegmentSlots() error {
 	}
 	e.slotsMu.Unlock()
 
+	closed := make(map[acpclient.SessionRunner]bool)
 	var firstErr error
 	for _, sl := range slots {
 		if sl == nil {
@@ -166,6 +171,7 @@ func (e *Engine) closeAllSegmentSlots() error {
 		cancel := sl.turnCancel
 		client := sl.acpClient
 		sl.acpClient = nil
+		sl.sharedClient = false
 		sl.acpSessionID = ""
 		sl.inFlight = false
 		sl.turnPhase = model.TurnPhaseIdle
@@ -175,7 +181,8 @@ func (e *Engine) closeAllSegmentSlots() error {
 		if cancel != nil {
 			cancel()
 		}
-		if client != nil {
+		if client != nil && !closed[client] {
+			closed[client] = true
 			if err := client.Close(); err != nil && firstErr == nil {
 				firstErr = err
 			}
@@ -562,8 +569,21 @@ func (e *Engine) ExecuteSegmentTurn(ctx context.Context, segmentID, prompt strin
 		e.TagMessageWorkspace(msg.ID, latestNode.WorkspaceID)
 	}
 	tokens := persona.EstimateTokens(effectivePrompt) + persona.EstimateTokens(replyText)
-	if _, uErr := e.store.RecordSegmentMessageMetaAtomic(latestNode.SegmentID, msg.ID, true, tokens, ""); uErr != nil {
+	if updatedMeta, uErr := e.store.RecordSegmentMessageMetaAtomic(latestNode.SegmentID, msg.ID, true, tokens, ""); uErr != nil {
 		return msg, uErr
+	} else {
+		_, _ = e.store.UpdateSegmentCheckpointAtomic(latestNode.SegmentID, model.SegmentCheckpoint{
+			BranchRef:          br.Ref,
+			SegmentID:          latestNode.SegmentID,
+			LastConfirmedMsgID: msg.ID,
+			EstimatedTokens:    updatedMeta.EstimatedTokens,
+			AgreementVersion:   e.store.AgreementVersion(),
+			WorkspaceDir:       latestNode.WorkspaceDir,
+			CacheState:         "warm",
+			LastRequestAt:      e.now().UTC(),
+			ToolSummaries:      toolsRun,
+			UpdatedAt:          e.now().UTC(),
+		})
 	}
 	if len(injectedSteerIDs) > 0 {
 		if _, _, cErr := e.store.ConsumeSegmentSteerIDsAtomic(latestNode.SegmentID, injectedSteerIDs); cErr != nil {
@@ -955,7 +975,7 @@ func (e *Engine) executeSegmentAction(
 			v := *req.ExpectedVersion
 			in.ExpectedVersion = &v
 		}
-		res, execErr := e.MergeSegment(caller, in)
+		res, execErr := e.MergeSegmentDynamic(ctx, caller, in)
 		if execErr != nil {
 			return model.ActionInvokeResponse{}, execErr
 		}
@@ -2220,12 +2240,13 @@ func (e *Engine) SealSegment(caller model.CallerIdentity, req model.SegmentSealR
 	}
 
 	handoff := model.SegmentHandoff{
-		SegmentID:   preNode.SegmentID,
-		Source:      handoffSource,
-		Summary:     summary,
-		Artifacts:   slices.Clone(req.Artifacts),
-		PendingRefs: slices.Clone(req.PendingRefs),
-		CreatedAt:   e.now().UTC(),
+		SegmentID:        preNode.SegmentID,
+		Source:           handoffSource,
+		Summary:          summary,
+		Artifacts:        slices.Clone(req.Artifacts),
+		PendingRefs:      slices.Clone(req.PendingRefs),
+		AgreementVersion: e.store.AgreementVersion(),
+		CreatedAt:        e.now().UTC(),
 	}
 
 	sealedNode, br, err := e.store.SealSegmentAtomic(preNode.SegmentID, req.ExpectedVersion, handoff, force)
