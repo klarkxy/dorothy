@@ -1120,9 +1120,9 @@ func (e *Engine) ExecuteTemporaryReflex(ctx context.Context, caller model.Caller
 		var rec model.ReflexStepReceipt
 		switch cs.kind {
 		case model.ReflexStepKindTransform:
-			rec = e.executeTransformStep(stepCtx, caller, cs, &receiptMu, receipts, getEphemeral, setEphemeral, tracker)
+			rec = e.executeTransformStep(stepCtx, caller, cs, shouldExposeData(cs), &receiptMu, receipts, getEphemeral, setEphemeral, tracker)
 		case model.ReflexStepKindForEach:
-			rec = e.executeForEachStep(stepCtx, caller, reqID, runID, scopeKey, plan.policy, cs, getEphemeral, setEphemeral, tracker, setHalt)
+			rec = e.executeForEachStep(stepCtx, caller, reqID, runID, scopeKey, plan.policy, cs, shouldExposeData(cs), getEphemeral, setEphemeral, tracker, setHalt)
 		default:
 			if cs.step.Paginate != nil {
 				rec = e.executePaginatedActionStep(stepCtx, caller, cs, shouldExposeData(cs), getEphemeral, setEphemeral, tracker, setHalt)
@@ -1159,7 +1159,7 @@ func (e *Engine) ExecuteTemporaryReflex(ctx context.Context, caller model.Caller
 	}
 
 	finishedAt := e.now().UTC()
-	status := deriveReflexRunStatus(receipts, runCtx.Err(), tracker)
+	status := deriveReflexRunStatus(receipts, runCtx.Err(), tracker.exceeded.Load())
 
 	result := model.TemporaryReflexResult{
 		RequestID:   reqID,
@@ -1225,7 +1225,7 @@ func (e *Engine) executeTemporaryReflexDryRun(
 		if cs.kind == model.ReflexStepKindAction || cs.kind == model.ReflexStepKindForEach {
 			targetID := strings.TrimSpace(cs.step.TargetID)
 			targetWS := strings.TrimSpace(cs.step.Workspace)
-			if authErr := e.preAuthorizeReflexStep(ctx, caller, cs.spec, targetWS, targetID, cs.step.ClaimedCaller, cs.step.ClaimedSegment); authErr != nil {
+			if authErr := e.preAuthorizeReflexStep(ctx, caller, cs.spec, targetWS, targetID, cs.step.ClaimedCaller, cs.step.ClaimedSegment, cs.step.Params); authErr != nil {
 				rec.Status = model.ReflexStepFailed
 				rec.ErrorCode = authErr.Code
 				rec.Error = authErr.Message
@@ -1470,7 +1470,7 @@ func (e *Engine) executeSingleActionStep(
 	}
 
 	// Pre-authorize before recording write intent so unauthorized callers leave zero intents.
-	if authErr := e.preAuthorizeReflexStep(ctx, caller, cs.spec, invokeReq.Workspace, invokeReq.TargetID, invokeReq.ClaimedCaller, invokeReq.ClaimedSegment); authErr != nil {
+	if authErr := e.preAuthorizeReflexStep(ctx, caller, cs.spec, invokeReq.Workspace, invokeReq.TargetID, invokeReq.ClaimedCaller, invokeReq.ClaimedSegment, invokeReq.Params); authErr != nil {
 		rec.Status = model.ReflexStepFailed
 		rec.ErrorCode = authErr.Code
 		rec.Error = authErr.Message
@@ -1492,6 +1492,7 @@ func (e *Engine) executeSingleActionStep(
 	})
 	if intentErr != nil {
 		if errors.Is(intentErr, storage.ErrUnverifiedIntentExists) {
+			rec.WriteIntentKey = e.resolveBlockingIntentKey(string(cs.op), invokeReq.TargetID, intentKey)
 			rec.Status = model.ReflexStepPendingVerification
 			rec.Retryable = false
 			rec.ErrorCode = "write_unverified"
@@ -1505,6 +1506,7 @@ func (e *Engine) executeSingleActionStep(
 	}
 
 	if err := e.store.MarkWriteIntentDispatched(intentKey); err != nil {
+		_ = e.store.CancelWriteIntent(intentKey, "mark_dispatched_failed")
 		rec.Status = model.ReflexStepFailed
 		rec.ErrorCode = "storage_error"
 		rec.Error = err.Error()
@@ -1614,13 +1616,19 @@ func (e *Engine) executePaginatedActionStep(
 	allItems := make([]model.ManagedTask, 0)
 	cursor := strings.TrimSpace(cs.step.Paginate.StartCursor)
 	page := 1
+	if cursor != "" {
+		if parsed, err := strconv.Atoi(strings.TrimPrefix(cursor, "page:")); err == nil && parsed > 0 {
+			page = parsed
+		}
+	}
 	pagesRead := 0
+	pagesAttempted := 0
 	totalKnown := -1
 	incomplete := false
 	var missingPages []int
 	var gaps []string
 
-	for page <= maxPages {
+	for pagesAttempted < maxPages {
 		if err := ctx.Err(); err != nil {
 			incomplete = true
 			if errors.Is(err, context.DeadlineExceeded) {
@@ -1645,10 +1653,16 @@ func (e *Engine) executePaginatedActionStep(
 			break
 		}
 
+		pagesAttempted++
 		pageParams := baseParams
-		pageParams.Page = page
 		pageParams.PageSize = pageSize
 		pageParams.Cursor = cursor
+		if cursor != "" {
+			// Leave Page=0 so executeTaskList honors StartCursor / NextCursor cleanly.
+			pageParams.Page = 0
+		} else {
+			pageParams.Page = page
+		}
 		rawParams, _ := json.Marshal(pageParams)
 
 		pageReq := baseReq
@@ -1691,6 +1705,9 @@ func (e *Engine) executePaginatedActionStep(
 			return rec
 		}
 		pagesRead++
+		if pageResp.Page > 0 {
+			page = pageResp.Page
+		}
 		if pageResp.Total >= 0 {
 			totalKnown = pageResp.Total
 		}
@@ -1709,7 +1726,7 @@ func (e *Engine) executePaginatedActionStep(
 			break
 		}
 		page++
-		if page > maxPages {
+		if pagesAttempted >= maxPages {
 			incomplete = true
 			gaps = append(gaps, "budget_exceeded:max_pages")
 			tracker.markExceeded("max_pages_exceeded")
@@ -1748,6 +1765,7 @@ func (e *Engine) executeTransformStep(
 	ctx context.Context,
 	caller model.CallerIdentity,
 	cs compiledReflexStep,
+	exposeData bool,
 	receiptMu *sync.RWMutex,
 	receipts []model.ReflexStepReceipt,
 	getEphemeral func(string) (any, bool),
@@ -1890,7 +1908,9 @@ func (e *Engine) executeTransformStep(
 	setEphemeral(cs.step.ID, summary)
 	rec.Coverage = &cov
 	rec.Status = model.ReflexStepSucceeded
-	rec.Data = summary
+	if exposeData {
+		rec.Data = summary
+	}
 	return rec
 }
 
@@ -1902,6 +1922,7 @@ func (e *Engine) executeForEachStep(
 	scopeKey string,
 	policy model.ReflexErrorPolicy,
 	cs compiledReflexStep,
+	exposeData bool,
 	getEphemeral func(string) (any, bool),
 	setEphemeral func(string, any),
 	tracker *reflexBudgetTracker,
@@ -1933,6 +1954,29 @@ func (e *Engine) executeForEachStep(
 			return rec
 		}
 		rawUpstream = resolved
+	}
+
+	// Resolve any static $ref expressions in cs.step.Params once from upstream outputs
+	// before binding per-item literal fields.
+	var baseParamMap map[string]any
+	if len(cs.step.Params) > 0 {
+		var parsed any
+		if err := json.Unmarshal(cs.step.Params, &parsed); err != nil {
+			rec.Status = model.ReflexStepFailed
+			rec.ErrorCode = "invalid_json"
+			rec.Error = err.Error()
+			return rec
+		}
+		substituted, _, err := substituteParamRefs(parsed, getEphemeral)
+		if err != nil {
+			rec.Status = model.ReflexStepFailed
+			rec.ErrorCode = "ref_resolution_failed"
+			rec.Error = err.Error()
+			return rec
+		}
+		if m, ok := substituted.(map[string]any); ok {
+			baseParamMap = m
+		}
 	}
 
 	records := extractRecordsAsMaps(rawUpstream)
@@ -1991,9 +2035,9 @@ func (e *Engine) executeForEachStep(
 				iterWS = strings.TrimSpace(v)
 			}
 		}
-		paramMap := make(map[string]any)
-		if len(cs.step.Params) > 0 {
-			_ = json.Unmarshal(cs.step.Params, &paramMap)
+		paramMap := make(map[string]any, len(baseParamMap)+len(fe.ParamFields))
+		for k, v := range baseParamMap {
+			paramMap[k] = v
 		}
 		for paramKey, itemField := range fe.ParamFields {
 			if v, exists := item[itemField]; exists {
@@ -2007,19 +2051,48 @@ func (e *Engine) executeForEachStep(
 
 		iterID := fmt.Sprintf("%s[%d]", cs.step.ID, idx)
 		iterReq := model.ActionInvokeRequest{
-			ID:             iterID,
-			Action:         cs.op,
-			TargetID:       iterTarget,
-			Workspace:      iterWS,
-			ClaimedCaller:  cs.step.ClaimedCaller,
-			ClaimedSegment: cs.step.ClaimedSegment,
-			Params:         rawParams,
+			ID:              iterID,
+			Action:          cs.op,
+			TargetID:        iterTarget,
+			Workspace:       iterWS,
+			ExpectedVersion: cs.step.ExpectedVersion,
+			ClaimedCaller:   cs.step.ClaimedCaller,
+			ClaimedSegment:  cs.step.ClaimedSegment,
+			Params:          rawParams,
 		}
 
 		var intentKey string
 		if cs.mutating {
+			explicitKey := ""
+			if baseKey := strings.TrimSpace(cs.step.IdempotencyKey); baseKey != "" {
+				explicitKey = fmt.Sprintf("%s[%d]", baseKey, idx)
+			}
+			intentKey = buildReflexIntentKey(scopeKey, reqID, runID, iterID, explicitKey)
+
+			if existing, found, err := e.store.GetWriteIntent(intentKey); err == nil && found {
+				switch existing.Status {
+				case model.WorkIntentConfirmed:
+					results = append(results, map[string]any{"verified": true, "evidence": existing.Evidence})
+					rec.Changed = true
+					continue
+				case model.WorkIntentDispatchedUnverified:
+					if verified, evidence := e.verifyPendingWriteIntent(ctx, caller, existing); verified {
+						_ = e.store.ConfirmWriteIntent(intentKey, evidence)
+						results = append(results, map[string]any{"verified": true, "evidence": evidence})
+						rec.Changed = true
+						continue
+					}
+					rec.Status = model.ReflexStepPendingVerification
+					rec.WriteIntentKey = intentKey
+					rec.Retryable = false
+					rec.ErrorCode = "write_unverified"
+					rec.Error = "previous foreach write dispatch is unverified; verify before retry"
+					return rec
+				}
+			}
+
 			// Pre-authorize before recording durable write intent so denied calls leave zero intents.
-			if authErr := e.preAuthorizeReflexStep(ctx, caller, cs.spec, iterWS, iterTarget, iterReq.ClaimedCaller, iterReq.ClaimedSegment); authErr != nil {
+			if authErr := e.preAuthorizeReflexStep(ctx, caller, cs.spec, iterWS, iterTarget, iterReq.ClaimedCaller, iterReq.ClaimedSegment, iterReq.Params); authErr != nil {
 				if isRevocationCode(authErr.Code) {
 					setHalt(authErr.Code, true)
 					rec.Status = model.ReflexStepFailed
@@ -2037,19 +2110,19 @@ func (e *Engine) executeForEachStep(
 				}
 				continue
 			}
-			intentKey = buildReflexIntentKey(scopeKey, reqID, runID, iterID, "")
 			if _, iErr := e.store.BeginWriteIntent(model.WriteIntentRecord{
-				Key:       intentKey,
-				SegmentID: caller.SegmentID,
-				AttemptID: caller.AttemptID,
-				OpID:      firstNonEmpty(reqID, runID) + ":" + iterID,
-				TargetID:  iterTarget,
-				Action:    string(cs.op),
-				Status:    model.WorkIntentPendingDispatch,
+				Key:             intentKey,
+				SegmentID:       caller.SegmentID,
+				AttemptID:       caller.AttemptID,
+				OpID:            firstNonEmpty(reqID, runID) + ":" + iterID,
+				TargetID:        iterTarget,
+				Action:          string(cs.op),
+				ExpectedVersion: iterReq.ExpectedVersion,
+				Status:          model.WorkIntentPendingDispatch,
 			}); iErr != nil {
 				if errors.Is(iErr, storage.ErrUnverifiedIntentExists) {
+					rec.WriteIntentKey = e.resolveBlockingIntentKey(string(cs.op), iterTarget, intentKey)
 					rec.Status = model.ReflexStepPendingVerification
-					rec.WriteIntentKey = intentKey
 					rec.Retryable = false
 					rec.ErrorCode = "write_unverified"
 					rec.Error = "an unverified write intent already exists for foreach target"
@@ -2060,12 +2133,28 @@ func (e *Engine) executeForEachStep(
 				rec.Error = iErr.Error()
 				return rec
 			}
-			_ = e.store.MarkWriteIntentDispatched(intentKey)
+			if err := e.store.MarkWriteIntentDispatched(intentKey); err != nil {
+				_ = e.store.CancelWriteIntent(intentKey, "mark_dispatched_failed")
+				rec.Status = model.ReflexStepFailed
+				rec.ErrorCode = "storage_error"
+				rec.Error = err.Error()
+				return rec
+			}
 		}
 
 		resp, execErr := e.ExecuteAction(ctx, caller, iterReq)
 		if execErr != nil {
-			if intentKey != "" && execErr.Code != "timeout" && execErr.Code != "cancelled" {
+			if intentKey != "" {
+				if execErr.Code == "timeout" || execErr.Code == "cancelled" {
+					// Leave intent in dispatched_unverified and surface pending_verification so
+					// reconnect reconciles before any retry (V2-74).
+					rec.Status = model.ReflexStepPendingVerification
+					rec.WriteIntentKey = intentKey
+					rec.Retryable = false
+					rec.ErrorCode = "write_unverified"
+					rec.Error = "foreach write interrupted after dispatch; verify before retry"
+					return rec
+				}
 				_ = e.store.CancelWriteIntent(intentKey, execErr.Code)
 			}
 			if isRevocationCode(execErr.Code) {
@@ -2097,6 +2186,17 @@ func (e *Engine) executeForEachStep(
 				}
 			}
 			_ = e.store.ConfirmWriteIntent(intentKey, summarizeActionEvidence(cs.op, iterTarget, resp.Data))
+		} else {
+			// Enforce shared MaxRecords budget across read-only foreach iterations (V2-75).
+			recCount := 1
+			if itemCov := coverageFromActionData(resp.Data); itemCov != nil && itemCov.ScannedRecords > 0 {
+				recCount = itemCov.ScannedRecords
+			}
+			if _, ok := tracker.consumeRecords(recCount); !ok {
+				incomplete = true
+				gaps = append(gaps, "budget_exceeded:max_records")
+				break
+			}
 		}
 		results = append(results, resp.Data)
 		if resp.Changed {
@@ -2116,7 +2216,9 @@ func (e *Engine) executeForEachStep(
 	setEphemeral(cs.step.ID, results)
 	rec.Coverage = cov
 	rec.Status = model.ReflexStepSucceeded
-	rec.Data = results
+	if exposeData {
+		rec.Data = results
+	}
 	return rec
 }
 
@@ -2445,7 +2547,7 @@ func coverageFromActionData(data any) *model.ReflexCoverage {
 	return nil
 }
 
-func deriveReflexRunStatus(receipts []model.ReflexStepReceipt, ctxErr error, tracker *reflexBudgetTracker) model.ReflexRunStatus {
+func deriveReflexRunStatus(receipts []model.ReflexStepReceipt, ctxErr error, budgetExceeded bool) model.ReflexRunStatus {
 	var succeeded, failed, skipped, pending, incomplete int
 	for _, r := range receipts {
 		switch r.Status {
@@ -2468,7 +2570,7 @@ func deriveReflexRunStatus(receipts []model.ReflexStepReceipt, ctxErr error, tra
 	if errors.Is(ctxErr, context.Canceled) && succeeded == 0 {
 		return model.ReflexRunCancelled
 	}
-	if tracker != nil && tracker.exceeded.Load() {
+	if budgetExceeded {
 		return model.ReflexRunIncomplete
 	}
 	if incomplete > 0 {
@@ -2582,7 +2684,7 @@ func (e *Engine) reconcileReflexRunRecord(ctx context.Context, caller model.Call
 		}
 	}
 	if updated {
-		rec.Result.Status = deriveReflexRunStatus(rec.Result.Steps, nil, nil)
+		rec.Result.Status = deriveReflexRunStatus(rec.Result.Steps, nil, rec.Result.BudgetUsed.BudgetExceeded)
 		rec.Result.Persistent = false
 		rec.Result.Scheduled = false
 		if saved, err := e.store.SaveReflexRun(rec); err == nil {
@@ -2863,10 +2965,20 @@ func firstNonEmpty(values ...string) string {
 	return ""
 }
 
+func (e *Engine) resolveBlockingIntentKey(action, targetID, fallbackKey string) string {
+	if existing, found, err := e.store.GetWriteIntent(fallbackKey); err == nil && found && existing.Status == model.WorkIntentDispatchedUnverified {
+		return existing.Key
+	}
+	if blocking, found, err := e.store.HasUnverifiedIntentForTarget(action, targetID); err == nil && found && strings.TrimSpace(blocking.Key) != "" {
+		return blocking.Key
+	}
+	return ""
+}
+
 // preAuthorizeReflexStep mirrors ExecuteAction's exact target-scope resolution
-// (authoritative task workspace, unbound task guard, and reminder.ack trigger ->
-// reminderID mapping) so dry-run, single mutating steps, and foreach mutations
-// enforce identical authorization before any write intent is recorded.
+// (task.list params.workspace, authoritative task workspace, unbound task guard,
+// and reminder.ack trigger -> reminderID mapping) so dry-run, single mutating steps,
+// and foreach mutations enforce identical authorization before any write intent is recorded.
 func (e *Engine) preAuthorizeReflexStep(
 	ctx context.Context,
 	caller model.CallerIdentity,
@@ -2875,9 +2987,27 @@ func (e *Engine) preAuthorizeReflexStep(
 	targetID string,
 	claimedCaller string,
 	claimedSegment string,
+	rawParams json.RawMessage,
 ) *ActionExecError {
 	targetWS = strings.TrimSpace(targetWS)
 	targetID = strings.TrimSpace(targetID)
+
+	if spec.Name == model.ActionTaskList && len(rawParams) > 0 {
+		var listParams model.TaskListRequest
+		if err := decodeRawParams(rawParams, &listParams, false); err != nil {
+			return err
+		}
+		if pWS := strings.TrimSpace(listParams.Workspace); pWS != "" {
+			if targetWS != "" && targetWS != pWS {
+				return &ActionExecError{
+					Status:  http.StatusForbidden,
+					Code:    "workspace_out_of_scope",
+					Message: fmt.Sprintf("conflicting workspace %q vs %q", targetWS, pWS),
+				}
+			}
+			targetWS = pWS
+		}
+	}
 
 	if spec.Object == "task" && targetID != "" {
 		t, exists, err := e.lookupTask(ctx, targetID)

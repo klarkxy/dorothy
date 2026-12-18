@@ -1289,3 +1289,318 @@ func TestP211V276EphemeralSummaryVsDurableTomorrowReminderAcrossRestart(t *testi
 		t.Fatalf("expected zero ACP inference prompts across V2-76, got %d + %d", len(factory1.allPrompts()), len(factory2.allPrompts()))
 	}
 }
+
+// TestP211VerifierRegressions covers all 5 findings from independent verification (#43):
+// 1. executeForEachStep: pending_verification on timeout/cancel, $ref in Params, ExpectedVersion, IdempotencyKey, MaxRecords.
+// 2. ErrUnverifiedIntentExists records the real persisted blocking intent key for reconnect reconciliation.
+// 3. reconcileReflexRunRecord preserves BudgetExceeded -> ReflexRunIncomplete.
+// 4. transform & foreach honor shouldExposeData (return_steps / expose_result: false).
+// 5. Dry-run task.list checks params.workspace scope & Paginate.StartCursor starts at the requested cursor page.
+func TestP211VerifierRegressions(t *testing.T) {
+	dir := t.TempDir()
+	cfg := model.DefaultConfig(dir)
+	cfg.Dream.Enabled = false
+
+	var tasks []model.ManagedTask
+	for i := 1; i <= 30; i++ {
+		tasks = append(tasks, model.ManagedTask{
+			ID:            fmt.Sprintf("t-%02d", i),
+			Workspace:     "proj-dorothy",
+			Title:         fmt.Sprintf("Task %02d", i),
+			Status:        "failed",
+			FailureReason: "test_failed",
+			Version:       1,
+		})
+	}
+	mockSrc := newMockTaskListSource(tasks)
+	eng, err := NewEngine(EngineOptions{
+		Config:         cfg,
+		NewACPClient:   newFakeACPFactory().New,
+		Browser:        &fakeBrowser{},
+		TaskListSource: mockSrc,
+		DiscoverAgents: func([]model.CustomAgentConfig) []model.DiscoveredAgent { return nil },
+	})
+	if err != nil {
+		t.Fatalf("NewEngine: %v", err)
+	}
+	if err := eng.Start(context.Background()); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	defer eng.Close()
+
+	eng.RegisterTask(model.ManagedTask{ID: "fe-t1", Workspace: "proj-dorothy", Title: "ForEach task 1", Status: "in_progress", Version: 1})
+	eng.RegisterTask(model.ManagedTask{ID: "fe-t2", Workspace: "proj-dorothy", Title: "ForEach task 2", Status: "in_progress", Version: 1})
+	eng.RegisterTask(model.ManagedTask{ID: "blk-t1", Workspace: "proj-dorothy", Title: "Blocking intent task", Status: "in_progress", Version: 1})
+
+	owner := model.CallerIdentity{Kind: model.CallerOwnerClient, ID: "owner"}
+
+	// (1) ForEach: $ref in Params, ExpectedVersion, IdempotencyKey, timeout -> pending_verification, and read-only MaxRecords.
+	t.Run("foreach_ref_version_idempotency_timeout_and_max_records", func(t *testing.T) {
+		// $ref + ExpectedVersion check + IdempotencyKey on mutating foreach.
+		res, execErr := eng.ExecuteTemporaryReflex(context.Background(), owner, model.TemporaryReflexRequest{
+			Mode: model.ReflexModePTC,
+			Steps: []model.ReflexStep{
+				{ID: "seed", Op: model.ActionTaskGet, TargetID: "fe-t1"},
+				{
+					ID:              "report_all",
+					Kind:            model.ReflexStepKindForEach,
+					Op:              model.ActionTaskReport,
+					ExpectedVersion: 1,
+					IdempotencyKey:  "fe-idem-report",
+					Params:          json.RawMessage(`{"progress_note":{"$ref":"seed.title"},"evidence":"ref-bound"}`),
+					ForEach: &model.ReflexForEachSpec{
+						From:        "seed",
+						TargetField: "id",
+					},
+				},
+			},
+		})
+		if execErr != nil || res.Status != model.ReflexRunSucceeded {
+			t.Fatalf("foreach with $ref/ExpectedVersion failed: res=%+v err=%v", res, execErr)
+		}
+		got, _, _ := eng.lookupTask(context.Background(), "fe-t1")
+		if got.Version != 2 || got.ProgressNote != "ForEach task 1" || got.Evidence != "ref-bound" {
+			t.Fatalf("foreach $ref binding did not update task as expected: %+v", got)
+		}
+
+		// Re-running with same IdempotencyKey must reuse confirmed intent without bumping version to 3.
+		res2, execErr := eng.ExecuteTemporaryReflex(context.Background(), owner, model.TemporaryReflexRequest{
+			Mode: model.ReflexModePTC,
+			Steps: []model.ReflexStep{
+				{ID: "seed", Op: model.ActionTaskGet, TargetID: "fe-t1"},
+				{
+					ID:              "report_all",
+					Kind:            model.ReflexStepKindForEach,
+					Op:              model.ActionTaskReport,
+					ExpectedVersion: 1,
+					IdempotencyKey:  "fe-idem-report",
+					Params:          json.RawMessage(`{"progress_note":"should-not-overwrite"}`),
+					ForEach: &model.ReflexForEachSpec{
+						From:        "seed",
+						TargetField: "id",
+					},
+				},
+			},
+		})
+		if execErr != nil || res2.Status != model.ReflexRunSucceeded {
+			t.Fatalf("foreach idempotency replay failed: res=%+v err=%v", res2, execErr)
+		}
+		got2, _, _ := eng.lookupTask(context.Background(), "fe-t1")
+		if got2.Version != 2 || got2.ProgressNote != "ForEach task 1" {
+			t.Fatalf("foreach IdempotencyKey did not prevent duplicate write: %+v", got2)
+		}
+
+		// Interrupted mutating foreach item (timeout) MUST surface pending_verification + WriteIntentKey.
+		eng.SetReflexActionObserver(func(ctx context.Context, _ model.CallerIdentity, req model.ActionInvokeRequest) error {
+			if req.Action == model.ActionTaskComplete && req.TargetID == "fe-t2" {
+				return context.DeadlineExceeded
+			}
+			return nil
+		})
+		tOutRes, tOutErr := eng.ExecuteTemporaryReflex(context.Background(), owner, model.TemporaryReflexRequest{
+			RequestID:   "req-fe-timeout",
+			Mode:        model.ReflexModePTC,
+			ErrorPolicy: model.ReflexContinueIndependent,
+			Steps: []model.ReflexStep{
+				{ID: "seed", Op: model.ActionTaskGet, TargetID: "fe-t2"},
+				{
+					ID:   "complete_fe",
+					Kind: model.ReflexStepKindForEach,
+					Op:   model.ActionTaskComplete,
+					ForEach: &model.ReflexForEachSpec{
+						From:        "seed",
+						TargetField: "id",
+					},
+				},
+			},
+		})
+		eng.SetReflexActionObserver(nil)
+		if tOutErr != nil {
+			t.Fatalf("unexpected error on foreach timeout: %v", tOutErr)
+		}
+		if tOutRes.Status != model.ReflexRunPendingVerification || tOutRes.Steps[1].Status != model.ReflexStepPendingVerification || tOutRes.Steps[1].WriteIntentKey == "" {
+			t.Fatalf("expected mutating foreach timeout to surface pending_verification with WriteIntentKey, got %+v", tOutRes)
+		}
+
+		// Read-only foreach enforces MaxRecords budget.
+		recRes, recErr := eng.ExecuteTemporaryReflex(context.Background(), owner, model.TemporaryReflexRequest{
+			Mode:      model.ReflexModePTC,
+			Workspace: "proj-dorothy",
+			Budget:    model.ReflexBudget{MaxRecords: 12, MaxExpandedSteps: 50},
+			Steps: []model.ReflexStep{
+				{ID: "p1", Op: model.ActionTaskList, Paginate: &model.ReflexPagination{PageSize: 10, MaxPages: 1}},
+				{
+					ID:   "details",
+					Kind: model.ReflexStepKindForEach,
+					Op:   model.ActionTaskGet,
+					ForEach: &model.ReflexForEachSpec{
+						From:        "p1",
+						TargetField: "id",
+					},
+				},
+			},
+		})
+		if recErr != nil {
+			t.Fatalf("foreach MaxRecords test error: %v", recErr)
+		}
+		if recRes.Status != model.ReflexRunIncomplete || !recRes.BudgetUsed.BudgetExceeded || recRes.Steps[1].Coverage == nil || recRes.Steps[1].Coverage.MatchedRecords != 2 {
+			t.Fatalf("expected read-only foreach to stop at MaxRecords=12 (10+2), got status=%s budget=%+v cov=%+v", recRes.Status, recRes.BudgetUsed, recRes.Steps[1].Coverage)
+		}
+	})
+
+	// (2) & (3) ErrUnverifiedIntentExists records real blocking key AND reconcile preserves BudgetExceeded.
+	t.Run("blocking_intent_key_and_budget_exceeded_reconcile", func(t *testing.T) {
+		const blockingKey = "reflex:preexisting:blk-t1"
+		_, err := eng.store.BeginWriteIntent(model.WriteIntentRecord{
+			Key:      blockingKey,
+			OpID:     "prior-op",
+			TargetID: "blk-t1",
+			Action:   string(model.ActionTaskComplete),
+			Status:   model.WorkIntentPendingDispatch,
+		})
+		if err != nil {
+			t.Fatalf("BeginWriteIntent: %v", err)
+		}
+		if err := eng.store.MarkWriteIntentDispatched(blockingKey); err != nil {
+			t.Fatalf("MarkWriteIntentDispatched: %v", err)
+		}
+
+		// Run hits MaxRecords=5 on step 0 (setting BudgetExceeded=true) AND hits ErrUnverifiedIntentExists on step 1.
+		res, execErr := eng.ExecuteTemporaryReflex(context.Background(), owner, model.TemporaryReflexRequest{
+			RequestID:   "req-blocking-and-budget",
+			Mode:        model.ReflexModePTC,
+			Workspace:   "proj-dorothy",
+			ErrorPolicy: model.ReflexContinueIndependent,
+			Budget:      model.ReflexBudget{MaxRecords: 5, MaxExpandedSteps: 10},
+			Steps: []model.ReflexStep{
+				{ID: "p1", Op: model.ActionTaskList, Paginate: &model.ReflexPagination{PageSize: 10, MaxPages: 1}},
+				{ID: "complete_blk", Op: model.ActionTaskComplete, TargetID: "blk-t1"},
+			},
+		})
+		if execErr != nil {
+			t.Fatalf("ExecuteTemporaryReflex failed: %v", execErr)
+		}
+		if res.Status != model.ReflexRunPendingVerification || !res.BudgetUsed.BudgetExceeded {
+			t.Fatalf("expected pending_verification with BudgetExceeded=true, got status=%s budget=%+v", res.Status, res.BudgetUsed)
+		}
+		if res.Steps[1].WriteIntentKey != blockingKey {
+			t.Fatalf("expected blocking intent key %q, got %q", blockingKey, res.Steps[1].WriteIntentKey)
+		}
+
+		// Confirm the real blocking intent (simulating external verification) and reconnect.
+		if err := eng.store.ConfirmWriteIntent(blockingKey, "verified-external"); err != nil {
+			t.Fatalf("ConfirmWriteIntent: %v", err)
+		}
+		reconn, rErr := eng.GetOrVerifyTemporaryReflexRun(context.Background(), owner, "req-blocking-and-budget")
+		if rErr != nil {
+			t.Fatalf("GetOrVerifyTemporaryReflexRun: %v", rErr)
+		}
+		if reconn.Steps[1].Status != model.ReflexStepSucceeded {
+			t.Fatalf("expected step 1 reconciled to succeeded via blocking key, got %+v", reconn.Steps[1])
+		}
+		// Must stay ReflexRunIncomplete because BudgetExceeded was true!
+		if reconn.Status != model.ReflexRunIncomplete {
+			t.Fatalf("expected reconciled run to preserve BudgetExceeded -> incomplete, got %q", reconn.Status)
+		}
+	})
+
+	// (4) transform & foreach honor expose_result: false and return_steps filtering.
+	t.Run("transform_and_foreach_honor_expose_result_and_return_steps", func(t *testing.T) {
+		hide := false
+		res, execErr := eng.ExecuteTemporaryReflex(context.Background(), owner, model.TemporaryReflexRequest{
+			Mode:        model.ReflexModePTC,
+			Workspace:   "proj-dorothy",
+			ReturnSteps: []string{"final_sum"},
+			Steps: []model.ReflexStep{
+				{ID: "p1", Op: model.ActionTaskList, Paginate: &model.ReflexPagination{PageSize: 50, MaxPages: 2}},
+				{
+					ID:           "mid_fe",
+					Kind:         model.ReflexStepKindForEach,
+					Op:           model.ActionTaskGet,
+					ExposeResult: &hide,
+					ForEach:      &model.ReflexForEachSpec{From: "p1", TargetField: "id", MaxItems: 30},
+				},
+				{
+					ID:   "mid_tx",
+					Kind: model.ReflexStepKindTransform,
+					Transform: &model.ReflexTransformSpec{
+						From:         "mid_fe",
+						SelectFields: []string{"id", "status", "failure_reason"},
+					},
+				},
+				{
+					ID:   "final_sum",
+					Kind: model.ReflexStepKindTransform,
+					Transform: &model.ReflexTransformSpec{
+						From:        "mid_tx",
+						GroupBy:     "failure_reason",
+						SummaryOnly: true,
+					},
+				},
+			},
+		})
+		if execErr != nil || res.Status != model.ReflexRunSucceeded {
+			t.Fatalf("expose_result/return_steps plan failed: res=%+v err=%v", res, execErr)
+		}
+		if res.Steps[0].Data != nil || res.Steps[1].Data != nil || res.Steps[2].Data != nil {
+			t.Fatalf("expected non-returned steps to hide Data: s0=%v s1=%v s2=%v", res.Steps[0].Data, res.Steps[1].Data, res.Steps[2].Data)
+		}
+		if res.Steps[3].Data == nil {
+			t.Fatalf("expected final_sum in ReturnSteps to expose Data")
+		}
+	})
+
+	// (5) Dry-run task.list checks params.workspace AND Paginate.StartCursor starts at cursor page.
+	t.Run("dry_run_task_list_workspace_and_start_cursor", func(t *testing.T) {
+		branchScope := model.DefaultSegmentScope(model.SegmentRoleBranch, "proj-dorothy", "")
+		_, _ = eng.Auth().IssueSegmentAttempt("seg-dry", "att-1", branchScope)
+		branchCaller := model.CallerIdentity{
+			Kind:      model.CallerSegmentAttempt,
+			ID:        "seg-dry/att-1",
+			SegmentID: "seg-dry",
+			AttemptID: "att-1",
+			Scope:     branchScope,
+			Workspace: "proj-dorothy",
+		}
+
+		// Dry-run with unauthorized params.workspace must fail with workspace_out_of_scope.
+		dryRes, dryErr := eng.ExecuteTemporaryReflex(context.Background(), branchCaller, model.TemporaryReflexRequest{
+			Mode:   model.ReflexModePTC,
+			DryRun: true,
+			Steps: []model.ReflexStep{
+				{ID: "bad_list", Op: model.ActionTaskList, Params: json.RawMessage(`{"workspace":"proj-other"}`)},
+			},
+		})
+		if dryErr != nil {
+			t.Fatalf("dry run unexpected top-level error: %v", dryErr)
+		}
+		if dryRes.Status != model.ReflexRunFailed || dryRes.Steps[0].Status != model.ReflexStepFailed || dryRes.Steps[0].ErrorCode != "workspace_out_of_scope" {
+			t.Fatalf("expected dry-run task.list with unauthorized params.workspace to fail workspace_out_of_scope, got %+v", dryRes)
+		}
+
+		// Paginate with StartCursor="page:3" (page_size=10 out of 30 tasks -> should read page 3 = t-21..t-30 only!).
+		show := true
+		curRes, curErr := eng.ExecuteTemporaryReflex(context.Background(), owner, model.TemporaryReflexRequest{
+			Mode:      model.ReflexModePTC,
+			Workspace: "proj-dorothy",
+			Steps: []model.ReflexStep{
+				{
+					ID:           "from_p3",
+					Op:           model.ActionTaskList,
+					ExposeResult: &show,
+					Paginate:     &model.ReflexPagination{PageSize: 10, MaxPages: 5, StartCursor: "page:3"},
+				},
+			},
+		})
+		if curErr != nil || curRes.Status != model.ReflexRunSucceeded {
+			t.Fatalf("StartCursor pagination failed: res=%+v err=%v", curRes, curErr)
+		}
+		listResp := curRes.Steps[0].Data.(model.TaskListResponse)
+		if len(listResp.Items) != 10 || listResp.Items[0].ID != "t-21" || listResp.Items[9].ID != "t-30" {
+			t.Fatalf("expected StartCursor=page:3 to return t-21..t-30 (10 items), got len=%d first=%v", len(listResp.Items), listResp.Items)
+		}
+		if curRes.Steps[0].Coverage == nil || curRes.Steps[0].Coverage.PagesRead != 1 {
+			t.Fatalf("expected 1 page read from page:3, got %+v", curRes.Steps[0].Coverage)
+		}
+	})
+}
