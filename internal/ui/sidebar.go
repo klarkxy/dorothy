@@ -215,6 +215,7 @@ type SidebarManager struct {
 	bindings          map[string]*ViewBinding
 	activeAppID       string
 	narrowShowingSide bool
+	wideLayoutMode    bool
 	drawerOpen        bool
 	activeSelection   *ViewSelectionRef
 	pendingDraftQuote *ViewSelectionRef
@@ -237,11 +238,12 @@ func NewSidebarManager(backend WebViewBackend) *SidebarManager {
 		backend = UnavailableWebViewBackend{}
 	}
 	m := &SidebarManager{
-		backend:  backend,
-		catalog:  make(map[string]SideAppDescriptor),
-		panels:   make(map[string]*SideAppPanel),
-		bindings: make(map[string]*ViewBinding),
-		nowFn:    time.Now,
+		backend:        backend,
+		catalog:        make(map[string]SideAppDescriptor),
+		panels:         make(map[string]*SideAppPanel),
+		bindings:       make(map[string]*ViewBinding),
+		wideLayoutMode: true,
+		nowFn:          time.Now,
 	}
 	for _, desc := range BuiltinSampleApps() {
 		m.catalog[desc.AppID] = desc.clone()
@@ -974,6 +976,15 @@ func (m *SidebarManager) CloseAll() {
 	}
 }
 
+// SetWideLayoutMode synchronizes whether the host window is currently wide enough
+// (>= wideSplitBreakpoint) to render the side App alongside chat, or in narrow
+// single-column mode where visibility depends on narrowShowingSide.
+func (m *SidebarManager) SetWideLayoutMode(wide bool) {
+	m.mu.Lock()
+	m.wideLayoutMode = wide
+	m.mu.Unlock()
+}
+
 // BackToChat returns to the main conversation thread in narrow-screen mode
 // while keeping all open side Apps and their per-view state intact (V2-08, V2-14).
 func (m *SidebarManager) BackToChat() {
@@ -1121,7 +1132,9 @@ func (m *SidebarManager) AttachActiveSelectionToDraft() bool {
 	return true
 }
 
-// ClearPendingDraftQuote removes the attached draft quote without sending.
+// ClearPendingDraftQuote removes the attached draft quote without sending,
+// and synchronously clears matching activeSelection / panel.Selection so the
+// UI selection pill stays consistent with WebViewObserver's dismissed state.
 func (m *SidebarManager) ClearPendingDraftQuote() {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -1129,6 +1142,12 @@ func (m *SidebarManager) ClearPendingDraftQuote() {
 		dismissed := *m.pendingDraftQuote
 		viewID := dismissed.ViewID
 		m.pendingDraftQuote = nil
+		if m.activeSelection != nil && m.activeSelection.ViewID == viewID {
+			m.activeSelection = nil
+		}
+		if panel := m.findPanelByViewIDLocked(viewID); panel != nil && panel.Selection != nil && panel.Selection.ViewID == viewID {
+			panel.Selection = nil
+		}
 		if m.observer != nil {
 			m.observer.dismissSelectionRef(viewID, &dismissed)
 		}
