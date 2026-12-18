@@ -355,6 +355,8 @@ func (e *Engine) registerIPCRoutes(mux *http.ServeMux) {
 			e.invokeHTTPAction(w, r, caller, model.ActionDreamTrigger, "", nil, http.StatusOK, true)
 		}))
 	}
+
+	e.registerCapabilityRoutes(mux)
 }
 
 func (e *Engine) handleIPCHealth(w http.ResponseWriter, r *http.Request) {
