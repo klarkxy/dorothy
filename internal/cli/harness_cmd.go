@@ -493,6 +493,11 @@ func handleModelCmd(ctx context.Context, args []string, global ClientConfig, std
 				}
 			}
 		}
+		if ev, ok, err := parseOptionalInt64(global.ExpectedVersion, "expected-version"); err != nil {
+			return usageErr(stderr, err)
+		} else if ok {
+			body.ExpectedVersion = &ev
+		}
 		path := "/v1/harnesses/" + url.PathEscape(body.HarnessID) + "/models/" + url.PathEscape(body.ModelID) + "/policy"
 		return callAndPrint(ctx, global, http.MethodPost, path, body, stdout, stderr)
 

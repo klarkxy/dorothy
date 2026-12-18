@@ -12,6 +12,7 @@ import (
 
 	"dorothy/internal/acpclient"
 	"dorothy/internal/model"
+	"dorothy/internal/storage"
 )
 
 const (
@@ -346,9 +347,32 @@ func (e *Engine) EvaluateModelInvocation(
 	policy, hasPolicy := e.GetHarnessPolicy(normHarness)
 
 	// Legacy unconfigured harness mode: when no HarnessPolicy has been created or
-	// probed for this harness yet, preserve Phase 1/P2-04/P2-07 defaults unless
-	// explicit hard constraints fail.
+	// probed for this harness yet, preserve Phase 1/P2-04/P2-07 defaults EXCEPT
+	// explicit hard cost/data-scope constraints, which MUST fail closed because
+	// an unconfigured harness cannot prove compliance (V2-58).
 	if !hasPolicy {
+		if constraints != nil {
+			if reqScope := strings.TrimSpace(constraints.RequiredDataScope); reqScope != "" {
+				return model.ModelPolicyDecision{
+					Allowed:   false,
+					Code:      "data_scope_denied",
+					Reason:    fmt.Sprintf("harness %q has no configured policy declaring support for required data scope %q", normHarness, reqScope),
+					HarnessID: normHarness,
+					ModelID:   mid,
+					Purpose:   purpose,
+				}
+			}
+			if constraints.ForbidPaid {
+				return model.ModelPolicyDecision{
+					Allowed:   false,
+					Code:      "cost_limit_denied",
+					Reason:    fmt.Sprintf("harness %q has no configured policy proving model %q is non-paid", normHarness, mid),
+					HarnessID: normHarness,
+					ModelID:   mid,
+					Purpose:   purpose,
+				}
+			}
+		}
 		return model.ModelPolicyDecision{
 			Allowed:   true,
 			HarnessID: normHarness,
@@ -402,10 +426,19 @@ func (e *Engine) EvaluateModelInvocation(
 			dec.Reason = fmt.Sprintf("harness %q does not permit required data scope %q", normHarness, reqScope)
 			return dec
 		}
-		if rule.DataScope != "" && rule.DataScope != reqScope && !slices.Contains(rule.AllowedDataScopes, reqScope) {
+		if rule.DataScope != "" {
+			if rule.DataScope != reqScope && !slices.Contains(rule.AllowedDataScopes, reqScope) {
+				dec.Allowed = false
+				dec.Code = "data_scope_denied"
+				dec.Reason = fmt.Sprintf("model %q on harness %q (data_scope=%q) does not satisfy required data scope %q", mid, normHarness, rule.DataScope, reqScope)
+				return dec
+			}
+		} else if !slices.Contains(rule.AllowedDataScopes, reqScope) && !slices.Contains(policy.AllowedDataScopes, reqScope) {
+			// Fail closed: an unlabelled model on a harness without an explicit matching data scope
+			// cannot satisfy a RequiredDataScope constraint!
 			dec.Allowed = false
 			dec.Code = "data_scope_denied"
-			dec.Reason = fmt.Sprintf("model %q on harness %q (data_scope=%q) does not satisfy required data scope %q", mid, normHarness, rule.DataScope, reqScope)
+			dec.Reason = fmt.Sprintf("model %q on harness %q has no declared data scope satisfying required data scope %q", mid, normHarness, reqScope)
 			return dec
 		}
 	}
@@ -811,18 +844,25 @@ func (e *Engine) EnforcePolicyRevocation(harnessID string) {
 		checkModel := firstNonEmptyString(seg.ActualModel, seg.Model, cfg.Harness.Model)
 		dec := e.EvaluateModelInvocation(normID, checkModel, model.CallPurposeMainChat, nil, seg.SegmentID, "", nil)
 		if !dec.Allowed {
+			// Unconditionally bump driverEpoch and revoke attempt credentials OUTSIDE
+			// acpMu.TryLock() so an active deliverTurn sitting between NewSession and Prompt
+			// is fenced off and CANNOT send a Prompt to the revoked model (V2-59).
+			newEpoch := e.driverEpoch.Add(1)
+			if seg.SegmentID != "" && e.auth != nil {
+				e.auth.RevokeAttempt(seg.SegmentID, "")
+			}
+			e.cancelTurnForOlderEpoch(newEpoch)
 			e.cancelCurrentTurn()
 			if e.acpMu.TryLock() {
 				if e.acpClient != nil {
-					if seg.SegmentID != "" && e.auth != nil {
-						e.auth.RevokeAttempt(seg.SegmentID, "")
-					}
 					_ = e.closeACPClientLocked()
 				}
 				e.acpMu.Unlock()
 			}
 			if e.store != nil {
 				_, _ = e.updateSegmentState(func(st *model.SegmentState) {
+					st.DriverEpoch = newEpoch
+					st.ACPSessionID = ""
 					st.ModelVerificationStatus = model.VerifyStatusPolicyBlocked
 					st.ModelVerificationReason = dec.Reason
 					st.WaitingReason = dec.Reason
@@ -847,13 +887,16 @@ func (e *Engine) EnforcePolicyRevocation(harnessID string) {
 				purpose := segmentTurnPurpose(node)
 				dec := e.EvaluateModelInvocation(nh, nm, purpose, node.ModelAuthGrant, node.SegmentID, node.TaskID, nil)
 				if !dec.Allowed {
+					if e.auth != nil {
+						e.auth.RevokeAttempt(node.SegmentID, "")
+					}
 					_, _ = e.cancelSegmentSlotTurn(node.SegmentID)
 					_ = e.closeSegmentSlot(node.SegmentID)
-					node.ModelVerificationStatus = model.VerifyStatusPolicyBlocked
-					node.ModelVerificationReason = dec.Reason
-					node.WaitingReason = dec.Reason
-					node.UpdatedAt = e.now().UTC()
-					_, _ = e.store.SaveSegmentNode(node)
+					_, _ = e.store.UpdateSegmentModelStateAtomic(node.SegmentID, storage.SegmentModelStatePatch{
+						ModelVerificationStatus: model.VerifyStatusPolicyBlocked,
+						ModelVerificationReason: dec.Reason,
+						WaitingReason:           dec.Reason,
+					})
 				}
 			}
 		}
@@ -1124,6 +1167,23 @@ func policyWidensPermissions(before, after model.HarnessPolicy) bool {
 	if before.AllowPaid != nil && !*before.AllowPaid && (after.AllowPaid == nil || *after.AllowPaid) {
 		return true
 	}
+	// Harness-level data-scope widening: clearing AllowedDataScopes or adding new scopes
+	// that were not previously permitted widens data-destination authorization.
+	if len(before.AllowedDataScopes) > 0 {
+		if len(after.AllowedDataScopes) == 0 {
+			return true
+		}
+		for _, scope := range after.AllowedDataScopes {
+			if !slices.Contains(before.AllowedDataScopes, scope) {
+				return true
+			}
+		}
+	} else if len(after.AllowedDataScopes) > 0 {
+		// Adding explicit data scopes on a previously unlabelled harness widens eligibility
+		// for requests specifying RequiredDataScope.
+		return true
+	}
+
 	keys := make(map[string]struct{}, len(before.Models)+len(after.Models))
 	for k := range before.Models {
 		keys[k] = struct{}{}
@@ -1136,6 +1196,25 @@ func policyWidensPermissions(before, after model.HarnessPolicy) bool {
 		aEff := model.EvaluateEffectiveModelPermission(after, mid)
 		if (!bEff.AllowUse && aEff.AllowUse) || (!bEff.AllowAutonomous && aEff.AllowAutonomous) {
 			return true
+		}
+		bRule := before.Models[mid]
+		aRule := after.Models[mid]
+		// Flipping Paid: true -> false relaxes cost restrictions.
+		if bRule.Paid && !aRule.Paid {
+			return true
+		}
+		// Mutating or clearing a model's declared DataScope can bypass data-scope limits.
+		if bRule.DataScope != aRule.DataScope {
+			return true
+		}
+		// Clearing or adding any per-model AllowedDataScopes widens data-scope matching.
+		if len(bRule.AllowedDataScopes) > 0 && len(aRule.AllowedDataScopes) == 0 {
+			return true
+		}
+		for _, scope := range aRule.AllowedDataScopes {
+			if !slices.Contains(bRule.AllowedDataScopes, scope) {
+				return true
+			}
 		}
 	}
 	return false
@@ -1157,11 +1236,15 @@ func (e *Engine) UpdateHarnessPolicy(
 	if normID == "" {
 		return nil, &ActionExecError{Status: http.StatusBadRequest, Code: "invalid_request", Message: "harness_id is required"}
 	}
+
+	e.configWriteMu.Lock()
 	if req.ExpectedVersion != nil && *req.ExpectedVersion != e.ConfigVersion() {
+		curVer := e.ConfigVersion()
+		e.configWriteMu.Unlock()
 		return nil, &ActionExecError{
 			Status:  http.StatusConflict,
 			Code:    "version_conflict",
-			Message: fmt.Sprintf("config version conflict: expected v%d, current v%d", *req.ExpectedVersion, e.ConfigVersion()),
+			Message: fmt.Sprintf("config version conflict: expected v%d, current v%d", *req.ExpectedVersion, curVer),
 		}
 	}
 
@@ -1178,6 +1261,7 @@ func (e *Engine) UpdateHarnessPolicy(
 	var modeDiff *model.PolicyModeSwitchDiff
 	if req.Mode != nil {
 		if !req.Mode.IsValid() {
+			e.configWriteMu.Unlock()
 			return nil, &ActionExecError{
 				Status:  http.StatusBadRequest,
 				Code:    "invalid_policy_mode",
@@ -1186,6 +1270,7 @@ func (e *Engine) UpdateHarnessPolicy(
 		}
 		if req.DryRun {
 			_, diff := model.PreviewPolicyModeSwitch(next, *req.Mode)
+			e.configWriteMu.Unlock()
 			return diff, nil
 		}
 		if *req.Mode != next.Mode && len(next.Models) > 0 && len(req.Models) == 0 {
@@ -1240,6 +1325,7 @@ func (e *Engine) UpdateHarnessPolicy(
 				temp := model.CloneHarnessPolicy(next)
 				temp.Models[mid] = rule
 				if !model.EvaluateEffectiveModelPermission(temp, mid).AllowUse {
+					e.configWriteMu.Unlock()
 					return nil, &ActionExecError{
 						Status:  http.StatusBadRequest,
 						Code:    "invalid_policy",
@@ -1264,6 +1350,7 @@ func (e *Engine) UpdateHarnessPolicy(
 	next.UpdatedAt = now
 
 	if !isOwnerCaller(e.standalone, caller) && policyWidensPermissions(before, next) {
+		e.configWriteMu.Unlock()
 		return nil, &ActionExecError{
 			Status:  http.StatusForbidden,
 			Code:    "owner_approval_required",
@@ -1272,6 +1359,7 @@ func (e *Engine) UpdateHarnessPolicy(
 	}
 
 	if req.DryRun {
+		e.configWriteMu.Unlock()
 		return map[string]any{"harness_id": normID, "policy": next, "dry_run": true}, nil
 	}
 
@@ -1282,8 +1370,11 @@ func (e *Engine) UpdateHarnessPolicy(
 	updatedCfg.HarnessPolicies[normID] = next
 
 	if err := e.applyConfigUpdateWithMeta(updatedCfg, caller.SourceLabel(), "immediate", "harness_policy_updated", []string{"harness_policies." + normID}, 0); err != nil {
+		e.configWriteMu.Unlock()
 		return nil, &ActionExecError{Status: http.StatusInternalServerError, Code: "config_error", Message: err.Error()}
 	}
+	ver := e.ConfigVersion()
+	e.configWriteMu.Unlock()
 
 	// Immediately enforce any tightened or revoked permissions across main and active segments (V2-59).
 	e.EnforcePolicyRevocation(normID)
@@ -1306,7 +1397,7 @@ func (e *Engine) UpdateHarnessPolicy(
 	resp := map[string]any{
 		"harness_id": normID,
 		"policy":     next,
-		"version":    e.ConfigVersion(),
+		"version":    ver,
 	}
 	if modeDiff != nil {
 		resp["mode_switch_diff"] = modeDiff
@@ -1333,7 +1424,8 @@ func (e *Engine) UpdateModelPolicy(
 		return nil, &ActionExecError{Status: http.StatusBadRequest, Code: "invalid_request", Message: "harness_id and model_id are required"}
 	}
 	return e.UpdateHarnessPolicy(caller, hid, model.HarnessPolicySetRequest{
-		HarnessID: hid,
+		HarnessID:       hid,
+		ExpectedVersion: req.ExpectedVersion,
 		Models: map[string]model.ModelPolicyPatch{
 			mid: {
 				AllowUse:          req.AllowUse,
@@ -1353,8 +1445,11 @@ func (e *Engine) RollbackConfig(caller model.CallerIdentity, req model.ConfigRol
 	if req.TargetVersion <= 0 {
 		return model.ConfigView{}, &ActionExecError{Status: http.StatusBadRequest, Code: "invalid_request", Message: "target_version must be >= 1"}
 	}
+
+	e.configWriteMu.Lock()
 	curVer := e.ConfigVersion()
 	if req.ExpectedVersion != nil && *req.ExpectedVersion != curVer {
+		e.configWriteMu.Unlock()
 		return model.ConfigView{}, &ActionExecError{
 			Status:  http.StatusConflict,
 			Code:    "version_conflict",
@@ -1371,6 +1466,7 @@ func (e *Engine) RollbackConfig(caller model.CallerIdentity, req model.ConfigRol
 		}
 	}
 	if target == nil {
+		e.configWriteMu.Unlock()
 		return model.ConfigView{}, &ActionExecError{
 			Status:  http.StatusNotFound,
 			Code:    "not_found",
@@ -1382,6 +1478,7 @@ func (e *Engine) RollbackConfig(caller model.CallerIdentity, req model.ConfigRol
 	// Rollback MUST NEVER restore revoked model permissions or revoked credentials!
 	dec := e.EvaluateModelInvocation(string(target.Config.Harness), target.Config.Model, model.CallPurposeMainChat, nil, "", "", nil)
 	if !dec.Allowed {
+		e.configWriteMu.Unlock()
 		return model.ConfigView{}, &ActionExecError{
 			Status:  http.StatusForbidden,
 			Code:    "rollback_policy_denied",
@@ -1407,8 +1504,10 @@ func (e *Engine) RollbackConfig(caller model.CallerIdentity, req model.ConfigRol
 
 	changedFields, effective := diffConfigFields(current, next)
 	if err := e.applyConfigUpdateWithMeta(next, caller.SourceLabel(), effective, "config_rollback", changedFields, target.Version); err != nil {
+		e.configWriteMu.Unlock()
 		return model.ConfigView{}, &ActionExecError{Status: http.StatusInternalServerError, Code: "config_error", Message: err.Error()}
 	}
+	e.configWriteMu.Unlock()
 	return e.BuildConfigView("main"), nil
 }
 
@@ -1418,8 +1517,11 @@ func (e *Engine) ResetConfig(caller model.CallerIdentity, req model.ConfigResetR
 	if len(req.Keys) == 0 {
 		return model.ConfigView{}, &ActionExecError{Status: http.StatusBadRequest, Code: "invalid_request", Message: "at least one config key is required"}
 	}
+
+	e.configWriteMu.Lock()
 	curVer := e.ConfigVersion()
 	if req.ExpectedVersion != nil && *req.ExpectedVersion != curVer {
+		e.configWriteMu.Unlock()
 		return model.ConfigView{}, &ActionExecError{
 			Status:  http.StatusConflict,
 			Code:    "version_conflict",
@@ -1456,6 +1558,7 @@ func (e *Engine) ResetConfig(caller model.CallerIdentity, req model.ConfigResetR
 		case "effort":
 			next.Harness.Effort = def.Harness.Effort
 		default:
+			e.configWriteMu.Unlock()
 			return model.ConfigView{}, &ActionExecError{
 				Status:  http.StatusBadRequest,
 				Code:    "invalid_config_key",
@@ -1466,6 +1569,7 @@ func (e *Engine) ResetConfig(caller model.CallerIdentity, req model.ConfigResetR
 
 	dec := e.EvaluateModelInvocation(string(next.Harness.Kind), next.Harness.Model, model.CallPurposeMainChat, nil, "", "", nil)
 	if !dec.Allowed {
+		e.configWriteMu.Unlock()
 		return model.ConfigView{}, &ActionExecError{
 			Status:  http.StatusForbidden,
 			Code:    "model_policy_denied",
@@ -1475,11 +1579,14 @@ func (e *Engine) ResetConfig(caller model.CallerIdentity, req model.ConfigResetR
 
 	changedFields, effective := diffConfigFields(current, next)
 	if len(changedFields) == 0 {
+		e.configWriteMu.Unlock()
 		return e.BuildConfigView("main"), nil
 	}
 	if err := e.applyConfigUpdateWithMeta(next, caller.SourceLabel(), effective, "config_reset", changedFields, 0); err != nil {
+		e.configWriteMu.Unlock()
 		return model.ConfigView{}, &ActionExecError{Status: http.StatusInternalServerError, Code: "config_error", Message: err.Error()}
 	}
+	e.configWriteMu.Unlock()
 	return e.BuildConfigView("main"), nil
 }
 
@@ -1703,6 +1810,10 @@ func (e *Engine) executeHarnessPolicyAction(
 		}
 		if in.HarnessID == "" {
 			in.HarnessID = targetID
+		}
+		if in.ExpectedVersion == nil && req.ExpectedVersion != nil {
+			v := *req.ExpectedVersion
+			in.ExpectedVersion = &v
 		}
 		res, execErr := e.UpdateModelPolicy(caller, in.HarnessID, in.ModelID, in)
 		if execErr != nil {

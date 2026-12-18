@@ -472,6 +472,24 @@ func (e *Engine) deliverTurn(ctx context.Context, triggerKind, msgID, text strin
 		e.clearActiveTurn()
 	}()
 
+	// Final TOCTOU barrier right before Prompt: if policy was revoked or driverEpoch
+	// bumped while NewSession/setup held acpMu (before turnCancel was registered),
+	// abort cleanly with ZERO Prompt calls to the revoked or superseded model (V2-59).
+	if reDec := e.EvaluateModelInvocation(string(cfg.Harness.Kind), effectiveActualModel, model.CallPurposeMainChat, nil, seg.SegmentID, "", nil); !reDec.Allowed {
+		if intentKey != "" && e.store != nil {
+			_ = e.store.CancelWriteIntent(intentKey, "policy_revoked_before_prompt")
+		}
+		_ = e.closeACPClientLocked()
+		return fmt.Errorf("%w: %s", ErrModelPolicyBlocked, reDec.Reason)
+	}
+	if e.driverEpoch.Load() != turnEpoch {
+		if intentKey != "" && e.store != nil {
+			_ = e.store.CancelWriteIntent(intentKey, "stale_driver_epoch_before_prompt")
+		}
+		_ = e.closeACPClientLocked()
+		return errStaleBeforeDispatch
+	}
+
 	var replyBuf strings.Builder
 	var replyRunes int
 	var thoughtBuf strings.Builder

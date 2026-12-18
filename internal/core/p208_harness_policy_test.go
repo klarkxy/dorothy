@@ -13,6 +13,7 @@ import (
 
 	"dorothy/internal/acpclient"
 	"dorothy/internal/model"
+	"dorothy/internal/storage"
 )
 
 // p208MockRunner is a deterministic fake ACP SessionRunner implementing both
@@ -1215,3 +1216,455 @@ func TestP208_V2_59_SilentFallbackUnresolvedDefaultAndZeroRequestRevocation(t *t
 		t.Fatalf("revoked neon-good still must have 0 new requests after repair, got %d", after-promptsAtRevocation)
 	}
 }
+
+// TestP208_VerifierRegressions covers all 4 findings from verifier review (#89):
+// 1. policyWidensPermissions blocks non-owner widening of AllowedDataScopes/Paid/DataScope.
+// 2. EvaluateModelInvocation fails closed on RequiredDataScope/ForbidPaid when !hasPolicy or unlabelled.
+// 3. UpdateSegmentModelStateAtomic preserves concurrent Takeover/SteerQueue/Seal transitions.
+// 4. CmdUpdateConfig enforces EvaluateModelInvocation & ActionModelPolicySet enforces ExpectedVersion.
+func TestP208_VerifierRegressions(t *testing.T) {
+	dataDir := t.TempDir()
+	cfg := model.DefaultConfig(dataDir)
+	cfg.Dream.Enabled = false
+	cfg.Harness.Kind = model.HarnessClaude
+	cfg.Harness.Model = "neon-safe"
+	cfg.HarnessPolicies = map[string]model.HarnessPolicy{
+		"claude": {
+			HarnessID:              "claude",
+			Mode:                   model.PolicyModeAllowlist,
+			DefaultAllowAutonomous: false,
+			AllowedDataScopes:      []string{"local_only"},
+			Models: map[string]model.ModelPermissionRule{
+				"neon-safe": {
+					ModelID:          "neon-safe",
+					AllowUse:         boolPtr(true),
+					AllowAutonomous:  boolPtr(true),
+					DataScope:        "local_only",
+					PresentInCatalog: true,
+				},
+				"neon-paid": {
+					ModelID:           "neon-paid",
+					AllowUse:          boolPtr(true),
+					AllowAutonomous:   boolPtr(true),
+					Paid:              true,
+					DataScope:         "external_cloud",
+					AllowedDataScopes: []string{"external_cloud"},
+					PresentInCatalog:  true,
+				},
+				"neon-banned": {
+					ModelID:          "neon-banned",
+					AllowUse:         boolPtr(false),
+					PresentInCatalog: true,
+				},
+			},
+		},
+		"unlabelled-cli": {
+			HarnessID: "unlabelled-cli",
+			Mode:      model.PolicyModeAllowAll,
+			Models: map[string]model.ModelPermissionRule{
+				"mystery": {ModelID: "mystery", AllowUse: boolPtr(true), AllowAutonomous: boolPtr(true), PresentInCatalog: true},
+			},
+		},
+	}
+
+	inNewSession := make(chan struct{}, 1)
+	releaseNewSession := make(chan struct{})
+	eng, err := NewEngine(EngineOptions{
+		Config: cfg,
+		NewACPClient: func() acpclient.SessionRunner {
+			return &p208MockRunner{
+				onNewSession: func(cwd, modelID, effort string) (string, acpclient.ProbeResult, error) {
+					select {
+					case inNewSession <- struct{}{}:
+						<-releaseNewSession
+					default:
+					}
+					return "sess-ver", acpclient.ProbeResult{CurrentModel: modelID, CurrentEffort: effort}, nil
+				},
+			}
+		},
+		Browser: &fakeBrowser{},
+	})
+	if err != nil {
+		t.Fatalf("NewEngine: %v", err)
+	}
+	if err := eng.Start(context.Background()); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	defer eng.Close()
+
+	owner := model.CallerIdentity{Kind: model.CallerOwnerClient, ID: "owner"}
+
+	// (1) Non-owner caller with AllowConfigWrite attempting to widen data scopes or relax Paid/DataScope MUST fail!
+	mainNode, _, _ := eng.store.ResolveSegmentOrRef("main")
+	delegatedScope := model.DefaultSegmentScope(model.SegmentRoleMain, "", "")
+	delegatedScope.AllowConfigWrite = true
+	delegatedScope.AllowedActions = append(delegatedScope.AllowedActions, model.ActionHarnessPolicySet, model.ActionModelPolicySet)
+	grant, err := eng.auth.IssueSegmentAttempt(mainNode.SegmentID, "att-delegated", delegatedScope)
+	if err != nil {
+		t.Fatalf("IssueSegmentAttempt: %v", err)
+	}
+	nonOwner := model.CallerIdentity{
+		Kind:      model.CallerSegmentAttempt,
+		ID:        grant.SegmentID + "/" + grant.AttemptID,
+		SegmentID: grant.SegmentID,
+		AttemptID: grant.AttemptID,
+		Scope:     grant.Scope,
+	}
+
+	// 1a. Clearing AllowedDataScopes
+	if _, execErr := eng.UpdateHarnessPolicy(nonOwner, "claude", model.HarnessPolicySetRequest{
+		ClearAllowedDataScopes: true,
+	}); execErr == nil || execErr.Code != "owner_approval_required" {
+		t.Fatalf("expected owner_approval_required on ClearAllowedDataScopes, got %v", execErr)
+	}
+	// 1b. Expanding AllowedDataScopes with new scope
+	if _, execErr := eng.UpdateHarnessPolicy(nonOwner, "claude", model.HarnessPolicySetRequest{
+		AllowedDataScopes: []string{"local_only", "external_cloud"},
+	}); execErr == nil || execErr.Code != "owner_approval_required" {
+		t.Fatalf("expected owner_approval_required on expanding AllowedDataScopes, got %v", execErr)
+	}
+	// 1c. Flipping Paid: true -> false
+	if _, execErr := eng.UpdateModelPolicy(nonOwner, "claude", "neon-paid", model.ModelPolicySetRequest{
+		Paid: boolPtr(false),
+	}); execErr == nil || execErr.Code != "owner_approval_required" {
+		t.Fatalf("expected owner_approval_required on Paid true->false, got %v", execErr)
+	}
+	// 1d. Mutating DataScope external_cloud -> local_only
+	if _, execErr := eng.UpdateModelPolicy(nonOwner, "claude", "neon-paid", model.ModelPolicySetRequest{
+		DataScope: strPtr("local_only"),
+	}); execErr == nil || execErr.Code != "owner_approval_required" {
+		t.Fatalf("expected owner_approval_required on DataScope mutation, got %v", execErr)
+	}
+	// 1e. Expanding per-model AllowedDataScopes
+	if _, execErr := eng.UpdateModelPolicy(nonOwner, "claude", "neon-paid", model.ModelPolicySetRequest{
+		AllowedDataScopes: []string{"external_cloud", "local_only"},
+	}); execErr == nil || execErr.Code != "owner_approval_required" {
+		t.Fatalf("expected owner_approval_required on per-model AllowedDataScopes expansion, got %v", execErr)
+	}
+
+	// (2) EvaluateModelInvocation fails closed on RequiredDataScope & ForbidPaid when !hasPolicy or unlabelled!
+	if dec := eng.EvaluateModelInvocation("no-policy-cli", "m1", model.CallPurposeMainChat, nil, "", "", &model.ModelInvocationConstraints{
+		RequiredDataScope: "local_only",
+	}); dec.Allowed || dec.Code != "data_scope_denied" {
+		t.Fatalf("expected data_scope_denied for !hasPolicy with RequiredDataScope, got %+v", dec)
+	}
+	if dec := eng.EvaluateModelInvocation("no-policy-cli", "m1", model.CallPurposeMainChat, nil, "", "", &model.ModelInvocationConstraints{
+		ForbidPaid: true,
+	}); dec.Allowed || dec.Code != "cost_limit_denied" {
+		t.Fatalf("expected cost_limit_denied for !hasPolicy with ForbidPaid, got %+v", dec)
+	}
+	if dec := eng.EvaluateModelInvocation("unlabelled-cli", "mystery", model.CallPurposeMainChat, nil, "", "", &model.ModelInvocationConstraints{
+		RequiredDataScope: "local_only",
+	}); dec.Allowed || dec.Code != "data_scope_denied" {
+		t.Fatalf("expected data_scope_denied for unlabelled model without explicit AllowedDataScopes, got %+v", dec)
+	}
+	// Explicitly labelled claude/neon-safe (DataScope="local_only") MUST succeed!
+	if dec := eng.EvaluateModelInvocation("claude", "neon-safe", model.CallPurposeMainChat, nil, "", "", &model.ModelInvocationConstraints{
+		RequiredDataScope: "local_only",
+	}); !dec.Allowed {
+		t.Fatalf("expected claude/neon-safe to satisfy RequiredDataScope=local_only, got %+v", dec)
+	}
+
+	// (3) Concurrent Takeover + SteerQueue during ExecuteSegmentTurn I/O MUST NOT be clobbered by UpdateSegmentModelStateAtomic!
+	forkResp, _, forkErr := eng.ForkSegmentWithGrant(context.Background(), owner, model.SegmentForkRequest{
+		ParentSegmentID: "main",
+		BranchRef:       "branch/concurrent-verify",
+		Role:            model.SegmentRoleBranch,
+		Harness:         model.HarnessClaude,
+		Model:           "neon-safe",
+	})
+	if forkErr != nil {
+		t.Fatalf("ForkSegmentWithGrant: %v", forkErr)
+	}
+	segID := forkResp.Segment.SegmentID
+
+	turnDone := make(chan error, 1)
+	go func() {
+		_, err := eng.ExecuteSegmentTurn(context.Background(), segID, "hello concurrent")
+		turnDone <- err
+	}()
+	// Wait until NewSession is mid-flight, then concurrently steer and take over the segment!
+	<-inNewSession
+	if _, sErr := eng.SteerSegment(context.Background(), owner, model.SegmentSteerRequest{
+		TargetSegmentID: segID,
+		Text:            "concurrent steer must survive",
+	}); sErr != nil {
+		t.Fatalf("concurrent SteerSegment: %v", sErr)
+	}
+	if _, tErr := eng.TakeoverSegment(owner, model.SegmentControlRequest{
+		SegmentID:       segID,
+		ExpectedVersion: int64Ptr(1),
+		Reason:          "concurrent takeover must survive",
+	}); tErr != nil {
+		t.Fatalf("concurrent TakeoverSegment: %v", tErr)
+	}
+	close(releaseNewSession)
+	if err := <-turnDone; err != nil {
+		t.Fatalf("ExecuteSegmentTurn: %v", err)
+	}
+	latestNode, ok, err := eng.store.GetSegmentNode(segID)
+	if err != nil || !ok {
+		t.Fatalf("GetSegmentNode: %v (ok=%v)", err, ok)
+	}
+	if !latestNode.TakenOver || latestNode.ControlVersion < 2 {
+		t.Fatalf("concurrent Takeover was clobbered by model state update: %+v", latestNode)
+	}
+	if len(latestNode.SteerQueue) != 1 || latestNode.SteerQueue[0].Text != "concurrent steer must survive" || latestNode.SteerQueue[0].Status != model.SteerStatusConsumed {
+		t.Fatalf("concurrent SteerQueue was clobbered or not consumed: %+v", latestNode.SteerQueue)
+	}
+	if latestNode.ModelVerificationStatus != model.VerifyStatusVerified {
+		t.Fatalf("expected VerifyStatusVerified recorded atomically, got %q", latestNode.ModelVerificationStatus)
+	}
+	// Also verify UpdateSegmentModelStateAtomic skips terminal (sealed) segments cleanly.
+	if _, sealErr := eng.SealSegment(owner, model.SegmentSealRequest{SegmentID: segID, Summary: "done"}); sealErr != nil {
+		t.Fatalf("SealSegment: %v", sealErr)
+	}
+	if _, aErr := eng.store.UpdateSegmentModelStateAtomic(segID, storage.SegmentModelStatePatch{
+		ModelVerificationStatus: model.VerifyStatusPolicyBlocked,
+	}); !errors.Is(aErr, storage.ErrSegmentSealed) {
+		t.Fatalf("expected ErrSegmentSealed on terminal segment atomic patch, got %v", aErr)
+	}
+
+	// (4a) CmdUpdateConfig MUST enforce EvaluateModelInvocation policy check!
+	badCfg := eng.getConfig()
+	badCfg.Harness.Model = "neon-banned"
+	if err := eng.Send(model.Command{Kind: model.CmdUpdateConfig, Config: &badCfg}); !errors.Is(err, ErrModelPolicyBlocked) {
+		t.Fatalf("expected ErrModelPolicyBlocked from CmdUpdateConfig on banned model, got %v", err)
+	}
+	if eng.getConfig().Harness.Model != "neon-safe" {
+		t.Fatalf("CmdUpdateConfig mutated model despite policy block: %q", eng.getConfig().Harness.Model)
+	}
+
+	// (4b) ActionModelPolicySet MUST enforce ExpectedVersion!
+	staleVer := eng.ConfigVersion() + 99
+	if _, execErr := eng.ExecuteAction(context.Background(), owner, model.ActionInvokeRequest{
+		Action:          model.ActionModelPolicySet,
+		TargetID:        "claude",
+		ExpectedVersion: &staleVer,
+		Params: mustMarshalParams(t, model.ModelPolicySetRequest{
+			HarnessID: "claude",
+			ModelID:   "neon-safe",
+			AllowUse:  boolPtr(true),
+		}),
+	}); execErr == nil || execErr.Status != http.StatusConflict || execErr.Code != "version_conflict" {
+		t.Fatalf("expected 409 version_conflict on ActionModelPolicySet with stale ExpectedVersion, got %v", execErr)
+	}
+}
+
+// TestP208_Verifier2Regressions covers all 3 findings from verifier-2 review (#90):
+// 1. Revocation racing while deliverTurn/ExecuteSegmentTurn is between NewSession and Prompt (0 Prompts sent!).
+// 2. Concurrent ExpectedVersion writes serialized by configWriteMu (exactly 1 wins, rest get 409).
+// 3. ExecuteSegmentTurn classifies quota/auth errors into RecordHarnessAvailability & maps ErrModelApplyFailed.
+func TestP208_Verifier2Regressions(t *testing.T) {
+	dataDir := t.TempDir()
+	cfg := model.DefaultConfig(dataDir)
+	cfg.Dream.Enabled = false
+	cfg.Harness.Kind = model.HarnessClaude
+	cfg.Harness.Model = "neon-race"
+	cfg.HarnessPolicies = map[string]model.HarnessPolicy{
+		"claude": {
+			HarnessID: "claude",
+			Mode:      model.PolicyModeAllowlist,
+			Models: map[string]model.ModelPermissionRule{
+				"neon-race":  {ModelID: "neon-race", AllowUse: boolPtr(true), AllowAutonomous: boolPtr(true), PresentInCatalog: true},
+				"neon-apply": {ModelID: "neon-apply", AllowUse: boolPtr(true), AllowAutonomous: boolPtr(true), PresentInCatalog: true},
+				"neon-quota": {ModelID: "neon-quota", AllowUse: boolPtr(true), AllowAutonomous: boolPtr(true), PresentInCatalog: true},
+			},
+		},
+	}
+
+	var promptsOnRevoked atomic.Int32
+	inMainNewSession := make(chan struct{}, 1)
+	releaseMainNewSession := make(chan struct{})
+	inSegNewSession := make(chan struct{}, 1)
+	releaseSegNewSession := make(chan struct{})
+	var stage atomic.Int32 // 1 = main race, 2 = seg race, 3 = apply fail, 4 = quota fail
+
+	eng, err := NewEngine(EngineOptions{
+		Config: cfg,
+		NewACPClient: func() acpclient.SessionRunner {
+			return &p208MockRunner{
+				onNewSession: func(cwd, modelID, effort string) (string, acpclient.ProbeResult, error) {
+					switch stage.Load() {
+					case 1:
+						select {
+						case inMainNewSession <- struct{}{}:
+							<-releaseMainNewSession
+						default:
+						}
+					case 2:
+						select {
+						case inSegNewSession <- struct{}{}:
+							<-releaseSegNewSession
+						default:
+						}
+					case 3:
+						return "", acpclient.ProbeResult{}, acpclient.ErrModelApplyFailed
+					}
+					return "sess-v2-" + modelID, acpclient.ProbeResult{CurrentModel: modelID, CurrentEffort: effort}, nil
+				},
+				onPrompt: func(ctx context.Context, sessionID, text string, onEvent func(model.TurnEvent)) (string, error) {
+					if stage.Load() == 1 || stage.Load() == 2 {
+						promptsOnRevoked.Add(1)
+					}
+					if stage.Load() == 4 {
+						return "", errors.New("HTTP 429 insufficient_quota on branch")
+					}
+					if onEvent != nil {
+						onEvent(model.TurnEvent{Type: model.TurnEventTextDelta, Text: "ok"})
+					}
+					return "end_turn", nil
+				},
+			}
+		},
+		Browser: &fakeBrowser{},
+	})
+	if err != nil {
+		t.Fatalf("NewEngine: %v", err)
+	}
+	if err := eng.Start(context.Background()); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	defer eng.Close()
+
+	owner := model.CallerIdentity{Kind: model.CallerOwnerClient, ID: "owner"}
+
+	// (1a) Revocation racing while deliverTurn holds acpMu inside NewSession (before turnCancel is set):
+	// driverEpoch MUST bump unconditionally and deliverTurn MUST abort before client.Prompt!
+	stage.Store(1)
+	epochBefore := eng.DriverEpoch()
+	if err := eng.Send(model.Command{Kind: model.CmdSendMessage, Text: "racing main turn"}); err != nil {
+		t.Fatalf("Send main: %v", err)
+	}
+	<-inMainNewSession
+	if _, execErr := eng.UpdateModelPolicy(owner, "claude", "neon-race", model.ModelPolicySetRequest{
+		AllowUse: boolPtr(false),
+	}); execErr != nil {
+		t.Fatalf("revoke neon-race mid-NewSession: %v", execErr)
+	}
+	if eng.DriverEpoch() <= epochBefore {
+		t.Fatalf("expected EnforcePolicyRevocation to bump driverEpoch unconditionally, before=%d after=%d", epochBefore, eng.DriverEpoch())
+	}
+	close(releaseMainNewSession)
+
+	deadline := time.Now().Add(3 * time.Second)
+	for eng.Snapshot().Status.WaitingQueue < 1 {
+		if time.Now().After(deadline) {
+			t.Fatalf("expected revoked main turn parked in WaitingQueue, status=%+v", eng.Snapshot().Status)
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	if got := promptsOnRevoked.Load(); got != 0 {
+		t.Fatalf("deliverTurn dispatched %d Prompt(s) after mid-NewSession revocation, want 0", got)
+	}
+
+	// (1b) Revocation racing while ExecuteSegmentTurn is mid-NewSession: 0 Prompts dispatched!
+	if _, execErr := eng.UpdateModelPolicy(owner, "claude", "neon-race", model.ModelPolicySetRequest{
+		AllowUse:        boolPtr(true),
+		AllowAutonomous: boolPtr(true),
+	}); execErr != nil {
+		t.Fatalf("re-enable neon-race: %v", execErr)
+	}
+	forkResp, _, forkErr := eng.ForkSegmentWithGrant(context.Background(), owner, model.SegmentForkRequest{
+		ParentSegmentID: "main",
+		BranchRef:       "branch/revoke-race",
+		Role:            model.SegmentRoleBranch,
+		Harness:         model.HarnessClaude,
+		Model:           "neon-race",
+	})
+	if forkErr != nil {
+		t.Fatalf("ForkSegmentWithGrant: %v", forkErr)
+	}
+	stage.Store(2)
+	segTurnErrCh := make(chan error, 1)
+	go func() {
+		_, err := eng.ExecuteSegmentTurn(context.Background(), forkResp.Segment.SegmentID, "racing branch turn")
+		segTurnErrCh <- err
+	}()
+	<-inSegNewSession
+	if _, execErr := eng.UpdateModelPolicy(owner, "claude", "neon-race", model.ModelPolicySetRequest{
+		AllowUse: boolPtr(false),
+	}); execErr != nil {
+		t.Fatalf("revoke neon-race mid-segment-NewSession: %v", execErr)
+	}
+	close(releaseSegNewSession)
+	if segErr := <-segTurnErrCh; !errors.Is(segErr, ErrModelPolicyBlocked) {
+		t.Fatalf("expected ErrModelPolicyBlocked on mid-NewSession segment revocation, got %v", segErr)
+	}
+	if got := promptsOnRevoked.Load(); got != 0 {
+		t.Fatalf("ExecuteSegmentTurn dispatched %d Prompt(s) after mid-NewSession revocation, want 0", got)
+	}
+
+	// (2) Concurrent ActionConfigSet with identical ExpectedVersion -> strictly 1 succeeds, rest get 409!
+	curVer := eng.ConfigVersion()
+	const racers = 6
+	var wg sync.WaitGroup
+	var succeeded atomic.Int32
+	var conflicted atomic.Int32
+	for i := 0; i < racers; i++ {
+		wg.Add(1)
+		fs := 13 + i
+		go func(fontSize int) {
+			defer wg.Done()
+			_, eErr := eng.ExecuteAction(context.Background(), owner, model.ActionInvokeRequest{
+				Action:          model.ActionConfigSet,
+				ExpectedVersion: &curVer,
+				Params:          mustMarshalParams(t, model.ConfigSetRequest{FontSize: intPtr(fontSize)}),
+			})
+			if eErr == nil {
+				succeeded.Add(1)
+			} else if eErr.Status == http.StatusConflict && eErr.Code == "version_conflict" {
+				conflicted.Add(1)
+			} else {
+				t.Errorf("unexpected error from racing config.set: %v", eErr)
+			}
+		}(fs)
+	}
+	wg.Wait()
+	if succeeded.Load() != 1 || conflicted.Load() != racers-1 {
+		t.Fatalf("expected exactly 1 success and %d version conflicts, got ok=%d conflict=%d", racers-1, succeeded.Load(), conflicted.Load())
+	}
+
+	// (3a) ExecuteSegmentTurn maps ErrModelApplyFailed -> ErrModelVerificationFailed + VerifyStatusMismatch!
+	stage.Store(3)
+	forkApply, _, forkErr := eng.ForkSegmentWithGrant(context.Background(), owner, model.SegmentForkRequest{
+		ParentSegmentID: "main",
+		BranchRef:       "branch/apply-fail",
+		Role:            model.SegmentRoleBranch,
+		Harness:         model.HarnessClaude,
+		Model:           "neon-apply",
+	})
+	if forkErr != nil {
+		t.Fatalf("ForkSegmentWithGrant(apply-fail): %v", forkErr)
+	}
+	if _, err := eng.ExecuteSegmentTurn(context.Background(), forkApply.Segment.SegmentID, "fail apply"); !errors.Is(err, ErrModelVerificationFailed) {
+		t.Fatalf("expected ErrModelVerificationFailed on ErrModelApplyFailed in ExecuteSegmentTurn, got %v", err)
+	}
+	nodeApply, _, _ := eng.store.GetSegmentNode(forkApply.Segment.SegmentID)
+	if nodeApply.ModelVerificationStatus != model.VerifyStatusMismatch {
+		t.Fatalf("expected VerifyStatusMismatch on branch node, got %q", nodeApply.ModelVerificationStatus)
+	}
+
+	// (3b) ExecuteSegmentTurn records AvailabilityQuotaExhausted and wraps ErrQuotaExhausted!
+	stage.Store(4)
+	forkQuota, _, forkErr := eng.ForkSegmentWithGrant(context.Background(), owner, model.SegmentForkRequest{
+		ParentSegmentID: "main",
+		BranchRef:       "branch/quota-fail",
+		Role:            model.SegmentRoleBranch,
+		Harness:         model.HarnessClaude,
+		Model:           "neon-quota",
+	})
+	if forkErr != nil {
+		t.Fatalf("ForkSegmentWithGrant(quota-fail): %v", forkErr)
+	}
+	if _, err := eng.ExecuteSegmentTurn(context.Background(), forkQuota.Segment.SegmentID, "hit quota"); !errors.Is(err, ErrQuotaExhausted) {
+		t.Fatalf("expected ErrQuotaExhausted from ExecuteSegmentTurn, got %v", err)
+	}
+	avail, _, _ := eng.GetHarnessAvailability("claude")
+	if avail != model.AvailabilityQuotaExhausted {
+		t.Fatalf("expected RecordHarnessAvailability(claude, quota_exhausted), got %q", avail)
+	}
+}
+
+

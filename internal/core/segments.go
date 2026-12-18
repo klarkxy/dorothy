@@ -263,14 +263,15 @@ func (e *Engine) ExecuteSegmentTurn(ctx context.Context, segmentID, prompt strin
 	turnPurpose := segmentTurnPurpose(node)
 	preDec := e.EvaluateModelInvocation(string(harnessCfg.Kind), harnessCfg.Model, turnPurpose, node.ModelAuthGrant, node.SegmentID, node.TaskID, nil)
 	if !preDec.Allowed {
-		node.RequestedHarness = harnessCfg.Kind
-		node.RequestedModel = harnessCfg.Model
-		node.RequestedEffort = harnessCfg.Effort
-		node.ModelVerificationStatus = model.VerifyStatusPolicyBlocked
-		node.ModelVerificationReason = preDec.Reason
-		node.WaitingReason = preDec.Reason
-		node.UpdatedAt = e.now().UTC()
-		_, _ = e.store.SaveSegmentNode(node)
+		_, _ = e.store.UpdateSegmentModelStateAtomic(node.SegmentID, storage.SegmentModelStatePatch{
+			SetRequested:            true,
+			RequestedHarness:        harnessCfg.Kind,
+			RequestedModel:          harnessCfg.Model,
+			RequestedEffort:         harnessCfg.Effort,
+			ModelVerificationStatus: model.VerifyStatusPolicyBlocked,
+			ModelVerificationReason: preDec.Reason,
+			WaitingReason:           preDec.Reason,
+		})
 		if preDec.Code == "model_autonomous_forbidden" {
 			return model.HistoryMessage{}, fmt.Errorf("%w: %s", ErrModelAutonomousForbidden, preDec.Reason)
 		}
@@ -312,11 +313,41 @@ func (e *Engine) ExecuteSegmentTurn(ctx context.Context, segmentID, prompt strin
 			DoroRestricted: true,
 		}); err != nil {
 			_ = newClient.Close()
+			avail, availReason := ClassifyDriverError(err)
+			e.RecordHarnessAvailability(string(harnessCfg.Kind), avail, availReason)
+			if avail == model.AvailabilityQuotaExhausted {
+				_, _ = e.store.UpdateSegmentModelStateAtomic(node.SegmentID, storage.SegmentModelStatePatch{
+					ModelVerificationStatus: node.ModelVerificationStatus,
+					WaitingReason:           availReason,
+				})
+				return model.HistoryMessage{}, fmt.Errorf("%w: %v", ErrQuotaExhausted, err)
+			}
 			return model.HistoryMessage{}, fmt.Errorf("%w: %v", ErrDriverUnavailable, err)
 		}
 		newSessID, sErr := newClient.NewSession(ctx, cwd, harnessCfg.Model, harnessCfg.Effort)
 		if sErr != nil {
 			_ = newClient.Close()
+			avail, availReason := ClassifyDriverError(sErr)
+			e.RecordHarnessAvailability(string(harnessCfg.Kind), avail, availReason)
+			if errors.Is(sErr, acpclient.ErrModelApplyFailed) {
+				_, _ = e.store.UpdateSegmentModelStateAtomic(node.SegmentID, storage.SegmentModelStatePatch{
+					SetRequested:            true,
+					RequestedHarness:        harnessCfg.Kind,
+					RequestedModel:          harnessCfg.Model,
+					RequestedEffort:         harnessCfg.Effort,
+					ModelVerificationStatus: model.VerifyStatusMismatch,
+					ModelVerificationReason: sErr.Error(),
+					WaitingReason:           sErr.Error(),
+				})
+				return model.HistoryMessage{}, fmt.Errorf("%w: %v", ErrModelVerificationFailed, sErr)
+			}
+			if avail == model.AvailabilityQuotaExhausted {
+				_, _ = e.store.UpdateSegmentModelStateAtomic(node.SegmentID, storage.SegmentModelStatePatch{
+					ModelVerificationStatus: node.ModelVerificationStatus,
+					WaitingReason:           availReason,
+				})
+				return model.HistoryMessage{}, fmt.Errorf("%w: %v", ErrQuotaExhausted, sErr)
+			}
 			return model.HistoryMessage{}, sErr
 		}
 
@@ -355,25 +386,30 @@ func (e *Engine) ExecuteSegmentTurn(ctx context.Context, segmentID, prompt strin
 		node.TaskID,
 		nil,
 	)
-	node.RequestedHarness = harnessCfg.Kind
-	node.RequestedModel = harnessCfg.Model
-	node.RequestedEffort = harnessCfg.Effort
-	node.ActualHarness = harnessCfg.Kind
-	node.ActualModel = firstNonEmptyString(actualModel, harnessCfg.Model)
-	node.ActualEffort = firstNonEmptyString(actualEffort, harnessCfg.Effort)
-	node.ModelVerificationStatus = vStatus
-	node.ModelVerificationReason = vReason
+	effectiveActualModel := firstNonEmptyString(actualModel, harnessCfg.Model)
+	patch := storage.SegmentModelStatePatch{
+		SetRequested:            true,
+		RequestedHarness:        harnessCfg.Kind,
+		RequestedModel:          harnessCfg.Model,
+		RequestedEffort:         harnessCfg.Effort,
+		SetActual:               true,
+		ActualHarness:           harnessCfg.Kind,
+		ActualModel:             effectiveActualModel,
+		ActualEffort:            firstNonEmptyString(actualEffort, harnessCfg.Effort),
+		ModelVerificationStatus: vStatus,
+		ModelVerificationReason: vReason,
+	}
 	if vErr != nil {
-		node.WaitingReason = vReason
-		node.UpdatedAt = e.now().UTC()
-		_, _ = e.store.SaveSegmentNode(node)
+		patch.WaitingReason = vReason
+		_, _ = e.store.UpdateSegmentModelStateAtomic(node.SegmentID, patch)
 		_ = e.closeSegmentSlot(node.SegmentID)
 		return model.HistoryMessage{}, vErr
 	}
-	node.WaitingReason = ""
-	node.UpdatedAt = e.now().UTC()
-	if saved, sErr := e.store.SaveSegmentNode(node); sErr == nil {
+	if saved, sErr := e.store.UpdateSegmentModelStateAtomic(node.SegmentID, patch); sErr == nil {
 		node = saved
+	} else if errors.Is(sErr, storage.ErrSegmentSealed) {
+		_ = e.closeSegmentSlot(node.SegmentID)
+		return model.HistoryMessage{}, storage.ErrSegmentSealed
 	}
 
 	turnCtx, turnCancel := context.WithCancel(ctx)
@@ -393,6 +429,23 @@ func (e *Engine) ExecuteSegmentTurn(ctx context.Context, segmentID, prompt strin
 		slot.activeTools = nil
 		slot.stateMu.Unlock()
 	}()
+
+	// Final TOCTOU barrier right before Prompt: verify slot liveness and live policy
+	// after registering turnCancel so concurrent EnforcePolicyRevocation cannot race
+	// past NewSession and dispatch a Prompt to a revoked model (V2-59).
+	slot.stateMu.RLock()
+	slotStillLive := slot.acpClient == client && client.Alive()
+	slot.stateMu.RUnlock()
+	if !slotStillLive {
+		return model.HistoryMessage{}, fmt.Errorf("%w: segment slot closed before prompt", ErrModelPolicyBlocked)
+	}
+	if reDec := e.EvaluateModelInvocation(string(harnessCfg.Kind), effectiveActualModel, turnPurpose, node.ModelAuthGrant, node.SegmentID, node.TaskID, nil); !reDec.Allowed {
+		_ = e.closeSegmentSlot(node.SegmentID)
+		if reDec.Code == "model_autonomous_forbidden" {
+			return model.HistoryMessage{}, fmt.Errorf("%w: %s", ErrModelAutonomousForbidden, reDec.Reason)
+		}
+		return model.HistoryMessage{}, fmt.Errorf("%w: %s", ErrModelPolicyBlocked, reDec.Reason)
+	}
 
 	var replyBuf strings.Builder
 	var replyRunes int
@@ -465,8 +518,22 @@ func (e *Engine) ExecuteSegmentTurn(ctx context.Context, segmentID, prompt strin
 		}
 	})
 	if promptErr != nil {
+		if !errors.Is(promptErr, context.Canceled) {
+			avail, availReason := ClassifyDriverError(promptErr)
+			if avail == model.AvailabilityQuotaExhausted || avail == model.AvailabilityUnauthenticated {
+				e.RecordHarnessAvailability(string(harnessCfg.Kind), avail, availReason)
+				_, _ = e.store.UpdateSegmentModelStateAtomic(node.SegmentID, storage.SegmentModelStatePatch{
+					ModelVerificationStatus: vStatus,
+					WaitingReason:           availReason,
+				})
+				if avail == model.AvailabilityQuotaExhausted {
+					return model.HistoryMessage{}, fmt.Errorf("%w: %v", ErrQuotaExhausted, promptErr)
+				}
+			}
+		}
 		return model.HistoryMessage{}, promptErr
 	}
+	e.RecordHarnessAvailability(string(harnessCfg.Kind), model.AvailabilityAvailable, "")
 
 	replyText := strings.TrimSpace(replyBuf.String())
 	if replyText == "" {

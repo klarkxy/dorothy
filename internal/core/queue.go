@@ -246,13 +246,15 @@ func (e *Engine) turnWorkerLoop(ctx context.Context) {
 
 			seq, seqErr := storage.ParseQueueSeq(item.ID)
 			procErr := e.processQueueItem(ctx, item)
+			if isWaitingDriverError(procErr) {
+				// Park any remaining pending inference items BEFORE finalizing/parking
+				// seq so a concurrent NotifyDriverAvailable() observing seq in
+				// QueueWaitingDriver can never have its newly resumed item re-parked.
+				_, _ = e.store.ParkPendingMatching(isInferenceQueueItem, procErr.Error())
+			}
 			e.finalizeQueueItem(ctx, seq, seqErr, procErr)
 
 			if isWaitingDriverError(procErr) {
-				// Park any pending inference items behind the unavailable/blocked driver so
-				// they stay in FIFO order and do not spin until the owner repairs config/policy.
-				_, _ = e.store.ParkPendingMatching(isInferenceQueueItem, procErr.Error())
-				e.emitStatusChanged()
 				break
 			}
 			if procErr == nil {
