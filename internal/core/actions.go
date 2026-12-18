@@ -167,8 +167,13 @@ func (e *Engine) ExecuteAction(ctx context.Context, caller model.CallerIdentity,
 		return model.ActionInvokeResponse{}, fromAuthError(authErr)
 	}
 
+	if bodyAuthErr := e.authorizeBodyWorkspace(caller, req.Action, targetWS, req.Params); bodyAuthErr != nil {
+		return model.ActionInvokeResponse{}, bodyAuthErr
+	}
+
 	if spec.Mutating && strings.TrimSpace(req.ClientID) != "" && strings.TrimSpace(req.RequestID) != "" {
 		res, _, replayed, execErr := e.executeIdempotent(
+			caller,
 			req.ClientID,
 			req.RequestID,
 			string(req.Action),
@@ -207,6 +212,70 @@ func (e *Engine) ExecuteAction(ctx context.Context, caller model.CallerIdentity,
 	}
 
 	return e.executeAuthorizedAction(ctx, caller, spec, req, targetID, targetWS)
+}
+
+// authorizeBodyWorkspace enforces workspace scope checks for actions whose target
+// workspace is specified in req.Params BEFORE any idempotency ledger lookup (Gemini #4).
+func (e *Engine) authorizeBodyWorkspace(caller model.CallerIdentity, action model.ActionName, headerWS string, rawParams json.RawMessage) *ActionExecError {
+	if e.callerAllowsWorkspace(caller, "__unrestricted_probe__") {
+		return nil
+	}
+	switch action {
+	case model.ActionTaskCreate:
+		var in model.TaskCreateRequest
+		if err := decodeRawParams(rawParams, &in, true); err != nil {
+			return err
+		}
+		if strings.TrimSpace(in.RootPath) != "" {
+			return &ActionExecError{Status: http.StatusForbidden, Code: "workspace_out_of_scope", Message: "workspace-restricted caller cannot bind arbitrary root_path"}
+		}
+		wsID := strings.TrimSpace(in.WorkspaceID)
+		if wsID == "" {
+			wsID = strings.TrimSpace(headerWS)
+		}
+		if !e.callerAllowsWorkspace(caller, wsID) {
+			return &ActionExecError{Status: http.StatusForbidden, Code: "workspace_out_of_scope", Message: "task workspace is outside caller scope"}
+		}
+	case model.ActionWorkspaceResolve:
+		var in model.WorkspaceResolveRequest
+		if err := decodeRawParams(rawParams, &in, true); err != nil {
+			return err
+		}
+		if wsID := strings.TrimSpace(in.WorkspaceID); wsID != "" && !e.callerAllowsWorkspace(caller, wsID) {
+			return &ActionExecError{Status: http.StatusForbidden, Code: "workspace_out_of_scope", Message: "workspace is outside caller scope"}
+		}
+		if strings.TrimSpace(in.WorkspaceID) == "" && strings.TrimSpace(in.RootPath) != "" {
+			noCreate := false
+			in.CreateIfMissing = &noCreate
+			ws, _, err := e.store.ResolveOrCreateWorkspace(in)
+			if err != nil {
+				return translateStorageError(err)
+			}
+			if !e.callerAllowsWorkspace(caller, ws.ID) {
+				return &ActionExecError{Status: http.StatusForbidden, Code: "workspace_out_of_scope", Message: "resolved workspace is outside caller scope"}
+			}
+		}
+	case model.ActionBranchAdvance:
+		var in model.BranchAdvanceRequest
+		if err := decodeRawParams(rawParams, &in, true); err != nil {
+			return err
+		}
+		existing, found, err := e.store.GetBranch(in.BranchRef)
+		if err != nil {
+			return translateStorageError(err)
+		}
+		effWS := strings.TrimSpace(in.WorkspaceID)
+		if effWS == "" && found {
+			effWS = strings.TrimSpace(existing.WorkspaceID)
+		}
+		if !e.callerAllowsWorkspace(caller, effWS) {
+			return &ActionExecError{Status: http.StatusForbidden, Code: "workspace_out_of_scope", Message: "branch workspace is outside caller scope"}
+		}
+		if found && !e.callerAllowsWorkspace(caller, strings.TrimSpace(existing.WorkspaceID)) {
+			return &ActionExecError{Status: http.StatusForbidden, Code: "workspace_out_of_scope", Message: "existing branch workspace is outside caller scope"}
+		}
+	}
+	return nil
 }
 
 func (e *Engine) executeAuthorizedAction(
