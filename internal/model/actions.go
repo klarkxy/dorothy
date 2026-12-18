@@ -1,0 +1,460 @@
+package model
+
+import (
+	"encoding/json"
+	"slices"
+	"sort"
+	"strings"
+	"time"
+)
+
+// RestrictedCallerEnv marks managed Agent subprocesses so doro never falls
+// back to reading <data-dir>/ipc.json when credentials are missing or cleared.
+const RestrictedCallerEnv = "DORO_RESTRICTED"
+
+// WithoutRestrictedEnv strips owner and data-directory discovery variables
+// from managed Agent subprocess environments (D134, V2-70).
+func WithoutRestrictedEnv(env []string) []string {
+	out := make([]string, 0, len(env))
+	for _, entry := range env {
+		k, _, _ := strings.Cut(entry, "=")
+		switch {
+		case strings.EqualFold(k, LocalOwnerTokenEnv),
+			strings.EqualFold(k, "DORO_HOME"),
+			strings.EqualFold(k, "DOROTHY_HOME"):
+			continue
+		default:
+			out = append(out, entry)
+		}
+	}
+	return out
+}
+
+type ActionName string
+
+const (
+	ActionList             ActionName = "action.list"
+	ActionStatusGet        ActionName = "status.get"
+	ActionAgentList        ActionName = "agent.list"
+	ActionConfigGet        ActionName = "config.get"
+	ActionConfigSet        ActionName = "config.set"
+	ActionHistoryRecent    ActionName = "history.recent"
+	ActionHistorySearch    ActionName = "history.search"
+	ActionHistoryGet       ActionName = "history.get"
+	ActionAgreementList    ActionName = "agreement.list"
+	ActionAgreementAdd     ActionName = "agreement.add"
+	ActionAgreementRemove  ActionName = "agreement.remove"
+	ActionCognitionList    ActionName = "cognition.list"
+	ActionCognitionHistory ActionName = "cognition.history"
+	ActionCognitionAdd     ActionName = "cognition.add"
+	ActionCognitionUpdate  ActionName = "cognition.update"
+	ActionCognitionRemove  ActionName = "cognition.remove"
+	ActionReminderList     ActionName = "reminder.list"
+	ActionReminderAdd      ActionName = "reminder.add"
+	ActionReminderPause    ActionName = "reminder.pause"
+	ActionReminderResume   ActionName = "reminder.resume"
+	ActionReminderDelete   ActionName = "reminder.delete"
+	ActionTaskGet          ActionName = "task.get"
+	ActionTaskReport       ActionName = "task.report"
+	ActionTaskComplete     ActionName = "task.complete"
+	ActionBrowserAction    ActionName = "browser.action"
+	ActionSegmentRotate    ActionName = "segment.rotate"
+	ActionDreamTrigger     ActionName = "dream.trigger"
+	ActionDreamCandidate   ActionName = "dream.candidate"
+)
+
+type RetryClass string
+
+const (
+	RetryIdempotentRead  RetryClass = "idempotent_read"
+	RetryIdempotentWrite RetryClass = "idempotent_write"
+	RetryNonIdempotent   RetryClass = "non_idempotent"
+)
+
+// ActionSpec is the single declarative definition of a doro action shared across
+// CLI discovery/help, HTTP IPC, App views, Batch/PTC, and reflex rules (D132, D135).
+type ActionSpec struct {
+	Name        ActionName `json:"name"`
+	Object      string     `json:"object"`
+	Summary     string     `json:"summary"`
+	CLIUsage    string     `json:"cli_usage,omitempty"`
+	HTTPMethod  string     `json:"http_method"`
+	HTTPPath    string     `json:"http_path"`
+	Mutating    bool       `json:"mutating"`
+	Retry       RetryClass `json:"retry"`
+	ResultLimit int        `json:"result_limit,omitempty"`
+}
+
+var builtinActions = []ActionSpec{
+	{Name: ActionList, Object: "action", Summary: "List permitted doro actions for current caller", CLIUsage: "doro actions", HTTPMethod: "GET", HTTPPath: "/v1/actions", Mutating: false, Retry: RetryIdempotentRead, ResultLimit: 64},
+	{Name: ActionStatusGet, Object: "status", Summary: "Read Core runtime, segment, and memory counts", CLIUsage: "doro status", HTTPMethod: "GET", HTTPPath: "/v1/status", Mutating: false, Retry: RetryIdempotentRead},
+	{Name: ActionAgentList, Object: "agent", Summary: "List discovered local ACP harnesses and models", HTTPMethod: "GET", HTTPPath: "/v1/agents", Mutating: false, Retry: RetryIdempotentRead, ResultLimit: 64},
+	{Name: ActionConfigGet, Object: "config", Summary: "Read redacted Core configuration", CLIUsage: "doro config get", HTTPMethod: "GET", HTTPPath: "/v1/config", Mutating: false, Retry: RetryIdempotentRead},
+	{Name: ActionConfigSet, Object: "config", Summary: "Update Core configuration with secret redaction", CLIUsage: "doro config set [--theme <t>] [--font-size <n>] [--address <a>] [--harness <h>] [--model <m>] [--effort <e>]", HTTPMethod: "POST", HTTPPath: "/v1/config", Mutating: true, Retry: RetryIdempotentWrite},
+	{Name: ActionHistoryRecent, Object: "history", Summary: "Read recent conversation turns within allowed scope", CLIUsage: "doro history recent [--limit N]", HTTPMethod: "GET", HTTPPath: "/v1/history/recent", Mutating: false, Retry: RetryIdempotentRead, ResultLimit: 200},
+	{Name: ActionHistorySearch, Object: "history", Summary: "Search conversation history within allowed scope", CLIUsage: "doro history search <query> [--limit N]", HTTPMethod: "GET", HTTPPath: "/v1/history/search", Mutating: false, Retry: RetryIdempotentRead, ResultLimit: 200},
+	{Name: ActionHistoryGet, Object: "history", Summary: "Fetch a history message by ID within allowed scope", CLIUsage: "doro history get <msg-id>", HTTPMethod: "GET", HTTPPath: "/v1/history/msg/{id}", Mutating: false, Retry: RetryIdempotentRead},
+	{Name: ActionAgreementList, Object: "agreement", Summary: "List active or all master agreements", CLIUsage: "doro agreement list [--all]", HTTPMethod: "GET", HTTPPath: "/v1/agreements", Mutating: false, Retry: RetryIdempotentRead, ResultLimit: 200},
+	{Name: ActionAgreementAdd, Object: "agreement", Summary: "Record a standing agreement backed by a verified master message", CLIUsage: "doro agreement add --source-msg <id> (--text <text> | --stdin | --file <path> | --json-stdin)", HTTPMethod: "POST", HTTPPath: "/v1/agreements", Mutating: true, Retry: RetryNonIdempotent},
+	{Name: ActionAgreementRemove, Object: "agreement", Summary: "Deactivate an agreement by ID", CLIUsage: "doro agreement remove --id <id>", HTTPMethod: "POST", HTTPPath: "/v1/agreements/{id}/remove", Mutating: true, Retry: RetryIdempotentWrite},
+	{Name: ActionCognitionList, Object: "cognition", Summary: "List active or all cognitions within scope", CLIUsage: "doro cognition list [--all]", HTTPMethod: "GET", HTTPPath: "/v1/cognitions", Mutating: false, Retry: RetryIdempotentRead, ResultLimit: 200},
+	{Name: ActionCognitionHistory, Object: "cognition", Summary: "Read version history of a cognition", CLIUsage: "doro cognition history --id <id>", HTTPMethod: "GET", HTTPPath: "/v1/cognitions/{id}/history", Mutating: false, Retry: RetryIdempotentRead, ResultLimit: 200},
+	{Name: ActionCognitionAdd, Object: "cognition", Summary: "Add a versioned cognition entry", CLIUsage: "doro cognition add (--text <text> | --stdin | --file <path> | --json-stdin) [--reason <r>] [--pinned]", HTTPMethod: "POST", HTTPPath: "/v1/cognitions", Mutating: true, Retry: RetryNonIdempotent},
+	{Name: ActionCognitionUpdate, Object: "cognition", Summary: "Update or pin an existing cognition entry", CLIUsage: "doro cognition update --id <id> (--text <text> | --stdin | --file <path> | --json-stdin) [--reason <r>]", HTTPMethod: "POST", HTTPPath: "/v1/cognitions/{id}", Mutating: true, Retry: RetryNonIdempotent},
+	{Name: ActionCognitionRemove, Object: "cognition", Summary: "Deactivate a cognition entry", CLIUsage: "doro cognition remove --id <id>", HTTPMethod: "POST", HTTPPath: "/v1/cognitions/{id}/remove", Mutating: true, Retry: RetryIdempotentWrite},
+	{Name: ActionReminderList, Object: "reminder", Summary: "List scheduled reminders", CLIUsage: "doro reminder list [--all]", HTTPMethod: "GET", HTTPPath: "/v1/reminders", Mutating: false, Retry: RetryIdempotentRead, ResultLimit: 200},
+	{Name: ActionReminderAdd, Object: "reminder", Summary: "Schedule a one-shot or recurring reminder", CLIUsage: "doro reminder add (--when <time> | --cron <expr>) (--text <text> | --stdin | --file <path> | --json-stdin)", HTTPMethod: "POST", HTTPPath: "/v1/reminders", Mutating: true, Retry: RetryNonIdempotent},
+	{Name: ActionReminderPause, Object: "reminder", Summary: "Pause an active reminder", CLIUsage: "doro reminder pause --id <id>", HTTPMethod: "POST", HTTPPath: "/v1/reminders/{id}/pause", Mutating: true, Retry: RetryIdempotentWrite},
+	{Name: ActionReminderResume, Object: "reminder", Summary: "Resume a paused reminder", CLIUsage: "doro reminder resume --id <id>", HTTPMethod: "POST", HTTPPath: "/v1/reminders/{id}/resume", Mutating: true, Retry: RetryIdempotentWrite},
+	{Name: ActionReminderDelete, Object: "reminder", Summary: "Cancel a reminder", CLIUsage: "doro reminder delete --id <id>", HTTPMethod: "POST", HTTPPath: "/v1/reminders/{id}/delete", Mutating: true, Retry: RetryIdempotentWrite},
+	{Name: ActionTaskGet, Object: "task", Summary: "Read a managed task within caller scope", HTTPMethod: "GET", HTTPPath: "/v1/tasks/{id}", Mutating: false, Retry: RetryIdempotentRead},
+	{Name: ActionTaskReport, Object: "task", Summary: "Report progress or evidence for an assigned task", HTTPMethod: "POST", HTTPPath: "/v1/tasks/{id}/report", Mutating: true, Retry: RetryIdempotentWrite},
+	{Name: ActionTaskComplete, Object: "task", Summary: "Accept and close a managed task", HTTPMethod: "POST", HTTPPath: "/v1/tasks/{id}/complete", Mutating: true, Retry: RetryIdempotentWrite},
+	{Name: ActionBrowserAction, Object: "browser", Summary: "Execute a managed Playwright browser action", CLIUsage: "doro browser <subcommand>", HTTPMethod: "POST", HTTPPath: "/v1/browser/action", Mutating: true, Retry: RetryNonIdempotent},
+	{Name: ActionSegmentRotate, Object: "segment", Summary: "Seal or mark the active segment for rotation", CLIUsage: "doro segment rotate [--reason <r>] [--force]", HTTPMethod: "POST", HTTPPath: "/v1/segment/rotate", Mutating: true, Retry: RetryIdempotentWrite},
+	{Name: ActionDreamTrigger, Object: "dream", Summary: "Trigger a read-only dream reflection pass", CLIUsage: "doro dream trigger", HTTPMethod: "POST", HTTPPath: "/v1/dream/trigger", Mutating: true, Retry: RetryNonIdempotent},
+	{Name: ActionDreamCandidate, Object: "dream", Summary: "Submit cognition or reflex candidates from a dream segment", HTTPMethod: "POST", HTTPPath: "/v1/dream/candidates", Mutating: true, Retry: RetryNonIdempotent},
+}
+
+func BuiltinActionSpecs() []ActionSpec {
+	out := make([]ActionSpec, len(builtinActions))
+	copy(out, builtinActions)
+	return out
+}
+
+func LookupActionSpec(name ActionName) (ActionSpec, bool) {
+	for _, spec := range builtinActions {
+		if spec.Name == name {
+			return spec, true
+		}
+	}
+	return ActionSpec{}, false
+}
+
+type CallerKind string
+
+const (
+	CallerOwnerClient    CallerKind = "owner_client"
+	CallerLocalCLI       CallerKind = "local_cli"
+	CallerSegmentAttempt CallerKind = "segment_attempt"
+	CallerAppView        CallerKind = "app_view"
+	CallerReflexRule     CallerKind = "reflex_rule"
+)
+
+// SegmentRole encodes the four D159 default scope templates on the Segment DAG.
+type SegmentRole string
+
+const (
+	SegmentRoleMain   SegmentRole = "main"
+	SegmentRoleBranch SegmentRole = "branch"
+	SegmentRoleTask   SegmentRole = "task"
+	SegmentRoleDream  SegmentRole = "dream"
+)
+
+type MemoryAccess string
+
+const (
+	MemoryAccessFull          MemoryAccess = "full"
+	MemoryAccessProject       MemoryAccess = "project"
+	MemoryAccessReadOnly      MemoryAccess = "read_only"
+	MemoryAccessCandidateOnly MemoryAccess = "candidate_only"
+)
+
+func memoryAccessRank(m MemoryAccess) int {
+	switch m {
+	case MemoryAccessFull:
+		return 3
+	case MemoryAccessProject:
+		return 2
+	case MemoryAccessCandidateOnly:
+		return 1
+	default:
+		return 0
+	}
+}
+
+// SegmentScope binds the maximum authority granted to a segment node (D133, D159).
+type SegmentScope struct {
+	Role             SegmentRole    `json:"role"`
+	Workspace        string         `json:"workspace,omitempty"`
+	AllowedProjects  []string       `json:"allowed_projects,omitempty"`
+	TaskID           string         `json:"task_id,omitempty"`
+	ParentSegmentID  string         `json:"parent_segment_id,omitempty"`
+	Memory           MemoryAccess   `json:"memory"`
+	AllowedActions   []ActionName   `json:"allowed_actions,omitempty"`
+	AllowFork        bool           `json:"allow_fork"`
+	AllowConfigWrite bool           `json:"allow_config_write"`
+}
+
+func DefaultSegmentScope(role SegmentRole, workspace, taskID string) SegmentScope {
+	ws := strings.TrimSpace(workspace)
+	var projects []string
+	if ws != "" && role != SegmentRoleMain {
+		projects = []string{ws}
+	}
+	switch role {
+	case SegmentRoleMain:
+		return SegmentScope{
+			Role: SegmentRoleMain, Workspace: ws, Memory: MemoryAccessFull, AllowFork: true,
+			AllowedActions: []ActionName{
+				ActionList, ActionStatusGet, ActionAgentList, ActionConfigGet,
+				ActionHistoryRecent, ActionHistorySearch, ActionHistoryGet,
+				ActionAgreementList, ActionAgreementAdd, ActionAgreementRemove,
+				ActionCognitionList, ActionCognitionHistory, ActionCognitionAdd, ActionCognitionUpdate, ActionCognitionRemove,
+				ActionReminderList, ActionReminderAdd, ActionReminderPause, ActionReminderResume, ActionReminderDelete,
+				ActionTaskGet, ActionTaskReport, ActionTaskComplete,
+				ActionBrowserAction, ActionSegmentRotate, ActionDreamTrigger,
+			},
+		}
+	case SegmentRoleBranch:
+		return SegmentScope{
+			Role: SegmentRoleBranch, Workspace: ws, AllowedProjects: projects, Memory: MemoryAccessProject, AllowFork: true,
+			AllowedActions: []ActionName{
+				ActionList, ActionStatusGet, ActionConfigGet,
+				ActionHistoryRecent, ActionHistorySearch, ActionHistoryGet,
+				ActionAgreementList,
+				ActionCognitionList, ActionCognitionHistory, ActionCognitionAdd, ActionCognitionUpdate,
+				ActionReminderList, ActionReminderAdd, ActionReminderPause, ActionReminderResume,
+				ActionTaskGet, ActionTaskReport, ActionTaskComplete,
+				ActionBrowserAction, ActionSegmentRotate,
+			},
+		}
+	case SegmentRoleTask:
+		return SegmentScope{
+			Role: SegmentRoleTask, Workspace: ws, AllowedProjects: projects, TaskID: strings.TrimSpace(taskID),
+			Memory: MemoryAccessReadOnly, AllowFork: false,
+			AllowedActions: []ActionName{
+				ActionList, ActionStatusGet,
+				ActionHistoryRecent, ActionHistorySearch, ActionHistoryGet,
+				ActionAgreementList, ActionCognitionList,
+				ActionTaskGet, ActionTaskReport,
+			},
+		}
+	case SegmentRoleDream:
+		return SegmentScope{
+			Role: SegmentRoleDream, Workspace: ws, Memory: MemoryAccessCandidateOnly, AllowFork: false,
+			AllowedActions: []ActionName{
+				ActionList,
+				ActionHistoryRecent, ActionHistorySearch, ActionHistoryGet,
+				ActionAgreementList, ActionCognitionList, ActionCognitionHistory,
+				ActionDreamCandidate,
+			},
+		}
+	default:
+		return SegmentScope{Role: role, Memory: MemoryAccessReadOnly, AllowedActions: []ActionName{ActionList}}
+	}
+}
+
+// AttenuateSegmentScope derives a child scope that cannot exceed parent on any axis (D133, D159).
+func AttenuateSegmentScope(parent, requested SegmentScope, parentSegmentID string) SegmentScope {
+	out := requested
+	out.ParentSegmentID = strings.TrimSpace(parentSegmentID)
+	if memoryAccessRank(out.Memory) > memoryAccessRank(parent.Memory) {
+		out.Memory = parent.Memory
+	}
+	if !parent.AllowFork {
+		out.AllowFork = false
+	}
+	if !parent.AllowConfigWrite {
+		out.AllowConfigWrite = false
+	}
+	if parent.TaskID != "" {
+		out.TaskID = parent.TaskID
+	}
+	if len(parent.AllowedProjects) > 0 {
+		if len(out.AllowedProjects) == 0 {
+			if out.Workspace != "" && slices.Contains(parent.AllowedProjects, out.Workspace) {
+				out.AllowedProjects = []string{out.Workspace}
+			} else {
+				out.AllowedProjects = slices.Clone(parent.AllowedProjects)
+			}
+		} else {
+			inter := make([]string, 0, len(out.AllowedProjects))
+			for _, p := range out.AllowedProjects {
+				if slices.Contains(parent.AllowedProjects, p) {
+					inter = append(inter, p)
+				}
+			}
+			out.AllowedProjects = inter
+		}
+		if out.Workspace != "" && !slices.Contains(out.AllowedProjects, out.Workspace) {
+			out.Workspace = ""
+		}
+	}
+	interActions := make([]ActionName, 0, len(out.AllowedActions))
+	for _, act := range out.AllowedActions {
+		if slices.Contains(parent.AllowedActions, act) {
+			interActions = append(interActions, act)
+		}
+	}
+	out.AllowedActions = interActions
+	return out
+}
+
+// CallerIdentity represents the verified server-side identity executing an action.
+type CallerIdentity struct {
+	Kind           CallerKind   `json:"kind"`
+	ID             string       `json:"id"`
+	GrantID        string       `json:"grant_id,omitempty"`
+	SegmentID      string       `json:"segment_id,omitempty"`
+	AttemptID      string       `json:"attempt_id,omitempty"`
+	Scope          SegmentScope `json:"scope,omitempty"`
+	AllowedActions []ActionName `json:"allowed_actions,omitempty"`
+	AllowedObjects []string     `json:"allowed_objects,omitempty"`
+	Workspace      string       `json:"workspace,omitempty"`
+}
+
+func (c CallerIdentity) SourceLabel() string {
+	switch c.Kind {
+	case CallerOwnerClient:
+		if c.ID != "" {
+			return c.ID
+		}
+		return "owner"
+	case CallerLocalCLI:
+		return "cli"
+	case CallerSegmentAttempt:
+		return "segment:" + c.SegmentID + "/" + c.AttemptID
+	case CallerAppView:
+		return "view:" + c.ID
+	case CallerReflexRule:
+		return "reflex:" + c.ID
+	default:
+		return string(c.Kind)
+	}
+}
+
+// ConfigView exposes configuration safely without secret environment values (D104, V2-43).
+type ConfigView struct {
+	WorkspaceDir        string      `json:"workspace_dir"`
+	Harness             HarnessKind `json:"harness"`
+	Model               string      `json:"model,omitempty"`
+	Effort              string      `json:"effort,omitempty"`
+	MagpieURL           string      `json:"magpie_url,omitempty"`
+	MagpieKeyEnv        string      `json:"magpie_key_env,omitempty"`
+	ExtraEnvKeys        []string    `json:"extra_env_keys,omitempty"`
+	Theme               string      `json:"theme"`
+	Address             string      `json:"address"`
+	FontSize            int         `json:"font_size"`
+	FontFamily          string      `json:"font_family,omitempty"`
+	ShowThought         bool        `json:"show_thought"`
+	SystemNotifications bool        `json:"system_notifications"`
+	EnableDeepUI        bool        `json:"enable_deep_ui"`
+	Standalone          bool        `json:"standalone"`
+	ModelAvailable      bool        `json:"model_available"`
+	NeedsRotation       bool        `json:"needs_rotation"`
+}
+
+func RedactConfigView(cfg AppConfig, standalone, modelAvailable, needsRotation bool) ConfigView {
+	var keys []string
+	if len(cfg.Harness.ExtraEnv) > 0 {
+		keys = make([]string, 0, len(cfg.Harness.ExtraEnv))
+		for k := range cfg.Harness.ExtraEnv {
+			keys = append(keys, k)
+		}
+		sort.Strings(keys)
+	}
+	return ConfigView{
+		WorkspaceDir:        cfg.WorkspaceDir,
+		Harness:             cfg.Harness.Kind,
+		Model:               cfg.Harness.Model,
+		Effort:              cfg.Harness.Effort,
+		MagpieURL:           cfg.Harness.MagpieURL,
+		MagpieKeyEnv:        cfg.Harness.MagpieKeyEnv,
+		ExtraEnvKeys:        keys,
+		Theme:               cfg.Theme,
+		Address:             cfg.Address,
+		FontSize:            cfg.FontSize,
+		FontFamily:          cfg.FontFamily,
+		ShowThought:         cfg.ShowThought,
+		SystemNotifications: cfg.SystemNotifications,
+		EnableDeepUI:        cfg.EnableDeepUI,
+		Standalone:          standalone,
+		ModelAvailable:      modelAvailable,
+		NeedsRotation:       needsRotation,
+	}
+}
+
+type ConfigSetRequest struct {
+	Theme               *string      `json:"theme,omitempty"`
+	Address             *string      `json:"address,omitempty"`
+	Persona             *string      `json:"persona,omitempty"`
+	FontSize            *int         `json:"font_size,omitempty"`
+	FontFamily          *string      `json:"font_family,omitempty"`
+	ShowThought         *bool        `json:"show_thought,omitempty"`
+	SystemNotifications *bool        `json:"system_notifications,omitempty"`
+	EnableDeepUI        *bool        `json:"enable_deep_ui,omitempty"`
+	Harness             *HarnessKind `json:"harness,omitempty"`
+	Model               *string      `json:"model,omitempty"`
+	Effort              *string      `json:"effort,omitempty"`
+	WorkspaceDir        *string      `json:"workspace_dir,omitempty"`
+}
+
+type ManagedTask struct {
+	ID           string    `json:"id"`
+	Workspace    string    `json:"workspace"`
+	Title        string    `json:"title"`
+	Status       string    `json:"status"`
+	ProgressNote string    `json:"progress_note,omitempty"`
+	Evidence     string    `json:"evidence,omitempty"`
+	UpdatedBy    string    `json:"updated_by,omitempty"`
+	Version      int       `json:"version"`
+	UpdatedAt    time.Time `json:"updated_at"`
+}
+
+type TaskReportRequest struct {
+	ProgressNote string `json:"progress_note"`
+	Evidence     string `json:"evidence,omitempty"`
+}
+
+type DreamCandidateRequest struct {
+	Kind   string `json:"kind"`
+	Text   string `json:"text"`
+	Reason string `json:"reason,omitempty"`
+}
+
+// SameAccountBoundaryReport discloses same-OS-user file visibility limits (D134, V2-70).
+type SameAccountBoundaryReport struct {
+	DiscoveryPath   string `json:"discovery_path,omitempty"`
+	FileMode        string `json:"file_mode,omitempty"`
+	SameUIDReadable bool   `json:"same_uid_readable"`
+	OSLevelSandbox  bool   `json:"os_level_sandbox"`
+	BoundaryNote    string `json:"boundary_note"`
+}
+
+type ActionCatalogResponse struct {
+	Caller              CallerIdentity            `json:"caller"`
+	Actions             []ActionSpec              `json:"actions"`
+	SameAccountBoundary SameAccountBoundaryReport `json:"same_account_boundary"`
+}
+
+type ActionInvokeRequest struct {
+	ID             string          `json:"id,omitempty"`
+	Action         ActionName      `json:"action"`
+	TargetID       string          `json:"target_id,omitempty"`
+	Workspace      string          `json:"workspace,omitempty"`
+	ClaimedCaller  string          `json:"claimed_caller,omitempty"`
+	ClaimedSegment string          `json:"claimed_segment,omitempty"`
+	Params         json.RawMessage `json:"params,omitempty"`
+}
+
+type ActionInvokeResponse struct {
+	ID        string     `json:"id,omitempty"`
+	Action    ActionName `json:"action"`
+	Source    string     `json:"source"`
+	Changed   bool       `json:"changed"`
+	Effective string     `json:"effective,omitempty"`
+	Data      any        `json:"data,omitempty"`
+}
+
+type ActionStepResult struct {
+	ID        string     `json:"id,omitempty"`
+	Action    ActionName `json:"action"`
+	OK        bool       `json:"ok"`
+	Skipped   bool       `json:"skipped,omitempty"`
+	Source    string     `json:"source,omitempty"`
+	Changed   bool       `json:"changed,omitempty"`
+	Data      any        `json:"data,omitempty"`
+	ErrorCode string     `json:"error_code,omitempty"`
+	Error     string     `json:"error,omitempty"`
+}
