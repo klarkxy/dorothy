@@ -2,7 +2,7 @@
 
 ![Dorothy 的吉祥物粉肥鱼，拎着行李箱来到门口](docs/mascot/dot-arrival.jpg)
 
-[粉肥鱼 · 吉祥物原图与出处](docs/mascot/README.md)
+[粉肥鱼 · 吉祥物](docs/mascot/README.md)
 
 Dorothy（命令行 `doro`）是一个运行在桌面端的 personal agent：一个有主见的管家，只服务一位主人。
 
