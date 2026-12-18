@@ -1294,3 +1294,273 @@ func TestP212_DeterministicLedgerKeys(t *testing.T) {
 		t.Fatalf("event run key must normalize whitespace: %q vs %q", e1, e2)
 	}
 }
+
+// Regression tests for all 5 verifier findings (#70).
+func TestP212_VerifierRegressions(t *testing.T) {
+	dataDir := t.TempDir()
+	startTime := time.Date(2026, 12, 18, 10, 0, 0, 0, time.UTC)
+	clk := newFakeClock(startTime)
+	acp := &p212CountingACPFactory{}
+	eng := newP212Engine(t, dataDir, clk, acp, true)
+	defer eng.Close()
+	owner := p212OwnerCaller()
+	ipc := eng.IPCInfo()
+
+	eng.RegisterTask(model.ManagedTask{ID: "task-1", Workspace: "proj-alpha", Title: "t1", Status: "failed"})
+	eng.RegisterTask(model.ManagedTask{ID: "task-2", Workspace: "proj-alpha", Title: "t2", Status: "failed"})
+
+	// Setup grants & rules in proj-alpha and proj-beta.
+	grantAlpha, gErr := eng.CreateReflexGrant(owner, model.ReflexGrantCreateRequest{
+		Basis:             "alpha grant",
+		AllowedWorkspaces: []string{"proj-alpha"},
+		AllowedActions:    []model.ActionName{model.ActionTaskList, model.ActionTaskReport},
+		AllowedTargets:    []string{"task-1"},
+		AllowNotify:       true,
+		AllowWrite:        true,
+	})
+	if gErr != nil {
+		t.Fatalf("CreateReflexGrant alpha: %v", gErr)
+	}
+	grantBeta, _ := eng.CreateReflexGrant(owner, model.ReflexGrantCreateRequest{
+		Basis:             "beta grant",
+		AllowedWorkspaces: []string{"proj-beta"},
+		AllowNotify:       true,
+	})
+
+	ruleBeta, _ := eng.CreateReflexRule(owner, model.ReflexRuleCreateRequest{
+		Name:         "beta rule",
+		Trigger:      model.ReflexTriggerSpec{Kind: model.ReflexTriggerEvent, EventType: "task.failed"},
+		Scope:        model.ReflexScopeSpec{Workspace: "proj-beta", Recipient: "master"},
+		Notification: &model.ReflexNotificationSpec{Recipient: "master", Title: "beta"},
+	})
+	_, _ = eng.EnableReflexRule(owner, ruleBeta.ID, model.ReflexRuleEnableRequest{GrantID: grantBeta.ID})
+	candBeta, _ := eng.CreateReflexCandidate(owner, model.ReflexCandidateCreateRequest{
+		Title:           "beta cand",
+		ProposedTrigger: model.ReflexTriggerSpec{Kind: model.ReflexTriggerEvent, EventType: "task.failed"},
+		Scope:           model.ReflexScopeSpec{Workspace: "proj-beta", Recipient: "master"},
+		Notification:    &model.ReflexNotificationSpec{Recipient: "master", Title: "beta"},
+	})
+
+	// --- Finding #1: Auth, action-scope, workspace isolation & X-Doro-Caller/Segment spoof checks ---
+	taskSeg, _ := eng.auth.IssueSegmentAttempt("seg-task-reg", "att-1", model.DefaultSegmentScope(model.SegmentRoleTask, "proj-alpha", "task-1"))
+	taskCaller := model.CallerIdentity{
+		Kind: model.CallerSegmentAttempt, ID: "seg-task-reg/att-1",
+		SegmentID: taskSeg.SegmentID, AttemptID: taskSeg.AttemptID, Scope: taskSeg.Scope,
+	}
+	if _, err := eng.DispatchReflexEvent(context.Background(), taskCaller, model.ReflexEvent{Kind: "task.failed", Workspace: "proj-beta"}); err == nil || err.Code != "owner_capability_required" {
+		t.Fatalf("expected task caller blocked from DispatchReflexEvent, got %v", err)
+	}
+	if _, err := eng.ListReflexGrants(taskCaller); err == nil || err.Code != "owner_capability_required" {
+		t.Fatalf("expected task caller blocked from ListReflexGrants, got %v", err)
+	}
+	if _, err := eng.ListReflexRules(taskCaller, true); err == nil || err.Code != "action_out_of_scope" {
+		t.Fatalf("expected task caller blocked from ListReflexRules, got %v", err)
+	}
+	if _, err := eng.GetReflexRule(taskCaller, ruleBeta.ID); err == nil || err.Code != "action_out_of_scope" {
+		t.Fatalf("expected task caller blocked from GetReflexRule, got %v", err)
+	}
+	if _, err := eng.ListReflexCandidates(taskCaller, true); err == nil || err.Code != "action_out_of_scope" {
+		t.Fatalf("expected task caller blocked from ListReflexCandidates, got %v", err)
+	}
+	if _, err := eng.ListReflexRuleRuns(taskCaller, ""); err == nil || err.Code != "action_out_of_scope" {
+		t.Fatalf("expected task caller blocked from ListReflexRuleRuns, got %v", err)
+	}
+	if _, err := eng.ListReflexPendingJudgments(taskCaller, ""); err == nil || err.Code != "action_out_of_scope" {
+		t.Fatalf("expected task caller blocked from ListReflexPendingJudgments, got %v", err)
+	}
+	if _, err := eng.TestRunReflexCandidate(context.Background(), taskCaller, candBeta.ID, model.ReflexTrialRequest{}); err == nil || err.Code != "action_out_of_scope" {
+		t.Fatalf("expected task caller blocked from TestRunReflexCandidate, got %v", err)
+	}
+	if _, err := eng.TestRunReflexRule(context.Background(), taskCaller, ruleBeta.ID, model.ReflexTrialRequest{}); err == nil || err.Code != "action_out_of_scope" {
+		t.Fatalf("expected task caller blocked from TestRunReflexRule, got %v", err)
+	}
+
+	// Workspace-scoped view caller with read reflex actions cannot see or dry-run proj-beta rules!
+	viewGrant, _ := eng.auth.IssueViewGrant("view-alpha", "proj-alpha", []model.ActionName{
+		model.ActionReflexList, model.ActionReflexRuns, model.ActionReflexTestRun, model.ActionReflexCandidateList,
+	}, nil)
+	if rules, err := eng.ListReflexRules(viewGrant.Identity, true); err != nil || len(rules) != 0 {
+		t.Fatalf("expected proj-alpha view to see 0 proj-beta rules, got %d (err=%v)", len(rules), err)
+	}
+	if _, err := eng.GetReflexRule(viewGrant.Identity, ruleBeta.ID); err == nil || err.Code != "workspace_out_of_scope" {
+		t.Fatalf("expected workspace_out_of_scope for proj-alpha view reading proj-beta rule, got %v", err)
+	}
+	if _, err := eng.TestRunReflexRule(context.Background(), viewGrant.Identity, ruleBeta.ID, model.ReflexTrialRequest{}); err == nil || err.Code != "workspace_out_of_scope" {
+		t.Fatalf("expected workspace_out_of_scope for proj-alpha view dry-running proj-beta rule, got %v", err)
+	}
+
+	// Spoofed X-Doro-Caller / X-Doro-Segment headers on /v1/reflex/* HTTP routes MUST return 403!
+	httpClient := &http.Client{Transport: &http.Transport{DisableKeepAlives: true}}
+	spoofReq, _ := http.NewRequest(http.MethodGet, ipc.Addr+"/v1/reflex/rules", nil)
+	spoofReq.Header.Set("Authorization", "Bearer "+viewGrant.Token)
+	spoofReq.Header.Set("X-Doro-Caller", "owner_cli")
+	spoofResp, err := httpClient.Do(spoofReq)
+	if err != nil {
+		t.Fatalf("spoof GET /v1/reflex/rules: %v", err)
+	}
+	spoofResp.Body.Close()
+	if spoofResp.StatusCode != http.StatusForbidden {
+		t.Fatalf("expected 403 for spoofed X-Doro-Caller header, got %d", spoofResp.StatusCode)
+	}
+
+	// --- Finding #2: NarrowReflexGrant empty slices MUST NOT widen restricted grant ---
+	if _, err := eng.NarrowReflexGrant(owner, grantAlpha.ID, model.ReflexGrantNarrowRequest{AllowedWorkspaces: []string{}}); err == nil || err.Code != "grant_widening_rejected" {
+		t.Fatalf("expected grant_widening_rejected for empty allowed_workspaces, got %v", err)
+	}
+	if _, err := eng.NarrowReflexGrant(owner, grantAlpha.ID, model.ReflexGrantNarrowRequest{AllowedTargets: []string{}}); err == nil || err.Code != "grant_widening_rejected" {
+		t.Fatalf("expected grant_widening_rejected for empty allowed_targets, got %v", err)
+	}
+
+	// --- Finding #3: grant.AllowedTargets preserved when rule.Scope.TargetObjects is empty ---
+	// Rule lists all tasks in proj-alpha and runs foreach task.report without declaring Scope.TargetObjects.
+	// Grant only permits target "task-1", so task-2 MUST NOT be mutated!
+	foreachRule, cErr := eng.CreateReflexRule(owner, model.ReflexRuleCreateRequest{
+		Name:    "foreach target intersection",
+		Trigger: model.ReflexTriggerSpec{Kind: model.ReflexTriggerEvent, EventType: "foreach.go"},
+		Scope:   model.ReflexScopeSpec{Workspace: "proj-alpha", Recipient: "master"}, // TargetObjects intentionally empty!
+		Plan: model.TemporaryReflexRequest{
+			Mode:        model.ReflexModePTC,
+			ErrorPolicy: model.ReflexContinueIndependent,
+			Steps: []model.ReflexStep{
+				{ID: "list", Kind: model.ReflexStepKindAction, Op: model.ActionTaskList, Workspace: "proj-alpha"},
+				{
+					ID:        "report_each",
+					Kind:      model.ReflexStepKindForEach,
+					Op:        model.ActionTaskReport,
+					DependsOn: []string{"list"},
+					TargetID:  "task-1", // satisfies static ruleTargetSet check
+					ForEach: &model.ReflexForEachSpec{
+						From:        "list",
+						TargetField: "id",
+						MaxItems:    5,
+					},
+					Params: json.RawMessage(`{"progress_note":"touched_by_reflex"}`),
+				},
+			},
+		},
+	})
+	if cErr != nil {
+		t.Fatalf("CreateReflexRule foreach: %v", cErr)
+	}
+	if _, enErr := eng.EnableReflexRule(owner, foreachRule.ID, model.ReflexRuleEnableRequest{GrantID: grantAlpha.ID}); enErr != nil {
+		t.Fatalf("EnableReflexRule foreach: %v", enErr)
+	}
+	_, _ = eng.DispatchReflexEvent(context.Background(), owner, model.ReflexEvent{
+		EventID: "ev-foreach-1", Kind: "foreach.go", Workspace: "proj-alpha",
+	})
+	t2Now, _, _ := eng.lookupTask(context.Background(), "task-2")
+	if t2Now.ProgressNote != "" {
+		t.Fatalf("task-2 outside grant.AllowedTargets MUST NOT be mutated, got ProgressNote=%q", t2Now.ProgressNote)
+	}
+
+	// --- Finding #4: PR review/check event with empty head_sha rejected as missing_head_sha ---
+	prGrant, _ := eng.CreateReflexGrant(owner, model.ReflexGrantCreateRequest{
+		Basis: "pr notify", AllowedTargets: []string{"pr:acme/dorothy#88"}, AllowNotify: true,
+	})
+	prRule, _ := eng.CreateReflexRule(owner, model.ReflexRuleCreateRequest{
+		Name:    "pr missing sha guard",
+		Trigger: model.ReflexTriggerSpec{Kind: model.ReflexTriggerWebhook, EventType: "pr.*"},
+		Scope:   model.ReflexScopeSpec{Recipient: "master", TargetObjects: []string{"pr:acme/dorothy#88"}},
+		Condition: &model.ReflexConditionSpec{
+			Kind:              model.ReflexConditionPRReady,
+			Repo:              "acme/dorothy",
+			PRNumber:          88,
+			CurrentHeadSHA:    "sha-pinned",
+			RequiredReviewers: []string{"alice"},
+			RequiredChecks:    []string{"ci/test"},
+		},
+		Notification: &model.ReflexNotificationSpec{Recipient: "master", Title: "PR #88 ready"},
+	})
+	_, _ = eng.EnableReflexRule(owner, prRule.ID, model.ReflexRuleEnableRequest{GrantID: prGrant.ID})
+
+	resNoSHA, _ := eng.DispatchReflexEvent(context.Background(), owner, model.ReflexEvent{
+		EventID: "ev-pr-nosha",
+		Kind:    "pr.review",
+		Data:    map[string]any{"repo": "acme/dorothy", "pr_number": 88, "reviewer": "alice", "review_state": "approved"}, // NO head_sha!
+	})
+	if len(resNoSHA.Runs) != 1 || resNoSHA.Runs[0].Status != model.ReflexRuleRunSkipped || resNoSHA.Runs[0].Reason != "missing_head_sha" {
+		t.Fatalf("expected missing_head_sha skip on omitted head_sha, got %+v", resNoSHA)
+	}
+	prAfter, _ := eng.GetReflexRule(owner, prRule.ID)
+	if prAfter.WaitState != nil && prAfter.WaitState.Approvals["alice"] != "" {
+		t.Fatalf("omitted head_sha must NOT record approval into WaitState, got %+v", prAfter.WaitState)
+	}
+
+	// --- Finding #5a: MaxFires enforced across multi-slot catch_up ---
+	catchUpRule, _ := eng.CreateReflexRule(owner, model.ReflexRuleCreateRequest{
+		Name: "max fires 1 with catch_up",
+		Trigger: model.ReflexTriggerSpec{
+			Kind:         model.ReflexTriggerSchedule,
+			Interval:     "1m",
+			MissedPolicy: model.ReminderMissedCatchUp,
+		},
+		Scope:         model.ReflexScopeSpec{Workspace: "proj-beta", Recipient: "master"},
+		Notification:  &model.ReflexNotificationSpec{Recipient: "master", Title: "one-shot cap"},
+		ExitCondition: model.ReflexExitCondition{MaxFires: 1},
+	})
+	_, _ = eng.EnableReflexRule(owner, catchUpRule.ID, model.ReflexRuleEnableRequest{GrantID: grantBeta.ID})
+	// Advance 5 minutes so 4+ slots are overdue under catch_up -> must execute ONLY ONCE!
+	clk.Advance(5 * time.Minute)
+	eng.runSchedulerTick(context.Background())
+
+	cuRuns, _ := eng.ListReflexRuleRuns(owner, catchUpRule.ID)
+	succeededCU := 0
+	for _, r := range cuRuns {
+		if r.Status == model.ReflexRuleRunSucceeded {
+			succeededCU++
+		}
+	}
+	if succeededCU != 1 {
+		t.Fatalf("expected MaxFires=1 rule under catch_up to succeed exactly 1 time, got %d (runs=%+v)", succeededCU, cuRuns)
+	}
+	cuAfter, _ := eng.GetReflexRule(owner, catchUpRule.ID)
+	if cuAfter.Status != model.ReflexRuleExpired || cuAfter.FireCount != 1 {
+		t.Fatalf("expected catch_up MaxFires=1 rule expired with FireCount=1, got status=%s count=%d", cuAfter.Status, cuAfter.FireCount)
+	}
+
+	// --- Finding #5b: RollbackReflexRule resets WaitState to match target.Condition ---
+	// Update prRule to v2 with no condition, then rollback to v1 -> WaitState must be cleanly re-initialized!
+	_, upPRErr := eng.UpdateReflexRule(owner, prRule.ID, model.ReflexRuleUpdateRequest{
+		ClearCondition: true,
+		ChangeReason:   "temporarily clear condition",
+	})
+	if upPRErr != nil {
+		t.Fatalf("UpdateReflexRule clear condition: %v", upPRErr)
+	}
+	prRolledBack, rbPRErr := eng.RollbackReflexRule(owner, prRule.ID, model.ReflexRuleRollbackRequest{TargetVersion: 1})
+	if rbPRErr != nil {
+		t.Fatalf("RollbackReflexRule PR: %v", rbPRErr)
+	}
+	if prRolledBack.WaitState == nil || prRolledBack.WaitState.CurrentHeadSHA != "sha-pinned" || prRolledBack.WaitState.PRNumber != 88 {
+		t.Fatalf("expected WaitState re-initialized on rollback to PR v1, got %+v", prRolledBack.WaitState)
+	}
+
+	// --- Finding #5c: Canonical JSON params prevent false conflicts from key order / whitespace ---
+	eng.RegisterTask(model.ManagedTask{ID: "task-canon", Workspace: "proj-alpha", Title: "canon", Status: "in_progress"})
+	canonGrant, _ := eng.CreateReflexGrant(owner, model.ReflexGrantCreateRequest{
+		Basis: "canon grant", Workspace: "proj-alpha", AllowedActions: []model.ActionName{model.ActionTaskReport}, AllowWrite: true,
+	})
+	makeCanonRule := func(name, rawJSON string) model.ReflexRule {
+		r, _ := eng.CreateReflexRule(owner, model.ReflexRuleCreateRequest{
+			Name:    name,
+			Trigger: model.ReflexTriggerSpec{Kind: model.ReflexTriggerEvent, EventType: "canon.go"},
+			Scope:   model.ReflexScopeSpec{Workspace: "proj-alpha", Recipient: "master"},
+			Plan: model.TemporaryReflexRequest{
+				Steps: []model.ReflexStep{{
+					ID: "w1", Kind: model.ReflexStepKindAction, Op: model.ActionTaskReport,
+					TargetID: "task-canon", Workspace: "proj-alpha", Params: json.RawMessage(rawJSON),
+				}},
+			},
+		})
+		en, _ := eng.EnableReflexRule(owner, r.ID, model.ReflexRuleEnableRequest{GrantID: canonGrant.ID})
+		return en
+	}
+	makeCanonRule("canon-1", `{"evidence":"e1","progress_note":"ok"}`)
+	makeCanonRule("canon-2", `{ "progress_note": "ok", "evidence": "e1" }`)
+	canonRes, _ := eng.DispatchReflexEvent(context.Background(), owner, model.ReflexEvent{
+		EventID: "ev-canon-1", Kind: "canon.go", Workspace: "proj-alpha",
+	})
+	if canonRes.ConflictDetected {
+		t.Fatalf("equivalent JSON params with different key order/whitespace must NOT trigger false conflict: %+v", canonRes)
+	}
+}
