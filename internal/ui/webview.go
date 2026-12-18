@@ -861,7 +861,10 @@ type FakeWebViewInstance struct {
 	destroyed    bool
 	reloadCount  int
 	focusCount   int
+	captureCount int
 	evalHistory  []string
+	evalFn       func(string) (any, error)
+	captureFn    func() ([]byte, error)
 	willNavCb    func(string) bool
 	didNavCb     func(string)
 	finishCb     func()
@@ -944,20 +947,30 @@ func (fi *FakeWebViewInstance) Reload() error {
 
 func (fi *FakeWebViewInstance) Eval(script string) (any, error) {
 	fi.mu.Lock()
-	defer fi.mu.Unlock()
 	if fi.destroyed {
+		fi.mu.Unlock()
 		return nil, ErrViewChannelRevoked
 	}
 	fi.evalHistory = append(fi.evalHistory, script)
+	fn := fi.evalFn
+	fi.mu.Unlock()
+	if fn != nil {
+		return fn(script)
+	}
 	return "ok", nil
 }
 
 func (fi *FakeWebViewInstance) CapturePage() ([]byte, error) {
 	fi.mu.Lock()
-	destroyed := fi.destroyed
-	fi.mu.Unlock()
-	if destroyed {
+	if fi.destroyed {
+		fi.mu.Unlock()
 		return nil, ErrViewChannelRevoked
+	}
+	fi.captureCount++
+	fn := fi.captureFn
+	fi.mu.Unlock()
+	if fn != nil {
+		return fn()
 	}
 	img := image.NewNRGBA(image.Rect(0, 0, 32, 32))
 	for y := 0; y < 32; y++ {
@@ -970,6 +983,38 @@ func (fi *FakeWebViewInstance) CapturePage() ([]byte, error) {
 		return nil, err
 	}
 	return buf.Bytes(), nil
+}
+
+// SetEvalHandler installs a deterministic script handler for simulated WebView
+// observation and bridge tests (D158).
+func (fi *FakeWebViewInstance) SetEvalHandler(fn func(string) (any, error)) {
+	fi.mu.Lock()
+	defer fi.mu.Unlock()
+	fi.evalFn = fn
+}
+
+// SetCaptureHandler installs a deterministic PNG capture handler for simulated
+// screenshot/crop/HiDPI tests (D158).
+func (fi *FakeWebViewInstance) SetCaptureHandler(fn func() ([]byte, error)) {
+	fi.mu.Lock()
+	defer fi.mu.Unlock()
+	fi.captureFn = fn
+}
+
+// EvalHistory returns a copy of scripts evaluated on this fake instance.
+func (fi *FakeWebViewInstance) EvalHistory() []string {
+	fi.mu.Lock()
+	defer fi.mu.Unlock()
+	out := make([]string, len(fi.evalHistory))
+	copy(out, fi.evalHistory)
+	return out
+}
+
+// CaptureCount returns how many times CapturePage was called on this fake instance.
+func (fi *FakeWebViewInstance) CaptureCount() int {
+	fi.mu.Lock()
+	defer fi.mu.Unlock()
+	return fi.captureCount
 }
 
 func (fi *FakeWebViewInstance) Focus() {
@@ -1148,13 +1193,13 @@ func RenderSampleHTML(appID string, proj ViewSnapshotProjection, dark bool) stri
 // PlatformWebViewReport records the runtime drawing, tray, and WebView
 // constraints along with explicit D158 automated vs 待实测 boundaries.
 type PlatformWebViewReport struct {
-	OS                    string
-	Arch                  string
-	BackendName           string
-	WebViewAvailable      bool
-	UnavailableReason     string
-	TrayActive            bool
-	OffscreenRenderNote   string
+	OS                     string
+	Arch                   string
+	BackendName            string
+	WebViewAvailable       bool
+	UnavailableReason      string
+	TrayActive             bool
+	OffscreenRenderNote    string
 	RealDesktopPendingD158 []string
 }
 
