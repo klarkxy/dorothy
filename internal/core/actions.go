@@ -677,7 +677,7 @@ func (e *Engine) executeAuthorizedAction(
 		}
 		filtered := make([]model.BranchRefState, 0, len(items))
 		for _, br := range items {
-			if br.WorkspaceID == "" || e.callerAllowsWorkspace(caller, br.WorkspaceID) {
+			if e.callerAllowsWorkspace(caller, br.WorkspaceID) {
 				filtered = append(filtered, br)
 			}
 		}
