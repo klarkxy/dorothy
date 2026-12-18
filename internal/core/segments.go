@@ -10,7 +10,6 @@ import (
 	"slices"
 	"strings"
 	"sync"
-	"time"
 	"unicode/utf8"
 
 	"dorothy/internal/acpclient"
@@ -624,20 +623,15 @@ func (e *Engine) executeSegmentAction(
 		return model.ActionInvokeResponse{ID: req.ID, Action: req.Action, Source: source, Data: res}, nil
 
 	case model.ActionSegmentRead:
-		idOrRef := strings.TrimSpace(targetID)
-		if idOrRef == "" {
-			var p struct {
-				SegmentID string `json:"segment_id"`
-				BranchRef string `json:"branch_ref"`
-			}
-			_ = decodeRawParams(req.Params, &p, false)
-			idOrRef = strings.TrimSpace(p.SegmentID)
-			if idOrRef == "" {
-				idOrRef = strings.TrimSpace(p.BranchRef)
-			}
+		var p struct {
+			SegmentID string `json:"segment_id"`
+			BranchRef string `json:"branch_ref"`
 		}
-		if idOrRef == "" {
-			idOrRef = "main"
+		_ = decodeRawParams(req.Params, &p, false)
+		bodyRef := firstNonEmptySegRef(p.SegmentID, p.BranchRef)
+		idOrRef, bindErr := e.verifySegmentActionTarget(caller, targetID, bodyRef, "main")
+		if bindErr != nil {
+			return model.ActionInvokeResponse{}, bindErr
 		}
 		view, execErr := e.ViewSegment(caller, idOrRef)
 		if execErr != nil {
@@ -664,8 +658,13 @@ func (e *Engine) executeSegmentAction(
 		if err := decodeRawParams(req.Params, &in, true); err != nil {
 			return model.ActionInvokeResponse{}, err
 		}
+		bodyRef := firstNonEmptySegRef(in.SegmentID, in.BranchRef)
+		resolved, bindErr := e.verifySegmentActionTarget(caller, targetID, bodyRef, "main")
+		if bindErr != nil {
+			return model.ActionInvokeResponse{}, bindErr
+		}
 		if in.SegmentID == "" && in.BranchRef == "" {
-			in.SegmentID = targetID
+			in.SegmentID = resolved
 		}
 		if in.ExpectedVersion == nil && req.ExpectedVersion != nil {
 			v := *req.ExpectedVersion
@@ -682,8 +681,13 @@ func (e *Engine) executeSegmentAction(
 		if err := decodeRawParams(req.Params, &in, true); err != nil {
 			return model.ActionInvokeResponse{}, err
 		}
+		bodyRef := firstNonEmptySegRef(in.TargetSegmentID, in.TargetRef)
+		resolved, bindErr := e.verifySegmentActionTarget(caller, targetID, bodyRef, "")
+		if bindErr != nil {
+			return model.ActionInvokeResponse{}, bindErr
+		}
 		if in.TargetSegmentID == "" && in.TargetRef == "" {
-			in.TargetSegmentID = targetID
+			in.TargetSegmentID = resolved
 		}
 		if in.ExpectedVersion == nil && req.ExpectedVersion != nil {
 			v := *req.ExpectedVersion
@@ -700,8 +704,13 @@ func (e *Engine) executeSegmentAction(
 		if err := decodeRawParams(req.Params, &in, false); err != nil {
 			return model.ActionInvokeResponse{}, err
 		}
+		bodyRef := firstNonEmptySegRef(in.SegmentID, in.BranchRef)
+		resolved, bindErr := e.verifySegmentActionTarget(caller, targetID, bodyRef, "")
+		if bindErr != nil {
+			return model.ActionInvokeResponse{}, bindErr
+		}
 		if in.SegmentID == "" && in.BranchRef == "" {
-			in.SegmentID = targetID
+			in.SegmentID = resolved
 		}
 		if in.ExpectedVersion == nil && req.ExpectedVersion != nil {
 			v := *req.ExpectedVersion
@@ -721,8 +730,13 @@ func (e *Engine) executeSegmentAction(
 		if err := decodeRawParams(req.Params, &in, false); err != nil {
 			return model.ActionInvokeResponse{}, err
 		}
+		bodyRef := firstNonEmptySegRef(in.SegmentID, in.BranchRef)
+		resolved, bindErr := e.verifySegmentActionTarget(caller, targetID, bodyRef, "")
+		if bindErr != nil {
+			return model.ActionInvokeResponse{}, bindErr
+		}
 		if in.SegmentID == "" && in.BranchRef == "" {
-			in.SegmentID = targetID
+			in.SegmentID = resolved
 		}
 		if in.ExpectedVersion == nil && req.ExpectedVersion != nil {
 			v := *req.ExpectedVersion
@@ -739,8 +753,13 @@ func (e *Engine) executeSegmentAction(
 		if err := decodeRawParams(req.Params, &in, false); err != nil {
 			return model.ActionInvokeResponse{}, err
 		}
+		bodyRef := firstNonEmptySegRef(in.SegmentID, in.BranchRef)
+		resolved, bindErr := e.verifySegmentActionTarget(caller, targetID, bodyRef, "")
+		if bindErr != nil {
+			return model.ActionInvokeResponse{}, bindErr
+		}
 		if in.SegmentID == "" && in.BranchRef == "" {
-			in.SegmentID = targetID
+			in.SegmentID = resolved
 		}
 		if in.ExpectedVersion == nil && req.ExpectedVersion != nil {
 			v := *req.ExpectedVersion
@@ -757,8 +776,13 @@ func (e *Engine) executeSegmentAction(
 		if err := decodeRawParams(req.Params, &in, false); err != nil {
 			return model.ActionInvokeResponse{}, err
 		}
+		bodyRef := firstNonEmptySegRef(in.SegmentID, in.BranchRef)
+		resolved, bindErr := e.verifySegmentActionTarget(caller, targetID, bodyRef, "")
+		if bindErr != nil {
+			return model.ActionInvokeResponse{}, bindErr
+		}
 		if in.SegmentID == "" && in.BranchRef == "" {
-			in.SegmentID = targetID
+			in.SegmentID = resolved
 		}
 		if in.ExpectedVersion == nil && req.ExpectedVersion != nil {
 			v := *req.ExpectedVersion
@@ -775,8 +799,13 @@ func (e *Engine) executeSegmentAction(
 		if err := decodeRawParams(req.Params, &in, false); err != nil {
 			return model.ActionInvokeResponse{}, err
 		}
+		bodyRef := firstNonEmptySegRef(in.SegmentID, in.BranchRef)
+		resolved, bindErr := e.verifySegmentActionTarget(caller, targetID, bodyRef, "")
+		if bindErr != nil {
+			return model.ActionInvokeResponse{}, bindErr
+		}
 		if in.SegmentID == "" && in.BranchRef == "" {
-			in.SegmentID = targetID
+			in.SegmentID = resolved
 		}
 		if in.ExpectedVersion == nil && req.ExpectedVersion != nil {
 			v := *req.ExpectedVersion
@@ -793,8 +822,12 @@ func (e *Engine) executeSegmentAction(
 		if err := decodeRawParams(req.Params, &in, false); err != nil {
 			return model.ActionInvokeResponse{}, err
 		}
+		resolved, bindErr := e.verifySegmentActionTarget(caller, targetID, in.SegmentID, "")
+		if bindErr != nil {
+			return model.ActionInvokeResponse{}, bindErr
+		}
 		if in.SegmentID == "" {
-			in.SegmentID = targetID
+			in.SegmentID = resolved
 		}
 		if in.ExpectedVersion == nil && req.ExpectedVersion != nil {
 			v := *req.ExpectedVersion
@@ -811,8 +844,18 @@ func (e *Engine) executeSegmentAction(
 		if err := decodeRawParams(req.Params, &in, false); err != nil {
 			return model.ActionInvokeResponse{}, err
 		}
+		resolvedSrc, bindErr := e.verifySegmentActionTarget(caller, targetID, in.SourceSegmentID, "")
+		if bindErr != nil {
+			return model.ActionInvokeResponse{}, bindErr
+		}
 		if in.SourceSegmentID == "" {
-			in.SourceSegmentID = targetID
+			in.SourceSegmentID = resolvedSrc
+		}
+		// Also check TargetRef against AllowedObjects when caller is object-restricted.
+		if dstRef := strings.TrimSpace(in.TargetRef); dstRef != "" {
+			if _, dstErr := e.verifySegmentActionTarget(caller, "", dstRef, ""); dstErr != nil {
+				return model.ActionInvokeResponse{}, dstErr
+			}
 		}
 		if in.ExpectedVersion == nil && req.ExpectedVersion != nil {
 			v := *req.ExpectedVersion
@@ -827,6 +870,52 @@ func (e *Engine) executeSegmentAction(
 	default:
 		return model.ActionInvokeResponse{}, &ActionExecError{Status: http.StatusBadRequest, Code: "unknown_action", Message: string(req.Action)}
 	}
+}
+
+func firstNonEmptySegRef(a, b string) string {
+	if s := strings.TrimSpace(a); s != "" {
+		return s
+	}
+	return strings.TrimSpace(b)
+}
+
+// verifySegmentActionTarget prevents AllowedObjects bypass on segment.* actions:
+// 1. Rejects mismatched top-level targetID vs JSON body segment/branch identifier.
+// 2. Re-verifies caller.AllowedObjects against the resolved canonical SegmentID and branch Ref.
+func (e *Engine) verifySegmentActionTarget(caller model.CallerIdentity, topTargetID, bodyTarget, fallback string) (string, *ActionExecError) {
+	top := strings.TrimSpace(topTargetID)
+	body := strings.TrimSpace(bodyTarget)
+	if top != "" && body != "" && top != body {
+		return "", &ActionExecError{
+			Status:  http.StatusBadRequest,
+			Code:    "target_mismatch",
+			Message: fmt.Sprintf("request target_id %q does not match body target %q", top, body),
+		}
+	}
+	effective := body
+	if effective == "" {
+		effective = top
+	}
+	if effective == "" {
+		effective = fallback
+	}
+	if (caller.Kind == model.CallerAppView || caller.Kind == model.CallerReflexRule) && len(caller.AllowedObjects) > 0 && effective != "" {
+		node, br, err := e.store.ResolveSegmentOrRef(effective)
+		if err != nil {
+			return "", translateStorageError(err)
+		}
+		allowed := slices.Contains(caller.AllowedObjects, effective) ||
+			slices.Contains(caller.AllowedObjects, node.SegmentID) ||
+			(br.Ref != "" && slices.Contains(caller.AllowedObjects, br.Ref))
+		if !allowed {
+			return "", &ActionExecError{
+				Status:  http.StatusForbidden,
+				Code:    "target_out_of_scope",
+				Message: fmt.Sprintf("segment target %q (%s) is not in %s allowed objects", effective, node.SegmentID, caller.SourceLabel()),
+			}
+		}
+	}
+	return effective, nil
 }
 
 // ListSegmentsForCaller lists branch refs and SegmentNodes visible to caller's scope (V2-69).
@@ -1237,8 +1326,7 @@ func (e *Engine) ForkSegmentWithGrant(
 
 	if e.segDocs != nil {
 		if path, docErr := e.segDocs.EnsureSegmentFile(createdNode); docErr == nil && path != "" {
-			createdNode.MarkdownPath = path
-			if saved, sErr := e.store.SaveSegmentNode(createdNode); sErr == nil {
+			if saved, sErr := e.store.SetSegmentMarkdownPathAtomic(createdNode.SegmentID, path); sErr == nil {
 				createdNode = saved
 			}
 		}
@@ -1298,1225 +1386,4 @@ func (e *Engine) ForkSegmentWithGrant(
 		AttemptID: grant.AttemptID,
 		Scope:     createdNode.Scope,
 	}, grant, nil
-}
-
-// SendSegmentMessage appends a message to a target segment with strict control-version
-// fencing, takeover enforcement, and D163 passive preemptive fork when a master message
-// interrupts a foreground constructing segment (non-human events NEVER preempt foreground).
-func (e *Engine) SendSegmentMessage(
-	ctx context.Context,
-	caller model.CallerIdentity,
-	req model.SegmentMessageRequest,
-) (model.SegmentMessageResponse, *ActionExecError) {
-	text := strings.TrimSpace(req.Text)
-	if text == "" {
-		return model.SegmentMessageResponse{}, &ActionExecError{Status: http.StatusBadRequest, Code: "invalid_request", Message: "message text is required"}
-	}
-	idOrRef := strings.TrimSpace(req.SegmentID)
-	if idOrRef == "" {
-		idOrRef = strings.TrimSpace(req.BranchRef)
-	}
-	if idOrRef == "" {
-		idOrRef = "main"
-	}
-
-	initialNode, _, err := e.store.ResolveSegmentOrRef(idOrRef)
-	if err != nil {
-		return model.SegmentMessageResponse{}, translateStorageError(err)
-	}
-	slot := e.getOrCreateSlot(initialNode.SegmentID)
-	slot.ctrlMu.Lock()
-	defer slot.ctrlMu.Unlock()
-
-	node, br, err := e.store.ResolveSegmentOrRef(initialNode.SegmentID)
-	if err != nil {
-		return model.SegmentMessageResponse{}, translateStorageError(err)
-	}
-	if node.Role == model.SegmentRoleDream || br.ReadOnly {
-		return model.SegmentMessageResponse{}, &ActionExecError{Status: http.StatusForbidden, Code: "dream_readonly", Message: "cannot post messages to read-only dream segment"}
-	}
-	if node.IsTerminal() {
-		return model.SegmentMessageResponse{}, &ActionExecError{Status: http.StatusConflict, Code: "segment_sealed", Message: fmt.Sprintf("segment %q is %s and cannot accept new messages", node.SegmentID, node.Status)}
-	}
-	if mutErr := e.callerCanMutateSegment(caller, node, br); mutErr != nil {
-		return model.SegmentMessageResponse{}, mutErr
-	}
-
-	isMaster := caller.Kind == model.CallerOwnerClient || (!e.standalone && caller.Kind == model.CallerLocalCLI)
-	curVer := segmentControlVersion(br, node)
-	takenOver, takenBy := segmentTakenOverState(br, node)
-	activeCtrl := segmentController(br, node)
-
-	if req.ExpectedVersion != nil && *req.ExpectedVersion != curVer {
-		var curObj any = node
-		if segmentOnBranchHead(br, node) {
-			curObj = br
-		}
-		return model.SegmentMessageResponse{}, &ActionExecError{
-			Status:  http.StatusConflict,
-			Code:    "version_conflict",
-			Message: fmt.Sprintf("segment %q control version conflict: expected v%d, current v%d", node.SegmentID, *req.ExpectedVersion, curVer),
-			Details: model.VersionConflictDetail{
-				Object:          "segment_control",
-				TargetID:        node.SegmentID,
-				ExpectedVersion: *req.ExpectedVersion,
-				CurrentVersion:  curVer,
-				Current:         curObj,
-			},
-		}
-	}
-	if takenOver && !isMaster {
-		return model.SegmentMessageResponse{}, &ActionExecError{
-			Status:  http.StatusConflict,
-			Code:    "takeover_active",
-			Message: fmt.Sprintf("segment %q is currently taken over by %s (control v%d); parent/agent dispatch rejected", node.SegmentID, takenBy, curVer),
-		}
-	}
-	if ctrl := strings.TrimSpace(req.Controller); ctrl != "" && activeCtrl != "" && ctrl != activeCtrl {
-		return model.SegmentMessageResponse{}, &ActionExecError{
-			Status:  http.StatusConflict,
-			Code:    "control_conflict",
-			Message: fmt.Sprintf("controller %q does not match active controller %q on %q", ctrl, activeCtrl, node.SegmentID),
-		}
-	}
-
-	speaker := req.Speaker
-	if speaker == "" {
-		if isMaster {
-			speaker = model.SpeakerMaster
-		} else {
-			speaker = model.SpeakerSystem
-		}
-	}
-	// Non-master callers (including CallerLocalCLI in standalone mode) can never forge SpeakerMaster (D41, D162).
-	if speaker == model.SpeakerMaster && !isMaster {
-		if e.standalone && caller.Kind == model.CallerLocalCLI {
-			return model.SegmentMessageResponse{}, &ActionExecError{
-				Status:  http.StatusForbidden,
-				Code:    "owner_capability_required",
-				Message: "writing master messages in standalone mode requires DORO_OWNER_TOKEN",
-			}
-		}
-		return model.SegmentMessageResponse{}, &ActionExecError{
-			Status:  http.StatusForbidden,
-			Code:    "master_speaker_forbidden",
-			Message: "non-master callers cannot write master speaker messages",
-		}
-	}
-
-	wakeupRole := req.WakeupRole
-	if wakeupRole == "" {
-		if speaker == model.SpeakerMaster && isMaster {
-			wakeupRole = model.WakeupRoleMaster
-		} else {
-			wakeupRole = model.WakeupRoleNonHuman
-		}
-	}
-	if speaker != model.SpeakerMaster {
-		wakeupRole = model.WakeupRoleNonHuman
-	}
-
-	// D163 Passive Preemptive Fork guard:
-	// ONLY a master message arriving while a foreground head segment is in TurnPhaseConstructing
-	// triggers atomic passive preemption (demoting S1 to background keeping its worktree write lease
-	// and advancing refs/heads/<branch> to fresh foreground S2). Non-human events NEVER preempt!
-	preempted := false
-	var demotedID, newFGID string
-	if br.HeadSegmentID == node.SegmentID && !node.Background && !br.TakenOver && wakeupRole.CanPreemptForeground() {
-		phase := e.getSegmentTurnPhase(node.SegmentID)
-		switch phase {
-		case model.TurnPhaseConstructing:
-			demoted, newHead, newBr, change, pErr := e.store.PreemptForegroundSegmentAtomic(
-				br.Ref,
-				model.SegmentNode{
-					AnchorMasterMsgID: strings.TrimSpace(req.AnchorMasterMsgID),
-				},
-				node.WorkspaceID,
-				"master_interrupt_during_construction",
-			)
-			if pErr != nil {
-				return model.SegmentMessageResponse{}, translateStorageError(pErr)
-			}
-			preempted = true
-			demotedID = demoted.SegmentID
-			newFGID = newHead.SegmentID
-			node = newHead
-			br = newBr
-
-			if e.segDocs != nil {
-				if path, docErr := e.segDocs.EnsureSegmentFile(node); docErr == nil && path != "" {
-					node.MarkdownPath = path
-					if saved, sErr := e.store.SaveSegmentNode(node); sErr == nil {
-						node = saved
-					}
-				}
-				// Inject read-only background-in-flight notice on S2 (D163).
-				notice := fmt.Sprintf(
-					"Background construction segment %s continues in background (write_lease_held=%v). Do not duplicate its prior construction work; respond directly to master's new message.",
-					demoted.SegmentID, demoted.WriteLeaseHeld,
-				)
-				_, _ = e.segDocs.AppendSegmentMessage(node, model.HistoryMessage{
-					Speaker:         model.SpeakerSystem,
-					Text:            notice,
-					SegmentID:       node.SegmentID,
-					SourceSegmentID: demoted.SegmentID,
-				})
-			}
-
-			changeCopy := change
-			e.broadcast(model.Event{
-				Kind:         model.EventBranchHeadChanged,
-				Timestamp:    e.now().UTC(),
-				BranchRef:    change.BranchRef,
-				SegmentID:    change.NewSegmentID,
-				RefVersion:   change.RefVersion,
-				WorkspaceID:  change.WorkspaceID,
-				BranchChange: &changeCopy,
-			})
-
-		case model.TurnPhaseStreamingDebounce:
-			// Pure text just started without tool side effects: debounce-cancel in-flight
-			// output on the same segment without triggering a passive fork storm (D163).
-			_, _ = e.cancelSegmentSlotTurn(node.SegmentID)
-		}
-	}
-
-	msg, err := e.segDocs.AppendSegmentMessage(node, model.HistoryMessage{
-		Speaker:           speaker,
-		Text:              req.Text,
-		SegmentID:         node.SegmentID,
-		AnchorMasterMsgID: strings.TrimSpace(req.AnchorMasterMsgID),
-	})
-	if err != nil {
-		return model.SegmentMessageResponse{}, translateStorageError(err)
-	}
-	if node.WorkspaceID != "" {
-		e.TagMessageWorkspace(msg.ID, node.WorkspaceID)
-	}
-	if updated, uErr := e.store.RecordSegmentMessageMetaAtomic(node.SegmentID, msg.ID, false, 0, ""); uErr == nil {
-		node = updated
-	}
-
-	e.broadcast(model.Event{
-		Kind:        model.EventMessageAdded,
-		Timestamp:   e.now().UTC(),
-		BranchRef:   br.Ref,
-		SegmentID:   node.SegmentID,
-		WorkspaceID: node.WorkspaceID,
-		Message:     &msg,
-	})
-
-	return model.SegmentMessageResponse{
-		Message:                msg,
-		Segment:                node,
-		Branch:                 br,
-		Preempted:              preempted,
-		DemotedSegmentID:       demotedID,
-		NewForegroundSegmentID: newFGID,
-	}, nil
-}
-
-// SteerSegment implements D164 inter-segment steering (`doro segment steer [--interrupt]`):
-//   - Soft mode: durably enqueues guidance on the target segment and sets PendingSteers > 0
-//     so the target cannot seal before consuming the steering instruction.
-//   - Hard mode (--interrupt): cancels the target segment's in-flight ACP turn first,
-//     captures pending side-effects for reconciliation, and enqueues the steering turn.
-//   - Never pulls the background segment back to foreground and strictly respects takeover
-//     mutual exclusion and scope/lineage boundaries (V2-61).
-func (e *Engine) SteerSegment(
-	ctx context.Context,
-	caller model.CallerIdentity,
-	req model.SegmentSteerRequest,
-) (model.SegmentSteerResponse, *ActionExecError) {
-	text := strings.TrimSpace(req.Text)
-	if text == "" {
-		return model.SegmentSteerResponse{}, &ActionExecError{Status: http.StatusBadRequest, Code: "invalid_request", Message: "steer text is required"}
-	}
-	targetRefOrID := strings.TrimSpace(req.TargetSegmentID)
-	if targetRefOrID == "" {
-		targetRefOrID = strings.TrimSpace(req.TargetRef)
-	}
-	if targetRefOrID == "" {
-		return model.SegmentSteerResponse{}, &ActionExecError{Status: http.StatusBadRequest, Code: "invalid_request", Message: "target segment_id or branch_ref is required"}
-	}
-
-	initialNode, _, err := e.store.ResolveSegmentOrRef(targetRefOrID)
-	if err != nil {
-		return model.SegmentSteerResponse{}, translateStorageError(err)
-	}
-	slot := e.getOrCreateSlot(initialNode.SegmentID)
-	slot.ctrlMu.Lock()
-	defer slot.ctrlMu.Unlock()
-
-	targetNode, targetBr, err := e.store.ResolveSegmentOrRef(initialNode.SegmentID)
-	if err != nil {
-		return model.SegmentSteerResponse{}, translateStorageError(err)
-	}
-	if targetNode.Role == model.SegmentRoleDream || targetBr.ReadOnly {
-		return model.SegmentSteerResponse{}, &ActionExecError{Status: http.StatusForbidden, Code: "dream_readonly", Message: "cannot steer read-only dream segment"}
-	}
-	if targetNode.IsTerminal() {
-		return model.SegmentSteerResponse{}, &ActionExecError{Status: http.StatusConflict, Code: "segment_sealed", Message: fmt.Sprintf("target segment %q is already %s", targetNode.SegmentID, targetNode.Status)}
-	}
-	if targetNode.Status == model.SegmentStatusPaused {
-		return model.SegmentSteerResponse{}, &ActionExecError{Status: http.StatusConflict, Code: "control_conflict", Message: fmt.Sprintf("target segment %q is paused", targetNode.SegmentID)}
-	}
-
-	isMaster := caller.Kind == model.CallerOwnerClient || (!e.standalone && caller.Kind == model.CallerLocalCLI)
-
-	// Scope & lineage check for segment attempt callers.
-	sourceSegID := strings.TrimSpace(req.SourceSegmentID)
-	if caller.Kind == model.CallerSegmentAttempt {
-		sourceSegID = caller.SegmentID
-		if !e.callerAllowsWorkspace(caller, targetNode.WorkspaceID) {
-			return model.SegmentSteerResponse{}, &ActionExecError{
-				Status:  http.StatusForbidden,
-				Code:    "workspace_out_of_scope",
-				Message: fmt.Sprintf("target segment %q workspace %q is outside caller scope", targetNode.SegmentID, targetNode.WorkspaceID),
-			}
-		}
-		if !e.callerCanSteerTarget(caller, targetNode, targetBr) {
-			return model.SegmentSteerResponse{}, &ActionExecError{
-				Status:  http.StatusForbidden,
-				Code:    "segment_out_of_scope",
-				Message: fmt.Sprintf("segment %q is not authorized to steer %q", caller.SegmentID, targetNode.SegmentID),
-			}
-		}
-	}
-
-	// Verify takeover exclusion and expected_version BEFORE cancelling any in-flight turn (V2-61).
-	takenOver, takenBy := segmentTakenOverState(targetBr, targetNode)
-	if takenOver && !isMaster {
-		return model.SegmentSteerResponse{}, &ActionExecError{
-			Status:  http.StatusConflict,
-			Code:    "takeover_active",
-			Message: fmt.Sprintf("segment %q is currently taken over by %s; inter-segment steer rejected", targetNode.SegmentID, takenBy),
-		}
-	}
-	curVer := segmentControlVersion(targetBr, targetNode)
-	if req.ExpectedVersion != nil && *req.ExpectedVersion != curVer {
-		var curObj any = targetNode
-		if segmentOnBranchHead(targetBr, targetNode) {
-			curObj = targetBr
-		}
-		return model.SegmentSteerResponse{}, &ActionExecError{
-			Status:  http.StatusConflict,
-			Code:    "version_conflict",
-			Message: fmt.Sprintf("segment %q control version conflict: expected v%d, current v%d", targetNode.SegmentID, *req.ExpectedVersion, curVer),
-			Details: model.VersionConflictDetail{
-				Object:          "segment_control",
-				TargetID:        targetNode.SegmentID,
-				ExpectedVersion: *req.ExpectedVersion,
-				CurrentVersion:  curVer,
-				Current:         curObj,
-			},
-		}
-	}
-
-	mode := model.SteerModeSoft
-	cancelledInFlight := false
-	pendingEffects := slices.Clone(req.PendingEffects)
-	if req.Interrupt {
-		mode = model.SteerModeInterrupt
-		cancelled, activeTools := e.cancelSegmentSlotTurn(targetNode.SegmentID)
-		cancelledInFlight = cancelled
-		for _, tool := range activeTools {
-			if !slices.Contains(pendingEffects, tool) {
-				pendingEffects = append(pendingEffects, tool)
-			}
-		}
-	}
-
-	entry := model.SteerEntry{
-		TargetSegmentID: targetNode.SegmentID,
-		SourceSegmentID: sourceSegID,
-		SourceCaller:    caller.SourceLabel(),
-		Mode:            mode,
-		Text:            text,
-		AnchorMasterMsg: strings.TrimSpace(req.AnchorMasterMsgID),
-		PendingEffects:  pendingEffects,
-	}
-
-	updatedNode, recordedEntry, err := e.store.EnqueueSegmentSteerAtomic(targetNode.SegmentID, entry, req.ExpectedVersion, isMaster)
-	if err != nil {
-		return model.SegmentSteerResponse{}, translateStorageError(err)
-	}
-
-	// Durably record the steering guidance in the target segment's Markdown document (D162, D164).
-	if e.segDocs != nil {
-		steerBody := text
-		if mode == model.SteerModeInterrupt {
-			if len(pendingEffects) > 0 {
-				steerBody = fmt.Sprintf("[interrupt; verify pending effects: %s] %s", strings.Join(pendingEffects, ", "), text)
-			} else {
-				steerBody = "[interrupt] " + text
-			}
-		}
-		if steerMsg, aErr := e.segDocs.AppendSegmentMessage(updatedNode, model.HistoryMessage{
-			Speaker:           model.SpeakerSteer,
-			Text:              steerBody,
-			SegmentID:         updatedNode.SegmentID,
-			SourceSegmentID:   sourceSegID,
-			AnchorMasterMsgID: strings.TrimSpace(req.AnchorMasterMsgID),
-		}); aErr == nil {
-			recordedEntry.MessageID = steerMsg.ID
-			if uNode, uErr := e.store.RecordSegmentMessageMetaAtomic(updatedNode.SegmentID, steerMsg.ID, false, 0, recordedEntry.ID); uErr == nil {
-				updatedNode = uNode
-			}
-		}
-	}
-
-	nodeCopy := updatedNode
-	entryCopy := recordedEntry
-	e.broadcast(model.Event{
-		Kind:        model.EventSegmentSteered,
-		Timestamp:   e.now().UTC(),
-		BranchRef:   targetBr.Ref,
-		SegmentID:   updatedNode.SegmentID,
-		WorkspaceID: updatedNode.WorkspaceID,
-		Segment:     &nodeCopy,
-		Steer:       &entryCopy,
-	})
-
-	return model.SegmentSteerResponse{
-		Steer:             recordedEntry,
-		Segment:           updatedNode,
-		CancelledInFlight: cancelledInFlight,
-		PendingEffects:    pendingEffects,
-	}, nil
-}
-
-// ConsumeSegmentSteers drains pending steering instructions at a safe turn/tool
-// boundary so the segment can absorb them and subsequently seal (D164, V2-61).
-func (e *Engine) ConsumeSegmentSteers(segmentID string) (model.SegmentNode, []model.SteerEntry, error) {
-	if err := e.ensureRunning(); err != nil {
-		return model.SegmentNode{}, nil, err
-	}
-	return e.store.ConsumeSegmentSteersAtomic(segmentID)
-}
-
-// TakeoverSegment switches branch/segment control to master with optimistic version fencing (V2-61).
-func (e *Engine) TakeoverSegment(caller model.CallerIdentity, req model.SegmentControlRequest) (model.SegmentControlResponse, *ActionExecError) {
-	if caller.Kind != model.CallerOwnerClient && caller.Kind != model.CallerLocalCLI {
-		return model.SegmentControlResponse{}, &ActionExecError{
-			Status:  http.StatusForbidden,
-			Code:    "takeover_owner_only",
-			Message: "segment takeover is restricted to master clients",
-		}
-	}
-	if e.standalone && caller.Kind != model.CallerOwnerClient {
-		return model.SegmentControlResponse{}, &ActionExecError{
-			Status:  http.StatusForbidden,
-			Code:    "owner_capability_required",
-			Message: "segment takeover in standalone mode requires DORO_OWNER_TOKEN",
-		}
-	}
-	if req.ExpectedVersion == nil || *req.ExpectedVersion <= 0 {
-		return model.SegmentControlResponse{}, &ActionExecError{
-			Status:  http.StatusBadRequest,
-			Code:    "expected_version_required",
-			Message: "takeover requires expected_version to prevent concurrent control conflicts",
-		}
-	}
-	idOrRef := strings.TrimSpace(req.SegmentID)
-	if idOrRef == "" {
-		idOrRef = strings.TrimSpace(req.BranchRef)
-	}
-	if idOrRef == "" {
-		return model.SegmentControlResponse{}, &ActionExecError{Status: http.StatusBadRequest, Code: "invalid_request", Message: "segment_id or branch_ref is required"}
-	}
-
-	initialNode, _, err := e.store.ResolveSegmentOrRef(idOrRef)
-	if err != nil {
-		return model.SegmentControlResponse{}, translateStorageError(err)
-	}
-	slot := e.getOrCreateSlot(initialNode.SegmentID)
-	slot.ctrlMu.Lock()
-	defer slot.ctrlMu.Unlock()
-
-	controller := strings.TrimSpace(req.Controller)
-	if controller == "" {
-		controller = "master:" + caller.SourceLabel()
-	}
-
-	br, node, err := e.store.TakeoverSegmentAtomic(initialNode.SegmentID, *req.ExpectedVersion, controller)
-	if err != nil {
-		return model.SegmentControlResponse{}, translateStorageError(err)
-	}
-
-	if e.segDocs != nil {
-		audit := fmt.Sprintf("takeover granted to %s (control_version=%d)", controller, br.ControlVersion)
-		if reason := strings.TrimSpace(req.Reason); reason != "" {
-			audit += ": " + reason
-		}
-		_, _ = e.segDocs.AppendSegmentMessage(node, model.HistoryMessage{
-			Speaker:   model.SpeakerSystem,
-			Text:      audit,
-			SegmentID: node.SegmentID,
-		})
-	}
-
-	nodeCopy := node
-	e.broadcast(model.Event{
-		Kind:        model.EventSegmentControlChanged,
-		Timestamp:   e.now().UTC(),
-		BranchRef:   br.Ref,
-		SegmentID:   node.SegmentID,
-		RefVersion:  br.ControlVersion,
-		WorkspaceID: node.WorkspaceID,
-		Segment:     &nodeCopy,
-	})
-
-	return model.SegmentControlResponse{Branch: br, Segment: node}, nil
-}
-
-// ReleaseSegment hands back a taken-over branch/segment to automated control,
-// syncing the latest master requirements and bumped task version for the parent (V2-61).
-func (e *Engine) ReleaseSegment(caller model.CallerIdentity, req model.SegmentControlRequest) (model.SegmentControlResponse, *ActionExecError) {
-	if caller.Kind != model.CallerOwnerClient && caller.Kind != model.CallerLocalCLI {
-		return model.SegmentControlResponse{}, &ActionExecError{
-			Status:  http.StatusForbidden,
-			Code:    "takeover_owner_only",
-			Message: "segment release is restricted to master clients",
-		}
-	}
-	if e.standalone && caller.Kind != model.CallerOwnerClient {
-		return model.SegmentControlResponse{}, &ActionExecError{
-			Status:  http.StatusForbidden,
-			Code:    "owner_capability_required",
-			Message: "segment release in standalone mode requires DORO_OWNER_TOKEN",
-		}
-	}
-	if req.ExpectedVersion == nil || *req.ExpectedVersion <= 0 {
-		return model.SegmentControlResponse{}, &ActionExecError{
-			Status:  http.StatusBadRequest,
-			Code:    "expected_version_required",
-			Message: "release requires expected_version to prevent stale control handback",
-		}
-	}
-	idOrRef := strings.TrimSpace(req.SegmentID)
-	if idOrRef == "" {
-		idOrRef = strings.TrimSpace(req.BranchRef)
-	}
-	if idOrRef == "" {
-		return model.SegmentControlResponse{}, &ActionExecError{Status: http.StatusBadRequest, Code: "invalid_request", Message: "segment_id or branch_ref is required"}
-	}
-
-	initialNode, _, err := e.store.ResolveSegmentOrRef(idOrRef)
-	if err != nil {
-		return model.SegmentControlResponse{}, translateStorageError(err)
-	}
-	slot := e.getOrCreateSlot(initialNode.SegmentID)
-	slot.ctrlMu.Lock()
-	defer slot.ctrlMu.Unlock()
-
-	taskNote := strings.TrimSpace(req.TaskNote)
-	if taskNote == "" {
-		taskNote = strings.TrimSpace(req.Note)
-	}
-	// If no explicit handback note was supplied, capture the latest master message in the
-	// segment so parent automatically sees master's updated requirements on handback (V2-61).
-	if taskNote == "" && e.segDocs != nil {
-		if _, msgs, _, dErr := e.segDocs.ReadSegmentDoc(initialNode.SegmentID); dErr == nil {
-			for i := len(msgs) - 1; i >= 0; i-- {
-				if msgs[i].Speaker == model.SpeakerMaster {
-					taskNote = strings.TrimSpace(msgs[i].Text)
-					break
-				}
-			}
-		}
-	}
-
-	restoredCtrl := strings.TrimSpace(req.Controller)
-	if restoredCtrl == "" {
-		restoredCtrl = "dot"
-	}
-
-	br, node, task, err := e.store.ReleaseSegmentAtomic(initialNode.SegmentID, *req.ExpectedVersion, restoredCtrl, taskNote, caller.SourceLabel())
-	if err != nil {
-		return model.SegmentControlResponse{}, translateStorageError(err)
-	}
-
-	if e.segDocs != nil {
-		audit := fmt.Sprintf("control released back to %s (control_version=%d)", restoredCtrl, br.ControlVersion)
-		if taskNote != "" {
-			audit += " — synced requirements: " + taskNote
-		}
-		_, _ = e.segDocs.AppendSegmentMessage(node, model.HistoryMessage{
-			Speaker:   model.SpeakerSystem,
-			Text:      audit,
-			SegmentID: node.SegmentID,
-		})
-	}
-
-	nodeCopy := node
-	e.broadcast(model.Event{
-		Kind:        model.EventSegmentControlChanged,
-		Timestamp:   e.now().UTC(),
-		BranchRef:   br.Ref,
-		SegmentID:   node.SegmentID,
-		RefVersion:  br.ControlVersion,
-		WorkspaceID: node.WorkspaceID,
-		Segment:     &nodeCopy,
-	})
-	if task != nil {
-		e.syncTaskCache(*task)
-		tCopy := *task
-		e.broadcast(model.Event{
-			Kind:        model.EventTaskChanged,
-			Timestamp:   e.now().UTC(),
-			WorkspaceID: task.Workspace,
-			BranchRef:   task.BranchRef,
-			SegmentID:   task.SegmentID,
-			Task:        &tCopy,
-		})
-	}
-
-	return model.SegmentControlResponse{Branch: br, Segment: node, Task: task}, nil
-}
-
-// PauseSegment pauses a single segment without affecting other active segments or Core (V2-60).
-func (e *Engine) PauseSegment(caller model.CallerIdentity, req model.SegmentControlRequest) (model.SegmentControlResponse, *ActionExecError) {
-	idOrRef := strings.TrimSpace(req.SegmentID)
-	if idOrRef == "" {
-		idOrRef = strings.TrimSpace(req.BranchRef)
-	}
-	if idOrRef == "" {
-		return model.SegmentControlResponse{}, &ActionExecError{Status: http.StatusBadRequest, Code: "invalid_request", Message: "segment_id or branch_ref is required"}
-	}
-	preNode, preBr, err := e.store.ResolveSegmentOrRef(idOrRef)
-	if err != nil {
-		return model.SegmentControlResponse{}, translateStorageError(err)
-	}
-	if mutErr := e.callerCanMutateSegment(caller, preNode, preBr); mutErr != nil {
-		return model.SegmentControlResponse{}, mutErr
-	}
-	slot := e.getOrCreateSlot(preNode.SegmentID)
-	slot.ctrlMu.Lock()
-	defer slot.ctrlMu.Unlock()
-
-	br, node, err := e.store.SetSegmentStatusAtomic(preNode.SegmentID, req.ExpectedVersion, model.SegmentStatusPaused, req.Reason)
-	if err != nil {
-		return model.SegmentControlResponse{}, translateStorageError(err)
-	}
-	nodeCopy := node
-	e.broadcast(model.Event{
-		Kind:        model.EventSegmentChanged,
-		Timestamp:   e.now().UTC(),
-		BranchRef:   br.Ref,
-		SegmentID:   node.SegmentID,
-		WorkspaceID: node.WorkspaceID,
-		Segment:     &nodeCopy,
-	})
-	return model.SegmentControlResponse{Branch: br, Segment: node}, nil
-}
-
-// ResumeSegment resumes a paused segment (V2-60).
-func (e *Engine) ResumeSegment(caller model.CallerIdentity, req model.SegmentControlRequest) (model.SegmentControlResponse, *ActionExecError) {
-	idOrRef := strings.TrimSpace(req.SegmentID)
-	if idOrRef == "" {
-		idOrRef = strings.TrimSpace(req.BranchRef)
-	}
-	if idOrRef == "" {
-		return model.SegmentControlResponse{}, &ActionExecError{Status: http.StatusBadRequest, Code: "invalid_request", Message: "segment_id or branch_ref is required"}
-	}
-	preNode, preBr, err := e.store.ResolveSegmentOrRef(idOrRef)
-	if err != nil {
-		return model.SegmentControlResponse{}, translateStorageError(err)
-	}
-	if mutErr := e.callerCanMutateSegment(caller, preNode, preBr); mutErr != nil {
-		return model.SegmentControlResponse{}, mutErr
-	}
-	slot := e.getOrCreateSlot(preNode.SegmentID)
-	slot.ctrlMu.Lock()
-	defer slot.ctrlMu.Unlock()
-
-	br, node, err := e.store.SetSegmentStatusAtomic(preNode.SegmentID, req.ExpectedVersion, model.SegmentStatusActive, "")
-	if err != nil {
-		return model.SegmentControlResponse{}, translateStorageError(err)
-	}
-	nodeCopy := node
-	e.broadcast(model.Event{
-		Kind:        model.EventSegmentChanged,
-		Timestamp:   e.now().UTC(),
-		BranchRef:   br.Ref,
-		SegmentID:   node.SegmentID,
-		WorkspaceID: node.WorkspaceID,
-		Segment:     &nodeCopy,
-	})
-	return model.SegmentControlResponse{Branch: br, Segment: node}, nil
-}
-
-// CancelSegment cancels a segment, aborts only its own in-flight turn, revokes its
-// attempt credentials immediately, and releases its active worktree lease if safe (V2-60, V2-70).
-func (e *Engine) CancelSegment(caller model.CallerIdentity, req model.SegmentControlRequest) (model.SegmentControlResponse, *ActionExecError) {
-	idOrRef := strings.TrimSpace(req.SegmentID)
-	if idOrRef == "" {
-		idOrRef = strings.TrimSpace(req.BranchRef)
-	}
-	if idOrRef == "" {
-		return model.SegmentControlResponse{}, &ActionExecError{Status: http.StatusBadRequest, Code: "invalid_request", Message: "segment_id or branch_ref is required"}
-	}
-	preNode, preBr, err := e.store.ResolveSegmentOrRef(idOrRef)
-	if err != nil {
-		return model.SegmentControlResponse{}, translateStorageError(err)
-	}
-	if mutErr := e.callerCanMutateSegment(caller, preNode, preBr); mutErr != nil {
-		return model.SegmentControlResponse{}, mutErr
-	}
-	slot := e.getOrCreateSlot(preNode.SegmentID)
-	slot.ctrlMu.Lock()
-	defer slot.ctrlMu.Unlock()
-
-	br, node, err := e.store.SetSegmentStatusAtomic(preNode.SegmentID, req.ExpectedVersion, model.SegmentStatusCancelled, req.Reason)
-	if err != nil {
-		return model.SegmentControlResponse{}, translateStorageError(err)
-	}
-	_, _ = e.cancelSegmentSlotTurn(node.SegmentID)
-	_ = e.closeSegmentSlot(node.SegmentID)
-	if e.auth != nil {
-		e.auth.SealSegment(node.SegmentID)
-	}
-	_ = e.store.ReleaseWorktreeLeasesForSegment(node.SegmentID, "segment_cancelled")
-	nodeCopy := node
-	e.broadcast(model.Event{
-		Kind:        model.EventSegmentChanged,
-		Timestamp:   e.now().UTC(),
-		BranchRef:   br.Ref,
-		SegmentID:   node.SegmentID,
-		WorkspaceID: node.WorkspaceID,
-		Segment:     &nodeCopy,
-	})
-	return model.SegmentControlResponse{Branch: br, Segment: node}, nil
-}
-
-// SealSegment writes the handoff footer, marks the segment permanently sealed read-only,
-// revokes all attempt credentials bound to it, and enforces the PendingSteers seal gate (D160, D164, V2-61, V2-70).
-func (e *Engine) SealSegment(caller model.CallerIdentity, req model.SegmentSealRequest) (model.SegmentNode, *ActionExecError) {
-	segID := strings.TrimSpace(req.SegmentID)
-	if segID == "" {
-		if caller.Kind == model.CallerSegmentAttempt && caller.SegmentID != "" {
-			segID = caller.SegmentID
-		} else {
-			return model.SegmentNode{}, &ActionExecError{Status: http.StatusBadRequest, Code: "invalid_request", Message: "segment_id is required"}
-		}
-	}
-
-	preNode, preBr, err := e.store.ResolveSegmentOrRef(segID)
-	if err != nil {
-		return model.SegmentNode{}, translateStorageError(err)
-	}
-	if mutErr := e.callerCanMutateSegment(caller, preNode, preBr); mutErr != nil {
-		return model.SegmentNode{}, mutErr
-	}
-	slot := e.getOrCreateSlot(preNode.SegmentID)
-	slot.ctrlMu.Lock()
-	defer slot.ctrlMu.Unlock()
-
-	isMaster := caller.Kind == model.CallerOwnerClient || (!e.standalone && caller.Kind == model.CallerLocalCLI)
-	force := req.Force && isMaster
-	summary := strings.TrimSpace(req.Summary)
-	if summary == "" {
-		summary = fmt.Sprintf("Segment %s sealed at %s.", preNode.SegmentID, e.now().UTC().Format(time.RFC3339))
-	}
-	handoffSource := strings.TrimSpace(req.HandoffSource)
-	if handoffSource != "model-cached" && handoffSource != "core-checkpoint" {
-		handoffSource = "core-checkpoint"
-	}
-
-	handoff := model.SegmentHandoff{
-		SegmentID:   preNode.SegmentID,
-		Source:      handoffSource,
-		Summary:     summary,
-		Artifacts:   slices.Clone(req.Artifacts),
-		PendingRefs: slices.Clone(req.PendingRefs),
-		CreatedAt:   e.now().UTC(),
-	}
-
-	sealedNode, br, err := e.store.SealSegmentAtomic(preNode.SegmentID, req.ExpectedVersion, handoff, force)
-	if err != nil {
-		return model.SegmentNode{}, translateStorageError(err)
-	}
-
-	if e.segDocs != nil {
-		if path, wErr := e.segDocs.WriteSegmentHandoffAndSeal(sealedNode, handoff); wErr == nil && path != "" {
-			sealedNode.MarkdownPath = path
-			if saved, sErr := e.store.SaveSegmentNode(sealedNode); sErr == nil {
-				sealedNode = saved
-			}
-		}
-	}
-
-	// Immediately revoke every attempt credential bound to the sealed segment (V2-70).
-	if e.auth != nil {
-		e.auth.SealSegment(sealedNode.SegmentID)
-	}
-	_ = e.closeSegmentSlot(sealedNode.SegmentID)
-	_ = e.store.ReleaseWorktreeLeasesForSegment(sealedNode.SegmentID, "segment_sealed")
-
-	nodeCopy := sealedNode
-	e.broadcast(model.Event{
-		Kind:        model.EventSegmentChanged,
-		Timestamp:   e.now().UTC(),
-		BranchRef:   br.Ref,
-		SegmentID:   sealedNode.SegmentID,
-		WorkspaceID: sealedNode.WorkspaceID,
-		Segment:     &nodeCopy,
-	})
-	return sealedNode, nil
-}
-
-// MergeSegment merges a sealed segment's handoff into the dynamically resolved latest
-// head segment of targetRef (default refs/heads/main) (D161, D164).
-func (e *Engine) MergeSegment(caller model.CallerIdentity, req model.SegmentMergeRequest) (model.SegmentMergeResponse, *ActionExecError) {
-	srcID := strings.TrimSpace(req.SourceSegmentID)
-	if srcID == "" {
-		return model.SegmentMergeResponse{}, &ActionExecError{Status: http.StatusBadRequest, Code: "invalid_request", Message: "source_segment_id is required"}
-	}
-	targetRef := model.NormalizeBranchRef(req.TargetRef)
-	if targetRef == "" {
-		targetRef = "main"
-	}
-
-	srcNode, srcBr, err := e.store.ResolveSegmentOrRef(srcID)
-	if err != nil {
-		return model.SegmentMergeResponse{}, translateStorageError(err)
-	}
-	if mutErr := e.callerCanMutateSegment(caller, srcNode, srcBr); mutErr != nil {
-		return model.SegmentMergeResponse{}, mutErr
-	}
-
-	dstNode, dstBr, err := e.store.ResolveSegmentOrRef(targetRef)
-	if err != nil {
-		return model.SegmentMergeResponse{}, translateStorageError(err)
-	}
-	if mutErr := e.callerCanMutateSegment(caller, dstNode, dstBr); mutErr != nil {
-		return model.SegmentMergeResponse{}, mutErr
-	}
-	if !e.callerAllowsWorkspace(caller, dstNode.WorkspaceID) {
-		return model.SegmentMergeResponse{}, &ActionExecError{
-			Status:  http.StatusForbidden,
-			Code:    "workspace_out_of_scope",
-			Message: fmt.Sprintf("target branch %q workspace %q is outside caller scope", targetRef, dstNode.WorkspaceID),
-		}
-	}
-
-	isMaster := caller.Kind == model.CallerOwnerClient || (!e.standalone && caller.Kind == model.CallerLocalCLI)
-
-	// Validate & commit merge edges atomically in bbolt FIRST so conflicts never write orphan merge records.
-	updatedSrc, updatedDst, updatedBr, err := e.store.RecordSegmentMergeAtomic(srcNode.SegmentID, targetRef, req.ExpectedVersion, isMaster, "")
-	if err != nil {
-		return model.SegmentMergeResponse{}, translateStorageError(err)
-	}
-
-	summary := strings.TrimSpace(req.Summary)
-	if summary == "" && updatedSrc.Handoff != nil {
-		summary = strings.TrimSpace(updatedSrc.Handoff.Summary)
-	}
-	if summary == "" {
-		summary = fmt.Sprintf("Merged handoff from %s", updatedSrc.SegmentID)
-	}
-
-	var mergeMsg model.HistoryMessage
-	if e.segDocs != nil {
-		mergeMsg, err = e.segDocs.AppendSegmentMessage(updatedDst, model.HistoryMessage{
-			Speaker:            model.SpeakerMerge,
-			Text:               summary,
-			SegmentID:          updatedDst.SegmentID,
-			SourceSegmentID:    updatedSrc.SegmentID,
-			MergeFromSegmentID: updatedSrc.SegmentID,
-		})
-		if err != nil {
-			return model.SegmentMergeResponse{}, translateStorageError(err)
-		}
-		if uSrc, uErr := e.store.UpdateSegmentMergedInto(updatedSrc.SegmentID, mergeMsg.ID); uErr == nil {
-			updatedSrc = uSrc
-		}
-		if uDst, uErr := e.store.RecordSegmentMessageMetaAtomic(updatedDst.SegmentID, mergeMsg.ID, false, 0, ""); uErr == nil {
-			updatedDst = uDst
-		}
-	}
-
-	dstCopy := updatedDst
-	e.broadcast(model.Event{
-		Kind:        model.EventSegmentChanged,
-		Timestamp:   e.now().UTC(),
-		BranchRef:   updatedBr.Ref,
-		SegmentID:   updatedDst.SegmentID,
-		WorkspaceID: updatedDst.WorkspaceID,
-		Segment:     &dstCopy,
-	})
-	if mergeMsg.ID != "" {
-		e.broadcast(model.Event{
-			Kind:        model.EventMessageAdded,
-			Timestamp:   e.now().UTC(),
-			BranchRef:   updatedBr.Ref,
-			SegmentID:   updatedDst.SegmentID,
-			WorkspaceID: updatedDst.WorkspaceID,
-			Message:     &mergeMsg,
-		})
-	}
-
-	return model.SegmentMergeResponse{
-		Source:       updatedSrc,
-		Target:       updatedDst,
-		Branch:       updatedBr,
-		MergeMessage: mergeMsg,
-	}, nil
-}
-
-func segmentOnBranchHead(br model.BranchRefState, node model.SegmentNode) bool {
-	return br.Ref != "" && br.HeadSegmentID == node.SegmentID
-}
-
-func segmentControlVersion(br model.BranchRefState, node model.SegmentNode) int64 {
-	if segmentOnBranchHead(br, node) {
-		v := br.EffectiveControlVersion()
-		if nv := node.EffectiveControlVersion(); nv > v {
-			return nv
-		}
-		return v
-	}
-	return node.EffectiveControlVersion()
-}
-
-func segmentTakenOverState(br model.BranchRefState, node model.SegmentNode) (bool, string) {
-	if segmentOnBranchHead(br, node) {
-		by := br.TakenOverBy
-		if by == "" {
-			by = node.TakenOverBy
-		}
-		return br.TakenOver || node.TakenOver, by
-	}
-	return node.TakenOver, node.TakenOverBy
-}
-
-func segmentController(br model.BranchRefState, node model.SegmentNode) string {
-	if segmentOnBranchHead(br, node) && strings.TrimSpace(br.Controller) != "" {
-		return br.Controller
-	}
-	return node.Controller
-}
-
-// callerCanMutateSegment enforces strict workspace, role, and lineage boundaries on
-// mutating segment actions so a project-restricted branch or task segment can never
-// mutate unbound main or unrelated projects (D133, D159, V2-69).
-func (e *Engine) callerCanMutateSegment(caller model.CallerIdentity, node model.SegmentNode, br model.BranchRefState) *ActionExecError {
-	switch caller.Kind {
-	case model.CallerOwnerClient, model.CallerLocalCLI:
-		return nil
-	case model.CallerSegmentAttempt:
-		if node.Role == model.SegmentRoleDream || br.ReadOnly {
-			return &ActionExecError{
-				Status:  http.StatusForbidden,
-				Code:    "dream_readonly",
-				Message: "segment callers cannot mutate read-only dream segments",
-			}
-		}
-		if caller.Scope.IsProjectRestricted() && !caller.Scope.AllowsProject(node.WorkspaceID) {
-			return &ActionExecError{
-				Status:  http.StatusForbidden,
-				Code:    "workspace_out_of_scope",
-				Message: fmt.Sprintf("segment %q (workspace=%q) is outside caller allowed projects %v", node.SegmentID, node.WorkspaceID, caller.Scope.AllowedProjects),
-			}
-		}
-		switch caller.Scope.Role {
-		case model.SegmentRoleMain:
-			return nil
-		case model.SegmentRoleBranch:
-			if node.Role == model.SegmentRoleMain {
-				return &ActionExecError{
-					Status:  http.StatusForbidden,
-					Code:    "segment_out_of_scope",
-					Message: "project branch segment cannot mutate main segment directly",
-				}
-			}
-			return nil
-		case model.SegmentRoleTask:
-			if node.SegmentID == caller.SegmentID {
-				return nil
-			}
-			if caller.Scope.AllowFork && e.isSegmentAncestor(caller.SegmentID, node.SegmentID) {
-				return nil
-			}
-			return &ActionExecError{
-				Status:  http.StatusForbidden,
-				Code:    "segment_out_of_scope",
-				Message: fmt.Sprintf("task segment %q cannot mutate segment %q", caller.SegmentID, node.SegmentID),
-			}
-		default:
-			return &ActionExecError{
-				Status:  http.StatusForbidden,
-				Code:    "segment_out_of_scope",
-				Message: fmt.Sprintf("%s segment cannot mutate segment %q", caller.Scope.Role, node.SegmentID),
-			}
-		}
-	default:
-		if !e.callerAllowsWorkspace(caller, node.WorkspaceID) {
-			return &ActionExecError{
-				Status:  http.StatusForbidden,
-				Code:    "workspace_out_of_scope",
-				Message: "segment workspace is outside caller scope",
-			}
-		}
-		return nil
-	}
-}
-
-func (e *Engine) revokeTaskSegmentCredentials(taskID string) {
-	tid := strings.TrimSpace(taskID)
-	if tid == "" || e.store == nil || e.auth == nil {
-		return
-	}
-	segs, err := e.store.ListSegmentNodes()
-	if err != nil {
-		return
-	}
-	for _, seg := range segs {
-		if seg.TaskID == tid && seg.Role == model.SegmentRoleTask {
-			e.auth.SealSegment(seg.SegmentID)
-			_ = e.closeSegmentSlot(seg.SegmentID)
-		}
-	}
-}
-
-// --- Scope & Lineage Helpers ---
-
-func (e *Engine) callerCanReadSegment(caller model.CallerIdentity, seg model.SegmentNode, mainSealedSet map[string]bool) bool {
-	switch caller.Kind {
-	case model.CallerOwnerClient, model.CallerLocalCLI:
-		return true
-	case model.CallerSegmentAttempt:
-		switch caller.Scope.Role {
-		case model.SegmentRoleMain:
-			if caller.Scope.IsProjectRestricted() && !caller.Scope.AllowsProject(seg.WorkspaceID) {
-				return false
-			}
-			return true
-		case model.SegmentRoleBranch:
-			if caller.Scope.IsProjectRestricted() && !caller.Scope.AllowsProject(seg.WorkspaceID) {
-				return false
-			}
-			return true
-		case model.SegmentRoleTask:
-			if seg.SegmentID == caller.SegmentID {
-				return true
-			}
-			// Project-restricted task segments must NEVER read unbound main or unrelated projects (V2-48, V2-69).
-			if caller.Scope.IsProjectRestricted() && !caller.Scope.AllowsProject(seg.WorkspaceID) {
-				return false
-			}
-			return e.isSegmentAncestor(seg.SegmentID, caller.SegmentID)
-		case model.SegmentRoleDream:
-			// Dream segments may ONLY read sealed segments reachable from main (D162, V2-60).
-			if seg.Status != model.SegmentStatusSealed {
-				return false
-			}
-			return mainSealedSet[seg.SegmentID]
-		default:
-			return false
-		}
-	default:
-		// Workspace-restricted AppView/ReflexRule callers cannot read unbound main or other workspaces.
-		return e.callerAllowsWorkspace(caller, seg.WorkspaceID)
-	}
-}
-
-func (e *Engine) callerCanSteerTarget(caller model.CallerIdentity, target model.SegmentNode, targetBr model.BranchRefState) bool {
-	if caller.Kind != model.CallerSegmentAttempt {
-		return true
-	}
-	if caller.SegmentID == "" || caller.SegmentID == target.SegmentID {
-		return false
-	}
-	// Cannot steer main's active foreground head from a child segment.
-	if targetBr.Ref == "main" && targetBr.HeadSegmentID == target.SegmentID && !target.Background {
-		return false
-	}
-	// Allowed if caller's segment is an ancestor of target (active fork lineage).
-	if e.isSegmentAncestor(caller.SegmentID, target.SegmentID) {
-		return true
-	}
-	// Allowed if target is a passive-demoted background segment of caller's own branch (D164).
-	if callerNode, ok, err := e.store.GetSegmentNode(caller.SegmentID); err == nil && ok {
-		if callerBr, hasBr, bErr := e.store.GetBranch(callerNode.Ref); bErr == nil && hasBr {
-			if slices.Contains(callerBr.BackgroundSegments, target.SegmentID) {
-				return true
-			}
-		}
-		// Main foreground head can steer any background/task segment derived from main lineage.
-		if callerNode.Role == model.SegmentRoleMain && (target.Background || target.Role == model.SegmentRoleTask) {
-			return true
-		}
-	}
-	return false
-}
-
-func (e *Engine) isSegmentAncestor(possibleAncestorID, descendantID string) bool {
-	if possibleAncestorID == "" || descendantID == "" {
-		return false
-	}
-	visited := make(map[string]bool)
-	cur := descendantID
-	for cur != "" && !visited[cur] {
-		visited[cur] = true
-		node, ok, err := e.store.GetSegmentNode(cur)
-		if err != nil || !ok {
-			return false
-		}
-		if node.ParentSegmentID == possibleAncestorID {
-			return true
-		}
-		cur = node.ParentSegmentID
-	}
-	return false
-}
-
-func buildSegmentTree(segments []model.SegmentNode) []model.SegmentTreeNode {
-	byID := make(map[string]model.SegmentNode, len(segments))
-	childrenByParent := make(map[string][]model.SegmentNode)
-	for _, s := range segments {
-		byID[s.SegmentID] = s
-	}
-	var roots []model.SegmentNode
-	for _, s := range segments {
-		if s.ParentSegmentID != "" {
-			if _, ok := byID[s.ParentSegmentID]; ok {
-				childrenByParent[s.ParentSegmentID] = append(childrenByParent[s.ParentSegmentID], s)
-				continue
-			}
-		}
-		roots = append(roots, s)
-	}
-
-	var build func(n model.SegmentNode, seen map[string]bool) model.SegmentTreeNode
-	build = func(n model.SegmentNode, seen map[string]bool) model.SegmentTreeNode {
-		tn := model.SegmentTreeNode{
-			SegmentID:       n.SegmentID,
-			Ref:             n.Ref,
-			FullRef:         n.FullRef,
-			Role:            n.Role,
-			Status:          n.Status,
-			ForkTrigger:     n.ForkTrigger,
-			ParentSegmentID: n.ParentSegmentID,
-			ForkFromMsgID:   n.ForkFromMsgID,
-			MergedSegments:  slices.Clone(n.MergedSegments),
-			MergedInto:      n.MergedInto,
-			Controller:      n.Controller,
-			ControlVersion:  n.EffectiveControlVersion(),
-			TakenOver:       n.TakenOver,
-			Background:      n.Background,
-			PendingSteers:   n.PendingSteers,
-		}
-		seen[n.SegmentID] = true
-		for _, ch := range childrenByParent[n.SegmentID] {
-			if !seen[ch.SegmentID] {
-				tn.Children = append(tn.Children, build(ch, seen))
-			}
-		}
-		return tn
-	}
-
-	out := make([]model.SegmentTreeNode, 0, len(roots))
-	for _, r := range roots {
-		out = append(out, build(r, make(map[string]bool)))
-	}
-	return out
-}
-
-// --- HTTP IPC Routes for P2-07 Segment DAG ---
-
-func (e *Engine) registerSegmentRoutes(mux *http.ServeMux) {
-	mux.HandleFunc("GET /v1/segments", e.withCallerAuth(func(w http.ResponseWriter, r *http.Request, caller model.CallerIdentity) {
-		e.invokeHTTPAction(w, r, caller, model.ActionSegmentList, "", nil, http.StatusOK, true)
-	}))
-	mux.HandleFunc("GET /v1/segments/tree", e.withCallerAuth(func(w http.ResponseWriter, r *http.Request, caller model.CallerIdentity) {
-		e.invokeHTTPAction(w, r, caller, model.ActionSegmentTree, "", nil, http.StatusOK, true)
-	}))
-	mux.HandleFunc("POST /v1/segments/fork", e.withCallerAuth(func(w http.ResponseWriter, r *http.Request, caller model.CallerIdentity) {
-		raw, err := readRawIPCBody(r, false)
-		if err != nil {
-			writeIPCError(w, err.Status, err.Code, err.Message)
-			return
-		}
-		e.invokeHTTPAction(w, r, caller, model.ActionSegmentFork, "", raw, http.StatusCreated, true)
-	}))
-	mux.HandleFunc("GET /v1/segments/{id}", e.withCallerAuth(func(w http.ResponseWriter, r *http.Request, caller model.CallerIdentity) {
-		e.invokeHTTPAction(w, r, caller, model.ActionSegmentRead, r.PathValue("id"), nil, http.StatusOK, true)
-	}))
-	mux.HandleFunc("GET /v1/history/segment/{id}", e.withCallerAuth(func(w http.ResponseWriter, r *http.Request, caller model.CallerIdentity) {
-		e.invokeHTTPAction(w, r, caller, model.ActionSegmentRead, r.PathValue("id"), nil, http.StatusOK, true)
-	}))
-	mux.HandleFunc("POST /v1/segments/{id}/messages", e.withCallerAuth(func(w http.ResponseWriter, r *http.Request, caller model.CallerIdentity) {
-		raw, err := readRawIPCBody(r, true)
-		if err != nil {
-			writeIPCError(w, err.Status, err.Code, err.Message)
-			return
-		}
-		e.invokeHTTPAction(w, r, caller, model.ActionSegmentMessage, r.PathValue("id"), raw, http.StatusCreated, true)
-	}))
-	mux.HandleFunc("POST /v1/segments/{id}/steer", e.withCallerAuth(func(w http.ResponseWriter, r *http.Request, caller model.CallerIdentity) {
-		raw, err := readRawIPCBody(r, true)
-		if err != nil {
-			writeIPCError(w, err.Status, err.Code, err.Message)
-			return
-		}
-		e.invokeHTTPAction(w, r, caller, model.ActionSegmentSteer, r.PathValue("id"), raw, http.StatusOK, true)
-	}))
-	mux.HandleFunc("POST /v1/segments/{id}/takeover", e.withCallerAuth(func(w http.ResponseWriter, r *http.Request, caller model.CallerIdentity) {
-		raw, err := readRawIPCBody(r, false)
-		if err != nil {
-			writeIPCError(w, err.Status, err.Code, err.Message)
-			return
-		}
-		e.invokeHTTPAction(w, r, caller, model.ActionSegmentTakeover, r.PathValue("id"), raw, http.StatusOK, true)
-	}))
-	mux.HandleFunc("POST /v1/segments/{id}/release", e.withCallerAuth(func(w http.ResponseWriter, r *http.Request, caller model.CallerIdentity) {
-		raw, err := readRawIPCBody(r, false)
-		if err != nil {
-			writeIPCError(w, err.Status, err.Code, err.Message)
-			return
-		}
-		e.invokeHTTPAction(w, r, caller, model.ActionSegmentRelease, r.PathValue("id"), raw, http.StatusOK, true)
-	}))
-	mux.HandleFunc("POST /v1/segments/{id}/pause", e.withCallerAuth(func(w http.ResponseWriter, r *http.Request, caller model.CallerIdentity) {
-		raw, err := readRawIPCBody(r, false)
-		if err != nil {
-			writeIPCError(w, err.Status, err.Code, err.Message)
-			return
-		}
-		e.invokeHTTPAction(w, r, caller, model.ActionSegmentPause, r.PathValue("id"), raw, http.StatusOK, true)
-	}))
-	mux.HandleFunc("POST /v1/segments/{id}/resume", e.withCallerAuth(func(w http.ResponseWriter, r *http.Request, caller model.CallerIdentity) {
-		raw, err := readRawIPCBody(r, false)
-		if err != nil {
-			writeIPCError(w, err.Status, err.Code, err.Message)
-			return
-		}
-		e.invokeHTTPAction(w, r, caller, model.ActionSegmentResume, r.PathValue("id"), raw, http.StatusOK, true)
-	}))
-	mux.HandleFunc("POST /v1/segments/{id}/cancel", e.withCallerAuth(func(w http.ResponseWriter, r *http.Request, caller model.CallerIdentity) {
-		raw, err := readRawIPCBody(r, false)
-		if err != nil {
-			writeIPCError(w, err.Status, err.Code, err.Message)
-			return
-		}
-		e.invokeHTTPAction(w, r, caller, model.ActionSegmentCancel, r.PathValue("id"), raw, http.StatusOK, true)
-	}))
-	mux.HandleFunc("POST /v1/segments/{id}/seal", e.withCallerAuth(func(w http.ResponseWriter, r *http.Request, caller model.CallerIdentity) {
-		raw, err := readRawIPCBody(r, false)
-		if err != nil {
-			writeIPCError(w, err.Status, err.Code, err.Message)
-			return
-		}
-		e.invokeHTTPAction(w, r, caller, model.ActionSegmentSeal, r.PathValue("id"), raw, http.StatusOK, true)
-	}))
-	mux.HandleFunc("POST /v1/segments/{id}/merge", e.withCallerAuth(func(w http.ResponseWriter, r *http.Request, caller model.CallerIdentity) {
-		raw, err := readRawIPCBody(r, false)
-		if err != nil {
-			writeIPCError(w, err.Status, err.Code, err.Message)
-			return
-		}
-		e.invokeHTTPAction(w, r, caller, model.ActionSegmentMerge, r.PathValue("id"), raw, http.StatusOK, true)
-	}))
 }
