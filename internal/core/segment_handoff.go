@@ -5,6 +5,8 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 
@@ -103,10 +105,10 @@ func (e *Engine) BuildEvidenceCheckpointSummary(node model.SegmentNode, reason s
 }
 
 // SealSegmentWithHandoff implements D160 dual-mode sealing:
-//   - If the segment has a live warm ACP session, TurnCount > 0, and its model is still
-//     permitted by P2-08 policy (not revoked / not quota-exhausted), calls the warm session
-//     ONCE with persona.BuildHandoffPrompt() and seals with source "model-cached".
-//   - Otherwise (cold/offline/revoked/quota-exhausted/error), makes ZERO model calls and
+//   - If the segment has a live warm idle ACP session, TurnCount > 0, all seal preconditions
+//     pass, and its model is still permitted by P2-08 policy (not revoked / not quota-exhausted),
+//     calls the warm session ONCE with persona.BuildHandoffPrompt() and seals with source "model-cached".
+//   - Otherwise (cold/offline/busy/revoked/quota-exhausted/error), makes ZERO model calls and
 //     synthesizes a strictly evidence-backed "core-checkpoint" handoff from disk & checkpoints.
 func (e *Engine) SealSegmentWithHandoff(
 	ctx context.Context,
@@ -115,7 +117,60 @@ func (e *Engine) SealSegmentWithHandoff(
 	reason string,
 	forceCheckpoint bool,
 ) (model.SegmentNode, *ActionExecError) {
-	node, br, err := e.store.ResolveSegmentOrRef(segID)
+	return e.SealSegmentWithHandoffRequest(ctx, caller, model.SegmentSealRequest{
+		SegmentID: segID,
+	}, reason, forceCheckpoint)
+}
+
+// SealSegmentWithHandoffRequest is the full-request D160 dual-mode seal entrypoint used by
+// ActionSegmentSeal and SealSegmentWithHandoff. It acquires slot.mu (non-blocking TryLock)
+// and slot.ctrlMu and verifies every seal precondition (terminal state, ExpectedVersion,
+// takeover, PendingSteers == 0) BEFORE dispatching INTERNAL_HANDOFF_REQUEST to a live session.
+func (e *Engine) SealSegmentWithHandoffRequest(
+	ctx context.Context,
+	caller model.CallerIdentity,
+	req model.SegmentSealRequest,
+	reason string,
+	forceCheckpoint bool,
+) (model.SegmentNode, *ActionExecError) {
+	segID := strings.TrimSpace(req.SegmentID)
+	if segID == "" {
+		if caller.Kind == model.CallerSegmentAttempt && caller.SegmentID != "" {
+			segID = caller.SegmentID
+		} else {
+			return model.SegmentNode{}, &ActionExecError{Status: http.StatusBadRequest, Code: "invalid_request", Message: "segment_id is required"}
+		}
+	}
+	req.SegmentID = segID
+
+	preNode, preBr, err := e.store.ResolveSegmentOrRef(segID)
+	if err != nil {
+		return model.SegmentNode{}, translateStorageError(err)
+	}
+	if mutErr := e.callerCanMutateSegment(caller, preNode, preBr); mutErr != nil {
+		return model.SegmentNode{}, mutErr
+	}
+
+	slot := e.getOrCreateSlot(preNode.SegmentID)
+	tryWarm := !forceCheckpoint && !e.standalone &&
+		strings.TrimSpace(req.Summary) == "" &&
+		strings.TrimSpace(req.HandoffSource) != "core-checkpoint"
+
+	// Try to acquire the per-segment turn mutex without blocking an active turn.
+	// If a turn is currently executing on this slot, fall back to core-checkpoint
+	// instead of dispatching a concurrent session/prompt onto the live ACP session.
+	haveTurnLock := false
+	if tryWarm {
+		if slot.mu.TryLock() {
+			haveTurnLock = true
+			defer slot.mu.Unlock()
+		}
+	}
+
+	slot.ctrlMu.Lock()
+	defer slot.ctrlMu.Unlock()
+
+	node, br, err := e.store.ResolveSegmentOrRef(preNode.SegmentID)
 	if err != nil {
 		return model.SegmentNode{}, translateStorageError(err)
 	}
@@ -126,24 +181,52 @@ func (e *Engine) SealSegmentWithHandoff(
 		return model.SegmentNode{}, &ActionExecError{Status: http.StatusConflict, Code: "segment_sealed", Message: "segment is already sealed or cancelled"}
 	}
 
-	handoffSource := "core-checkpoint"
-	summary := ""
+	isMaster := caller.Kind == model.CallerOwnerClient || (!e.standalone && caller.Kind == model.CallerLocalCLI)
+	force := req.Force && isMaster
 
-	if !forceCheckpoint && !e.standalone && node.TurnCount > 0 {
-		e.slotsMu.RLock()
-		slot := e.slots[node.SegmentID]
-		e.slotsMu.RUnlock()
+	// Verify all seal preconditions BEFORE prompting any live ACP session so a rejected
+	// seal never injects INTERNAL_HANDOFF_REQUEST into a still-active conversation.
+	curVer := segmentControlVersion(br, node)
+	if req.ExpectedVersion != nil && *req.ExpectedVersion != curVer {
+		nodeCopy := node
+		return model.SegmentNode{}, &ActionExecError{
+			Status:  http.StatusConflict,
+			Code:    "version_conflict",
+			Message: fmt.Sprintf("segment %q control version conflict: expected v%d, current v%d", node.SegmentID, *req.ExpectedVersion, curVer),
+			Details: model.VersionConflictDetail{
+				Object:          "segment_control",
+				TargetID:        node.SegmentID,
+				ExpectedVersion: *req.ExpectedVersion,
+				CurrentVersion:  curVer,
+				Current:         nodeCopy,
+			},
+		}
+	}
+	takenOver, takenBy := segmentTakenOverState(br, node)
+	if takenOver && !isMaster {
+		return model.SegmentNode{}, &ActionExecError{
+			Status:  http.StatusConflict,
+			Code:    "takeover_active",
+			Message: fmt.Sprintf("segment %q is currently taken over by %s; seal rejected", node.SegmentID, takenBy),
+		}
+	}
+	if !force && node.PendingSteers > 0 {
+		return model.SegmentNode{}, &ActionExecError{
+			Status:  http.StatusConflict,
+			Code:    "pending_steers_unconsumed",
+			Message: fmt.Sprintf("segment %q still has %d pending steer(s) to consume before sealing", node.SegmentID, node.PendingSteers),
+		}
+	}
 
+	if tryWarm && haveTurnLock && node.TurnCount > 0 {
 		var liveClient acpclient.SessionRunner
 		var liveSessID string
-		if slot != nil {
-			slot.stateMu.RLock()
-			if slot.acpClient != nil && slot.acpClient.Alive() && strings.TrimSpace(slot.acpSessionID) != "" {
-				liveClient = slot.acpClient
-				liveSessID = slot.acpSessionID
-			}
-			slot.stateMu.RUnlock()
+		slot.stateMu.RLock()
+		if !slot.inFlight && slot.acpClient != nil && slot.acpClient.Alive() && strings.TrimSpace(slot.acpSessionID) != "" {
+			liveClient = slot.acpClient
+			liveSessID = slot.acpSessionID
 		}
+		slot.stateMu.RUnlock()
 
 		if liveClient != nil && liveSessID != "" {
 			cfg := e.getConfig()
@@ -159,35 +242,35 @@ func (e *Engine) SealSegmentWithHandoff(
 				})
 				cancel()
 				if pErr == nil && strings.TrimSpace(buf.String()) != "" {
-					handoffSource = "model-cached"
-					summary = strings.TrimSpace(buf.String())
+					req.HandoffSource = "model-cached"
+					req.Summary = strings.TrimSpace(buf.String())
 				}
 			}
 		}
 	}
 
-	if summary == "" {
-		handoffSource = "core-checkpoint"
-		summary = e.BuildEvidenceCheckpointSummary(node, reason)
+	if strings.TrimSpace(req.Summary) == "" {
+		req.HandoffSource = "core-checkpoint"
+		req.Summary = e.BuildEvidenceCheckpointSummary(node, reason)
 	}
+	req.SegmentID = node.SegmentID
 
-	return e.SealSegment(caller, model.SegmentSealRequest{
-		SegmentID:     node.SegmentID,
-		HandoffSource: handoffSource,
-		Summary:       summary,
-	})
+	return e.sealSegmentLocked(caller, req, node, br)
 }
 
 // ForkSegmentLossless implements D160/D163/V2-64/V2-65 lossless segment forking:
 //   - Never injects internal summary prompts into the active parent segment.
 //   - Validates target (harness, model) via P2-08 policy before starting any ACP session.
-//   - Same-harness + same-model: tries native ACP session/fork ONLY when parent runner
-//     advertises Capabilities().CanFork, falling back to NewSession + static prefix replay
-//     with recent Summary Spine and parent S1[1..k] raw messages.
+//   - Always runs the forked child in an isolated ACP subprocess carrying the child's own
+//     narrowed DORO_TOKEN so parent credentials never leak and child sealing revokes access.
+//   - Same-harness + same-model: tries native ACP session/fork ONLY when CanFork is advertised
+//     (in the isolated child subprocess, or via parent fork + child RestoreSession), falling
+//     back to NewSession + static prefix replay with recent Summary Spine and parent S1[1..k].
 //   - Cross-harness or cross-model: starts an isolated target runner + NewSession and builds
 //     a 3-tense wakeup prompt carrying the D165 Summary Spine + parent verbatim messages +
 //     fork-brief + anchor_master_msg within the child's strictly narrowed Scope.
-//   - Guarantees concurrent active segments NEVER share an ACPSessionID.
+//   - Guarantees concurrent active segments NEVER share an ACPSessionID and rolls back the
+//     committed fork node & grant if ACP startup or session initialization fails.
 func (e *Engine) ForkSegmentLossless(
 	ctx context.Context,
 	caller model.CallerIdentity,
@@ -210,6 +293,17 @@ func (e *Engine) ForkSegmentLossless(
 		return LosslessForkResult{}, translateStorageError(err)
 	}
 
+	role := req.Role
+	if role == "" {
+		if strings.TrimSpace(req.TaskID) != "" {
+			role = model.SegmentRoleTask
+		} else if strings.TrimSpace(req.BranchRef) != "" {
+			role = model.InferSegmentRole(req.BranchRef)
+		} else {
+			role = model.SegmentRoleTask
+		}
+	}
+
 	cfg := e.getConfig()
 	parentHarness := firstNonEmptyHarness(parentNode.ActualHarness, parentNode.Harness, cfg.Harness.Kind)
 	parentModel := firstNonEmptyString(parentNode.ActualModel, parentNode.Model, cfg.Harness.Model)
@@ -217,16 +311,14 @@ func (e *Engine) ForkSegmentLossless(
 	targetModel := firstNonEmptyString(strings.TrimSpace(req.Model), parentModel)
 	sameCombo := targetHarness == parentHarness && targetModel == parentModel
 
-	// Enforce P2-08 model policy BEFORE forking or touching any ACP process!
-	purpose := model.CallPurposeAutonomousFork
-	if caller.Kind == model.CallerOwnerClient || caller.Kind == model.CallerLocalCLI {
-		purpose = model.CallPurposeExplicitOneShotFork
-	}
-	policyDec := e.EvaluateModelInvocation(string(targetHarness), targetModel, purpose, nil, "", strings.TrimSpace(req.TaskID), nil)
+	// Enforce P2-08 model policy BEFORE forking or touching any ACP process, using the exact
+	// same CallPurpose / one-shot grant / constraints mapping as ForkSegmentWithGrant.
+	forkPurpose, oneShotGrant := e.resolveForkPolicy(caller, req, role, targetHarness, targetModel)
+	policyDec := e.EvaluateModelInvocation(string(targetHarness), targetModel, forkPurpose, oneShotGrant, "", strings.TrimSpace(req.TaskID), req.Constraints)
 	if !policyDec.Allowed {
 		return LosslessForkResult{}, &ActionExecError{
 			Status:  http.StatusForbidden,
-			Code:    "model_policy_blocked",
+			Code:    policyDec.Code,
 			Message: policyDec.Reason,
 		}
 	}
@@ -249,54 +341,12 @@ func (e *Engine) ForkSegmentLossless(
 	harnessCfg.Kind = targetHarness
 	harnessCfg.Model = targetModel
 
-	// Path A: Same-harness + same-model -> try native ACP session/fork ONLY if CanFork is true.
-	if sameCombo {
-		e.slotsMu.RLock()
-		parentSlot := e.slots[parentNode.SegmentID]
-		e.slotsMu.RUnlock()
+	// Resolve live parent client & session ID from parentSlot (or main's live engine client).
+	liveParentClient, liveParentSessID := e.resolveLiveParentSession(parentNode)
 
-		var parentClient acpclient.SessionRunner
-		var parentSessID string
-		if parentSlot != nil {
-			parentSlot.stateMu.RLock()
-			if parentSlot.acpClient != nil && parentSlot.acpClient.Alive() && parentSlot.acpSessionID != "" {
-				parentClient = parentSlot.acpClient
-				parentSessID = parentSlot.acpSessionID
-			}
-			parentSlot.stateMu.RUnlock()
-		}
-
-		if parentClient != nil && parentClient.Capabilities().CanFork {
-			if forker, ok := parentClient.(acpclient.SessionForker); ok {
-				forkedSessID, fErr := forker.ForkSession(ctx, parentSessID, cwd, targetModel, harnessCfg.Effort)
-				if fErr == nil && strings.TrimSpace(forkedSessID) != "" && forkedSessID != parentSessID {
-					childSlot := e.getOrCreateSlot(childNode.SegmentID)
-					childSlot.stateMu.Lock()
-					childSlot.acpClient = parentClient
-					childSlot.sharedClient = true
-					childSlot.acpSessionID = forkedSessID
-					childSlot.attemptID = grant.AttemptID
-					childSlot.attemptToken = grant.Token
-					childSlot.stateMu.Unlock()
-
-					if saved, sErr := e.store.SetSegmentACPSessionAtomic(childNode.SegmentID, forkedSessID); sErr == nil {
-						forkResp.Segment = saved
-					}
-					return LosslessForkResult{
-						Fork:          forkResp,
-						Grant:         grant,
-						Method:        ForkMethodNativeACPFork,
-						ACPSessionID:  forkedSessID,
-						SpineEntries:  len(spineView.Entries),
-						OmittedSpines: spineView.OmittedSegmentIDs,
-					}, nil
-				}
-			}
-		}
-	}
-
-	// Path B (same-combo without native fork -> prefix replay) or Path C (cross-harness/cross-model -> 3-tense wakeup):
-	// Spawn an isolated SessionRunner + NewSession so concurrent active segments NEVER share ACPSessionID.
+	// Always start an isolated ACP subprocess with the child's own narrowed DORO_TOKEN so
+	// child doro CLI calls never inherit the parent subprocess's broader credentials and
+	// are immediately revoked when the child segment seals.
 	ipc := e.IPCInfo()
 	newClient := e.newACPClient()
 	if sErr := newClient.Start(ctx, acpclient.StartOptions{
@@ -309,29 +359,73 @@ func (e *Engine) ForkSegmentLossless(
 		DoroRestricted: true,
 	}); sErr != nil {
 		_ = newClient.Close()
+		e.rollbackFailedFork(childNode, "driver_unavailable")
 		return LosslessForkResult{}, &ActionExecError{Status: http.StatusServiceUnavailable, Code: "driver_unavailable", Message: sErr.Error()}
 	}
 
+	// Path A: Same-harness + same-model -> try native ACP session/fork ONLY if CanFork is true,
+	// while keeping execution strictly inside the isolated child subprocess (newClient).
+	if sameCombo && liveParentSessID != "" {
+		var forkedSessID string
+		if newClient.Capabilities().CanFork {
+			if forker, ok := newClient.(acpclient.SessionForker); ok {
+				if id, fErr := forker.ForkSession(ctx, liveParentSessID, cwd, targetModel, harnessCfg.Effort); fErr == nil {
+					forkedSessID = strings.TrimSpace(id)
+				}
+			}
+		} else if liveParentClient != nil && liveParentClient.Capabilities().CanFork &&
+			(newClient.Capabilities().CanResume || newClient.Capabilities().CanLoad) {
+			if parentForker, ok := liveParentClient.(acpclient.SessionForker); ok {
+				if candID, fErr := parentForker.ForkSession(ctx, liveParentSessID, cwd, targetModel, harnessCfg.Effort); fErr == nil {
+					candID = strings.TrimSpace(candID)
+					if candID != "" && candID != liveParentSessID && candID != parentNode.ACPSessionID {
+						if _, rErr := newClient.RestoreSession(ctx, candID, cwd, targetModel, harnessCfg.Effort); rErr == nil {
+							forkedSessID = candID
+						}
+					}
+				}
+			}
+		}
+
+		if forkedSessID != "" && forkedSessID != liveParentSessID && forkedSessID != parentNode.ACPSessionID {
+			childSlot := e.getOrCreateSlot(childNode.SegmentID)
+			childSlot.stateMu.Lock()
+			childSlot.acpClient = newClient
+			childSlot.sharedClient = false
+			childSlot.nativeForked = true
+			childSlot.acpSessionID = forkedSessID
+			childSlot.attemptID = grant.AttemptID
+			childSlot.attemptToken = grant.Token
+			childSlot.pendingWakeupPrompt = ""
+			childSlot.stateMu.Unlock()
+
+			if saved, sErr := e.store.SetSegmentACPSessionAtomic(childNode.SegmentID, forkedSessID); sErr == nil {
+				forkResp.Segment = saved
+			}
+			return LosslessForkResult{
+				Fork:          forkResp,
+				Grant:         grant,
+				Method:        ForkMethodNativeACPFork,
+				ACPSessionID:  forkedSessID,
+				SpineEntries:  len(spineView.Entries),
+				OmittedSpines: spineView.OmittedSegmentIDs,
+			}, nil
+		}
+	}
+
+	// Path B (same-combo without native fork -> prefix replay) or Path C (cross-harness/cross-model -> 3-tense wakeup):
+	// Open a fresh NewSession on the isolated child runner so concurrent active segments NEVER share ACPSessionID.
 	newSessID, nErr := newClient.NewSession(ctx, cwd, targetModel, harnessCfg.Effort)
 	if nErr != nil {
 		_ = newClient.Close()
+		e.rollbackFailedFork(childNode, "session_start_failed")
 		return LosslessForkResult{}, &ActionExecError{Status: http.StatusBadGateway, Code: "session_start_failed", Message: nErr.Error()}
 	}
-	if parentNode.ACPSessionID != "" && newSessID == parentNode.ACPSessionID {
+	if (liveParentSessID != "" && newSessID == liveParentSessID) ||
+		(parentNode.ACPSessionID != "" && newSessID == parentNode.ACPSessionID) {
 		_ = newClient.Close()
+		e.rollbackFailedFork(childNode, "session_id_collision")
 		return LosslessForkResult{}, &ActionExecError{Status: http.StatusInternalServerError, Code: "session_id_collision", Message: "forked segment must not share parent ACPSessionID"}
-	}
-
-	childSlot := e.getOrCreateSlot(childNode.SegmentID)
-	childSlot.stateMu.Lock()
-	childSlot.acpClient = newClient
-	childSlot.acpSessionID = newSessID
-	childSlot.attemptID = grant.AttemptID
-	childSlot.attemptToken = grant.Token
-	childSlot.stateMu.Unlock()
-
-	if saved, sErr := e.store.SetSegmentACPSessionAtomic(childNode.SegmentID, newSessID); sErr == nil {
-		forkResp.Segment = saved
 	}
 
 	agreements, _ := e.store.ListAgreements(false)
@@ -353,6 +447,21 @@ func (e *Engine) ForkSegmentLossless(
 		TriggerKind:        "fork",
 	})
 
+	childSlot := e.getOrCreateSlot(childNode.SegmentID)
+	childSlot.stateMu.Lock()
+	childSlot.acpClient = newClient
+	childSlot.sharedClient = false
+	childSlot.nativeForked = false
+	childSlot.acpSessionID = newSessID
+	childSlot.attemptID = grant.AttemptID
+	childSlot.attemptToken = grant.Token
+	childSlot.pendingWakeupPrompt = wakeupPrompt
+	childSlot.stateMu.Unlock()
+
+	if saved, sErr := e.store.SetSegmentACPSessionAtomic(childNode.SegmentID, newSessID); sErr == nil {
+		forkResp.Segment = saved
+	}
+
 	method := ForkMethodCrossModelWakeup
 	if sameCombo {
 		method = ForkMethodPrefixReplay
@@ -368,13 +477,62 @@ func (e *Engine) ForkSegmentLossless(
 	}, nil
 }
 
+func (e *Engine) resolveLiveParentSession(parentNode model.SegmentNode) (acpclient.SessionRunner, string) {
+	e.slotsMu.RLock()
+	parentSlot := e.slots[parentNode.SegmentID]
+	e.slotsMu.RUnlock()
+
+	if parentSlot != nil {
+		parentSlot.stateMu.RLock()
+		if parentSlot.acpClient != nil && parentSlot.acpClient.Alive() && strings.TrimSpace(parentSlot.acpSessionID) != "" {
+			c := parentSlot.acpClient
+			sid := strings.TrimSpace(parentSlot.acpSessionID)
+			parentSlot.stateMu.RUnlock()
+			return c, sid
+		}
+		parentSlot.stateMu.RUnlock()
+	}
+
+	if parentNode.Ref == "main" {
+		e.turnMu.RLock()
+		activeClient := e.activeClient
+		activeSessID := strings.TrimSpace(e.activeSessionID)
+		e.turnMu.RUnlock()
+		if activeClient != nil && activeClient.Alive() && activeSessID != "" {
+			return activeClient, activeSessID
+		}
+		if e.acpMu.TryLock() {
+			c := e.acpClient
+			e.acpMu.Unlock()
+			if c != nil && c.Alive() {
+				if st, err := e.store.GetSegmentState(); err == nil && st.SegmentID == parentNode.SegmentID && strings.TrimSpace(st.ACPSessionID) != "" {
+					return c, strings.TrimSpace(st.ACPSessionID)
+				}
+			}
+		}
+	}
+
+	return nil, strings.TrimSpace(parentNode.ACPSessionID)
+}
+
+func (e *Engine) rollbackFailedFork(childNode model.SegmentNode, reason string) {
+	if e.auth != nil {
+		e.auth.SealSegment(childNode.SegmentID)
+	}
+	_ = e.closeSegmentSlot(childNode.SegmentID)
+	_, _, _ = e.store.SetSegmentStatusAtomic(childNode.SegmentID, nil, model.SegmentStatusCancelled, reason)
+	_ = e.store.ReleaseWorktreeLeasesForSegment(childNode.SegmentID, reason)
+}
+
 // RestoreOrFallbackSegmentSession implements V2-64 process-reclaim recovery for an unsealed segment:
+//   - Enforces P2-08 model policy and dream-role IPC credential isolation before launching any runner.
 //   - Only calls RestoreSession when the started driver advertises CanResume or CanLoad
 //     (never calling undeclared capabilities!).
 //   - If restore succeeds, rebinds the live slot to the original segment ID.
 //   - If neither capability is declared or restore fails, verifies pending write intents,
-//     seals the old segment with a core-checkpoint handoff (0 model summary calls), and
-//     creates a fresh rotated successor segment carrying the checkpoint handoff.
+//     seals the old segment with a core-checkpoint handoff (0 model summary calls), closes
+//     the old subprocess whose token was revoked, and launches a fresh subprocess with a new
+//     attempt grant for the rotated successor segment.
 func (e *Engine) RestoreOrFallbackSegmentSession(ctx context.Context, segID string) (RestoreOutcome, error) {
 	if e.standalone {
 		return RestoreOutcome{}, ErrStandaloneInference
@@ -387,8 +545,37 @@ func (e *Engine) RestoreOrFallbackSegmentSession(ctx context.Context, segID stri
 		return RestoreOutcome{}, storage.ErrSegmentSealed
 	}
 
+	outcome, _, _, _, rErr := e.restoreOrFallbackCore(ctx, node, br, nil)
+	return outcome, rErr
+}
+
+// restoreOrFallbackForTurnLocked is invoked by ExecuteSegmentTurn (holding heldSlot.mu) when
+// a cold slot has a persisted ACPSessionID. It returns the live slot/node/branch to execute on.
+func (e *Engine) restoreOrFallbackForTurnLocked(
+	ctx context.Context,
+	heldSlot *segmentSlot,
+	node model.SegmentNode,
+	br model.BranchRefState,
+) (*segmentSlot, model.SegmentNode, model.BranchRefState, error) {
+	_, targetSlot, targetNode, targetBr, err := e.restoreOrFallbackCore(ctx, node, br, heldSlot)
+	return targetSlot, targetNode, targetBr, err
+}
+
+func (e *Engine) restoreOrFallbackCore(
+	ctx context.Context,
+	node model.SegmentNode,
+	br model.BranchRefState,
+	heldSlot *segmentSlot,
+) (RestoreOutcome, *segmentSlot, model.SegmentNode, model.BranchRefState, error) {
 	cfg := e.getConfig()
 	cwd := firstNonEmptyString(node.WorkspaceDir, cfg.WorkspaceDir)
+	if node.Role == model.SegmentRoleDream {
+		cwd = filepath.Join(cfg.DataDir, "dream-workspace")
+		if err := os.MkdirAll(cwd, 0o755); err != nil {
+			return RestoreOutcome{}, heldSlot, node, br, fmt.Errorf("core: create dream workspace: %w", err)
+		}
+	}
+
 	harnessCfg := cfg.Harness
 	if node.Harness != "" {
 		harnessCfg.Kind = node.Harness
@@ -397,11 +584,39 @@ func (e *Engine) RestoreOrFallbackSegmentSession(ctx context.Context, segID stri
 		harnessCfg.Model = node.Model
 	}
 
+	// P2-08: Enforce live model policy BEFORE launching or restoring any ACP subprocess.
+	turnPurpose := segmentTurnPurpose(node)
+	preDec := e.EvaluateModelInvocation(string(harnessCfg.Kind), harnessCfg.Model, turnPurpose, node.ModelAuthGrant, node.SegmentID, node.TaskID, nil)
+	if !preDec.Allowed {
+		_, _ = e.store.UpdateSegmentModelStateAtomic(node.SegmentID, storage.SegmentModelStatePatch{
+			SetRequested:            true,
+			RequestedHarness:        harnessCfg.Kind,
+			RequestedModel:          harnessCfg.Model,
+			RequestedEffort:         harnessCfg.Effort,
+			ModelVerificationStatus: model.VerifyStatusPolicyBlocked,
+			ModelVerificationReason: preDec.Reason,
+			WaitingReason:           preDec.Reason,
+		})
+		if preDec.Code == "model_autonomous_forbidden" {
+			return RestoreOutcome{}, heldSlot, node, br, fmt.Errorf("%w: %s", ErrModelAutonomousForbidden, preDec.Reason)
+		}
+		return RestoreOutcome{}, heldSlot, node, br, fmt.Errorf("%w: %s", ErrModelPolicyBlocked, preDec.Reason)
+	}
+
+	// Dream runners must NEVER receive live IPC credentials (D162).
 	ipc := e.IPCInfo()
-	var token string
-	if e.auth != nil {
-		if grant, gErr := e.auth.IssueSegmentAttempt(node.SegmentID, "", node.Scope); gErr == nil {
-			token = grant.Token
+	var doroAddr, doroToken, doroBinDir string
+	var origGrant SegmentAttemptGrant
+	if node.Role != model.SegmentRoleDream {
+		doroAddr = ipc.Addr
+		doroBinDir = e.doroBinDir
+		if e.auth != nil {
+			g, gErr := e.auth.IssueSegmentAttempt(node.SegmentID, "", node.Scope)
+			if gErr != nil {
+				return RestoreOutcome{}, heldSlot, node, br, gErr
+			}
+			origGrant = g
+			doroToken = g.Token
 		}
 	}
 
@@ -410,13 +625,16 @@ func (e *Engine) RestoreOrFallbackSegmentSession(ctx context.Context, segID stri
 		CWD:            cwd,
 		Config:         harnessCfg,
 		CustomAgents:   cfg.CustomAgents,
-		DoroAddr:       ipc.Addr,
-		DoroToken:      token,
-		DoroBinDir:     e.doroBinDir,
+		DoroAddr:       doroAddr,
+		DoroToken:      doroToken,
+		DoroBinDir:     doroBinDir,
 		DoroRestricted: true,
 	}); err != nil {
 		_ = client.Close()
-		return RestoreOutcome{}, err
+		if origGrant.AttemptID != "" && e.auth != nil {
+			e.auth.RevokeAttempt(node.SegmentID, origGrant.AttemptID)
+		}
+		return RestoreOutcome{}, heldSlot, node, br, err
 	}
 
 	caps := client.Capabilities()
@@ -427,21 +645,28 @@ func (e *Engine) RestoreOrFallbackSegmentSession(ctx context.Context, segID stri
 		outcome.RestoreAttemptCalls = 1
 		method, rErr := client.RestoreSession(ctx, node.ACPSessionID, cwd, harnessCfg.Model, harnessCfg.Effort)
 		if rErr == nil {
-			slot := e.getOrCreateSlot(node.SegmentID)
+			slot := heldSlot
+			if slot == nil {
+				slot = e.getOrCreateSlot(node.SegmentID)
+			}
 			slot.stateMu.Lock()
 			slot.acpClient = client
+			slot.sharedClient = false
 			slot.acpSessionID = node.ACPSessionID
+			slot.attemptID = origGrant.AttemptID
+			slot.attemptToken = origGrant.Token
 			slot.stateMu.Unlock()
 			outcome.Restored = true
 			outcome.Method = method
 			outcome.NewSegmentID = node.SegmentID
 			outcome.NewACPSessionID = node.ACPSessionID
-			return outcome, nil
+			return outcome, slot, node, br, nil
 		}
 	}
 
 	// Fallback: inspect pending write intents, seal old segment via core-checkpoint (0 model calls),
-	// and open a fresh rotated successor segment on the same branch ref.
+	// close the old subprocess whose token is now revoked, and launch a FRESH subprocess with a
+	// fresh attempt grant for the rotated successor segment.
 	var pendingKeys []string
 	if intents, iErr := e.store.ListWriteIntents(); iErr == nil {
 		for _, rec := range intents {
@@ -475,7 +700,10 @@ func (e *Engine) RestoreOrFallbackSegmentSession(ctx context.Context, segID stri
 	sealedOld, _, sErr := e.store.SealSegmentAtomic(node.SegmentID, nil, handoff, true)
 	if sErr != nil {
 		_ = client.Close()
-		return outcome, sErr
+		if origGrant.AttemptID != "" && e.auth != nil {
+			e.auth.RevokeAttempt(node.SegmentID, origGrant.AttemptID)
+		}
+		return outcome, heldSlot, node, br, sErr
 	}
 	if e.segDocs != nil {
 		_, _ = e.segDocs.WriteSegmentHandoffAndSeal(sealedOld, handoff)
@@ -483,14 +711,57 @@ func (e *Engine) RestoreOrFallbackSegmentSession(ctx context.Context, segID stri
 	if e.auth != nil {
 		e.auth.SealSegment(sealedOld.SegmentID)
 	}
+	// Never reuse the subprocess whose DORO_TOKEN was bound to sealedOld (now revoked).
+	_ = client.Close()
 
-	newSessID, nErr := client.NewSession(ctx, cwd, harnessCfg.Model, harnessCfg.Effort)
-	if nErr != nil {
-		_ = client.Close()
-		return outcome, nErr
+	newSegID, idErr := e.store.NextSegmentID()
+	if idErr != nil {
+		return outcome, heldSlot, node, br, idErr
 	}
 
-	newNode, _, fErr := e.store.CreateForkSegment(model.SegmentNode{
+	var newGrant SegmentAttemptGrant
+	var newDoroAddr, newDoroToken, newDoroBinDir string
+	if node.Role != model.SegmentRoleDream {
+		newDoroAddr = ipc.Addr
+		newDoroBinDir = e.doroBinDir
+		if e.auth != nil {
+			g, gErr := e.auth.IssueSegmentAttempt(newSegID, "", node.Scope)
+			if gErr != nil {
+				return outcome, heldSlot, node, br, gErr
+			}
+			newGrant = g
+			newDoroToken = g.Token
+		}
+	}
+
+	newClient := e.newACPClient()
+	if startErr := newClient.Start(ctx, acpclient.StartOptions{
+		CWD:            cwd,
+		Config:         harnessCfg,
+		CustomAgents:   cfg.CustomAgents,
+		DoroAddr:       newDoroAddr,
+		DoroToken:      newDoroToken,
+		DoroBinDir:     newDoroBinDir,
+		DoroRestricted: true,
+	}); startErr != nil {
+		_ = newClient.Close()
+		if newGrant.AttemptID != "" && e.auth != nil {
+			e.auth.RevokeAttempt(newSegID, newGrant.AttemptID)
+		}
+		return outcome, heldSlot, node, br, startErr
+	}
+
+	newSessID, nErr := newClient.NewSession(ctx, cwd, harnessCfg.Model, harnessCfg.Effort)
+	if nErr != nil {
+		_ = newClient.Close()
+		if newGrant.AttemptID != "" && e.auth != nil {
+			e.auth.RevokeAttempt(newSegID, newGrant.AttemptID)
+		}
+		return outcome, heldSlot, node, br, nErr
+	}
+
+	newNode, newBr, fErr := e.store.CreateForkSegment(model.SegmentNode{
+		SegmentID:         newSegID,
 		Ref:               br.Ref,
 		Role:              node.Role,
 		Status:            model.SegmentStatusActive,
@@ -499,6 +770,10 @@ func (e *Engine) RestoreOrFallbackSegmentSession(ctx context.Context, segID stri
 		AnchorMasterMsgID: node.AnchorMasterMsgID,
 		Harness:           harnessCfg.Kind,
 		Model:             harnessCfg.Model,
+		RequestedHarness:  harnessCfg.Kind,
+		RequestedModel:    harnessCfg.Model,
+		RequestedEffort:   harnessCfg.Effort,
+		ModelAuthGrant:    node.ModelAuthGrant,
 		ACPSessionID:      newSessID,
 		WorkspaceID:       node.WorkspaceID,
 		WorkspaceDir:      cwd,
@@ -508,20 +783,47 @@ func (e *Engine) RestoreOrFallbackSegmentSession(ctx context.Context, segID stri
 		AgreementVersion:  e.store.AgreementVersion(),
 	}, br.Ref, true)
 	if fErr != nil {
-		_ = client.Close()
-		return outcome, fErr
+		_ = newClient.Close()
+		if newGrant.AttemptID != "" && e.auth != nil {
+			e.auth.RevokeAttempt(newSegID, newGrant.AttemptID)
+		}
+		return outcome, heldSlot, node, br, fErr
 	}
 	if e.segDocs != nil {
 		if path, docErr := e.segDocs.EnsureSegmentFile(newNode); docErr == nil && path != "" {
 			newNode.MarkdownPath = path
-			_, _ = e.store.SaveSegmentNode(newNode)
+			if saved, saveErr := e.store.SaveSegmentNode(newNode); saveErr == nil {
+				newNode = saved
+			}
 		}
+	}
+
+	// Keep bucketSegment["current"] synchronized when main rotates on restore fallback.
+	if newBr.Ref == "main" {
+		_, _ = e.updateSegmentState(func(st *model.SegmentState) {
+			st.SegmentID = newNode.SegmentID
+			st.ACPSessionID = newSessID
+			st.Harness = harnessCfg.Kind
+			st.Model = harnessCfg.Model
+			st.RequestedHarness = harnessCfg.Kind
+			st.RequestedModel = harnessCfg.Model
+			st.RequestedEffort = harnessCfg.Effort
+			st.TurnCount = 0
+			st.EstimatedTokens = 0
+			st.HandoffSummary = handoffSummary
+			st.NeedsRotation = false
+			st.RotationReason = ""
+		})
 	}
 
 	newSlot := e.getOrCreateSlot(newNode.SegmentID)
 	newSlot.stateMu.Lock()
-	newSlot.acpClient = client
+	newSlot.acpClient = newClient
+	newSlot.sharedClient = false
+	newSlot.nativeForked = false
 	newSlot.acpSessionID = newSessID
+	newSlot.attemptID = newGrant.AttemptID
+	newSlot.attemptToken = newGrant.Token
 	newSlot.stateMu.Unlock()
 
 	outcome.Restored = false
@@ -529,7 +831,7 @@ func (e *Engine) RestoreOrFallbackSegmentSession(ctx context.Context, segID stri
 	outcome.SealedOldSegmentID = sealedOld.SegmentID
 	outcome.NewSegmentID = newNode.SegmentID
 	outcome.NewACPSessionID = newSessID
-	return outcome, nil
+	return outcome, newSlot, newNode, newBr, nil
 }
 
 // MergeSegmentDynamic implements D161 & D164 dual-track dynamic merging into the
@@ -537,9 +839,10 @@ func (e *Engine) RestoreOrFallbackSegmentSession(ctx context.Context, segID stri
 // write intents so interruptions/crashes recover cleanly without double-merge (V2-66, V2-68):
 //   - Track 1 (hot_merge): target head is under soft watermark and !ForceRotate -> appends
 //     SpeakerMerge record to current target head preserving its warm prefix cache.
-//   - Track 2 (rotate_merge): target head is at/over watermark or ForceRotate -> seals old
-//     target head (warm-cached or core-checkpoint) and atomically creates a multi-parent
-//     join head referencing ParentSegmentID=oldHead and MergedSegments=[srcSegID].
+//   - Track 2 (rotate_merge): target head is at/over watermark or ForceRotate -> locks the
+//     target head against active turns, seals old target head (warm-cached or core-checkpoint),
+//     and atomically creates a multi-parent join head referencing ParentSegmentID=oldHead and
+//     MergedSegments=[srcSegID].
 func (e *Engine) MergeSegmentDynamic(
 	ctx context.Context,
 	caller model.CallerIdentity,
@@ -591,24 +894,47 @@ func (e *Engine) MergeSegmentDynamic(
 	// Record durable merge write intent before commit (V2-68 crash/interrupt reconciliation).
 	intentKey := ""
 	if e.store != nil {
+		baseOpID := "merge:" + srcNode.SegmentID + "->" + targetRef
 		rec, iErr := e.store.BeginWriteIntent(model.WriteIntentRecord{
 			SegmentID: srcNode.SegmentID,
 			AttemptID: caller.SourceLabel(),
-			OpID:      "merge:" + srcNode.SegmentID + "->" + targetRef,
+			OpID:      baseOpID,
 			TargetID:  srcNode.SegmentID,
 			Action:    "segment_merge",
 			Status:    model.WorkIntentPendingDispatch,
 		})
-		if iErr == nil {
-			intentKey = rec.Key
-			_ = e.store.MarkWriteIntentDispatched(intentKey)
-		} else if errors.Is(iErr, storage.ErrIntentAlreadyConfirmed) {
-			return model.SegmentMergeResponse{}, &ActionExecError{
-				Status:  http.StatusConflict,
-				Code:    "control_conflict",
-				Message: fmt.Sprintf("segment %q merge was already confirmed", srcNode.SegmentID),
-			}
+		if errors.Is(iErr, storage.ErrIntentCancelled) {
+			// A prior attempt with the same deterministic key was cancelled (e.g. version_conflict
+			// or pre-commit crash); track this legitimate retry under a unique retry OpID.
+			retryOpID := fmt.Sprintf("%s#retry-%d", baseOpID, e.mergeIntentSeq.Add(1))
+			rec, iErr = e.store.BeginWriteIntent(model.WriteIntentRecord{
+				SegmentID: srcNode.SegmentID,
+				AttemptID: caller.SourceLabel(),
+				OpID:      retryOpID,
+				TargetID:  srcNode.SegmentID,
+				Action:    "segment_merge",
+				Status:    model.WorkIntentPendingDispatch,
+			})
 		}
+		if iErr != nil {
+			if errors.Is(iErr, storage.ErrIntentAlreadyConfirmed) {
+				return model.SegmentMergeResponse{}, &ActionExecError{
+					Status:  http.StatusConflict,
+					Code:    "control_conflict",
+					Message: fmt.Sprintf("segment %q merge was already confirmed", srcNode.SegmentID),
+				}
+			}
+			if errors.Is(iErr, storage.ErrUnverifiedIntentExists) {
+				return model.SegmentMergeResponse{}, &ActionExecError{
+					Status:  http.StatusConflict,
+					Code:    "control_conflict",
+					Message: fmt.Sprintf("segment %q merge is already in flight or unverified", srcNode.SegmentID),
+				}
+			}
+			return model.SegmentMergeResponse{}, translateStorageError(iErr)
+		}
+		intentKey = rec.Key
+		_ = e.store.MarkWriteIntentDispatched(intentKey)
 	}
 
 	// Track 1: Hot In-Segment Merge (retains target head's warm prefix cache).
@@ -629,11 +955,138 @@ func (e *Engine) MergeSegmentDynamic(
 	}
 
 	// Track 2: Rotate Merge (multi-parent join segment S4 with Parent=S3 and MergedSegments=[src]).
+	// Synchronize against active turns and concurrent rotations on the target branch head.
+	if targetRef == "main" {
+		e.acpMu.Lock()
+		defer e.acpMu.Unlock()
+	}
+
+	var lockedSlot *segmentSlot
+	for attempt := 0; attempt < 4; attempt++ {
+		curNode, _, rErr := e.store.ResolveSegmentOrRef(targetRef)
+		if rErr != nil {
+			if intentKey != "" {
+				_ = e.store.CancelWriteIntent(intentKey, rErr.Error())
+			}
+			return model.SegmentMergeResponse{}, translateStorageError(rErr)
+		}
+		candSlot := e.getOrCreateSlot(curNode.SegmentID)
+		candSlot.mu.Lock()
+		candSlot.ctrlMu.Lock()
+
+		recheckNode, recheckBr, reErr := e.store.ResolveSegmentOrRef(targetRef)
+		if reErr != nil {
+			candSlot.ctrlMu.Unlock()
+			candSlot.mu.Unlock()
+			if intentKey != "" {
+				_ = e.store.CancelWriteIntent(intentKey, reErr.Error())
+			}
+			return model.SegmentMergeResponse{}, translateStorageError(reErr)
+		}
+		if recheckNode.SegmentID == curNode.SegmentID {
+			dstNode = recheckNode
+			dstBr = recheckBr
+			lockedSlot = candSlot
+			break
+		}
+		candSlot.ctrlMu.Unlock()
+		candSlot.mu.Unlock()
+	}
+	if lockedSlot == nil {
+		if intentKey != "" {
+			_ = e.store.CancelWriteIntent(intentKey, "target_head_contention")
+		}
+		return model.SegmentMergeResponse{}, &ActionExecError{
+			Status:  http.StatusConflict,
+			Code:    "control_conflict",
+			Message: fmt.Sprintf("target branch %q rotated concurrently during rotate_merge", targetRef),
+		}
+	}
+	defer func() {
+		lockedSlot.ctrlMu.Unlock()
+		lockedSlot.mu.Unlock()
+	}()
+
+	if mutErr := e.callerCanMutateSegment(caller, dstNode, dstBr); mutErr != nil {
+		if intentKey != "" {
+			_ = e.store.CancelWriteIntent(intentKey, mutErr.Code)
+		}
+		return model.SegmentMergeResponse{}, mutErr
+	}
+	if !e.callerAllowsWorkspace(caller, dstNode.WorkspaceID) {
+		if intentKey != "" {
+			_ = e.store.CancelWriteIntent(intentKey, "workspace_out_of_scope")
+		}
+		return model.SegmentMergeResponse{}, &ActionExecError{
+			Status:  http.StatusForbidden,
+			Code:    "workspace_out_of_scope",
+			Message: fmt.Sprintf("target branch %q workspace %q is outside caller scope", targetRef, dstNode.WorkspaceID),
+		}
+	}
+
 	isMaster := caller.Kind == model.CallerOwnerClient || (!e.standalone && caller.Kind == model.CallerLocalCLI)
-	oldTargetSummary := e.BuildEvidenceCheckpointSummary(dstNode, "rotate_merge")
+	curDstVer := segmentControlVersion(dstBr, dstNode)
+	expectedVer := req.ExpectedVersion
+	if expectedVer == nil {
+		// Pin the exact resolved target head version so RotateMergeSegmentAtomic cannot seal
+		// a different head than the one whose handoff was constructed.
+		v := curDstVer
+		expectedVer = &v
+	}
+
+	// Attempt a warm model-cached handoff when the target head has an idle warm ACP session
+	// and preconditions pass; otherwise fall back to zero-inference core-checkpoint.
+	handoffSource := "core-checkpoint"
+	oldTargetSummary := ""
+	dstTakenOver, _ := segmentTakenOverState(dstBr, dstNode)
+	preconditionsOK := !dstNode.IsTerminal() &&
+		dstNode.PendingSteers == 0 &&
+		(!dstTakenOver || isMaster) &&
+		*expectedVer == curDstVer
+	if preconditionsOK && !e.standalone && dstNode.TurnCount > 0 {
+		var liveClient acpclient.SessionRunner
+		var liveSessID string
+		if targetRef == "main" && e.acpClient != nil && e.acpClient.Alive() {
+			if st, sErr := e.store.GetSegmentState(); sErr == nil && st.SegmentID == dstNode.SegmentID && strings.TrimSpace(st.ACPSessionID) != "" {
+				liveClient = e.acpClient
+				liveSessID = strings.TrimSpace(st.ACPSessionID)
+			}
+		}
+		if liveClient == nil {
+			lockedSlot.stateMu.RLock()
+			if !lockedSlot.inFlight && lockedSlot.acpClient != nil && lockedSlot.acpClient.Alive() && strings.TrimSpace(lockedSlot.acpSessionID) != "" {
+				liveClient = lockedSlot.acpClient
+				liveSessID = strings.TrimSpace(lockedSlot.acpSessionID)
+			}
+			lockedSlot.stateMu.RUnlock()
+		}
+		if liveClient != nil && liveSessID != "" {
+			hKind := firstNonEmptyHarness(dstNode.ActualHarness, dstNode.Harness, cfg.Harness.Kind)
+			mID := firstNonEmptyString(dstNode.ActualModel, dstNode.Model, cfg.Harness.Model)
+			if e.CanUseModelForHandoff(string(hKind), mID) {
+				hCtx, cancel := context.WithTimeout(ctx, handoffTimeout)
+				var buf strings.Builder
+				_, pErr := liveClient.Prompt(hCtx, liveSessID, persona.BuildHandoffPrompt(), func(ev model.TurnEvent) {
+					if ev.Type == model.TurnEventTextDelta {
+						buf.WriteString(ev.Text)
+					}
+				})
+				cancel()
+				if pErr == nil && strings.TrimSpace(buf.String()) != "" {
+					handoffSource = "model-cached"
+					oldTargetSummary = strings.TrimSpace(buf.String())
+				}
+			}
+		}
+	}
+	if oldTargetSummary == "" {
+		handoffSource = "core-checkpoint"
+		oldTargetSummary = e.BuildEvidenceCheckpointSummary(dstNode, "rotate_merge")
+	}
+
 	oldTargetHandoff := model.SegmentHandoff{
 		SegmentID:        dstNode.SegmentID,
-		Source:           "core-checkpoint",
+		Source:           handoffSource,
 		Summary:          oldTargetSummary,
 		AgreementVersion: e.store.AgreementVersion(),
 		CreatedAt:        e.now().UTC(),
@@ -646,7 +1099,7 @@ func (e *Engine) MergeSegmentDynamic(
 		model.SegmentNode{
 			AgreementVersion: e.store.AgreementVersion(),
 		},
-		req.ExpectedVersion,
+		expectedVer,
 		isMaster,
 	)
 	if rErr != nil {
@@ -657,6 +1110,8 @@ func (e *Engine) MergeSegmentDynamic(
 	}
 
 	// Seal old target Markdown footer & write new join segment Markdown file on disk.
+	// If the process crashes between RotateMergeSegmentAtomic and ConfirmWriteIntent,
+	// ReconcileSegmentTopologyOnStartup replays these idempotent doc & lease repairs.
 	if e.segDocs != nil {
 		_, _ = e.segDocs.WriteSegmentHandoffAndSeal(sealedOld, oldTargetHandoff)
 		if path, docErr := e.segDocs.EnsureSegmentFile(newJoin); docErr == nil && path != "" {
@@ -667,9 +1122,14 @@ func (e *Engine) MergeSegmentDynamic(
 		}
 	}
 
-	// Revoke old sealed target's attempt credentials and release source's worktree leases.
+	// Revoke old sealed target's attempt credentials, tear down live main/slot clients,
+	// and release worktree leases.
 	if e.auth != nil {
 		e.auth.SealSegment(sealedOld.SegmentID)
+	}
+	if targetRef == "main" {
+		e.driverEpoch.Add(1)
+		_ = e.closeACPClientLocked()
 	}
 	_ = e.closeSegmentSlot(sealedOld.SegmentID)
 	_ = e.store.ReleaseWorktreeLeasesForSegment(sealedOld.SegmentID, "segment_rotate_merged")
@@ -712,7 +1172,8 @@ func (e *Engine) MergeSegmentDynamic(
 
 // ReconcileSegmentTopologyOnStartup rebuilds any missing bbolt segment/branch entries from
 // history/segments/ and reconciles incomplete segment_merge write intents left by a crash
-// so each branch ref points to a single valid head segment (V2-09, V2-68).
+// so each branch ref points to a single valid head segment, Markdown archives are sealed/created,
+// and worktree leases are released before marking the intent confirmed (V2-09, V2-68).
 func (e *Engine) ReconcileSegmentTopologyOnStartup() (rebuilt int, err error) {
 	if e.store == nil {
 		return 0, nil
@@ -737,8 +1198,33 @@ func (e *Engine) ReconcileSegmentTopologyOnStartup() (rebuilt int, err error) {
 			if gErr != nil || !ok {
 				continue
 			}
-			if strings.TrimSpace(node.MergedInto) != "" {
-				_ = e.store.ConfirmWriteIntent(rec.Key, node.MergedInto)
+			if mergedInto := strings.TrimSpace(node.MergedInto); mergedInto != "" {
+				// Repair post-commit Markdown docs and worktree leases if a crash occurred
+				// right after RotateMergeSegmentAtomic committed in bbolt.
+				if joinNode, okJoin, jErr := e.store.GetSegmentNode(mergedInto); jErr == nil && okJoin {
+					if e.segDocs != nil {
+						if path, docErr := e.segDocs.EnsureSegmentFile(joinNode); docErr == nil && path != "" && joinNode.MarkdownPath != path {
+							joinNode.MarkdownPath = path
+							_, _ = e.store.SaveSegmentNode(joinNode)
+						}
+						if joinNode.ParentSegmentID != "" {
+							if sealedOld, okOld, oErr := e.store.GetSegmentNode(joinNode.ParentSegmentID); oErr == nil && okOld {
+								if sealedOld.Status == model.SegmentStatusSealed && sealedOld.Handoff != nil {
+									docNode, _, docHandoff, rErr := e.segDocs.ReadSegmentDoc(sealedOld.SegmentID)
+									if rErr != nil || docNode.Status != model.SegmentStatusSealed || docHandoff == nil {
+										if path, wErr := e.segDocs.WriteSegmentHandoffAndSeal(sealedOld, *sealedOld.Handoff); wErr == nil && path != "" && sealedOld.MarkdownPath != path {
+											sealedOld.MarkdownPath = path
+											_, _ = e.store.SaveSegmentNode(sealedOld)
+										}
+									}
+								}
+								_ = e.store.ReleaseWorktreeLeasesForSegment(sealedOld.SegmentID, "segment_rotate_merged_reconciled")
+							}
+						}
+					}
+				}
+				_ = e.store.ReleaseWorktreeLeasesForSegment(node.SegmentID, "segment_merged_reconciled")
+				_ = e.store.ConfirmWriteIntent(rec.Key, mergedInto)
 			} else {
 				_ = e.store.CancelWriteIntent(rec.Key, "crash_before_merge_commit")
 			}
