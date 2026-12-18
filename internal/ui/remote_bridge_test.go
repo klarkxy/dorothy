@@ -124,6 +124,30 @@ func TestRemoteBridgeAttachStreamDetachAndDraftIsolation(t *testing.T) {
 		return stA.SegmentID() == "seg-head-2" && stB.SegmentID() == "seg-head-2"
 	})
 
+	// Gemini #2 regression: default RemoteBridge SSE stream (no explicit BranchRef filter)
+	// MUST receive workspace branch/task events (branch/ws-NNN), not drop them with ?branch=main.
+	wsDir := t.TempDir()
+	ws, _, err := eng.ResolveOrCreateWorkspace(model.WorkspaceResolveRequest{RootPath: wsDir, Name: "demo-ws"})
+	if err != nil {
+		t.Fatalf("ResolveOrCreateWorkspace: %v", err)
+	}
+	if _, _, err := eng.AdvanceBranchHead(model.BranchAdvanceRequest{
+		BranchRef:    ws.DefaultBranch,
+		NewSegmentID: "seg-ws-1",
+		WorkspaceID:  ws.ID,
+		Reason:       "ws_branch_update",
+	}); err != nil {
+		t.Fatalf("AdvanceBranchHead ws: %v", err)
+	}
+	waitCond(t, 3*time.Second, "default RemoteBridge receives workspace branch event", func() bool {
+		for _, br := range stA.Branches() {
+			if br.Ref == ws.DefaultBranch && br.HeadSegmentID == "seg-ws-1" {
+				return true
+			}
+		}
+		return false
+	})
+
 	// Force full snapshot refresh on both clients; verify local drafts, selections, and overlays survive intact.
 	stA.Hydrate(rbA.Snapshot())
 	stB.Hydrate(rbB.Snapshot())
@@ -215,7 +239,7 @@ func TestRemoteBridgeCoreStopOfflineAndRestartReconnect(t *testing.T) {
 		t.Fatalf("Close eng1: %v", err)
 	}
 	waitCond(t, 3*time.Second, "bridge reports offline", func() bool {
-		return !rb.Connected() && st.CoreOffline()
+		return !rb.Connected() && st.CoreOffline() && strings.HasPrefix(st.ErrorBanner(), "core_offline:")
 	})
 	if st.ChatDraft() != "preserve me across core restart" {
 		t.Fatalf("draft lost during Core offline: %q", st.ChatDraft())
@@ -235,11 +259,14 @@ func TestRemoteBridgeCoreStopOfflineAndRestartReconnect(t *testing.T) {
 		return rb.Connected() && rb.InstanceID() == eng2.InstanceID() && rb.InstanceID() != firstInstance
 	})
 
-	// Explicit Snapshot() call after restart must also reset cursor downwards properly.
+	// Explicit Snapshot() call after restart must reset cursor downwards AND clear stale core_offline banner (Gemini #5).
 	snap2 := rb.Snapshot()
 	st.Hydrate(snap2)
 	if rb.LastEventSeq() >= 15 || st.LastEventSeq() >= 15 {
 		t.Fatalf("expected cursor reset downwards after restart, got bridge=%d state=%d", rb.LastEventSeq(), st.LastEventSeq())
+	}
+	if st.ErrorBanner() != "" {
+		t.Fatalf("expected stale core_offline error banner cleared after reconnect, got %q", st.ErrorBanner())
 	}
 
 	if err := rb.Send(model.Command{

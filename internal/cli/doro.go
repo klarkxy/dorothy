@@ -22,14 +22,22 @@ const helpText = `Tip: For text containing quotes, newlines, backslashes, or JSO
 doro - Dorothy Core CLI (localhost HTTP IPC)
 
 Global Flags:
-  --data-dir <dir>   Dorothy data directory (default: $DORO_HOME, $DOROTHY_HOME, or ~/.dorothy)
-  --addr <url>       Override Core IPC address (default: $DORO_ADDR or <data-dir>/ipc.json)
-  --token <token>    Override Bearer token (default: $DORO_TOKEN or <data-dir>/ipc.json)
-  -h, --help         Show this help message
+  --data-dir <dir>         Dorothy data directory (default: $DORO_HOME, $DOROTHY_HOME, or ~/.dorothy)
+  --addr <url>             Override Core IPC address (default: $DORO_ADDR or <data-dir>/ipc.json)
+  --token <token>          Override Bearer token (default: $DORO_TOKEN or <data-dir>/ipc.json)
+  --workspace <ws-id>      Target workspace ID header (X-Doro-Workspace)
+  --client-id <id>         Stable local client ID for idempotency/tracking (X-Doro-Client-ID)
+  --request-id <id>        Idempotent request key paired with --client-id (X-Doro-Request-ID)
+  --expected-version <n>   Optimistic lock version for updates (X-Doro-Expected-Version)
+  -h, --help               Show this help message
 
 Commands:
   doro serve
   doro status
+  doro clients
+  doro events [--after-seq N] [--limit N] [--branch <ref>] [--segment <id>] [--instance-id <id>]
+  doro notifications list [--all]
+  doro notifications ack --id <id>
   doro actions
   doro config get
   doro config set [--theme <t>] [--font-size <n>] [--address <a>] [--harness <h>] [--model <m>] [--effort <e>]
@@ -37,6 +45,17 @@ Commands:
   doro settings
   doro message (--text <text> | --stdin | --file <path>)
   doro message withdraw --id <msg-id>
+  doro workspace list
+  doro workspace get --id <ws-id>
+  doro workspace resolve --path <dir> [--name <name>] [--repo-hint <hint>]
+  doro branch list
+  doro task list [--workspace <ws-id>]
+  doro task create --title <title> [--workspace <ws-id>] [--path <dir>] [--branch <ref>]
+  doro task get --id <task-id>
+  doro task update --id <task-id> [--expected-version <n>] [--title <t>] [--status <s>] [--note <n>] [--evidence <e>]
+  doro task report --id <task-id> [--expected-version <n>] --note <n> [--evidence <e>]
+  doro task complete --id <task-id> [--expected-version <n>]
+  doro task cancel --id <task-id> [--expected-version <n>]
   doro agreement list [--all]
   doro agreement add --source-msg <id> (--text <text> | --stdin | --file <path> | --json-stdin)
   doro agreement remove --id <id>

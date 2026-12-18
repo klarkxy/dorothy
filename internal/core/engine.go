@@ -616,6 +616,7 @@ func (e *Engine) Send(cmd model.Command) error {
 	if strings.TrimSpace(cmd.ClientID) != "" && reqID != "" && cmd.Kind != model.CmdRequestSnapshot {
 		rawCmd, _ := json.Marshal(cmd)
 		_, _, _, execErr := e.executeIdempotent(
+			model.CallerIdentity{Kind: model.CallerOwnerClient, ID: "ui"},
 			cmd.ClientID,
 			reqID,
 			"command:"+string(cmd.Kind),
