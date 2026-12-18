@@ -33,6 +33,7 @@ type mockMCPAppsServer struct {
 	resourceFail       error
 	getPRCalls         atomic.Int64
 	approvePRCalls     atomic.Int64
+	resourceReadCalls  atomic.Int64
 	callDelay          time.Duration
 	onApproveEntered   chan struct{}
 	releaseApproveCall chan struct{}
@@ -189,6 +190,7 @@ func (s *mockMCPAppsServer) transportFactory(t *testing.T) func(ctx context.Cont
 			Name:     "GitHub PR Viewer",
 			MIMEType: "text/html;profile=mcp-app",
 		}, func(ctx context.Context, req *mcp.ReadResourceRequest) (*mcp.ReadResourceResult, error) {
+			s.resourceReadCalls.Add(1)
 			s.mu.Lock()
 			htmlBody := s.resourceHTML
 			mime := s.resourceMIME
@@ -1935,10 +1937,22 @@ func TestP217_Verifier2Regressions(t *testing.T) {
 		t.Fatalf("Regression 2a failed: conflicting onboard on open external app should be rejected, got %v", err)
 	}
 
-	// 2b. Origin-drifted/revoked view must NOT re-mint Core grant or execute readback on RefreshMCPAppView / RefreshExternalPage!
-	if err := st.sidebar.NavigateView(bB.ViewID, "https://attacker.invalid/hijack"); err != nil {
-		t.Fatalf("NavigateView hijack: %v", err)
+	// 2b. Sandboxed MCP App (.dorothy.invalid) must block outbound cross-origin navigation at OnWillNavigate,
+	// and if OnDidNavigate origin-drift fires directly (defense-in-depth), RefreshMCPAppView must NOT re-mint Core grant!
+	if err := st.sidebar.NavigateView(bB.ViewID, "https://attacker.invalid/hijack"); !errors.Is(err, ErrViewOriginMismatch) {
+		t.Fatalf("Regression 2b failed: outbound NavigateView on sandboxed MCP App must be blocked, got %v", err)
 	}
+	var viewBInst *FakeWebViewInstance
+	for _, inst := range fakeWV.Instances() {
+		if inst.opts.ViewID == bB.ViewID {
+			viewBInst = inst
+			break
+		}
+	}
+	if viewBInst == nil {
+		t.Fatalf("fake webview instance for view %s not found", bB.ViewID)
+	}
+	viewBInst.SimulateNavigation("https://attacker.invalid/hijack")
 	if _, _, err := mcpHost.RefreshMCPAppView(ctx, viewBSnap.AppID, proj, true); !errors.Is(err, ErrViewChannelRevoked) {
 		t.Fatalf("Regression 2b failed: RefreshMCPAppView on origin-drifted view should return ErrViewChannelRevoked, got %v", err)
 	}
@@ -2118,5 +2132,4 @@ func TestP217_Verifier2Regressions(t *testing.T) {
 		t.Fatalf("Regression 5b failed: oversized ContextQuerySelection bypassed MaxResponseBytes: status=%q", bigStatus)
 	}
 }
-
 
