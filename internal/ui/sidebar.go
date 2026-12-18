@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"image/png"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -1431,7 +1432,24 @@ func (m *SidebarManager) handleWillNavigate(viewID, targetURL string) bool {
 		m.recordAuditLocked(viewID, panel.Descriptor.AppID, panel.Binding.NavEpoch, targetURL, ViewActionUpgradePrivilege, "", false, ErrUntrustedSystemClaim.Error())
 		return false
 	}
+	// Sandboxed MCP App / CustomHTML views (.dorothy.invalid) must never navigate
+	// off their own sandbox origin so inline script cannot exfiltrate embedded
+	// initial result payloads via top-level navigation query strings.
+	if panel.Descriptor.Trust == AppTrustExternal && (panel.Descriptor.CustomHTML != "" || isSandboxedMCPAppOrigin(descOrigin)) {
+		if !descOK || norm != descOrigin {
+			m.recordAuditLocked(viewID, panel.Descriptor.AppID, panel.Binding.NavEpoch, targetURL, ViewActionUpgradePrivilege, "", false, "blocked cross-origin navigation on sandboxed mcp app view")
+			return false
+		}
+	}
 	return true
+}
+
+func isSandboxedMCPAppOrigin(origin string) bool {
+	u, err := url.Parse(strings.TrimSpace(origin))
+	if err != nil {
+		return false
+	}
+	return strings.HasSuffix(strings.ToLower(u.Hostname()), ".dorothy.invalid")
 }
 
 func (m *SidebarManager) handleDidNavigate(viewID, currentURL string) {
