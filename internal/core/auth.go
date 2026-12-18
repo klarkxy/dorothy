@@ -391,12 +391,12 @@ func (a *AuthRegistry) AuthorizeAction(
 		return nil
 
 	case model.CallerLocalCLI:
-		// In standalone mode, global config writes require the out-of-band DORO_OWNER_TOKEN.
-		if a.standalone && spec.Name == model.ActionConfigSet {
+		// In standalone mode, global config writes and master message withdrawals require the out-of-band DORO_OWNER_TOKEN.
+		if a.standalone && (spec.Name == model.ActionConfigSet || spec.Name == model.ActionMessageWithdraw) {
 			return &AuthError{
 				Status:  http.StatusForbidden,
 				Code:    "owner_capability_required",
-				Message: "modifying global config in standalone mode requires DORO_OWNER_TOKEN",
+				Message: fmt.Sprintf("%s in standalone mode requires DORO_OWNER_TOKEN", spec.Name),
 			}
 		}
 		if spec.Name == model.ActionDreamCandidate {

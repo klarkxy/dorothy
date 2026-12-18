@@ -145,7 +145,10 @@ func (e *Engine) enqueueRotateSegment(reason string, force bool) error {
 	return nil
 }
 
-func (e *Engine) enqueueSwitchHarness(reason string) error {
+func (e *Engine) enqueueSwitchHarness(reason string, targetEpoch uint64) error {
+	if targetEpoch == 0 {
+		targetEpoch = e.driverEpoch.Load()
+	}
 	_, err := e.store.EnqueueWithMeta(
 		model.QueueSystemEvent,
 		systemEventPayload{
@@ -155,7 +158,7 @@ func (e *Engine) enqueueSwitchHarness(reason string) error {
 		"",
 		model.WakeupRoleNonHuman,
 		e.currentSegmentID(),
-		e.driverEpoch.Load(),
+		targetEpoch,
 	)
 	if err != nil {
 		return err
@@ -207,7 +210,7 @@ func (e *Engine) queueLoop(ctx context.Context) {
 
 			seq, seqErr := storage.ParseQueueSeq(item.ID)
 			procErr := e.processQueueItem(ctx, item)
-			e.finalizeQueueItem(seq, seqErr, procErr)
+			e.finalizeQueueItem(ctx, seq, seqErr, procErr)
 		}
 
 		select {
@@ -232,7 +235,7 @@ func (e *Engine) turnWorkerLoop(ctx context.Context) {
 			if ctx.Err() != nil {
 				return
 			}
-			item, ok, err := e.store.ClaimNextMatching(isInferenceQueueItem)
+			item, ok, err := e.store.ClaimNextInferenceStrictFIFO(isInferenceQueueItem)
 			if err != nil {
 				e.emitError(fmt.Sprintf("claim inference queue item: %v", err))
 				break
@@ -243,7 +246,20 @@ func (e *Engine) turnWorkerLoop(ctx context.Context) {
 
 			seq, seqErr := storage.ParseQueueSeq(item.ID)
 			procErr := e.processQueueItem(ctx, item)
-			e.finalizeQueueItem(seq, seqErr, procErr)
+			e.finalizeQueueItem(ctx, seq, seqErr, procErr)
+
+			if errors.Is(procErr, ErrDriverUnavailable) {
+				// Park any pending inference items behind the unavailable driver so
+				// they stay in FIFO order and do not spin until the driver recovers.
+				_, _ = e.store.ParkPendingMatching(isInferenceQueueItem, procErr.Error())
+				e.emitStatusChanged()
+				break
+			}
+			if procErr == nil {
+				// A previously parked item succeeded: resume any remaining parked
+				// items so they drain in strict FIFO order.
+				_, _ = e.store.ResumeWaitingQueueItems()
+			}
 		}
 
 		select {
@@ -254,17 +270,28 @@ func (e *Engine) turnWorkerLoop(ctx context.Context) {
 	}
 }
 
-func (e *Engine) finalizeQueueItem(seq uint64, seqErr error, procErr error) {
+func (e *Engine) finalizeQueueItem(ctx context.Context, seq uint64, seqErr error, procErr error) {
 	if seqErr == nil {
 		switch {
 		case procErr == nil:
 			_ = e.store.MarkQueueDone(seq)
 		case errors.Is(procErr, errQueueItemCancelled):
-			_ = e.store.CancelQueueItem(seq, "cancelled")
+			_ = e.store.CancelQueueItem(seq, "withdrawn_by_master")
+		case errors.Is(procErr, errStaleBeforeDispatch):
+			// Harness switched before the prompt was ever dispatched: safely
+			// requeue for the new driver without polluting QueueCancelled.
+			_ = e.store.RequeueItem(seq)
+			e.signalTurn()
 		case errors.Is(procErr, ErrStaleTurnEpoch):
-			_ = e.store.CancelQueueItem(seq, "stale_driver_epoch")
+			// Harness switched mid-turn after prompt dispatch: do not mark
+			// QueueCancelled (which is reserved for user withdrawal) so the
+			// unanswered master message remains visible in new-segment history.
+			_ = e.store.MarkQueueFailed(seq, "stale_driver_epoch")
 		case errors.Is(procErr, ErrDriverUnavailable):
 			_ = e.store.ParkQueueItem(seq, procErr.Error())
+		case ctx != nil && ctx.Err() != nil:
+			// Graceful or interrupted shutdown: leave item in QueueProcessing so
+			// startup RecoverProcessingWithEvidence reconciles it accurately.
 		default:
 			_ = e.store.MarkQueueFailed(seq, procErr.Error())
 		}
@@ -300,7 +327,7 @@ func (e *Engine) processQueueItem(ctx context.Context, item model.QueueItem) err
 		if p.MsgID == "" {
 			p.MsgID = item.RefID
 		}
-		return e.deliverTurn(ctx, "master", p.MsgID, p.Text, seq)
+		return e.deliverTurn(ctx, "master", p.MsgID, p.Text, seq, item.Attempts)
 
 	case model.QueueReminderFired:
 		var p reminderFiredPayload
@@ -308,7 +335,7 @@ func (e *Engine) processQueueItem(ctx context.Context, item model.QueueItem) err
 			p.Text = item.Payload
 			p.ReminderID = item.RefID
 		}
-		return e.deliverTurn(ctx, "reminder", "", p.Text, seq)
+		return e.deliverTurn(ctx, "reminder", "", p.Text, seq, item.Attempts)
 
 	case model.QueueDreamTick:
 		defer e.dreamQueued.Store(false)
@@ -342,7 +369,7 @@ func (e *Engine) processQueueItem(ctx context.Context, item model.QueueItem) err
 		}
 		switch p.Action {
 		case systemActionSwitchHarness:
-			return e.handleSwitchHarness(p.Reason)
+			return e.handleSwitchHarness(p.Reason, item.AttemptEpoch)
 		default:
 			return nil
 		}

@@ -30,6 +30,14 @@ var (
 	// ErrUnverifiedIntentExists is returned by BeginWriteIntent when an earlier
 	// dispatched write intent for the same action/target has not yet been verified (V2-12).
 	ErrUnverifiedIntentExists = errors.New("storage: unverified write intent exists for target")
+
+	// ErrIntentAlreadyConfirmed is returned by BeginWriteIntent when an intent
+	// with the same composite key has already been confirmed (V2-12).
+	ErrIntentAlreadyConfirmed = errors.New("storage: write intent already confirmed")
+
+	// ErrIntentCancelled is returned by BeginWriteIntent when an intent with the
+	// same composite key was already cancelled (V2-12).
+	ErrIntentCancelled = errors.New("storage: write intent was cancelled")
 )
 
 var (
@@ -857,8 +865,41 @@ func (s *Store) Enqueue(kind model.QueueItemKind, payload any) (model.QueueItem,
 	return s.EnqueueWithMeta(kind, payload, "", defaultWakeupRole(kind), "", 0)
 }
 
+// GetCommandDedup returns the previously recorded result ID (e.g. msg_id) for
+// a client command ID if it was already processed.
+func (s *Store) GetCommandDedup(cmdID string) (string, bool, error) {
+	cmdID = strings.TrimSpace(cmdID)
+	if cmdID == "" {
+		return "", false, nil
+	}
+	var out string
+	var found bool
+	err := s.db.View(func(tx *bbolt.Tx) error {
+		raw := tx.Bucket(bucketMeta).Get([]byte("dedup:cmd:" + cmdID))
+		if len(raw) > 0 {
+			out = string(raw)
+			found = true
+		}
+		return nil
+	})
+	return out, found, err
+}
+
+// RecordCommandDedup durably records a processed client command ID -> result ID mapping.
+func (s *Store) RecordCommandDedup(cmdID, resultID string) error {
+	cmdID = strings.TrimSpace(cmdID)
+	resultID = strings.TrimSpace(resultID)
+	if cmdID == "" || resultID == "" {
+		return nil
+	}
+	return s.db.Update(func(tx *bbolt.Tx) error {
+		return tx.Bucket(bucketMeta).Put([]byte("dedup:cmd:"+cmdID), []byte(resultID))
+	})
+}
+
 // EnqueueWithMeta appends a new QueuePending work item with explicit correlation,
-// wakeup role, segment ID, and driver epoch metadata.
+// wakeup role, segment ID, and driver epoch metadata. For QueueMasterMessage with
+// a non-empty refID, duplicate enqueues return the existing item idempotently.
 func (s *Store) EnqueueWithMeta(kind model.QueueItemKind, payload any, refID string, role model.WakeupRole, segmentID string, epoch uint64) (model.QueueItem, error) {
 	payloadStr, err := encodeQueuePayload(payload)
 	if err != nil {
@@ -867,8 +908,35 @@ func (s *Store) EnqueueWithMeta(kind model.QueueItemKind, payload any, refID str
 	if role == "" {
 		role = defaultWakeupRole(kind)
 	}
+	refID = strings.TrimSpace(refID)
 	var out model.QueueItem
 	err = s.db.Update(func(tx *bbolt.Tx) error {
+		bq := tx.Bucket(bucketQueue)
+		if kind == model.QueueMasterMessage && refID != "" {
+			var existing model.QueueItem
+			var dup bool
+			if err := bq.ForEach(func(_, v []byte) error {
+				if dup {
+					return nil
+				}
+				var item model.QueueItem
+				if err := json.Unmarshal(v, &item); err != nil {
+					return err
+				}
+				if item.Kind == model.QueueMasterMessage && item.RefID == refID {
+					existing = item
+					dup = true
+				}
+				return nil
+			}); err != nil {
+				return err
+			}
+			if dup {
+				out = existing
+				return nil
+			}
+		}
+
 		seq, err := nextCounter(tx, keySeqQueue)
 		if err != nil {
 			return err
@@ -880,14 +948,14 @@ func (s *Store) EnqueueWithMeta(kind model.QueueItemKind, payload any, refID str
 			Kind:         kind,
 			Status:       model.QueuePending,
 			Payload:      payloadStr,
-			RefID:        strings.TrimSpace(refID),
+			RefID:        refID,
 			WakeupRole:   role,
 			SegmentID:    strings.TrimSpace(segmentID),
 			AttemptEpoch: epoch,
 			CreatedAt:    now,
 			UpdatedAt:    now,
 		}
-		return putJSON(tx.Bucket(bucketQueue), key, out)
+		return putJSON(bq, key, out)
 	})
 	return out, err
 }
@@ -933,6 +1001,8 @@ type RecoveryReport struct {
 	Unverified int
 }
 
+const intentReasonInterruptedNoReply = "interrupted_no_reply_evidence"
+
 // RecoverProcessing resets any QueueProcessing items back to QueuePending after
 // an unclean shutdown so they can be re-claimed on restart.
 func (s *Store) RecoverProcessing() (int, error) {
@@ -945,8 +1015,8 @@ func (s *Store) RecoverProcessing() (int, error) {
 //   - Cancelled items and intents stay cancelled (never resurrect).
 //   - Confirmed intents or items whose evidence already landed finalize as QueueDone.
 //   - Unissued / interrupted items without evidence reset to QueuePending in FIFO order.
-//   - Dispatched-without-evidence write intents remain dispatched_unverified so
-//     subsequent duplicate writes to the same target are blocked.
+//   - Dispatched-without-evidence external write intents remain dispatched_unverified
+//     so subsequent duplicate writes to the same target are blocked.
 func (s *Store) RecoverProcessingWithEvidence(hasEvidence func(item model.QueueItem) (bool, string)) (RecoveryReport, error) {
 	var rep RecoveryReport
 	err := s.db.Update(func(tx *bbolt.Tx) error {
@@ -954,8 +1024,9 @@ func (s *Store) RecoverProcessingWithEvidence(hasEvidence func(item model.QueueI
 		bi := tx.Bucket(bucketIntents)
 		now := time.Now().UTC()
 
-		// Index intents by OpID for fast lookup during queue reconciliation.
-		intentsByOp := make(map[string]model.WriteIntentRecord)
+		// Collect all intents per OpID so key ordering never shadows a confirmed
+		// or cancelled attempt behind another attempt (e.g. epoch-10 vs epoch-2).
+		intentsByOp := make(map[string][]model.WriteIntentRecord)
 		if bi != nil {
 			if err := bi.ForEach(func(k, v []byte) error {
 				var rec model.WriteIntentRecord
@@ -963,7 +1034,7 @@ func (s *Store) RecoverProcessingWithEvidence(hasEvidence func(item model.QueueI
 					return fmt.Errorf("storage: unmarshal write intent %q: %w", string(k), err)
 				}
 				if rec.OpID != "" {
-					intentsByOp[rec.OpID] = rec
+					intentsByOp[rec.OpID] = append(intentsByOp[rec.OpID], rec)
 				}
 				return nil
 			}); err != nil {
@@ -986,29 +1057,46 @@ func (s *Store) RecoverProcessingWithEvidence(hasEvidence func(item model.QueueI
 			}
 
 			opID := ""
-			if item.RefID != "" {
+			if item.Kind == model.QueueMasterMessage && item.RefID != "" {
 				opID = "turn:" + item.RefID
 			}
-			intent, hasIntent := intentsByOp[opID]
-			if hasIntent && intent.Status == model.WorkIntentCancelled {
-				item.Status = model.QueueCancelled
-				item.UpdatedAt = now
-				if err := putJSON(bq, k, item); err != nil {
-					return err
+			recs := intentsByOp[opID]
+
+			// Precedence 1: any confirmed intent finalizes the queue item as QueueDone.
+			var confirmedIntent *model.WriteIntentRecord
+			for i := range recs {
+				if recs[i].Status == model.WorkIntentConfirmed {
+					confirmedIntent = &recs[i]
+					break
 				}
-				rep.Cancelled++
-				continue
 			}
-			if hasIntent && intent.Status == model.WorkIntentConfirmed {
+			if confirmedIntent != nil {
 				item.Status = model.QueueDone
 				item.LastError = ""
 				item.UpdatedAt = now
 				if err := putJSON(bq, k, item); err != nil {
 					return err
 				}
+				if bi != nil {
+					for i := range recs {
+						if recs[i].Status == model.WorkIntentPendingDispatch || recs[i].Status == model.WorkIntentDispatchedUnverified {
+							recs[i].Status = model.WorkIntentConfirmed
+							if recs[i].Evidence == "" {
+								recs[i].Evidence = confirmedIntent.Evidence
+							}
+							recs[i].UpdatedAt = now
+							if err := putJSON(bi, []byte(recs[i].Key), recs[i]); err != nil {
+								return err
+							}
+						}
+					}
+					intentsByOp[opID] = recs
+				}
 				rep.Confirmed++
 				continue
 			}
+
+			// Precedence 2: external evidence callback (e.g. Dot reply already in HistoryLog).
 			if hasEvidence != nil {
 				if confirmed, ev := hasEvidence(item); confirmed {
 					item.Status = model.QueueDone
@@ -1017,18 +1105,64 @@ func (s *Store) RecoverProcessingWithEvidence(hasEvidence func(item model.QueueI
 					if err := putJSON(bq, k, item); err != nil {
 						return err
 					}
-					if hasIntent && bi != nil {
-						intent.Status = model.WorkIntentConfirmed
-						intent.Evidence = ev
-						intent.UpdatedAt = now
-						if err := putJSON(bi, []byte(intent.Key), intent); err != nil {
-							return err
+					if bi != nil && len(recs) > 0 {
+						for i := range recs {
+							if recs[i].Status == model.WorkIntentPendingDispatch || recs[i].Status == model.WorkIntentDispatchedUnverified {
+								recs[i].Status = model.WorkIntentConfirmed
+								recs[i].Evidence = ev
+								recs[i].UpdatedAt = now
+								if err := putJSON(bi, []byte(recs[i].Key), recs[i]); err != nil {
+									return err
+								}
+							}
 						}
-						intentsByOp[opID] = intent
+						intentsByOp[opID] = recs
 					}
 					rep.Confirmed++
 					continue
 				}
+			}
+
+			// Precedence 3: explicit cancellation intent (not merely a prior crash-retry supersession).
+			hasExplicitCancel := false
+			hasActiveIntent := false
+			for i := range recs {
+				switch recs[i].Status {
+				case model.WorkIntentPendingDispatch, model.WorkIntentDispatchedUnverified:
+					hasActiveIntent = true
+				case model.WorkIntentCancelled:
+					if recs[i].Evidence != intentReasonInterruptedNoReply {
+						hasExplicitCancel = true
+					}
+				}
+			}
+			if hasExplicitCancel && !hasActiveIntent {
+				item.Status = model.QueueCancelled
+				item.UpdatedAt = now
+				if err := putJSON(bq, k, item); err != nil {
+					return err
+				}
+				rep.Cancelled++
+				continue
+			}
+
+			// Precedence 4: no reply evidence — resume queue item in FIFO order.
+			// When hasEvidence actively verified no local Dot reply landed, supersede
+			// prior unconfirmed turn_reply intents so the resumed attempt can record a
+			// fresh turn_reply intent cleanly (never touching external write intents).
+			if hasEvidence != nil && bi != nil && len(recs) > 0 {
+				for i := range recs {
+					if recs[i].Action == "turn_reply" &&
+						(recs[i].Status == model.WorkIntentPendingDispatch || recs[i].Status == model.WorkIntentDispatchedUnverified) {
+						recs[i].Status = model.WorkIntentCancelled
+						recs[i].Evidence = intentReasonInterruptedNoReply
+						recs[i].UpdatedAt = now
+						if err := putJSON(bi, []byte(recs[i].Key), recs[i]); err != nil {
+							return err
+						}
+					}
+				}
+				intentsByOp[opID] = recs
 			}
 
 			item.Status = model.QueuePending
@@ -1096,6 +1230,105 @@ func (s *Store) ClaimNextMatching(match func(model.QueueItem) bool) (model.Queue
 		return nil
 	})
 	return out, claimed, err
+}
+
+// ClaimNextInferenceStrictFIFO claims the oldest matching QueuePending item, or
+// if an older matching QueueWaitingDriver item sits ahead of a QueuePending item,
+// re-claims that oldest QueueWaitingDriver item first so newer messages can never
+// overtake parked messages in FIFO conversation order (V2-36). If no matching
+// QueuePending item exists, parked items remain parked until explicitly resumed.
+func (s *Store) ClaimNextInferenceStrictFIFO(match func(model.QueueItem) bool) (model.QueueItem, bool, error) {
+	var out model.QueueItem
+	var claimed bool
+	err := s.db.Update(func(tx *bbolt.Tx) error {
+		b := tx.Bucket(bucketQueue)
+		c := b.Cursor()
+
+		var firstWaitingKey []byte
+		var firstWaiting model.QueueItem
+		hasWaiting := false
+
+		var firstPendingKey []byte
+		var firstPending model.QueueItem
+		hasPending := false
+
+		for k, v := c.First(); k != nil; k, v = c.Next() {
+			var item model.QueueItem
+			if err := json.Unmarshal(v, &item); err != nil {
+				return fmt.Errorf("storage: unmarshal queue item %q: %w", string(k), err)
+			}
+			if match != nil && !match(item) {
+				continue
+			}
+			if !hasWaiting && item.Status == model.QueueWaitingDriver {
+				firstWaitingKey = append([]byte(nil), k...)
+				firstWaiting = item
+				hasWaiting = true
+			}
+			if !hasPending && item.Status == model.QueuePending {
+				firstPendingKey = append([]byte(nil), k...)
+				firstPending = item
+				hasPending = true
+				break
+			}
+		}
+
+		if !hasPending {
+			return nil
+		}
+
+		targetKey := firstPendingKey
+		target := firstPending
+		if hasWaiting && string(firstWaitingKey) < string(firstPendingKey) {
+			targetKey = firstWaitingKey
+			target = firstWaiting
+		}
+
+		target.Status = model.QueueProcessing
+		target.LastError = ""
+		target.Attempts++
+		target.UpdatedAt = time.Now().UTC()
+		if err := putJSON(b, targetKey, target); err != nil {
+			return err
+		}
+		out = target
+		claimed = true
+		return nil
+	})
+	return out, claimed, err
+}
+
+// ParkPendingMatching transitions all QueuePending items matching predicate into
+// QueueWaitingDriver so queued items behind a failed driver probe park cleanly in
+// FIFO order without spinning.
+func (s *Store) ParkPendingMatching(match func(model.QueueItem) bool, reason string) (int, error) {
+	var parked int
+	err := s.db.Update(func(tx *bbolt.Tx) error {
+		b := tx.Bucket(bucketQueue)
+		c := b.Cursor()
+		now := time.Now().UTC()
+		for k, v := c.First(); k != nil; k, v = c.Next() {
+			var item model.QueueItem
+			if err := json.Unmarshal(v, &item); err != nil {
+				return fmt.Errorf("storage: unmarshal queue item %q: %w", string(k), err)
+			}
+			if item.Status != model.QueuePending {
+				continue
+			}
+			if match != nil && !match(item) {
+				continue
+			}
+			item.Status = model.QueueWaitingDriver
+			item.LastError = reason
+			item.UpdatedAt = now
+			if err := putJSON(b, k, item); err != nil {
+				return err
+			}
+			parked++
+		}
+		return nil
+	})
+	return parked, err
 }
 
 // ParkQueueItem moves an active queue item into QueueWaitingDriver so it can
@@ -1173,7 +1406,8 @@ func (s *Store) CancelQueueItem(seq uint64, reason string) error {
 }
 
 // CancelQueueItemByRef marks all non-done queue items matching refID as
-// QueueCancelled and cancels any pending write intent for that refID (V2-36).
+// QueueCancelled and cancels any pending turn_reply write intent for that refID
+// without cancelling unrelated external write intents (V2-12, V2-36).
 func (s *Store) CancelQueueItemByRef(refID, reason string) (int, error) {
 	refID = strings.TrimSpace(refID)
 	if refID == "" {
@@ -1213,7 +1447,7 @@ func (s *Store) CancelQueueItemByRef(refID, reason string) (int, error) {
 				if err := json.Unmarshal(v, &rec); err != nil {
 					continue
 				}
-				if rec.TargetID != refID && rec.OpID != "turn:"+refID {
+				if rec.Action != "turn_reply" || rec.OpID != "turn:"+refID {
 					continue
 				}
 				if rec.Status == model.WorkIntentConfirmed || rec.Status == model.WorkIntentCancelled {
@@ -1230,6 +1464,54 @@ func (s *Store) CancelQueueItemByRef(refID, reason string) (int, error) {
 		return nil
 	})
 	return cancelled, err
+}
+
+// RequeueItem resets a QueueProcessing item back to QueuePending (e.g. when a
+// harness switch occurred before prompt dispatch) unless it was already done or cancelled.
+func (s *Store) RequeueItem(seq uint64) error {
+	key := queueKey(seq)
+	return s.db.Update(func(tx *bbolt.Tx) error {
+		b := tx.Bucket(bucketQueue)
+		item, ok, err := getJSON[model.QueueItem](b, key)
+		if err != nil {
+			return err
+		}
+		if !ok {
+			return ErrNotFound
+		}
+		if item.Status == model.QueueCancelled || item.Status == model.QueueDone {
+			return nil
+		}
+		item.Status = model.QueuePending
+		item.LastError = ""
+		item.UpdatedAt = time.Now().UTC()
+		return putJSON(b, key, item)
+	})
+}
+
+// QueueStatusByRef returns the latest queue item status matching refID.
+func (s *Store) QueueStatusByRef(refID string) (model.QueueItemStatus, bool, error) {
+	refID = strings.TrimSpace(refID)
+	if refID == "" {
+		return "", false, nil
+	}
+	var status model.QueueItemStatus
+	var found bool
+	err := s.db.View(func(tx *bbolt.Tx) error {
+		b := tx.Bucket(bucketQueue)
+		return b.ForEach(func(_, v []byte) error {
+			var item model.QueueItem
+			if err := json.Unmarshal(v, &item); err != nil {
+				return err
+			}
+			if item.RefID == refID {
+				status = item.Status
+				found = true
+			}
+			return nil
+		})
+	})
+	return status, found, err
 }
 
 // MarkQueueDone marks a queue item as QueueDone unless it was already cancelled.
@@ -1295,8 +1577,9 @@ func (s *Store) PendingQueueCount() (int, error) {
 	return count, err
 }
 
-// CancelledRefIDs returns the set of RefIDs whose queue items were cancelled
-// (e.g. withdrawn master messages) so wakeup context never resurrects them.
+// CancelledRefIDs returns the set of RefIDs whose queue items were withdrawn or
+// explicitly cancelled (excluding stale_driver_epoch interruptions) so wakeup
+// context never resurrects withdrawn master messages.
 func (s *Store) CancelledRefIDs() (map[string]struct{}, error) {
 	out := make(map[string]struct{})
 	err := s.db.View(func(tx *bbolt.Tx) error {
@@ -1306,7 +1589,7 @@ func (s *Store) CancelledRefIDs() (map[string]struct{}, error) {
 			if err := json.Unmarshal(v, &item); err != nil {
 				return err
 			}
-			if item.Status == model.QueueCancelled && item.RefID != "" {
+			if item.Status == model.QueueCancelled && item.RefID != "" && item.LastError != "stale_driver_epoch" {
 				out[item.RefID] = struct{}{}
 			}
 			return nil
@@ -1344,9 +1627,10 @@ func WriteIntentKey(segmentID, attemptID, opID string) string {
 	return seg + "|" + att + "|" + op
 }
 
-// BeginWriteIntent persists a write intent before execution. If an earlier
-// intent for the same (Action, TargetID) is still dispatched_unverified, it
-// returns ErrUnverifiedIntentExists to block duplicate writes (V2-12).
+// BeginWriteIntent persists a write intent before execution. If the same key or
+// an earlier intent for the same (Action, TargetID) is still pending_dispatch or
+// dispatched_unverified, it returns ErrUnverifiedIntentExists to block duplicate
+// writes (V2-12). Existing confirmed or cancelled keys are never overwritten.
 func (s *Store) BeginWriteIntent(rec model.WriteIntentRecord) (model.WriteIntentRecord, error) {
 	rec.OpID = strings.TrimSpace(rec.OpID)
 	rec.Action = strings.TrimSpace(rec.Action)
@@ -1369,17 +1653,38 @@ func (s *Store) BeginWriteIntent(rec model.WriteIntentRecord) (model.WriteIntent
 	var out model.WriteIntentRecord
 	err := s.db.Update(func(tx *bbolt.Tx) error {
 		b := tx.Bucket(bucketIntents)
+
+		now := time.Now().UTC()
+		existing, ok, err := getJSON[model.WriteIntentRecord](b, []byte(rec.Key))
+		if err != nil {
+			return err
+		}
+		if ok {
+			switch existing.Status {
+			case model.WorkIntentDispatchedUnverified:
+				return ErrUnverifiedIntentExists
+			case model.WorkIntentConfirmed:
+				return ErrIntentAlreadyConfirmed
+			case model.WorkIntentCancelled:
+				return ErrIntentCancelled
+			default:
+				rec.CreatedAt = existing.CreatedAt
+			}
+		} else {
+			rec.CreatedAt = now
+		}
+
 		if rec.TargetID != "" {
 			var conflict bool
 			if err := b.ForEach(func(_, v []byte) error {
-				var existing model.WriteIntentRecord
-				if err := json.Unmarshal(v, &existing); err != nil {
+				var other model.WriteIntentRecord
+				if err := json.Unmarshal(v, &other); err != nil {
 					return err
 				}
-				if existing.Key != rec.Key &&
-					existing.Action == rec.Action &&
-					existing.TargetID == rec.TargetID &&
-					existing.Status == model.WorkIntentDispatchedUnverified {
+				if other.Key != rec.Key &&
+					other.Action == rec.Action &&
+					other.TargetID == rec.TargetID &&
+					(other.Status == model.WorkIntentDispatchedUnverified || other.Status == model.WorkIntentPendingDispatch) {
 					conflict = true
 				}
 				return nil
@@ -1391,14 +1696,6 @@ func (s *Store) BeginWriteIntent(rec model.WriteIntentRecord) (model.WriteIntent
 			}
 		}
 
-		now := time.Now().UTC()
-		if existing, ok, err := getJSON[model.WriteIntentRecord](b, []byte(rec.Key)); err != nil {
-			return err
-		} else if ok {
-			rec.CreatedAt = existing.CreatedAt
-		} else {
-			rec.CreatedAt = now
-		}
 		rec.UpdatedAt = now
 		if err := putJSON(b, []byte(rec.Key), rec); err != nil {
 			return err
