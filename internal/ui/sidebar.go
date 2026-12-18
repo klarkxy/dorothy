@@ -154,7 +154,7 @@ func BuiltinSampleApps() []SideAppDescriptor {
 			Title:    "设置样例",
 			Subtitle: "系统样例页 · 只读配置预览",
 			Trust:    AppTrustSystem,
-			Origin:   "dorothy-app://system/sample-settings",
+			Origin:   "dorothy-app://sample-settings",
 			AllowedActions: map[ViewAction]bool{
 				ViewActionReadSnapshot:       true,
 				ViewActionRefresh:            true,
@@ -171,7 +171,7 @@ func BuiltinSampleApps() []SideAppDescriptor {
 			Title:    "看板样例",
 			Subtitle: "系统样例页 · 任务卡片视图",
 			Trust:    AppTrustSystem,
-			Origin:   "dorothy-app://system/sample-board",
+			Origin:   "dorothy-app://sample-board",
 			AllowedActions: map[ViewAction]bool{
 				ViewActionReadSnapshot: true,
 				ViewActionRefresh:      true,
@@ -312,7 +312,8 @@ func (m *SidebarManager) SetDrawerOpen(open bool) {
 }
 
 // OpenExternalApp validates and opens a third-party/external page in the shared
-// side container. Any attempt to claim system trust or dorothy-app:// origin is
+// side container. Any attempt to claim system trust, dorothy-app:// origin,
+// mismatched InitialURL origin, or overwrite a system/detail catalog entry is
 // rejected immediately (apps.md §1, V2-07, V2-44).
 func (m *SidebarManager) OpenExternalApp(desc SideAppDescriptor, proj ViewSnapshotProjection, dark bool) (*SideAppSnapshot, error) {
 	if desc.Trust == AppTrustSystem || isSystemSchemeURL(desc.Origin) || isSystemSchemeURL(desc.InitialURL) {
@@ -323,18 +324,31 @@ func (m *SidebarManager) OpenExternalApp(desc SideAppDescriptor, proj ViewSnapsh
 	if appID == "" {
 		return nil, errors.New("external app_id is required")
 	}
+	if strings.HasPrefix(strings.ToLower(appID), "detail:") {
+		m.recordAudit("", appID, 0, desc.Origin, ViewActionUpgradePrivilege, "", false, ErrUntrustedSystemClaim.Error())
+		return nil, ErrUntrustedSystemClaim
+	}
 	if _, isBuiltinSystem := m.lookupBuiltinSystemLockedSafe(appID); isBuiltinSystem {
 		m.recordAudit("", appID, 0, desc.Origin, ViewActionUpgradePrivilege, "", false, ErrUntrustedSystemClaim.Error())
 		return nil, ErrUntrustedSystemClaim
 	}
 
-	originSource := desc.Origin
+	originSource := strings.TrimSpace(desc.Origin)
 	if originSource == "" {
-		originSource = desc.InitialURL
+		originSource = strings.TrimSpace(desc.InitialURL)
 	}
 	normOrigin, ok := NormalizeOrigin(originSource)
 	if !ok || strings.HasPrefix(normOrigin, "dorothy-app://") {
 		return nil, fmt.Errorf("%w: invalid external origin %q", ErrViewOriginMismatch, originSource)
+	}
+
+	initialURL := strings.TrimSpace(desc.InitialURL)
+	if initialURL != "" {
+		initOrigin, initOK := NormalizeOrigin(initialURL)
+		if !initOK || initOrigin != normOrigin {
+			m.recordAudit("", appID, 0, initialURL, ViewActionUpgradePrivilege, "", false, ErrViewOriginMismatch.Error())
+			return nil, fmt.Errorf("%w: initial URL %q does not match origin %q", ErrViewOriginMismatch, initialURL, normOrigin)
+		}
 	}
 
 	sanitized := SideAppDescriptor{
@@ -343,7 +357,7 @@ func (m *SidebarManager) OpenExternalApp(desc SideAppDescriptor, proj ViewSnapsh
 		Subtitle:       strings.TrimSpace(desc.Subtitle),
 		Trust:          AppTrustExternal,
 		Origin:         normOrigin,
-		InitialURL:     desc.InitialURL,
+		InitialURL:     initialURL,
 		ReadOnly:       desc.ReadOnly,
 		AllowedActions: make(map[ViewAction]bool),
 		GrantedObjects: make(map[string]bool),
@@ -370,6 +384,16 @@ func (m *SidebarManager) OpenExternalApp(desc SideAppDescriptor, proj ViewSnapsh
 	}
 
 	m.mu.Lock()
+	if existingCat, exists := m.catalog[appID]; exists && existingCat.Trust == AppTrustSystem {
+		m.recordAuditLocked("", appID, 0, normOrigin, ViewActionUpgradePrivilege, "", false, ErrUntrustedSystemClaim.Error())
+		m.mu.Unlock()
+		return nil, ErrUntrustedSystemClaim
+	}
+	if existingPanel, open := m.panels[appID]; open && existingPanel.Descriptor.Trust == AppTrustSystem {
+		m.recordAuditLocked(existingPanel.Binding.ViewID, appID, existingPanel.Binding.NavEpoch, normOrigin, ViewActionUpgradePrivilege, "", false, ErrUntrustedSystemClaim.Error())
+		m.mu.Unlock()
+		return nil, ErrUntrustedSystemClaim
+	}
 	if _, exists := m.catalog[appID]; !exists {
 		m.catalogOrder = append(m.catalogOrder, appID)
 	}
@@ -404,7 +428,7 @@ func (m *SidebarManager) OpenReadOnlyDetail(cardKey, title, summary string, proj
 		Title:         title,
 		Subtitle:      "只读详情 · 不重放写操作",
 		Trust:         AppTrustSystem,
-		Origin:        "dorothy-app://system/detail",
+		Origin:        "dorothy-app://detail",
 		ReadOnly:      true,
 		DetailSummary: strings.TrimSpace(summary),
 		AllowedActions: map[ViewAction]bool{
@@ -421,6 +445,18 @@ func (m *SidebarManager) OpenReadOnlyDetail(cardKey, title, summary string, proj
 	m.mu.Unlock()
 
 	return m.OpenApp(appID, proj, dark)
+}
+
+func syncBoardTaskGrants(granted map[string]bool, tasks []ViewTaskProjection) map[string]bool {
+	if granted == nil {
+		granted = make(map[string]bool)
+	}
+	for _, t := range tasks {
+		if id := strings.TrimSpace(t.ID); id != "" {
+			granted[id] = true
+		}
+	}
+	return granted
 }
 
 // OpenApp opens an App in the side container (or switches to it if already open,
@@ -447,14 +483,7 @@ func (m *SidebarManager) OpenApp(appID string, proj ViewSnapshotProjection, dark
 	desc = desc.clone()
 	// Dynamically include live projected tasks in the Board sample's granted objects.
 	if appID == SampleAppBoardID {
-		if desc.GrantedObjects == nil {
-			desc.GrantedObjects = make(map[string]bool)
-		}
-		for _, t := range proj.Tasks {
-			if strings.TrimSpace(t.ID) != "" {
-				desc.GrantedObjects[t.ID] = true
-			}
-		}
+		desc.GrantedObjects = syncBoardTaskGrants(desc.GrantedObjects, proj.Tasks)
 	}
 
 	normOrigin, validOrigin := NormalizeOrigin(desc.Origin)
@@ -462,6 +491,7 @@ func (m *SidebarManager) OpenApp(appID string, proj ViewSnapshotProjection, dark
 		m.mu.Unlock()
 		return nil, fmt.Errorf("%w: %q", ErrViewOriginMismatch, desc.Origin)
 	}
+	desc.Origin = normOrigin
 
 	m.nextViewSeq++
 	viewID := fmt.Sprintf("view-%d", m.nextViewSeq)
@@ -482,8 +512,9 @@ func (m *SidebarManager) OpenApp(appID string, proj ViewSnapshotProjection, dark
 	bindingCopy := binding.Clone()
 	m.bindings[viewID] = &bindingCopy
 
-	initialURL := desc.InitialURL
-	if initialURL == "" {
+	initialURL := strings.TrimSpace(desc.InitialURL)
+	urlBacked := initialURL != ""
+	if !urlBacked {
 		initialURL = normOrigin + "/"
 	}
 
@@ -515,7 +546,10 @@ func (m *SidebarManager) OpenApp(appID string, proj ViewSnapshotProjection, dark
 	backend := m.backend
 	m.mu.Unlock()
 
-	htmlDoc := RenderSampleHTML(appID, proj, dark)
+	htmlDoc := ""
+	if !urlBacked {
+		htmlDoc = RenderSampleHTML(appID, proj, dark)
+	}
 	bg := "#FAF7F4"
 	if dark {
 		bg = "#161317"
@@ -560,8 +594,22 @@ func (m *SidebarManager) OpenApp(appID string, proj ViewSnapshotProjection, dark
 		return nil, ErrViewChannelRevoked
 	}
 	if err != nil {
+		// Failed mount must NOT leave a live ChannelToken or active grants.
 		cur.Status = ViewStatusDegraded
 		cur.DegradedReason = err.Error()
+		cur.Binding.Revoked = true
+		cur.Binding.ChannelToken = ""
+		cur.Binding.AllowedActions = nil
+		cur.Binding.GrantedObjects = nil
+		bc := cur.Binding.Clone()
+		m.bindings[cur.Binding.ViewID] = &bc
+		cur.Selection = nil
+		if m.activeSelection != nil && m.activeSelection.ViewID == viewID {
+			m.activeSelection = nil
+		}
+		if m.pendingDraftQuote != nil && m.pendingDraftQuote.ViewID == viewID {
+			m.pendingDraftQuote = nil
+		}
 		snap := m.panelSnapshotLocked(cur)
 		m.mu.Unlock()
 		return &snap, nil
@@ -680,7 +728,8 @@ func (m *SidebarManager) PinnedApps() []PinnedAppEntry {
 // RefreshApp refreshes an open view's data/DOM, increments NavEpoch, rotates
 // its ChannelToken (revoking pre-refresh requests), and invalidates any stale
 // selection. If a view had crashed and the backend is available, refresh
-// remounts a fresh instance. Refresh NEVER wakes the Agent (delivery.md §3, V2-07).
+// remounts a fresh instance safely without leaking on concurrent calls.
+// Refresh NEVER wakes the Agent (delivery.md §3, V2-07).
 func (m *SidebarManager) RefreshApp(appID string, proj ViewSnapshotProjection, dark bool) (*SideAppSnapshot, error) {
 	m.mu.Lock()
 	panel, ok := m.panels[appID]
@@ -689,15 +738,27 @@ func (m *SidebarManager) RefreshApp(appID string, proj ViewSnapshotProjection, d
 		return nil, fmt.Errorf("%w: %s", ErrViewNotFound, appID)
 	}
 
+	if appID == SampleAppBoardID {
+		panel.Descriptor.GrantedObjects = syncBoardTaskGrants(panel.Descriptor.GrantedObjects, proj.Tasks)
+	}
+
 	now := m.nowLocked()
 	recoveringCrash := panel.Status == ViewStatusDegraded && panel.instance == nil && m.backend != nil && m.backend.Available()
+	if recoveringCrash {
+		// Transition to Mounting before unlocking so concurrent RefreshApp calls
+		// cannot race to create a second WebView instance.
+		panel.Status = ViewStatusMounting
+	}
+
 	if panel.Binding.Revoked {
-		// Keep revoked bindings revoked unless we are recovering a crashed instance
-		// whose origin never drifted from its descriptor origin.
+		// Keep revoked bindings revoked unless crash recovery succeeds below.
 		panel.Binding.NavEpoch++
 		bc := panel.Binding.Clone()
 		m.bindings[panel.Binding.ViewID] = &bc
 	} else {
+		if appID == SampleAppBoardID {
+			panel.Binding.GrantedObjects = syncBoardTaskGrants(panel.Binding.GrantedObjects, proj.Tasks)
+		}
 		m.bumpEpochAndClearSelectionLocked(panel, panel.Binding.Origin, false)
 	}
 	panel.RefreshCount++
@@ -706,16 +767,27 @@ func (m *SidebarManager) RefreshApp(appID string, proj ViewSnapshotProjection, d
 
 	inst := panel.instance
 	viewID := panel.Binding.ViewID
-	origin := panel.Descriptor.Origin
 	desc := panel.Descriptor.clone()
+	origin, _ := NormalizeOrigin(desc.Origin)
+	if origin == "" {
+		origin = desc.Origin
+	}
+	urlBacked := strings.TrimSpace(desc.InitialURL) != ""
 	backend := m.backend
 	snap := m.panelSnapshotLocked(panel)
 	m.mu.Unlock()
 
-	htmlDoc := RenderSampleHTML(appID, proj, dark)
+	htmlDoc := ""
+	if !urlBacked {
+		htmlDoc = RenderSampleHTML(appID, proj, dark)
+	}
+
 	if inst != nil && !inst.IsDestroyed() {
-		_ = inst.LoadHTML(htmlDoc, origin+"/")
-		_ = inst.Reload()
+		if urlBacked {
+			_ = inst.Reload()
+		} else {
+			_ = inst.LoadHTML(htmlDoc, origin+"/")
+		}
 	} else if recoveringCrash {
 		bg := "#FAF7F4"
 		if dark {
@@ -759,14 +831,33 @@ func (m *SidebarManager) RefreshApp(appID string, proj ViewSnapshotProjection, d
 		if err != nil {
 			cur.Status = ViewStatusDegraded
 			cur.DegradedReason = err.Error()
+			cur.Binding.Revoked = true
+			cur.Binding.ChannelToken = ""
+			cur.Binding.AllowedActions = nil
+			cur.Binding.GrantedObjects = nil
+			bc := cur.Binding.Clone()
+			m.bindings[cur.Binding.ViewID] = &bc
+		} else if cur.instance != nil && !cur.instance.IsDestroyed() {
+			// Defensive guard: another mount won while unlocked; destroy extra instance.
+			snap = m.panelSnapshotLocked(cur)
+			m.mu.Unlock()
+			if newInst != nil {
+				newInst.Destroy()
+			}
+			m.notifyInvalidate()
+			return &snap, nil
 		} else {
 			cur.instance = newInst
 			cur.Status = ViewStatusReady
 			cur.DegradedReason = ""
-			if cur.Binding.Origin == cur.Descriptor.Origin {
+			descNorm, okDesc := NormalizeOrigin(cur.Descriptor.Origin)
+			if okDesc && cur.Binding.Origin == descNorm {
 				cur.Binding.Revoked = false
 				cur.Binding.AllowedActions = cur.Descriptor.clone().AllowedActions
 				cur.Binding.GrantedObjects = cur.Descriptor.clone().GrantedObjects
+				if appID == SampleAppBoardID {
+					cur.Binding.GrantedObjects = syncBoardTaskGrants(cur.Binding.GrantedObjects, proj.Tasks)
+				}
 				cur.Binding.ChannelToken = generateChannelToken()
 				bc := cur.Binding.Clone()
 				m.bindings[cur.Binding.ViewID] = &bc
@@ -780,9 +871,10 @@ func (m *SidebarManager) RefreshApp(appID string, proj ViewSnapshotProjection, d
 	return &snap, nil
 }
 
-// NavigateView transitions a mounted view to targetURL. If the normalized
-// origin changes (or targetURL is opaque), NavEpoch increments immediately,
-// the prior ChannelToken is revoked, and all prior selections expire (V2-07).
+// NavigateView transitions a mounted view to targetURL. If the navigation is
+// blocked by policy it returns ErrViewOriginMismatch. For mounted instances,
+// OnDidNavigate updates epoch/origin state when navigation completes; for
+// unmounted/degraded views, handleDidNavigate applies immediately (V2-07).
 func (m *SidebarManager) NavigateView(viewID, targetURL string) error {
 	m.mu.Lock()
 	panel := m.findPanelByViewIDLocked(viewID)
@@ -793,12 +885,11 @@ func (m *SidebarManager) NavigateView(viewID, targetURL string) error {
 	inst := panel.instance
 	m.mu.Unlock()
 
+	if !m.handleWillNavigate(viewID, targetURL) {
+		return ErrViewOriginMismatch
+	}
 	if inst != nil && !inst.IsDestroyed() {
-		if err := inst.LoadURL(targetURL); err != nil {
-			return err
-		}
-		// FakeWebViewInstance triggers OnDidNavigate synchronously; ensure
-		// state reflects targetURL even for custom test instances.
+		return inst.LoadURL(targetURL)
 	}
 	m.handleDidNavigate(viewID, targetURL)
 	return nil
@@ -1234,8 +1325,9 @@ func (m *SidebarManager) handleWillNavigate(viewID, targetURL string) bool {
 	if !ok {
 		return false
 	}
-	// System pages must never navigate off their own dorothy-app:// origin.
-	if panel.Descriptor.Trust == AppTrustSystem && norm != panel.Descriptor.Origin {
+	descOrigin, descOK := NormalizeOrigin(panel.Descriptor.Origin)
+	// System pages must never navigate off their own canonical dorothy-app:// origin.
+	if panel.Descriptor.Trust == AppTrustSystem && (!descOK || norm != descOrigin) {
 		m.recordAuditLocked(viewID, panel.Descriptor.AppID, panel.Binding.NavEpoch, targetURL, ViewActionUpgradePrivilege, "", false, "blocked cross-origin navigation on system view")
 		return false
 	}
@@ -1250,17 +1342,26 @@ func (m *SidebarManager) handleWillNavigate(viewID, targetURL string) bool {
 func (m *SidebarManager) handleDidNavigate(viewID, currentURL string) {
 	m.mu.Lock()
 	panel := m.findPanelByViewIDLocked(viewID)
-	if panel == nil || panel.Binding.Revoked {
+	if panel == nil {
 		m.mu.Unlock()
 		return
 	}
 	trimmedURL := strings.TrimSpace(currentURL)
+	if panel.Binding.Revoked {
+		if trimmedURL != "" {
+			panel.CurrentURL = currentURL
+		}
+		m.mu.Unlock()
+		m.notifyInvalidate()
+		return
+	}
 	// Ignore the transient initial about:blank emitted while a brand-new
 	// WebView is still mounting before LoadHTML finishes.
 	if panel.Status == ViewStatusMounting && (trimmedURL == "" || strings.EqualFold(trimmedURL, "about:blank")) {
 		m.mu.Unlock()
 		return
 	}
+	prevURL := strings.TrimSpace(panel.CurrentURL)
 	panel.CurrentURL = currentURL
 	norm, ok := NormalizeOrigin(currentURL)
 	if !ok {
@@ -1274,6 +1375,10 @@ func (m *SidebarManager) handleDidNavigate(viewID, currentURL string) {
 		// Origin changed! Immediately increment NavEpoch, revoke old token &
 		// selection, and strip previously granted actions/objects (V2-07).
 		m.bumpEpochAndClearSelectionLocked(panel, norm, true)
+	} else if panel.Status != ViewStatusMounting && trimmedURL != "" && trimmedURL != prevURL {
+		// Same-origin post-mount navigation invalidates prior selections and rotates
+		// the channel epoch while preserving same-origin grants (webview.md §2.4).
+		m.bumpEpochAndClearSelectionLocked(panel, norm, false)
 	}
 	m.mu.Unlock()
 	m.notifyInvalidate()
