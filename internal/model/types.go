@@ -24,6 +24,7 @@ const (
 	MessageKindChat     MessageKind = ""
 	MessageKindSegment  MessageKind = "segment"
 	MessageKindReminder MessageKind = "reminder"
+	MessageKindReflex   MessageKind = "reflex"
 	MessageKindError    MessageKind = "error"
 )
 
