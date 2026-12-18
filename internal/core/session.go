@@ -93,9 +93,19 @@ func (e *Engine) deliverTurn(ctx context.Context, triggerKind, msgID, text strin
 			}
 			_, restoreErr := client.RestoreSession(ctx, seg.ACPSessionID, cfg.WorkspaceDir, cfg.Harness.Model, cfg.Harness.Effort)
 			if restoreErr != nil {
-				// Restore failed: close the fresh process (it has no warm session to hand off)
-				// and fall back cleanly to segment rotation.
+				// Restore failed: revoke the attempt minted for prevSegID, persist NeedsRotation
+				// so transient rotation failures never re-enter restore on a dead session, and rotate.
+				if seg.SegmentID != "" && e.auth != nil {
+					e.auth.RevokeAttempt(seg.SegmentID, "")
+				}
 				_ = e.closeACPClientLocked()
+				if updated, uErr := e.updateSegmentState(func(st *model.SegmentState) {
+					st.ACPSessionID = ""
+					st.NeedsRotation = true
+					st.RotationReason = "restore_failed"
+				}); uErr == nil {
+					seg = updated
+				}
 				shouldRotate = true
 				reason = "restore_failed"
 			}
@@ -112,9 +122,10 @@ func (e *Engine) deliverTurn(ctx context.Context, triggerKind, msgID, text strin
 			}
 		}
 
-		// Seal previous segment capability and close old ACP process; keep managed browser alive (D33, D159).
+		// Revoke active attempt credentials on prevSegID before closing the old process,
+		// deferring irreversible SealSegment until newSegID is durably committed.
 		if prevSegID != "" && e.auth != nil {
-			e.auth.SealSegment(prevSegID)
+			e.auth.RevokeAttempt(prevSegID, "")
 		}
 		_ = e.closeACPClientLocked()
 
@@ -132,6 +143,9 @@ func (e *Engine) deliverTurn(ctx context.Context, triggerKind, msgID, text strin
 
 		newSessionID, sessErr := client.NewSession(ctx, cfg.WorkspaceDir, cfg.Harness.Model, cfg.Harness.Effort)
 		if sessErr != nil {
+			if e.auth != nil {
+				e.auth.RevokeAttempt(newSegID, "")
+			}
 			_ = e.closeACPClientLocked()
 			e.emitError(fmt.Sprintf("create new session: %v", sessErr))
 			return sessErr
@@ -150,8 +164,15 @@ func (e *Engine) deliverTurn(ctx context.Context, triggerKind, msgID, text strin
 			st.RotationReason = ""
 		})
 		if err != nil {
+			if e.auth != nil {
+				e.auth.RevokeAttempt(newSegID, "")
+			}
+			_ = e.closeACPClientLocked()
 			e.emitError(fmt.Sprintf("save rotated segment state: %v", err))
 			return err
+		}
+		if prevSegID != "" && prevSegID != newSegID && e.auth != nil {
+			e.auth.SealSegment(prevSegID)
 		}
 		isFreshSegment = true
 

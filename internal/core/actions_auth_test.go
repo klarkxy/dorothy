@@ -7,6 +7,9 @@ import (
 	"net/url"
 	"slices"
 	"strings"
+	"sync/atomic"
+
+	"dorothy/internal/acpclient"
 	"testing"
 	"time"
 
@@ -616,5 +619,172 @@ func TestV272EquivalentExecutionAcrossCLIViewBatchPTCReflex(t *testing.T) {
 		if _, execErr := eng.ExecuteAction(context.Background(), forged, model.ActionInvokeRequest{Action: model.ActionHistoryRecent}); execErr == nil || execErr.Code != "credential_unknown" {
 			t.Fatalf("expected unregistered CallerIdentity to fail closed with credential_unknown, got %+v", execErr)
 		}
+	})
+}
+
+type transientFailNewSessionRunner struct {
+	acpclient.SessionRunner
+	failNewSession *atomic.Bool
+}
+
+func (r *transientFailNewSessionRunner) NewSession(ctx context.Context, cwd, modelID, effort string) (string, error) {
+	if r.failNewSession.Load() {
+		return "", context.DeadlineExceeded
+	}
+	return r.SessionRunner.NewSession(ctx, cwd, modelID, effort)
+}
+
+// TestPR45ReviewBoundaryRegressions covers all five boundary invariants from PR #45 review:
+// 1. Caller-supplied Workspace cannot override server-authoritative task workspace or access unbound tasks.
+// 2. Disjoint child-scope project attenuation retains RestrictProjects=true (zero allowed projects, never wildcard).
+// 3. Untagged private main messages (msgWS=="") remain hidden from project-scoped segments, views, and ?workspace queries.
+// 4. POST /v1/actions/batch and /v1/actions/invoke reject spoofed HTTP headers even when body claims are omitted or benign, and propagate X-Doro-Workspace.
+// 5. Transient rotation / NewSession failure after RestoreSession failure does not brick main recovery with premature SealSegment.
+func TestPR45ReviewBoundaryRegressions(t *testing.T) {
+	dir := t.TempDir()
+	cfg := model.DefaultConfig(dir)
+	cfg.Dream.Enabled = false
+
+	factory := newFakeACPFactory()
+	var failNewSess atomic.Bool
+	eng, err := NewEngine(EngineOptions{
+		Config: cfg,
+		NewACPClient: func() acpclient.SessionRunner {
+			return &transientFailNewSessionRunner{SessionRunner: factory.New(), failNewSession: &failNewSess}
+		},
+		Browser:        &fakeBrowser{},
+		DiscoverAgents: func([]model.CustomAgentConfig) []model.DiscoveredAgent { return nil },
+	})
+	if err != nil {
+		t.Fatalf("NewEngine: %v", err)
+	}
+	if err := eng.Start(context.Background()); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	defer eng.Close()
+
+	// Seed an untagged private main message plus a tagged proj-dorothy message and tasks in proj-other & unbound.
+	msgPrivate, err := eng.history.Append(model.SpeakerMaster, "私人主线日记内容", "seg-0001", "")
+	if err != nil {
+		t.Fatalf("append msgPrivate: %v", err)
+	}
+	msgProjA, err := eng.history.Append(model.SpeakerMaster, "项目A公开纪要", "seg-0001", "")
+	if err != nil {
+		t.Fatalf("append msgProjA: %v", err)
+	}
+	eng.TagMessageWorkspace(msgProjA.ID, "proj-dorothy")
+
+	eng.RegisterTask(model.ManagedTask{ID: "task-other", Workspace: "proj-other", Title: "跨项目任务"})
+	eng.RegisterTask(model.ManagedTask{ID: "task-unbound", Workspace: "", Title: "未归属全局任务"})
+
+	branchScope := model.DefaultSegmentScope(model.SegmentRoleBranch, "proj-dorothy", "")
+	branchGrant, _ := eng.Auth().IssueSegmentAttempt("seg-branch-a", "att-1", branchScope)
+	addr := eng.IPCInfo().Addr
+
+	// (1) Passing X-Doro-Workspace: proj-dorothy or ?workspace=proj-dorothy must NOT bypass task-other's real proj-other workspace
+	// or allow a project-restricted caller to access an unbound task.
+	for _, path := range []string{
+		"/v1/tasks/task-other",
+		"/v1/tasks/task-other/complete",
+		"/v1/tasks/task-unbound",
+	} {
+		method := http.MethodGet
+		if strings.HasSuffix(path, "/complete") {
+			method = http.MethodPost
+		}
+		resp, raw := ipcDoWithToken(t, addr, branchGrant.Token, method, path+"?workspace=proj-dorothy", nil, map[string]string{
+			"X-Doro-Workspace": "proj-dorothy",
+		})
+		if resp.StatusCode != http.StatusForbidden || !strings.Contains(string(raw), "workspace_out_of_scope") {
+			t.Fatalf("expected 403 workspace_out_of_scope on %s %s, got %d %s", method, path, resp.StatusCode, string(raw))
+		}
+	}
+
+	// (2) Disjoint child-scope project attenuation must result in zero allowed projects (RestrictProjects=true), never wildcard.
+	disjointChild := model.AttenuateSegmentScope(branchScope, model.SegmentScope{
+		Role:            model.SegmentRoleBranch,
+		Workspace:       "proj-other",
+		AllowedProjects: []string{"proj-other"},
+		AllowedActions:  []model.ActionName{model.ActionHistoryGet, model.ActionHistoryRecent, model.ActionTaskGet},
+	}, "seg-branch-a")
+	if !disjointChild.IsProjectRestricted() || len(disjointChild.AllowedProjects) != 0 {
+		t.Fatalf("expected disjoint attenuation to remain project-restricted with 0 projects, got %+v", disjointChild)
+	}
+	disjointGrant, _ := eng.Auth().IssueSegmentAttempt("seg-disjoint", "att-1", disjointChild)
+	resp, _ := ipcDoWithToken(t, addr, disjointGrant.Token, http.MethodGet, "/v1/history/msg/"+url.PathEscape(msgProjA.ID), nil, nil)
+	if resp.StatusCode != http.StatusForbidden {
+		t.Fatalf("disjoint child scope unexpectedly accessed proj-dorothy message: status=%d", resp.StatusCode)
+	}
+
+	// (3) Untagged private main messages must NOT leak to project-scoped segments, workspace-bound views, or ?workspace queries.
+	resp, _ = ipcDoWithToken(t, addr, branchGrant.Token, http.MethodGet, "/v1/history/msg/"+url.PathEscape(msgPrivate.ID), nil, nil)
+	if resp.StatusCode != http.StatusForbidden {
+		t.Fatalf("project-scoped branch leaked untagged private message: status=%d", resp.StatusCode)
+	}
+	resp, raw := ipcDoWithToken(t, addr, branchGrant.Token, http.MethodGet, "/v1/history/recent", nil, nil)
+	if resp.StatusCode != http.StatusOK || strings.Contains(string(raw), "私人主线日记内容") {
+		t.Fatalf("project-scoped history.recent leaked untagged private message: %d %s", resp.StatusCode, string(raw))
+	}
+	scopedView, _ := eng.Auth().IssueViewGrant("proj-panel", "proj-dorothy", []model.ActionName{model.ActionHistorySearch}, nil)
+	searchRaw, _ := json.Marshal(map[string]any{"query": "私人", "limit": 5})
+	resp, raw = ipcDoWithToken(t, addr, scopedView.Token, http.MethodPost, "/v1/actions/invoke", model.ActionInvokeRequest{
+		Action: model.ActionHistorySearch, Params: searchRaw,
+	}, nil)
+	if resp.StatusCode != http.StatusOK || strings.Contains(string(raw), "私人主线日记内容") {
+		t.Fatalf("workspace-scoped view leaked untagged private message: %d %s", resp.StatusCode, string(raw))
+	}
+
+	// (4) POST /v1/actions/batch and /v1/actions/invoke must reject spoofed HTTP headers (even if step body sets benign claimed_caller)
+	// and propagate X-Doro-Workspace across steps.
+	resp, raw = ipcDoWithToken(t, addr, branchGrant.Token, http.MethodPost, "/v1/actions/batch", map[string]any{
+		"steps": []model.ActionInvokeRequest{
+			{ID: "1", Action: model.ActionStatusGet, ClaimedCaller: "segment_attempt"},
+		},
+	}, map[string]string{"X-Doro-Caller": "owner_client"})
+	if resp.StatusCode != http.StatusForbidden || !strings.Contains(string(raw), "identity_spoof_rejected") {
+		t.Fatalf("expected batch header spoof to fail with 403 identity_spoof_rejected, got %d %s", resp.StatusCode, string(raw))
+	}
+	unscopedView, _ := eng.Auth().IssueViewGrant("global-panel", "", []model.ActionName{model.ActionHistoryRecent}, nil)
+	resp, raw = ipcDoWithToken(t, addr, unscopedView.Token, http.MethodPost, "/v1/actions/batch", map[string]any{
+		"steps": []model.ActionInvokeRequest{{ID: "1", Action: model.ActionHistoryRecent}},
+	}, map[string]string{"X-Doro-Workspace": "proj-dorothy"})
+	if resp.StatusCode != http.StatusOK || strings.Contains(string(raw), "私人主线日记内容") {
+		t.Fatalf("expected batch X-Doro-Workspace header to filter untagged messages, got %d %s", resp.StatusCode, string(raw))
+	}
+
+	// (5) Transient NewSession failure after RestoreSession failure must not permanently brick main recovery with 403 segment_sealed.
+	evCh, unsub := eng.Subscribe()
+	defer unsub()
+	if err := eng.Send(model.Command{Kind: model.CmdSendMessage, Text: "第一轮正常建立会话"}); err != nil {
+		t.Fatalf("Send turn 1: %v", err)
+	}
+	waitForEvent(t, evCh, 5*time.Second, func(ev model.Event) bool {
+		return ev.Kind == model.EventMessageAdded && ev.Message != nil && ev.Message.Speaker == model.SpeakerDot
+	})
+
+	// Simulate idle process exit followed by RestoreSession failure AND a transient NewSession failure on the first retry.
+	eng.acpMu.Lock()
+	_ = eng.closeACPClientLocked()
+	eng.acpMu.Unlock()
+	factory.mu.Lock()
+	factory.failRestore = true
+	factory.mu.Unlock()
+	failNewSess.Store(true)
+
+	if err := eng.Send(model.Command{Kind: model.CmdSendMessage, Text: "第二轮遭遇恢复与建会话瞬时故障"}); err != nil {
+		t.Fatalf("Send turn 2: %v", err)
+	}
+	waitForEvent(t, evCh, 5*time.Second, func(ev model.Event) bool {
+		return ev.Kind == model.EventError && strings.Contains(ev.Error, "create new session")
+	})
+
+	// Clear transient NewSession error: turn 3 must self-heal cleanly into a rotated segment without 403 segment_sealed.
+	failNewSess.Store(false)
+
+	if err := eng.Send(model.Command{Kind: model.CmdSendMessage, Text: "第三轮自动自愈恢复"}); err != nil {
+		t.Fatalf("Send turn 3: %v", err)
+	}
+	waitForEvent(t, evCh, 5*time.Second, func(ev model.Event) bool {
+		return ev.Kind == model.EventMessageAdded && ev.Message != nil && ev.Message.Speaker == model.SpeakerDot
 	})
 }
