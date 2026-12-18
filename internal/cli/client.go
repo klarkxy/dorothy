@@ -23,9 +23,13 @@ const defaultHTTPTimeout = 180 * time.Second
 // ClientConfig configures how DiscoverIPCClient locates and authenticates
 // against a running Dorothy Core HTTP IPC server.
 type ClientConfig struct {
-	Addr    string
-	Token   string
-	DataDir string
+	Addr       string
+	Token      string
+	DataDir    string
+	Restricted bool
+	AsCaller   string
+	AsSegment  string
+	Workspace  string
 }
 
 // IPCResponseError represents a non-2xx JSON or plain-text error returned by
@@ -52,9 +56,10 @@ func (e *IPCResponseError) Error() string {
 
 // IPCClient communicates with Dorothy Core over localhost HTTP with Bearer auth.
 type IPCClient struct {
-	baseURL    string
-	token      string
-	httpClient *http.Client
+	baseURL      string
+	token        string
+	httpClient   *http.Client
+	extraHeaders map[string]string
 }
 
 // NewIPCClient constructs an IPCClient targeting baseURL with bearer token.
@@ -63,10 +68,22 @@ func NewIPCClient(baseURL, token string, httpClient *http.Client) *IPCClient {
 		httpClient = &http.Client{Timeout: defaultHTTPTimeout}
 	}
 	return &IPCClient{
-		baseURL:    normalizeBaseURL(baseURL),
-		token:      strings.TrimSpace(token),
-		httpClient: httpClient,
+		baseURL:      normalizeBaseURL(baseURL),
+		token:        strings.TrimSpace(token),
+		httpClient:   httpClient,
+		extraHeaders: make(map[string]string),
 	}
+}
+
+// SetHeader attaches an extra HTTP header sent with subsequent IPC requests.
+func (c *IPCClient) SetHeader(key, value string) {
+	if strings.TrimSpace(key) == "" || strings.TrimSpace(value) == "" {
+		return
+	}
+	if c.extraHeaders == nil {
+		c.extraHeaders = make(map[string]string)
+	}
+	c.extraHeaders[key] = strings.TrimSpace(value)
 }
 
 // BaseURL returns the normalized HTTP base URL used by the client.
@@ -74,12 +91,16 @@ func (c *IPCClient) BaseURL() string {
 	return c.baseURL
 }
 
-// DiscoverIPCClient resolves the Core IPC endpoint and Bearer token in order:
-//  1. Explicit flags (--addr / --token)
-//  2. Environment variables (DORO_ADDR + DORO_TOKEN)
-//  3. <data-dir>/ipc.json where <data-dir> comes from --data-dir, DORO_HOME,
-//     DOROTHY_HOME, or the default ~/.dorothy directory.
+func isRestrictedEnv() bool {
+	v := strings.TrimSpace(strings.ToLower(os.Getenv(model.RestrictedCallerEnv)))
+	return v == "1" || v == "true" || v == "yes"
+}
+
+// DiscoverIPCClient resolves the Core IPC endpoint and Bearer token.
+// When running in restricted mode (DORO_RESTRICTED=1 or --restricted), fallback
+// to <data-dir>/ipc.json or DORO_OWNER_TOKEN is strictly forbidden (D134, V2-70).
 func DiscoverIPCClient(cfg ClientConfig) (*IPCClient, error) {
+	restricted := cfg.Restricted || isRestrictedEnv()
 	addr := strings.TrimSpace(cfg.Addr)
 	token := strings.TrimSpace(cfg.Token)
 
@@ -90,10 +111,34 @@ func DiscoverIPCClient(cfg ClientConfig) (*IPCClient, error) {
 		token = strings.TrimSpace(os.Getenv("DORO_TOKEN"))
 	}
 
-	var ipcPath string
-	if addr == "" || token == "" {
+	if restricted {
+		if addr == "" || token == "" {
+			return nil, errors.New("restricted caller requires explicit DORO_ADDR and DORO_TOKEN; fallback to ipc.json is forbidden")
+		}
+		client := NewIPCClient(addr, token, nil)
+		attachCallerHeaders(client, cfg)
+		return client, nil
+	}
+
+	// Never backfill a partial explicit override from local discovery (D134, V2-70).
+	if (addr != "" && token == "") || (addr == "" && token != "") {
+		return nil, errors.New("explicit IPC override requires both address and bearer token; partial fallback to ipc.json is forbidden")
+	}
+
+	// Owner terminals running against doro serve carry DORO_OWNER_TOKEN=<port>.<token>.
+	if addr == "" && token == "" && strings.TrimSpace(os.Getenv(model.LocalOwnerTokenEnv)) != "" {
 		dataDir := resolveDataDir(cfg.DataDir)
-		ipcPath = filepath.Join(dataDir, "ipc.json")
+		ownerClient, err := discoverLocalOwner(dataDir)
+		if err != nil {
+			return nil, err
+		}
+		attachCallerHeaders(ownerClient, cfg)
+		return ownerClient, nil
+	}
+
+	if addr == "" && token == "" {
+		dataDir := resolveDataDir(cfg.DataDir)
+		ipcPath := filepath.Join(dataDir, "ipc.json")
 		info, err := readIPCInfo(ipcPath)
 		if err != nil {
 			if errors.Is(err, os.ErrNotExist) {
@@ -116,7 +161,15 @@ func DiscoverIPCClient(cfg ClientConfig) (*IPCClient, error) {
 		return nil, errors.New("cannot locate Dorothy Core IPC: resolved bearer token is empty")
 	}
 
-	return NewIPCClient(addr, token, nil), nil
+	client := NewIPCClient(addr, token, nil)
+	attachCallerHeaders(client, cfg)
+	return client, nil
+}
+
+func attachCallerHeaders(client *IPCClient, cfg ClientConfig) {
+	client.SetHeader("X-Doro-Caller", cfg.AsCaller)
+	client.SetHeader("X-Doro-Segment", cfg.AsSegment)
+	client.SetHeader("X-Doro-Workspace", cfg.Workspace)
 }
 
 func resolveDataDir(explicit string) string {
@@ -194,6 +247,9 @@ func (c *IPCClient) DoRaw(ctx context.Context, method, path string, reqBody any)
 	}
 	if c.token != "" {
 		req.Header.Set("Authorization", "Bearer "+c.token)
+	}
+	for k, v := range c.extraHeaders {
+		req.Header.Set(k, v)
 	}
 
 	resp, err := c.httpClient.Do(req)
