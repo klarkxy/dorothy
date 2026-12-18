@@ -17,6 +17,7 @@ type ActionExecError struct {
 	Status  int
 	Code    string
 	Message string
+	Details any
 }
 
 func (e *ActionExecError) Error() string {
@@ -51,11 +52,9 @@ func (e *Engine) ListPermittedActions(caller model.CallerIdentity) model.ActionC
 	}
 }
 
-// RegisterTask seeds or updates an in-Core managed task record for scope-bound
-// verification and reporting before full task persistence lands in P2-10 (#12).
+// RegisterTask seeds or updates a durable managed task record in Core's bbolt store
+// and in-memory cache (V2-47, V2-48, V2-69).
 func (e *Engine) RegisterTask(task model.ManagedTask) model.ManagedTask {
-	e.taskMu.Lock()
-	defer e.taskMu.Unlock()
 	task.ID = strings.TrimSpace(task.ID)
 	task.Workspace = strings.TrimSpace(task.Workspace)
 	if task.Status == "" {
@@ -64,8 +63,17 @@ func (e *Engine) RegisterTask(task model.ManagedTask) model.ManagedTask {
 	if task.Version <= 0 {
 		task.Version = 1
 	}
-	task.UpdatedAt = e.now().UTC()
-	e.tasks[task.ID] = task
+	now := e.now().UTC()
+	if task.CreatedAt.IsZero() {
+		task.CreatedAt = now
+	}
+	task.UpdatedAt = now
+	if e.store != nil {
+		if saved, err := e.store.SaveTask(task); err == nil {
+			task = saved
+		}
+	}
+	e.syncTaskCache(task)
 	return task
 }
 
@@ -101,7 +109,7 @@ func (e *Engine) messageAllowedForCaller(caller model.CallerIdentity, msgID, req
 }
 
 // ExecuteAction is the single domain gateway for CLI, HTTP IPC, App views,
-// Batch/PTC steps, and enabled reflex rules (D102, D135, V2-69, V2-70, V2-72).
+// Batch/PTC steps, and enabled reflex rules (D102, D135, V2-47, V2-48, V2-69, V2-70, V2-72).
 func (e *Engine) ExecuteAction(ctx context.Context, caller model.CallerIdentity, req model.ActionInvokeRequest) (model.ActionInvokeResponse, *ActionExecError) {
 	if err := e.ensureRunning(); err != nil {
 		return model.ActionInvokeResponse{}, &ActionExecError{Status: http.StatusServiceUnavailable, Code: "engine_unavailable", Message: err.Error()}
@@ -118,10 +126,22 @@ func (e *Engine) ExecuteAction(ctx context.Context, caller model.CallerIdentity,
 	targetID := strings.TrimSpace(req.TargetID)
 	targetWS := strings.TrimSpace(req.Workspace)
 
+	if spec.Object == "workspace" && targetID != "" {
+		if targetWS != "" && targetWS != targetID {
+			return model.ActionInvokeResponse{}, &ActionExecError{
+				Status:  http.StatusForbidden,
+				Code:    "workspace_out_of_scope",
+				Message: fmt.Sprintf("workspace target %q does not match header workspace %q", targetID, targetWS),
+			}
+		}
+		targetWS = targetID
+	}
+
 	if spec.Object == "task" && targetID != "" {
-		e.taskMu.RLock()
-		t, exists := e.tasks[targetID]
-		e.taskMu.RUnlock()
+		t, exists, loadErr := e.loadTaskAuthoritative(targetID)
+		if loadErr != nil {
+			return model.ActionInvokeResponse{}, translateStorageError(loadErr)
+		}
 		if exists {
 			authWS := strings.TrimSpace(t.Workspace)
 			if targetWS != "" && targetWS != authWS {
@@ -147,6 +167,56 @@ func (e *Engine) ExecuteAction(ctx context.Context, caller model.CallerIdentity,
 		return model.ActionInvokeResponse{}, fromAuthError(authErr)
 	}
 
+	if spec.Mutating && strings.TrimSpace(req.ClientID) != "" && strings.TrimSpace(req.RequestID) != "" {
+		res, _, replayed, execErr := e.executeIdempotent(
+			req.ClientID,
+			req.RequestID,
+			string(req.Action),
+			targetID,
+			targetWS,
+			req.ExpectedVersion,
+			req.Params,
+			func() (any, int, *ActionExecError) {
+				r, err := e.executeAuthorizedAction(ctx, caller, spec, req, targetID, targetWS)
+				if err != nil {
+					return nil, err.Status, err
+				}
+				return r, http.StatusOK, nil
+			},
+		)
+		if execErr != nil {
+			return model.ActionInvokeResponse{}, execErr
+		}
+		switch v := res.(type) {
+		case model.ActionInvokeResponse:
+			v.Replayed = replayed
+			return v, nil
+		default:
+			raw, _ := json.Marshal(v)
+			var decoded model.ActionInvokeResponse
+			if uErr := json.Unmarshal(raw, &decoded); uErr != nil {
+				return model.ActionInvokeResponse{}, &ActionExecError{
+					Status:  http.StatusInternalServerError,
+					Code:    "storage_error",
+					Message: fmt.Sprintf("decode replayed action response: %v", uErr),
+				}
+			}
+			decoded.Replayed = replayed
+			return decoded, nil
+		}
+	}
+
+	return e.executeAuthorizedAction(ctx, caller, spec, req, targetID, targetWS)
+}
+
+func (e *Engine) executeAuthorizedAction(
+	ctx context.Context,
+	caller model.CallerIdentity,
+	spec model.ActionSpec,
+	req model.ActionInvokeRequest,
+	targetID string,
+	targetWS string,
+) (model.ActionInvokeResponse, *ActionExecError) {
 	source := caller.SourceLabel()
 	isExternalCaller := caller.Kind != model.CallerSegmentAttempt
 
@@ -550,49 +620,355 @@ func (e *Engine) ExecuteAction(ctx context.Context, caller model.CallerIdentity,
 		e.emitReminderChanged(&updated)
 		return model.ActionInvokeResponse{ID: req.ID, Action: req.Action, Source: source, Changed: true, Data: updated}, nil
 
+	case model.ActionWorkspaceList:
+		items, err := e.store.ListWorkspaces()
+		if err != nil {
+			return model.ActionInvokeResponse{}, translateStorageError(err)
+		}
+		filtered := make([]model.Workspace, 0, len(items))
+		for _, ws := range items {
+			if e.callerAllowsWorkspace(caller, ws.ID) {
+				filtered = append(filtered, ws)
+			}
+		}
+		return model.ActionInvokeResponse{ID: req.ID, Action: req.Action, Source: source, Data: filtered}, nil
+
+	case model.ActionWorkspaceGet:
+		if targetID == "" {
+			return model.ActionInvokeResponse{}, &ActionExecError{Status: http.StatusBadRequest, Code: "invalid_request", Message: "workspace id is required"}
+		}
+		ws, found, err := e.store.GetWorkspace(targetID)
+		if err != nil {
+			return model.ActionInvokeResponse{}, translateStorageError(err)
+		}
+		if !found {
+			return model.ActionInvokeResponse{}, &ActionExecError{Status: http.StatusNotFound, Code: "not_found", Message: "workspace not found"}
+		}
+		return model.ActionInvokeResponse{ID: req.ID, Action: req.Action, Source: source, Data: ws}, nil
+
+	case model.ActionWorkspaceResolve:
+		var in model.WorkspaceResolveRequest
+		if err := decodeRawParams(req.Params, &in, true); err != nil {
+			return model.ActionInvokeResponse{}, err
+		}
+		if strings.TrimSpace(in.WorkspaceID) == "" && strings.TrimSpace(in.RootPath) == "" {
+			return model.ActionInvokeResponse{}, &ActionExecError{Status: http.StatusBadRequest, Code: "invalid_request", Message: "workspace_id or root_path is required"}
+		}
+		if in.WorkspaceID != "" && !e.callerAllowsWorkspace(caller, in.WorkspaceID) {
+			return model.ActionInvokeResponse{}, &ActionExecError{Status: http.StatusForbidden, Code: "workspace_out_of_scope", Message: "workspace is outside caller scope"}
+		}
+		if !e.callerAllowsWorkspace(caller, "__unrestricted_probe__") {
+			noCreate := false
+			in.CreateIfMissing = &noCreate
+		}
+		ws, created, err := e.ResolveOrCreateWorkspace(in)
+		if err != nil {
+			return model.ActionInvokeResponse{}, translateStorageError(err)
+		}
+		if !e.callerAllowsWorkspace(caller, ws.ID) {
+			return model.ActionInvokeResponse{}, &ActionExecError{Status: http.StatusForbidden, Code: "workspace_out_of_scope", Message: "resolved workspace is outside caller scope"}
+		}
+		return model.ActionInvokeResponse{ID: req.ID, Action: req.Action, Source: source, Changed: created, Data: ws}, nil
+
+	case model.ActionBranchList:
+		items, err := e.store.ListBranches()
+		if err != nil {
+			return model.ActionInvokeResponse{}, translateStorageError(err)
+		}
+		filtered := make([]model.BranchRefState, 0, len(items))
+		for _, br := range items {
+			if br.WorkspaceID == "" || e.callerAllowsWorkspace(caller, br.WorkspaceID) {
+				filtered = append(filtered, br)
+			}
+		}
+		return model.ActionInvokeResponse{ID: req.ID, Action: req.Action, Source: source, Data: filtered}, nil
+
+	case model.ActionBranchAdvance:
+		var in model.BranchAdvanceRequest
+		if err := decodeRawParams(req.Params, &in, true); err != nil {
+			return model.ActionInvokeResponse{}, err
+		}
+		if in.ExpectedRefVersion == nil && req.ExpectedVersion != nil {
+			v := *req.ExpectedVersion
+			in.ExpectedRefVersion = &v
+		}
+		if in.WorkspaceID != "" && !e.callerAllowsWorkspace(caller, in.WorkspaceID) {
+			return model.ActionInvokeResponse{}, &ActionExecError{Status: http.StatusForbidden, Code: "workspace_out_of_scope", Message: "branch workspace is outside caller scope"}
+		}
+		if existing, found, gErr := e.store.GetBranch(in.BranchRef); gErr == nil && found && existing.WorkspaceID != "" && !e.callerAllowsWorkspace(caller, existing.WorkspaceID) {
+			return model.ActionInvokeResponse{}, &ActionExecError{Status: http.StatusForbidden, Code: "workspace_out_of_scope", Message: "existing branch workspace is outside caller scope"}
+		}
+		br, _, err := e.AdvanceBranchHead(in)
+		if err != nil {
+			return model.ActionInvokeResponse{}, translateStorageError(err)
+		}
+		return model.ActionInvokeResponse{ID: req.ID, Action: req.Action, Source: source, Changed: true, Data: br}, nil
+
+	case model.ActionNotificationList:
+		var p struct {
+			All bool `json:"all"`
+		}
+		_ = decodeRawParams(req.Params, &p, false)
+		items, err := e.store.ListPendingNotifications(!p.All)
+		if err != nil {
+			return model.ActionInvokeResponse{}, translateStorageError(err)
+		}
+		return model.ActionInvokeResponse{ID: req.ID, Action: req.Action, Source: source, Data: items}, nil
+
+	case model.ActionNotificationAck:
+		if targetID == "" {
+			return model.ActionInvokeResponse{}, &ActionExecError{Status: http.StatusBadRequest, Code: "invalid_request", Message: "notification id is required"}
+		}
+		ackBy := source
+		if cid := strings.TrimSpace(req.ClientID); cid != "" {
+			ackBy = cid
+		}
+		updated, err := e.store.AckPendingNotification(targetID, ackBy)
+		if err != nil {
+			return model.ActionInvokeResponse{}, translateStorageError(err)
+		}
+		e.emitStatusChanged()
+		return model.ActionInvokeResponse{ID: req.ID, Action: req.Action, Source: source, Changed: true, Data: updated}, nil
+
+	case model.ActionTaskList:
+		items, err := e.store.ListTasks(targetWS)
+		if err != nil {
+			return model.ActionInvokeResponse{}, translateStorageError(err)
+		}
+		filtered := make([]model.ManagedTask, 0, len(items))
+		for _, t := range items {
+			if !e.callerAllowsWorkspace(caller, t.Workspace) {
+				continue
+			}
+			if caller.Kind == model.CallerSegmentAttempt && caller.Scope.Role == model.SegmentRoleTask && t.ID != caller.Scope.TaskID {
+				continue
+			}
+			filtered = append(filtered, t)
+		}
+		return model.ActionInvokeResponse{ID: req.ID, Action: req.Action, Source: source, Data: filtered}, nil
+
+	case model.ActionTaskCreate:
+		var in model.TaskCreateRequest
+		if err := decodeRawParams(req.Params, &in, true); err != nil {
+			return model.ActionInvokeResponse{}, err
+		}
+		title := strings.TrimSpace(in.Title)
+		if title == "" {
+			return model.ActionInvokeResponse{}, &ActionExecError{Status: http.StatusBadRequest, Code: "invalid_request", Message: "task title is required"}
+		}
+		wsID := strings.TrimSpace(in.WorkspaceID)
+		if wsID == "" {
+			wsID = targetWS
+		}
+		var worktreePath string
+		branchRef := strings.TrimSpace(in.BranchRef)
+		if strings.TrimSpace(in.RootPath) != "" {
+			if !e.callerAllowsWorkspace(caller, "__unrestricted_probe__") {
+				return model.ActionInvokeResponse{}, &ActionExecError{Status: http.StatusForbidden, Code: "workspace_out_of_scope", Message: "workspace-restricted caller cannot bind arbitrary root_path"}
+			}
+			ws, _, err := e.ResolveOrCreateWorkspace(model.WorkspaceResolveRequest{
+				WorkspaceID: wsID,
+				RootPath:    in.RootPath,
+				Name:        in.WorkspaceName,
+			})
+			if err != nil {
+				return model.ActionInvokeResponse{}, translateStorageError(err)
+			}
+			wsID = ws.ID
+			worktreePath = ws.RootPath
+			if branchRef == "" {
+				branchRef = ws.DefaultBranch
+			}
+		} else if wsID != "" {
+			if ws, found, err := e.store.GetWorkspace(wsID); err == nil && found {
+				worktreePath = ws.RootPath
+				if branchRef == "" {
+					branchRef = ws.DefaultBranch
+				}
+			}
+		}
+		if wsID != "" && !e.callerAllowsWorkspace(caller, wsID) {
+			return model.ActionInvokeResponse{}, &ActionExecError{Status: http.StatusForbidden, Code: "workspace_out_of_scope", Message: "task workspace is outside caller scope"}
+		}
+		if branchRef == "" {
+			branchRef = "main"
+		}
+		segID := strings.TrimSpace(in.SegmentID)
+		if segID == "" {
+			if br, ok, err := e.store.GetBranch(branchRef); err == nil && ok && br.HeadSegmentID != "" {
+				segID = br.HeadSegmentID
+			} else {
+				segID = e.currentSegmentID()
+			}
+		}
+		now := e.now().UTC()
+		created, err := e.store.SaveTask(model.ManagedTask{
+			ID:           strings.TrimSpace(in.ID),
+			Workspace:    wsID,
+			BranchRef:    branchRef,
+			SegmentID:    segID,
+			WorktreePath: worktreePath,
+			Title:        title,
+			Status:       "in_progress",
+			UpdatedBy:    source,
+			Version:      1,
+			CreatedAt:    now,
+			UpdatedAt:    now,
+		})
+		if err != nil {
+			return model.ActionInvokeResponse{}, translateStorageError(err)
+		}
+		e.syncTaskCache(created)
+		tCopy := created
+		e.broadcast(model.Event{
+			Kind:        model.EventTaskChanged,
+			Timestamp:   now,
+			WorkspaceID: created.Workspace,
+			BranchRef:   created.BranchRef,
+			SegmentID:   created.SegmentID,
+			Task:        &tCopy,
+		})
+		return model.ActionInvokeResponse{ID: req.ID, Action: req.Action, Source: source, Changed: true, Data: created}, nil
+
 	case model.ActionTaskGet:
-		e.taskMu.RLock()
-		t, found := e.tasks[targetID]
-		e.taskMu.RUnlock()
+		t, found, err := e.loadTaskAuthoritative(targetID)
+		if err != nil {
+			return model.ActionInvokeResponse{}, translateStorageError(err)
+		}
 		if !found {
 			return model.ActionInvokeResponse{}, &ActionExecError{Status: http.StatusNotFound, Code: "not_found", Message: "task not found"}
 		}
 		return model.ActionInvokeResponse{ID: req.ID, Action: req.Action, Source: source, Data: t}, nil
+
+	case model.ActionTaskUpdate:
+		var in model.TaskUpdateRequest
+		if err := decodeRawParams(req.Params, &in, true); err != nil {
+			return model.ActionInvokeResponse{}, err
+		}
+		expVer := in.ExpectedVersion
+		if expVer == nil && req.ExpectedVersion != nil {
+			v := int(*req.ExpectedVersion)
+			expVer = &v
+		}
+		updated, err := e.store.UpdateTaskWithVersion(targetID, expVer, source, func(t *model.ManagedTask) error {
+			if in.Title != nil {
+				trimmed := strings.TrimSpace(*in.Title)
+				if trimmed == "" {
+					return errors.New("task title must not be empty")
+				}
+				t.Title = trimmed
+			}
+			if in.Status != nil {
+				trimmed := strings.TrimSpace(*in.Status)
+				if trimmed != "" {
+					t.Status = trimmed
+				}
+			}
+			if in.ProgressNote != nil {
+				t.ProgressNote = strings.TrimSpace(*in.ProgressNote)
+			}
+			if in.Evidence != nil {
+				t.Evidence = strings.TrimSpace(*in.Evidence)
+			}
+			if in.BranchRef != nil {
+				t.BranchRef = strings.TrimSpace(*in.BranchRef)
+			}
+			return nil
+		})
+		if err != nil {
+			return model.ActionInvokeResponse{}, translateStorageError(err)
+		}
+		e.syncTaskCache(updated)
+		tCopy := updated
+		e.broadcast(model.Event{
+			Kind:        model.EventTaskChanged,
+			Timestamp:   e.now().UTC(),
+			WorkspaceID: updated.Workspace,
+			BranchRef:   updated.BranchRef,
+			SegmentID:   updated.SegmentID,
+			Task:        &tCopy,
+		})
+		return model.ActionInvokeResponse{ID: req.ID, Action: req.Action, Source: source, Changed: true, Data: updated}, nil
 
 	case model.ActionTaskReport:
 		var in model.TaskReportRequest
 		if err := decodeRawParams(req.Params, &in, true); err != nil {
 			return model.ActionInvokeResponse{}, err
 		}
-		e.taskMu.Lock()
-		t, found := e.tasks[targetID]
-		if !found {
-			e.taskMu.Unlock()
-			return model.ActionInvokeResponse{}, &ActionExecError{Status: http.StatusNotFound, Code: "not_found", Message: "task not found"}
+		expVer := in.ExpectedVersion
+		if expVer == nil && req.ExpectedVersion != nil {
+			v := int(*req.ExpectedVersion)
+			expVer = &v
 		}
-		t.ProgressNote = strings.TrimSpace(in.ProgressNote)
-		t.Evidence = strings.TrimSpace(in.Evidence)
-		t.UpdatedBy = source
-		t.Version++
-		t.UpdatedAt = e.now().UTC()
-		e.tasks[targetID] = t
-		e.taskMu.Unlock()
-		return model.ActionInvokeResponse{ID: req.ID, Action: req.Action, Source: source, Changed: true, Data: t}, nil
+		updated, err := e.store.UpdateTaskWithVersion(targetID, expVer, source, func(t *model.ManagedTask) error {
+			t.ProgressNote = strings.TrimSpace(in.ProgressNote)
+			t.Evidence = strings.TrimSpace(in.Evidence)
+			return nil
+		})
+		if err != nil {
+			return model.ActionInvokeResponse{}, translateStorageError(err)
+		}
+		e.syncTaskCache(updated)
+		tCopy := updated
+		e.broadcast(model.Event{
+			Kind:        model.EventTaskChanged,
+			Timestamp:   e.now().UTC(),
+			WorkspaceID: updated.Workspace,
+			BranchRef:   updated.BranchRef,
+			SegmentID:   updated.SegmentID,
+			Task:        &tCopy,
+		})
+		return model.ActionInvokeResponse{ID: req.ID, Action: req.Action, Source: source, Changed: true, Data: updated}, nil
 
 	case model.ActionTaskComplete:
-		e.taskMu.Lock()
-		t, found := e.tasks[targetID]
-		if !found {
-			e.taskMu.Unlock()
-			return model.ActionInvokeResponse{}, &ActionExecError{Status: http.StatusNotFound, Code: "not_found", Message: "task not found"}
+		var expVer *int
+		if req.ExpectedVersion != nil {
+			v := int(*req.ExpectedVersion)
+			expVer = &v
 		}
-		t.Status = "completed"
-		t.UpdatedBy = source
-		t.Version++
-		t.UpdatedAt = e.now().UTC()
-		e.tasks[targetID] = t
-		e.taskMu.Unlock()
-		return model.ActionInvokeResponse{ID: req.ID, Action: req.Action, Source: source, Changed: true, Data: t}, nil
+		updated, err := e.store.UpdateTaskWithVersion(targetID, expVer, source, func(t *model.ManagedTask) error {
+			t.Status = "completed"
+			return nil
+		})
+		if err != nil {
+			return model.ActionInvokeResponse{}, translateStorageError(err)
+		}
+		e.syncTaskCache(updated)
+		tCopy := updated
+		e.broadcast(model.Event{
+			Kind:        model.EventTaskChanged,
+			Timestamp:   e.now().UTC(),
+			WorkspaceID: updated.Workspace,
+			BranchRef:   updated.BranchRef,
+			SegmentID:   updated.SegmentID,
+			Task:        &tCopy,
+		})
+		return model.ActionInvokeResponse{ID: req.ID, Action: req.Action, Source: source, Changed: true, Data: updated}, nil
+
+	case model.ActionTaskCancel:
+		var expVer *int
+		if req.ExpectedVersion != nil {
+			v := int(*req.ExpectedVersion)
+			expVer = &v
+		}
+		updated, err := e.store.UpdateTaskWithVersion(targetID, expVer, source, func(t *model.ManagedTask) error {
+			t.Status = "cancelled"
+			return nil
+		})
+		if err != nil {
+			return model.ActionInvokeResponse{}, translateStorageError(err)
+		}
+		e.syncTaskCache(updated)
+		tCopy := updated
+		e.broadcast(model.Event{
+			Kind:        model.EventTaskChanged,
+			Timestamp:   e.now().UTC(),
+			WorkspaceID: updated.Workspace,
+			BranchRef:   updated.BranchRef,
+			SegmentID:   updated.SegmentID,
+			Task:        &tCopy,
+		})
+		return model.ActionInvokeResponse{ID: req.ID, Action: req.Action, Source: source, Changed: true, Data: updated}, nil
 
 	case model.ActionBrowserAction:
 		if e.standalone {
