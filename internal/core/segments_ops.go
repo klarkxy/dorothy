@@ -737,6 +737,19 @@ func (e *Engine) SealSegment(caller model.CallerIdentity, req model.SegmentSealR
 	slot.ctrlMu.Lock()
 	defer slot.ctrlMu.Unlock()
 
+	// Re-read authoritative state under slot.ctrlMu to prevent TOCTOU races with
+	// concurrent takeover, steer, cancel, or repeated seal requests.
+	preNode, preBr, err = e.store.ResolveSegmentOrRef(preNode.SegmentID)
+	if err != nil {
+		return model.SegmentNode{}, translateStorageError(err)
+	}
+	if mutErr := e.callerCanMutateSegment(caller, preNode, preBr); mutErr != nil {
+		return model.SegmentNode{}, mutErr
+	}
+	if preNode.IsTerminal() {
+		return model.SegmentNode{}, translateStorageError(storage.ErrSegmentSealed)
+	}
+
 	isMaster := caller.Kind == model.CallerOwnerClient || (!e.standalone && caller.Kind == model.CallerLocalCLI)
 	force := req.Force && isMaster
 
@@ -1010,7 +1023,14 @@ func (e *Engine) callerCanMutateSegment(caller model.CallerIdentity, node model.
 		}
 		switch caller.Scope.Role {
 		case model.SegmentRoleMain:
-			return nil
+			if e.isCallerActiveForegroundHead(caller.SegmentID) || e.isActiveForkAncestor(caller.SegmentID, node.SegmentID) {
+				return nil
+			}
+			return &ActionExecError{
+				Status:  http.StatusForbidden,
+				Code:    "segment_out_of_scope",
+				Message: fmt.Sprintf("demoted background main segment %q cannot mutate post-demotion segment %q", caller.SegmentID, node.SegmentID),
+			}
 		case model.SegmentRoleBranch:
 			if node.Role == model.SegmentRoleMain {
 				return &ActionExecError{
@@ -1019,12 +1039,19 @@ func (e *Engine) callerCanMutateSegment(caller model.CallerIdentity, node model.
 					Message: "project branch segment cannot mutate main segment directly",
 				}
 			}
-			return nil
+			if e.isCallerActiveForegroundHead(caller.SegmentID) || e.isActiveForkAncestor(caller.SegmentID, node.SegmentID) {
+				return nil
+			}
+			return &ActionExecError{
+				Status:  http.StatusForbidden,
+				Code:    "segment_out_of_scope",
+				Message: fmt.Sprintf("demoted background branch segment %q cannot mutate post-demotion segment %q", caller.SegmentID, node.SegmentID),
+			}
 		case model.SegmentRoleTask:
 			if node.SegmentID == caller.SegmentID {
 				return nil
 			}
-			if caller.Scope.AllowFork && e.isSegmentAncestor(caller.SegmentID, node.SegmentID) {
+			if caller.Scope.AllowFork && e.isActiveForkAncestor(caller.SegmentID, node.SegmentID) {
 				return nil
 			}
 			return &ActionExecError{
@@ -1113,6 +1140,44 @@ func (e *Engine) callerCanReadSegment(caller model.CallerIdentity, seg model.Seg
 	}
 }
 
+func (e *Engine) isCallerActiveForegroundHead(segmentID string) bool {
+	if strings.TrimSpace(segmentID) == "" || e.store == nil {
+		return false
+	}
+	callerNode, ok, err := e.store.GetSegmentNode(segmentID)
+	if err != nil || !ok || callerNode.Background {
+		return false
+	}
+	callerBr, hasBr, bErr := e.store.GetBranch(callerNode.Ref)
+	if bErr != nil || !hasBr {
+		return false
+	}
+	return callerBr.HeadSegmentID == segmentID
+}
+
+func (e *Engine) isActiveForkAncestor(possibleAncestorID, descendantID string) bool {
+	if possibleAncestorID == "" || descendantID == "" || e.store == nil {
+		return false
+	}
+	visited := make(map[string]bool)
+	cur := descendantID
+	for cur != "" && !visited[cur] {
+		visited[cur] = true
+		node, ok, err := e.store.GetSegmentNode(cur)
+		if err != nil || !ok {
+			return false
+		}
+		if node.ForkTrigger != model.ForkTriggerActive {
+			return false
+		}
+		if node.ParentSegmentID == possibleAncestorID {
+			return true
+		}
+		cur = node.ParentSegmentID
+	}
+	return false
+}
+
 func (e *Engine) callerCanSteerTarget(caller model.CallerIdentity, target model.SegmentNode, targetBr model.BranchRefState) bool {
 	if caller.Kind != model.CallerSegmentAttempt {
 		return true
@@ -1120,24 +1185,31 @@ func (e *Engine) callerCanSteerTarget(caller model.CallerIdentity, target model.
 	if caller.SegmentID == "" || caller.SegmentID == target.SegmentID {
 		return false
 	}
-	// Cannot steer main's active foreground head from a child segment.
-	if targetBr.Ref == "main" && targetBr.HeadSegmentID == target.SegmentID && !target.Background {
+	targetIsActiveHead := targetBr.HeadSegmentID == target.SegmentID && !target.Background
+	// Cannot steer main's active foreground head from any segment attempt.
+	if targetBr.Ref == "main" && targetIsActiveHead {
 		return false
 	}
-	// Allowed if caller's segment is an ancestor of target (active fork lineage).
-	if e.isSegmentAncestor(caller.SegmentID, target.SegmentID) {
+	callerIsActiveHead := e.isCallerActiveForegroundHead(caller.SegmentID)
+	// Any other active foreground branch head can only be steered by an active parent head in active-fork lineage.
+	if targetIsActiveHead {
+		return callerIsActiveHead && e.isActiveForkAncestor(caller.SegmentID, target.SegmentID)
+	}
+	// Allowed if caller's segment is an active-fork ancestor of target.
+	if e.isActiveForkAncestor(caller.SegmentID, target.SegmentID) {
 		return true
 	}
 	// Allowed if caller is the ACTIVE foreground head of its branch and target is a
 	// passive-demoted background segment (or task segment when caller is active main head) (D164).
-	if callerNode, ok, err := e.store.GetSegmentNode(caller.SegmentID); err == nil && ok {
-		if callerBr, hasBr, bErr := e.store.GetBranch(callerNode.Ref); bErr == nil && hasBr {
-			isActiveHead := !callerNode.Background && callerBr.HeadSegmentID == caller.SegmentID
-			if isActiveHead && slices.Contains(callerBr.BackgroundSegments, target.SegmentID) {
-				return true
-			}
-			if isActiveHead && callerNode.Role == model.SegmentRoleMain && (target.Background || target.Role == model.SegmentRoleTask) {
-				return true
+	if callerIsActiveHead {
+		if callerNode, ok, err := e.store.GetSegmentNode(caller.SegmentID); err == nil && ok {
+			if callerBr, hasBr, bErr := e.store.GetBranch(callerNode.Ref); bErr == nil && hasBr {
+				if slices.Contains(callerBr.BackgroundSegments, target.SegmentID) {
+					return true
+				}
+				if callerNode.Role == model.SegmentRoleMain && (target.Background || target.Role == model.SegmentRoleTask) {
+					return true
+				}
 			}
 		}
 	}
