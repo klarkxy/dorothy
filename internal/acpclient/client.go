@@ -126,7 +126,9 @@ type Client struct {
 	// metaMu guards dynamically discovered session config options & modes,
 	// updated both on session setup and inside non-blocking SessionUpdate hooks.
 	metaMu           sync.RWMutex
+	primarySessionID string
 	sessionMeta      ProbeResult
+	sessionMetas     map[string]ProbeResult
 	loginFingerprint string
 
 	stderrMu  sync.Mutex
@@ -285,6 +287,8 @@ func (c *Client) Start(ctx context.Context, opts StartOptions) error {
 
 	c.metaMu.Lock()
 	c.loginFingerprint = loginFP
+	c.primarySessionID = ""
+	c.sessionMetas = make(map[string]ProbeResult)
 	c.metaMu.Unlock()
 	c.setSessionMetadata(ProbeResult{LoginEnvFingerprint: loginFP})
 
@@ -364,7 +368,7 @@ func (c *Client) NewSession(ctx context.Context, cwd, modelID, effort string) (s
 	}
 
 	meta := parseSessionMetadata(res.ConfigOptions, res.Modes, res.Models)
-	c.setSessionMetadata(meta)
+	c.setSessionMetadataFor(string(res.SessionId), meta, true)
 
 	if optErr := c.applySessionOptions(callCtx, conn, res.SessionId, profile, meta, modelID, effort); optErr != nil {
 		return string(res.SessionId), optErr
@@ -410,7 +414,7 @@ func (c *Client) ForkSession(ctx context.Context, sourceSessionID, cwd, modelID,
 	}
 
 	meta := parseSessionMetadata(res.ConfigOptions, res.Modes, res.Models)
-	c.setSessionMetadata(meta)
+	c.setSessionMetadataFor(newID, meta, false)
 
 	if optErr := c.applySessionOptions(callCtx, conn, res.SessionId, profile, meta, modelID, effort); optErr != nil {
 		return newID, optErr
@@ -495,7 +499,7 @@ func (c *Client) RestoreSession(ctx context.Context, sessionID, cwd, modelID, ef
 	}
 
 	meta := parseSessionMetadata(configOpts, modes, legacyModels)
-	c.setSessionMetadata(meta)
+	c.setSessionMetadataFor(string(sid), meta, true)
 
 	if optErr := c.applySessionOptions(callCtx, conn, sid, profile, meta, modelID, effort); optErr != nil {
 		return methodUsed, optErr
@@ -517,7 +521,7 @@ func (c *Client) SetEffort(ctx context.Context, sessionID, effort string) error 
 	if err != nil {
 		return err
 	}
-	meta := c.SessionMetadata()
+	meta := c.SessionMetadataFor(sessionID)
 	optID := meta.EffortOptID
 	if optID == "" {
 		optID = profile.EffortOptID
@@ -538,7 +542,7 @@ func (c *Client) SetEffort(ctx context.Context, sessionID, effort string) error 
 		return err
 	}
 	if len(resp.ConfigOptions) > 0 {
-		c.handleConfigOptionUpdate(resp.ConfigOptions)
+		c.handleConfigOptionUpdate(sessionID, resp.ConfigOptions)
 	}
 	return nil
 }
@@ -607,72 +611,154 @@ func (c *Client) Capabilities() Capabilities {
 }
 
 // SessionMetadata returns the latest models, efforts, modes, and config option IDs
-// captured from session setup or live SessionUpdate notifications.
+// captured from the client's primary session setup or live SessionUpdate notifications.
 func (c *Client) SessionMetadata() ProbeResult {
 	c.metaMu.RLock()
 	defer c.metaMu.RUnlock()
 	return cloneProbeResult(c.sessionMeta)
 }
 
+// SessionMetadataFor returns the observed metadata for a specific ACP session ID,
+// falling back to the client's primary session metadata if not yet recorded.
+func (c *Client) SessionMetadataFor(sessionID string) ProbeResult {
+	sid := strings.TrimSpace(sessionID)
+	c.metaMu.RLock()
+	defer c.metaMu.RUnlock()
+	if sid != "" && c.sessionMetas != nil {
+		if m, ok := c.sessionMetas[sid]; ok {
+			return cloneProbeResult(m)
+		}
+	}
+	return cloneProbeResult(c.sessionMeta)
+}
+
 func (c *Client) setSessionMetadata(meta ProbeResult) {
+	c.setSessionMetadataFor("", meta, true)
+}
+
+func (c *Client) setSessionMetadataFor(sessionID string, meta ProbeResult, isPrimary bool) {
+	sid := strings.TrimSpace(sessionID)
 	c.metaMu.Lock()
 	cp := cloneProbeResult(meta)
 	if cp.LoginEnvFingerprint == "" {
 		cp.LoginEnvFingerprint = c.loginFingerprint
 	}
-	c.sessionMeta = cp
+	if sid != "" {
+		if c.sessionMetas == nil {
+			c.sessionMetas = make(map[string]ProbeResult)
+		}
+		c.sessionMetas[sid] = cloneProbeResult(cp)
+	}
+	if isPrimary || sid == "" || c.primarySessionID == "" || sid == c.primarySessionID {
+		if isPrimary && sid != "" {
+			c.primarySessionID = sid
+		}
+		c.sessionMeta = cp
+	}
 	c.metaMu.Unlock()
 }
 
-func (c *Client) handleConfigOptionUpdate(opts []acp.SessionConfigOption) {
-	if len(opts) == 0 {
-		return
-	}
-	parsed := parseSessionMetadata(opts, nil, nil)
-	c.metaMu.Lock()
+func mergeConfigOptionUpdate(dst *ProbeResult, parsed ProbeResult) {
 	if parsed.ModelOptionID != "" || len(parsed.Models) > 0 {
 		if parsed.ModelOptionID != "" {
-			c.sessionMeta.ModelOptionID = parsed.ModelOptionID
+			dst.ModelOptionID = parsed.ModelOptionID
 		}
 		if len(parsed.Models) > 0 {
-			c.sessionMeta.Models = parsed.Models
+			dst.Models = parsed.Models
 		}
 		if parsed.CurrentModel != "" {
-			c.sessionMeta.CurrentModel = parsed.CurrentModel
+			dst.CurrentModel = parsed.CurrentModel
 		}
 	}
 	if parsed.EffortOptID != "" || len(parsed.Efforts) > 0 {
 		if parsed.EffortOptID != "" {
-			c.sessionMeta.EffortOptID = parsed.EffortOptID
+			dst.EffortOptID = parsed.EffortOptID
 		}
 		if len(parsed.Efforts) > 0 {
-			c.sessionMeta.Efforts = parsed.Efforts
+			dst.Efforts = parsed.Efforts
 		}
 		if parsed.CurrentEffort != "" {
-			c.sessionMeta.CurrentEffort = parsed.CurrentEffort
+			dst.CurrentEffort = parsed.CurrentEffort
 		}
 	}
 	if parsed.ModeOptionID != "" || len(parsed.Modes) > 0 {
 		if parsed.ModeOptionID != "" {
-			c.sessionMeta.ModeOptionID = parsed.ModeOptionID
+			dst.ModeOptionID = parsed.ModeOptionID
 		}
 		if len(parsed.Modes) > 0 {
-			c.sessionMeta.Modes = dedupeStrings(append(c.sessionMeta.Modes, parsed.Modes...))
+			dst.Modes = dedupeStrings(append(dst.Modes, parsed.Modes...))
 		}
 		if parsed.CurrentMode != "" {
-			c.sessionMeta.CurrentMode = parsed.CurrentMode
+			dst.CurrentMode = parsed.CurrentMode
 		}
+	}
+}
+
+func (c *Client) handleConfigOptionUpdate(sessionID string, opts []acp.SessionConfigOption) {
+	if len(opts) == 0 {
+		return
+	}
+	sid := strings.TrimSpace(sessionID)
+	parsed := parseSessionMetadata(opts, nil, nil)
+	c.metaMu.Lock()
+	if sid != "" {
+		if c.sessionMetas == nil {
+			c.sessionMetas = make(map[string]ProbeResult)
+		}
+		m := c.sessionMetas[sid]
+		if m.LoginEnvFingerprint == "" {
+			m.LoginEnvFingerprint = c.loginFingerprint
+		}
+		mergeConfigOptionUpdate(&m, parsed)
+		c.sessionMetas[sid] = m
+	}
+	if sid == "" || c.primarySessionID == "" || sid == c.primarySessionID {
+		mergeConfigOptionUpdate(&c.sessionMeta, parsed)
 	}
 	c.metaMu.Unlock()
 }
 
-func (c *Client) handleCurrentModeUpdate(modeID string) {
+func (c *Client) handleCurrentModeUpdate(sessionID, modeID string) {
 	modeID = strings.TrimSpace(modeID)
 	if modeID == "" {
 		return
 	}
+	sid := strings.TrimSpace(sessionID)
 	c.metaMu.Lock()
-	c.sessionMeta.CurrentMode = modeID
+	if sid != "" {
+		if c.sessionMetas == nil {
+			c.sessionMetas = make(map[string]ProbeResult)
+		}
+		m := c.sessionMetas[sid]
+		if m.LoginEnvFingerprint == "" {
+			m.LoginEnvFingerprint = c.loginFingerprint
+		}
+		m.CurrentMode = modeID
+		c.sessionMetas[sid] = m
+	}
+	if sid == "" || c.primarySessionID == "" || sid == c.primarySessionID {
+		c.sessionMeta.CurrentMode = modeID
+	}
+	c.metaMu.Unlock()
+}
+
+func (c *Client) updateSessionMetaField(sessionID string, mutate func(*ProbeResult)) {
+	sid := strings.TrimSpace(sessionID)
+	c.metaMu.Lock()
+	if sid != "" {
+		if c.sessionMetas == nil {
+			c.sessionMetas = make(map[string]ProbeResult)
+		}
+		m := c.sessionMetas[sid]
+		if m.LoginEnvFingerprint == "" {
+			m.LoginEnvFingerprint = c.loginFingerprint
+		}
+		mutate(&m)
+		c.sessionMetas[sid] = m
+	}
+	if sid == "" || c.primarySessionID == "" || sid == c.primarySessionID {
+		mutate(&c.sessionMeta)
+	}
 	c.metaMu.Unlock()
 }
 
@@ -853,7 +939,7 @@ func (c *Client) applySessionOptions(
 					Value:     acp.SessionConfigValueId(autoMode),
 				},
 			}); cfgErr == nil && len(resp.ConfigOptions) > 0 {
-				c.handleConfigOptionUpdate(resp.ConfigOptions)
+				c.handleConfigOptionUpdate(string(sid), resp.ConfigOptions)
 			}
 		}
 	}
@@ -870,9 +956,7 @@ func (c *Client) applySessionOptions(
 			if legacyErr != nil {
 				modelApplyErr = fmt.Errorf("%w (%s): %v", ErrModelApplyFailed, m, legacyErr)
 			} else if actualLegacy != "" {
-				c.metaMu.Lock()
-				c.sessionMeta.CurrentModel = actualLegacy
-				c.metaMu.Unlock()
+				c.updateSessionMetaField(string(sid), func(m *ProbeResult) { m.CurrentModel = actualLegacy })
 			}
 		} else {
 			optID := meta.ModelOptionID
@@ -891,7 +975,7 @@ func (c *Client) applySessionOptions(
 			})
 			if err == nil {
 				if len(resp.ConfigOptions) > 0 {
-					c.handleConfigOptionUpdate(resp.ConfigOptions)
+					c.handleConfigOptionUpdate(string(sid), resp.ConfigOptions)
 				}
 			} else if ctx.Err() == nil {
 				// Legacy ACP agents from before configOptions take model via session/set_model.
@@ -899,9 +983,7 @@ func (c *Client) applySessionOptions(
 				if legacyErr != nil {
 					modelApplyErr = fmt.Errorf("%w (%s): config_option=%v; legacy_set_model=%v", ErrModelApplyFailed, m, err, legacyErr)
 				} else if actualLegacy != "" {
-					c.metaMu.Lock()
-					c.sessionMeta.CurrentModel = actualLegacy
-					c.metaMu.Unlock()
+					c.updateSessionMetaField(string(sid), func(m *ProbeResult) { m.CurrentModel = actualLegacy })
 				}
 			}
 		}
@@ -923,14 +1005,12 @@ func (c *Client) applySessionOptions(
 				Value:     acp.SessionConfigValueId(e),
 			},
 		}); err == nil && len(resp.ConfigOptions) > 0 {
-			c.handleConfigOptionUpdate(resp.ConfigOptions)
+			c.handleConfigOptionUpdate(string(sid), resp.ConfigOptions)
 		}
 	}
 
 	if modelApplyErr != nil {
-		c.metaMu.Lock()
-		c.sessionMeta.OptionApplyError = modelApplyErr.Error()
-		c.metaMu.Unlock()
+		c.updateSessionMetaField(string(sid), func(m *ProbeResult) { m.OptionApplyError = modelApplyErr.Error() })
 		return modelApplyErr
 	}
 	return nil
@@ -1113,8 +1193,8 @@ type acpClientAdapter struct {
 	suppressReplay    atomic.Bool
 	suppressedReplays atomic.Int64
 	handler           atomic.Pointer[eventHandlerBox]
-	onConfigUpdate    func([]acp.SessionConfigOption)
-	onModeUpdate      func(string)
+	onConfigUpdate    func(string, []acp.SessionConfigOption)
+	onModeUpdate      func(string, string)
 }
 
 var _ acp.Client = (*acpClientAdapter)(nil)
@@ -1169,11 +1249,11 @@ func (a *acpClientAdapter) SessionUpdate(ctx context.Context, n acp.SessionNotif
 
 	// Always capture live config/mode updates even during replay suppression.
 	if u.ConfigOptionUpdate != nil && a.onConfigUpdate != nil {
-		a.onConfigUpdate(u.ConfigOptionUpdate.ConfigOptions)
+		a.onConfigUpdate(string(n.SessionId), u.ConfigOptionUpdate.ConfigOptions)
 		return nil
 	}
 	if u.CurrentModeUpdate != nil && a.onModeUpdate != nil {
-		a.onModeUpdate(string(u.CurrentModeUpdate.CurrentModeId))
+		a.onModeUpdate(string(n.SessionId), string(u.CurrentModeUpdate.CurrentModeId))
 		return nil
 	}
 
