@@ -162,6 +162,21 @@ func isReadbackBrowserAction(action string) bool {
 	}
 }
 
+// isMasterGuardedBrowserAction returns true for any action that mutates browser state or
+// captures live page DOM/pixels (snapshot, screenshot), so Dot cannot read or modify a tab
+// while master holds control (e.g. entering passwords or credentials).
+func isMasterGuardedBrowserAction(action string) bool {
+	if isMutatingBrowserAction(action) {
+		return true
+	}
+	switch strings.ToLower(strings.TrimSpace(action)) {
+	case "snapshot", "screenshot":
+		return true
+	default:
+		return false
+	}
+}
+
 // ProfileDir returns the isolated persistent Chrome profile directory owned by Dorothy Core.
 func (m *Manager) ProfileDir() string {
 	return m.profileDir
@@ -321,11 +336,26 @@ func (m *Manager) ReleaseControl(ctx context.Context, tabID string, refreshSnaps
 	if ctx == nil {
 		ctx = context.Background()
 	}
+
+	// Pin concrete TabID and initial ControlVersion before any snapshot RPC so concurrent
+	// TakeoverControl or SwitchActiveTab cannot be silently overwritten back to ControllerDot.
+	m.stateMu.Lock()
+	m.ensureBoundaryInitLocked()
+	initialTab, err := m.resolveTabLocked(tabID)
+	if err != nil {
+		m.stateMu.Unlock()
+		return ManagedTabState{}, "", err
+	}
+	pinnedTabID := initialTab.TabID
+	pinnedVersion := initialTab.ControlVersion
+	m.stateMu.Unlock()
+
 	var snapContent string
 	if refreshSnapshot && m.Connected() {
 		snapResp, err := m.Execute(ctx, model.BrowserActionRequest{
 			Action:           "snapshot",
-			TabID:            tabID,
+			TabID:            pinnedTabID,
+			ExpectedVersion:  pinnedVersion,
 			CallerController: string(ControllerMaster),
 		})
 		if err != nil {
@@ -337,9 +367,12 @@ func (m *Manager) ReleaseControl(ctx context.Context, tabID string, refreshSnaps
 	m.stateMu.Lock()
 	defer m.stateMu.Unlock()
 	m.ensureBoundaryInitLocked()
-	t, err := m.resolveTabLocked(tabID)
+	t, err := m.resolveTabLocked(pinnedTabID)
 	if err != nil {
 		return ManagedTabState{}, "", err
+	}
+	if t.ControlVersion != pinnedVersion {
+		return cloneManagedTab(*t), "", fmt.Errorf("%w: control version changed from %d to %d during control handback", ErrControlVersionConflict, pinnedVersion, t.ControlVersion)
 	}
 	t.Controller = ControllerDot
 	t.ControlVersion++
@@ -457,19 +490,20 @@ func (m *Manager) precheckBoundaryAction(action string, req model.BrowserActionR
 		}
 	}
 
-	mutating := isMutatingBrowserAction(action)
-	if !mutating {
-		return cloneManagedTab(*active), "", model.BrowserActionResponse{}, nil
-	}
-
-	// Master control lock: Dot cannot execute mutating actions while master holds control (V4-04).
+	// Master control lock: Dot cannot execute mutating actions or live DOM/pixel reads
+	// (snapshot/screenshot) while master holds control (V4-04).
 	callerRole := BrowserControllerRole(strings.ToLower(strings.TrimSpace(req.CallerController)))
 	if callerRole == "" {
 		callerRole = ControllerDot
 	}
-	if active.Controller == ControllerMaster && callerRole != ControllerMaster {
+	if isMasterGuardedBrowserAction(action) && active.Controller == ControllerMaster && callerRole != ControllerMaster {
 		return cloneManagedTab(*active), "", makeFail("master_in_control", false, false),
 			fmt.Errorf("%w: tab %s (version=%d) is currently controlled by master", ErrMasterInControl, active.TabID, active.ControlVersion)
+	}
+
+	mutating := isMutatingBrowserAction(action)
+	if !mutating {
+		return cloneManagedTab(*active), "", model.BrowserActionResponse{}, nil
 	}
 	if action == "close" && callerRole != ControllerMaster {
 		for _, t := range m.boundary.tabs {
@@ -525,6 +559,72 @@ func (m *Manager) precheckBoundaryAction(action string, req model.BrowserActionR
 	return cloneManagedTab(*active), reqID, model.BrowserActionResponse{}, nil
 }
 
+// recheckBoundaryBeforeDispatch re-validates ViewID, TabID, ExpectedVersion, ExpectedOrigin,
+// and master control right before wire dispatch across all actions (including snapshot/screenshot)
+// so state transitions during cold-start connection cannot bypass precheckBoundaryAction.
+func (m *Manager) recheckBoundaryBeforeDispatch(action string, req model.BrowserActionRequest, tabSnap ManagedTabState) (model.BrowserActionResponse, error) {
+	m.stateMu.RLock()
+	defer m.stateMu.RUnlock()
+
+	curTab := m.boundary.tabs[m.boundary.activeTabID]
+	if curTab == nil {
+		return model.BrowserActionResponse{}, nil
+	}
+	snap := cloneManagedTab(*curTab)
+	makeFail := func(code string) model.BrowserActionResponse {
+		return model.BrowserActionResponse{
+			OK:             false,
+			Action:         action,
+			URL:            snap.URL,
+			Title:          snap.Title,
+			TabID:          snap.TabID,
+			Origin:         snap.Origin,
+			Controller:     string(snap.Controller),
+			ControlVersion: snap.ControlVersion,
+			NavEpoch:       snap.NavEpoch,
+			ErrorCode:      code,
+		}
+	}
+
+	if vid := strings.TrimSpace(req.ViewID); vid != "" && curTab.BoundViewID != vid {
+		return makeFail("view_unbound"),
+			fmt.Errorf("%w: active tab %s is bound to view %q, not %q before dispatch", ErrViewUnbound, curTab.TabID, curTab.BoundViewID, vid)
+	}
+	if action != "tabs" {
+		reqTab := strings.TrimSpace(req.TabID)
+		if (reqTab != "" && curTab.TabID != reqTab) || curTab.TabID != tabSnap.TabID {
+			return makeFail("tab_mismatch"),
+				fmt.Errorf("%w: active tab switched from %q to %q before dispatch", ErrTabMismatch, tabSnap.TabID, curTab.TabID)
+		}
+	}
+	if req.ExpectedVersion > 0 && curTab.ControlVersion != req.ExpectedVersion {
+		return makeFail("control_version_conflict"),
+			fmt.Errorf("%w: expected version %d, current version is %d before dispatch", ErrControlVersionConflict, req.ExpectedVersion, curTab.ControlVersion)
+	}
+	if expOrig := strings.TrimSpace(req.ExpectedOrigin); expOrig != "" {
+		normExp := normalizeBrowserOrigin(expOrig)
+		if normExp == "" || curTab.Origin == "" || normExp != curTab.Origin {
+			return makeFail("origin_mismatch"),
+				fmt.Errorf("%w: expected origin %q, current origin is %q before dispatch", ErrOriginMismatch, normExp, curTab.Origin)
+		}
+	}
+
+	callerRole := BrowserControllerRole(strings.ToLower(strings.TrimSpace(req.CallerController)))
+	if callerRole == "" {
+		callerRole = ControllerDot
+	}
+	if isMasterGuardedBrowserAction(action) && curTab.Controller == ControllerMaster && callerRole != ControllerMaster {
+		return makeFail("master_in_control"),
+			fmt.Errorf("%w: master took control of tab %s before dispatch", ErrMasterInControl, curTab.TabID)
+	}
+	if isMutatingBrowserAction(action) && curTab.ControlVersion != tabSnap.ControlVersion {
+		return makeFail("control_version_conflict"),
+			fmt.Errorf("%w: control version changed from %d to %d before dispatch", ErrControlVersionConflict, tabSnap.ControlVersion, curTab.ControlVersion)
+	}
+
+	return model.BrowserActionResponse{}, nil
+}
+
 func (m *Manager) recordSideEffectOutcome(reqID, tabID string, status SideEffectStatus, errText string) ManagedTabState {
 	m.stateMu.Lock()
 	defer m.stateMu.Unlock()
@@ -562,7 +662,11 @@ func (m *Manager) syncTabStateFromOutput(action, rawText, pageURL, pageTitle str
 
 	if action == "tabs" {
 		if parsed := parseManagedTabList(rawText); len(parsed) > 0 {
+			prevActiveID := m.boundary.activeTabID
+			seen := make(map[string]bool, len(parsed))
+			newActiveID := ""
 			for _, pt := range parsed {
+				seen[pt.TabID] = true
 				existing, ok := m.boundary.tabs[pt.TabID]
 				if !ok {
 					existing = &ManagedTabState{
@@ -588,6 +692,7 @@ func (m *Manager) syncTabStateFromOutput(action, rawText, pageURL, pageTitle str
 				existing.Active = pt.Active
 				existing.UpdatedAt = now
 				if pt.Active {
+					newActiveID = pt.TabID
 					m.boundary.activeTabID = pt.TabID
 					if pt.URL != "" {
 						m.lastURL = pt.URL
@@ -595,6 +700,30 @@ func (m *Manager) syncTabStateFromOutput(action, rawText, pageURL, pageTitle str
 					if pt.Title != "" {
 						m.lastTitle = pt.Title
 					}
+				}
+			}
+			// Prune tabs closed in the live browser so stale ControllerMaster tabs cannot linger and block close.
+			for id := range m.boundary.tabs {
+				if !seen[id] {
+					delete(m.boundary.tabs, id)
+				}
+			}
+			if newActiveID == "" {
+				if _, ok := m.boundary.tabs[m.boundary.activeTabID]; !ok {
+					newActiveID = parsed[0].TabID
+					m.boundary.activeTabID = newActiveID
+					m.boundary.tabs[newActiveID].Active = true
+				}
+			}
+			if newActiveID != "" && prevActiveID != "" && newActiveID != prevActiveID {
+				if prev := m.boundary.tabs[prevActiveID]; prev != nil {
+					prev.Active = false
+					prev.ControlVersion++
+					prev.UpdatedAt = now
+				}
+				if cur := m.boundary.tabs[newActiveID]; cur != nil {
+					cur.ControlVersion++
+					cur.UpdatedAt = now
 				}
 			}
 		}
