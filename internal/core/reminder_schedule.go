@@ -274,6 +274,43 @@ func nextCronFireInLocation(expr string, after time.Time, loc *time.Location) (t
 	return spec.nextAfter(after, loc)
 }
 
+// resolveWallTimeOnDay builds (year, month, day, hour, minute, second) in loc.
+// If the wall-clock time falls inside a spring-forward DST gap (where Go's
+// time.Date rolls backwards before the transition), it advances forward to the
+// first valid instant immediately after the DST gap (e.g. 03:00 EDT for 02:30).
+func resolveWallTimeOnDay(year int, month time.Month, day, hour, minute, second int, loc *time.Location) time.Time {
+	cand := time.Date(year, month, day, hour, minute, second, 0, loc)
+	if cand.Hour() == hour && cand.Minute() == minute && cand.Second() == second {
+		return cand
+	}
+	_, origOff := cand.Zone()
+	lo := cand
+	hi := cand.Add(3 * time.Hour)
+	if _, hiOff := hi.In(loc).Zone(); hiOff <= origOff {
+		return cand
+	}
+	for hi.Sub(lo) > time.Second {
+		mid := lo.Add(hi.Sub(lo) / 2)
+		if _, off := mid.In(loc).Zone(); off > origOff {
+			hi = mid
+		} else {
+			lo = mid
+		}
+	}
+	return hi.In(loc).Truncate(time.Second)
+}
+
+// nextTopOfHour advances t forward in exact elapsed time to the next :00 minute
+// boundary in loc so DST spring-forward fallbacks never preserve a non-zero
+// minute offset and skip valid top-of-hour slots like 03:00 EDT.
+func nextTopOfHour(t time.Time, loc *time.Location) time.Time {
+	step := time.Duration(60-t.Minute()) * time.Minute
+	if step <= 0 {
+		step = time.Hour
+	}
+	return t.Add(step).In(loc)
+}
+
 func (s parsedCronSpec) nextAfter(after time.Time, loc *time.Location) (time.Time, error) {
 	if loc == nil {
 		loc = after.Location()
@@ -289,7 +326,8 @@ func (s parsedCronSpec) nextAfter(after time.Time, loc *time.Location) (time.Tim
 
 	case cronSpecDaily:
 		for dayOffset := 0; dayOffset <= 2; dayOffset++ {
-			cand := time.Date(ref.Year(), ref.Month(), ref.Day()+dayOffset, s.hour, s.minute, s.second, 0, loc)
+			dayRef := time.Date(ref.Year(), ref.Month(), ref.Day()+dayOffset, 12, 0, 0, 0, loc)
+			cand := resolveWallTimeOnDay(dayRef.Year(), dayRef.Month(), dayRef.Day(), s.hour, s.minute, s.second, loc)
 			if cand.After(ref) {
 				return cand, nil
 			}
@@ -298,12 +336,13 @@ func (s parsedCronSpec) nextAfter(after time.Time, loc *time.Location) (time.Tim
 
 	case cronSpecWeekdays:
 		for dayOffset := 0; dayOffset <= 7; dayOffset++ {
-			cand := time.Date(ref.Year(), ref.Month(), ref.Day()+dayOffset, s.hour, s.minute, s.second, 0, loc)
-			if !cand.After(ref) {
+			dayRef := time.Date(ref.Year(), ref.Month(), ref.Day()+dayOffset, 12, 0, 0, 0, loc)
+			wd := dayRef.Weekday()
+			if wd < time.Monday || wd > time.Friday {
 				continue
 			}
-			wd := cand.Weekday()
-			if wd >= time.Monday && wd <= time.Friday {
+			cand := resolveWallTimeOnDay(dayRef.Year(), dayRef.Month(), dayRef.Day(), s.hour, s.minute, s.second, loc)
+			if cand.After(ref) {
 				return cand, nil
 			}
 		}
@@ -326,7 +365,7 @@ func (s parsedCronSpec) nextAfter(after time.Time, loc *time.Location) (time.Tim
 			if !s.months[int(t.Month())] {
 				next := time.Date(t.Year(), t.Month()+1, 1, 0, 0, 0, 0, loc)
 				if !next.After(t) {
-					next = t.Add(24 * time.Hour).In(loc)
+					next = nextTopOfHour(t, loc)
 				}
 				t = next
 				continue
@@ -334,7 +373,7 @@ func (s parsedCronSpec) nextAfter(after time.Time, loc *time.Location) (time.Tim
 			if !s.matchesDay(t) {
 				next := time.Date(t.Year(), t.Month(), t.Day()+1, 0, 0, 0, 0, loc)
 				if !next.After(t) {
-					next = t.Add(time.Hour).In(loc)
+					next = nextTopOfHour(t, loc)
 				}
 				t = next
 				continue
@@ -342,7 +381,7 @@ func (s parsedCronSpec) nextAfter(after time.Time, loc *time.Location) (time.Tim
 			if !s.hours[t.Hour()] {
 				next := time.Date(t.Year(), t.Month(), t.Day(), t.Hour()+1, 0, 0, 0, loc)
 				if !next.After(t) {
-					next = t.Add(time.Hour).In(loc)
+					next = nextTopOfHour(t, loc)
 				}
 				t = next
 				continue

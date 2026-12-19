@@ -695,6 +695,13 @@ func validateTemporaryReflexPlan(req model.TemporaryReflexRequest) (*compiledRef
 	retSet := make(map[string]bool, len(req.ReturnSteps))
 	for _, id := range req.ReturnSteps {
 		if trimmed := strings.TrimSpace(id); trimmed != "" {
+			if _, ok := indexByID[trimmed]; !ok {
+				return nil, &ActionExecError{
+					Status:  http.StatusBadRequest,
+					Code:    "unknown_step_ref",
+					Message: fmt.Sprintf("return_steps references unknown step %q", trimmed),
+				}
+			}
 			retSet[trimmed] = true
 		}
 	}
@@ -1105,7 +1112,8 @@ func (e *Engine) ExecuteTemporaryReflex(ctx context.Context, caller model.Caller
 		receiptMu.RLock()
 		for _, depIdx := range cs.depIdx {
 			depRec := receipts[depIdx]
-			if depRec.Status != model.ReflexStepSucceeded {
+			if depRec.Status != model.ReflexStepSucceeded ||
+				(depRec.Kind == model.ReflexStepKindForEach && depRec.ErrorCode == "partial_item_failure") {
 				receiptMu.RUnlock()
 				base.Status = model.ReflexStepSkipped
 				base.SkipReason = fmt.Sprintf("dependency_failed:%s", depRec.ID)
@@ -1439,12 +1447,22 @@ func (e *Engine) executeSingleActionStep(
 		return rec
 	}
 
-	// Mutating step: track durable write-intent before dispatch so lost receipts
-	// never trigger blind retries (V2-74).
+	// Mutating step: serialize concurrent callers sharing the same intentKey (even across
+	// distinct/empty request_id) and track durable write-intent before dispatch (V2-74).
 	intentKey := buildReflexIntentKey(scopeKey, reqID, runID, cs.step.ID, cs.step.IdempotencyKey)
 	rec.WriteIntentKey = intentKey
 
+	unlockIntent := e.acquireReflexRequestLock("intent|" + intentKey)
+	defer unlockIntent()
+
 	if existing, found, err := e.store.GetWriteIntent(intentKey); err == nil && found {
+		if existing.Action != string(cs.op) || existing.TargetID != invokeReq.TargetID {
+			rec.Status = model.ReflexStepFailed
+			rec.ErrorCode = "idempotency_conflict"
+			rec.Error = fmt.Sprintf("idempotency key %q is already bound to %s(%s), cannot reuse for %s(%s)",
+				intentKey, existing.Action, existing.TargetID, cs.op, invokeReq.TargetID)
+			return rec
+		}
 		switch existing.Status {
 		case model.WorkIntentConfirmed:
 			rec.Status = model.ReflexStepSucceeded
@@ -1480,6 +1498,16 @@ func (e *Engine) executeSingleActionStep(
 		return rec
 	}
 
+	// Guard against already-expired step/run timeout before persisting write intent or mutating local state.
+	if err := ctx.Err(); err != nil {
+		mapped := mapContextOrActionError(err)
+		tracker.setStopReason(mapped.Code)
+		rec.Status = model.ReflexStepFailed
+		rec.ErrorCode = mapped.Code
+		rec.Error = mapped.Message
+		return rec
+	}
+
 	_, intentErr := e.store.BeginWriteIntent(model.WriteIntentRecord{
 		Key:             intentKey,
 		SegmentID:       caller.SegmentID,
@@ -1499,6 +1527,21 @@ func (e *Engine) executeSingleActionStep(
 			rec.Error = "an unverified write intent already exists for this target; verify before retry"
 			return rec
 		}
+		if errors.Is(intentErr, storage.ErrIntentAlreadyConfirmed) {
+			if existing, ok, _ := e.store.GetWriteIntent(intentKey); ok {
+				if existing.Action != string(cs.op) || existing.TargetID != invokeReq.TargetID {
+					rec.Status = model.ReflexStepFailed
+					rec.ErrorCode = "idempotency_conflict"
+					rec.Error = fmt.Sprintf("idempotency key %q is already confirmed for %s(%s)", intentKey, existing.Action, existing.TargetID)
+					return rec
+				}
+				rec.Status = model.ReflexStepSucceeded
+				rec.Changed = true
+				rec.Retryable = false
+				rec.Data = map[string]any{"verified": true, "evidence": existing.Evidence}
+				return rec
+			}
+		}
 		rec.Status = model.ReflexStepFailed
 		rec.ErrorCode = "storage_error"
 		rec.Error = intentErr.Error()
@@ -1506,18 +1549,29 @@ func (e *Engine) executeSingleActionStep(
 	}
 
 	if err := e.store.MarkWriteIntentDispatched(intentKey); err != nil {
-		_ = e.store.CancelWriteIntent(intentKey, "mark_dispatched_failed")
+		_ = e.store.AbortReflexWriteIntent(intentKey)
 		rec.Status = model.ReflexStepFailed
 		rec.ErrorCode = "storage_error"
 		rec.Error = err.Error()
 		return rec
 	}
 
+	// Re-check ctx after bbolt flush so an expired timeout never starts a local mutation.
+	if err := ctx.Err(); err != nil {
+		mapped := mapContextOrActionError(err)
+		_ = e.store.AbortReflexWriteIntent(intentKey)
+		tracker.setStopReason(mapped.Code)
+		rec.Status = model.ReflexStepFailed
+		rec.ErrorCode = mapped.Code
+		rec.Error = mapped.Message
+		return rec
+	}
+
 	resp, execErr := e.ExecuteAction(ctx, caller, invokeReq)
 	if execErr != nil {
-		// Explicit rejection before or without commit cancels the intent cleanly.
+		// Explicit rejection before or without commit aborts the uncommitted reflex intent cleanly.
 		if execErr.Code != "timeout" && execErr.Code != "cancelled" {
-			_ = e.store.CancelWriteIntent(intentKey, execErr.Code)
+			_ = e.store.AbortReflexWriteIntent(intentKey)
 			rec.Status = model.ReflexStepFailed
 			rec.ErrorCode = execErr.Code
 			rec.Error = execErr.Message
@@ -1996,6 +2050,45 @@ func (e *Engine) executeForEachStep(
 	}
 
 	results := make([]any, 0, len(matched))
+	failedItems := 0
+	firstErrCode := ""
+	firstErrMsg := ""
+
+	recordItemFail := func(idx int, code, msg string) {
+		failedItems++
+		incomplete = true
+		gaps = append(gaps, fmt.Sprintf("item_failed:%d:%s", idx, code))
+		if firstErrCode == "" {
+			firstErrCode = code
+			firstErrMsg = msg
+		}
+	}
+
+	makePendingForEach := func(idx int, intentKey, errMsg string) model.ReflexStepReceipt {
+		remaining := len(matched) - (idx + 1)
+		pendGaps := slices.Clone(gaps)
+		pendIncomplete := incomplete
+		if remaining > 0 {
+			pendIncomplete = true
+			pendGaps = append(pendGaps, fmt.Sprintf("undispatched_tail:%d", remaining))
+		}
+		rec.Coverage = &model.ReflexCoverage{
+			ScannedRecords: len(records),
+			MatchedRecords: len(results),
+			TotalKnown:     len(matched),
+			Complete:       false,
+			Incomplete:     pendIncomplete,
+			Empty:          false,
+			Gaps:           pendGaps,
+		}
+		rec.Status = model.ReflexStepPendingVerification
+		rec.WriteIntentKey = intentKey
+		rec.Retryable = false
+		rec.ErrorCode = "write_unverified"
+		rec.Error = errMsg
+		return rec
+	}
+
 	for idx, item := range matched {
 		if err := ctx.Err(); err != nil {
 			incomplete = true
@@ -2061,146 +2154,211 @@ func (e *Engine) executeForEachStep(
 			Params:          rawParams,
 		}
 
-		var intentKey string
-		if cs.mutating {
-			explicitKey := ""
-			if baseKey := strings.TrimSpace(cs.step.IdempotencyKey); baseKey != "" {
-				explicitKey = fmt.Sprintf("%s[%d]", baseKey, idx)
-			}
-			intentKey = buildReflexIntentKey(scopeKey, reqID, runID, iterID, explicitKey)
+		var earlyReturn *model.ReflexStepReceipt
+		stopLoop := false
 
-			if existing, found, err := e.store.GetWriteIntent(intentKey); err == nil && found {
-				switch existing.Status {
-				case model.WorkIntentConfirmed:
-					results = append(results, map[string]any{"verified": true, "evidence": existing.Evidence})
-					rec.Changed = true
-					continue
-				case model.WorkIntentDispatchedUnverified:
-					if verified, evidence := e.verifyPendingWriteIntent(ctx, caller, existing); verified {
-						_ = e.store.ConfirmWriteIntent(intentKey, evidence)
-						results = append(results, map[string]any{"verified": true, "evidence": evidence})
-						rec.Changed = true
-						continue
+		func() {
+			var intentKey string
+			if cs.mutating {
+				explicitKey := ""
+				if baseKey := strings.TrimSpace(cs.step.IdempotencyKey); baseKey != "" {
+					// Bind explicit foreach idempotency keys to target identity (when present)
+					// so dynamic filtered list retries never suffer slice-index drift.
+					if iterTarget != "" {
+						explicitKey = fmt.Sprintf("%s:target:%s", baseKey, iterTarget)
+					} else {
+						explicitKey = fmt.Sprintf("%s[%d]", baseKey, idx)
 					}
-					rec.Status = model.ReflexStepPendingVerification
-					rec.WriteIntentKey = intentKey
-					rec.Retryable = false
-					rec.ErrorCode = "write_unverified"
-					rec.Error = "previous foreach write dispatch is unverified; verify before retry"
-					return rec
+				}
+				intentKey = buildReflexIntentKey(scopeKey, reqID, runID, iterID, explicitKey)
+
+				unlockIntent := e.acquireReflexRequestLock("intent|" + intentKey)
+				defer unlockIntent()
+
+				if existing, found, err := e.store.GetWriteIntent(intentKey); err == nil && found {
+					if existing.Action != string(cs.op) || existing.TargetID != iterTarget {
+						conflictMsg := fmt.Sprintf("idempotency key %q is already bound to %s(%s), cannot reuse for %s(%s)",
+							intentKey, existing.Action, existing.TargetID, cs.op, iterTarget)
+						recordItemFail(idx, "idempotency_conflict", conflictMsg)
+						if policy == model.ReflexStopOnError {
+							rec.Status = model.ReflexStepFailed
+							rec.ErrorCode = "idempotency_conflict"
+							rec.Error = conflictMsg
+							earlyReturn = &rec
+						}
+						return
+					}
+					switch existing.Status {
+					case model.WorkIntentConfirmed:
+						results = append(results, map[string]any{"verified": true, "evidence": existing.Evidence})
+						rec.Changed = true
+						return
+					case model.WorkIntentDispatchedUnverified:
+						if verified, evidence := e.verifyPendingWriteIntent(ctx, caller, existing); verified {
+							_ = e.store.ConfirmWriteIntent(intentKey, evidence)
+							results = append(results, map[string]any{"verified": true, "evidence": evidence})
+							rec.Changed = true
+							return
+						}
+						pend := makePendingForEach(idx, intentKey, "previous foreach write dispatch is unverified; verify before retry")
+						earlyReturn = &pend
+						return
+					}
+				}
+
+				// Pre-authorize before recording durable write intent so denied calls leave zero intents.
+				if authErr := e.preAuthorizeReflexStep(ctx, caller, cs.spec, iterWS, iterTarget, iterReq.ClaimedCaller, iterReq.ClaimedSegment, iterReq.Params); authErr != nil {
+					if isRevocationCode(authErr.Code) {
+						setHalt(authErr.Code, true)
+						rec.Status = model.ReflexStepFailed
+						rec.ErrorCode = authErr.Code
+						rec.Error = authErr.Message
+						earlyReturn = &rec
+						return
+					}
+					recordItemFail(idx, authErr.Code, authErr.Message)
+					if policy == model.ReflexStopOnError {
+						rec.Status = model.ReflexStepFailed
+						rec.ErrorCode = authErr.Code
+						rec.Error = authErr.Message
+						earlyReturn = &rec
+					}
+					return
+				}
+
+				// Guard against expired ctx before recording write intent or mutating local state.
+				if err := ctx.Err(); err != nil {
+					mapped := mapContextOrActionError(err)
+					incomplete = true
+					gaps = append(gaps, mapped.Code)
+					tracker.setStopReason(mapped.Code)
+					stopLoop = true
+					return
+				}
+
+				if _, iErr := e.store.BeginWriteIntent(model.WriteIntentRecord{
+					Key:             intentKey,
+					SegmentID:       caller.SegmentID,
+					AttemptID:       caller.AttemptID,
+					OpID:            firstNonEmpty(reqID, runID) + ":" + iterID,
+					TargetID:        iterTarget,
+					Action:          string(cs.op),
+					ExpectedVersion: iterReq.ExpectedVersion,
+					Status:          model.WorkIntentPendingDispatch,
+				}); iErr != nil {
+					if errors.Is(iErr, storage.ErrUnverifiedIntentExists) {
+						blockKey := e.resolveBlockingIntentKey(string(cs.op), iterTarget, intentKey)
+						pend := makePendingForEach(idx, blockKey, "an unverified write intent already exists for foreach target")
+						earlyReturn = &pend
+						return
+					}
+					if errors.Is(iErr, storage.ErrIntentAlreadyConfirmed) {
+						if existing, ok, _ := e.store.GetWriteIntent(intentKey); ok {
+							if existing.Action != string(cs.op) || existing.TargetID != iterTarget {
+								conflictMsg := fmt.Sprintf("idempotency key %q is already confirmed for %s(%s)", intentKey, existing.Action, existing.TargetID)
+								recordItemFail(idx, "idempotency_conflict", conflictMsg)
+								if policy == model.ReflexStopOnError {
+									rec.Status = model.ReflexStepFailed
+									rec.ErrorCode = "idempotency_conflict"
+									rec.Error = conflictMsg
+									earlyReturn = &rec
+								}
+								return
+							}
+							results = append(results, map[string]any{"verified": true, "evidence": existing.Evidence})
+							rec.Changed = true
+							return
+						}
+					}
+					rec.Status = model.ReflexStepFailed
+					rec.ErrorCode = "storage_error"
+					rec.Error = iErr.Error()
+					earlyReturn = &rec
+					return
+				}
+				if err := e.store.MarkWriteIntentDispatched(intentKey); err != nil {
+					_ = e.store.AbortReflexWriteIntent(intentKey)
+					rec.Status = model.ReflexStepFailed
+					rec.ErrorCode = "storage_error"
+					rec.Error = err.Error()
+					earlyReturn = &rec
+					return
+				}
+
+				// Re-check ctx after bbolt flush so an expired timeout never starts a local mutation.
+				if err := ctx.Err(); err != nil {
+					mapped := mapContextOrActionError(err)
+					_ = e.store.AbortReflexWriteIntent(intentKey)
+					incomplete = true
+					gaps = append(gaps, mapped.Code)
+					tracker.setStopReason(mapped.Code)
+					stopLoop = true
+					return
 				}
 			}
 
-			// Pre-authorize before recording durable write intent so denied calls leave zero intents.
-			if authErr := e.preAuthorizeReflexStep(ctx, caller, cs.spec, iterWS, iterTarget, iterReq.ClaimedCaller, iterReq.ClaimedSegment, iterReq.Params); authErr != nil {
-				if isRevocationCode(authErr.Code) {
-					setHalt(authErr.Code, true)
-					rec.Status = model.ReflexStepFailed
-					rec.ErrorCode = authErr.Code
-					rec.Error = authErr.Message
-					return rec
+			resp, execErr := e.ExecuteAction(ctx, caller, iterReq)
+			if execErr != nil {
+				if intentKey != "" {
+					if execErr.Code == "timeout" || execErr.Code == "cancelled" {
+						// Leave intent in dispatched_unverified and surface pending_verification with
+						// incomplete tail coverage so reconnect reconciles without dropping tail items.
+						pend := makePendingForEach(idx, intentKey, "foreach write interrupted after dispatch; verify before retry")
+						earlyReturn = &pend
+						return
+					}
+					_ = e.store.AbortReflexWriteIntent(intentKey)
 				}
-				incomplete = true
-				gaps = append(gaps, fmt.Sprintf("item_failed:%d:%s", idx, authErr.Code))
+				if isRevocationCode(execErr.Code) {
+					setHalt(execErr.Code, true)
+					rec.Status = model.ReflexStepFailed
+					rec.ErrorCode = execErr.Code
+					rec.Error = execErr.Message
+					earlyReturn = &rec
+					return
+				}
+				recordItemFail(idx, execErr.Code, execErr.Message)
 				if policy == model.ReflexStopOnError {
 					rec.Status = model.ReflexStepFailed
-					rec.ErrorCode = authErr.Code
-					rec.Error = authErr.Message
-					return rec
+					rec.ErrorCode = execErr.Code
+					rec.Error = execErr.Message
+					earlyReturn = &rec
 				}
-				continue
+				return
 			}
-			if _, iErr := e.store.BeginWriteIntent(model.WriteIntentRecord{
-				Key:             intentKey,
-				SegmentID:       caller.SegmentID,
-				AttemptID:       caller.AttemptID,
-				OpID:            firstNonEmpty(reqID, runID) + ":" + iterID,
-				TargetID:        iterTarget,
-				Action:          string(cs.op),
-				ExpectedVersion: iterReq.ExpectedVersion,
-				Status:          model.WorkIntentPendingDispatch,
-			}); iErr != nil {
-				if errors.Is(iErr, storage.ErrUnverifiedIntentExists) {
-					rec.WriteIntentKey = e.resolveBlockingIntentKey(string(cs.op), iterTarget, intentKey)
-					rec.Status = model.ReflexStepPendingVerification
-					rec.Retryable = false
-					rec.ErrorCode = "write_unverified"
-					rec.Error = "an unverified write intent already exists for foreach target"
-					return rec
-				}
-				rec.Status = model.ReflexStepFailed
-				rec.ErrorCode = "storage_error"
-				rec.Error = iErr.Error()
-				return rec
-			}
-			if err := e.store.MarkWriteIntentDispatched(intentKey); err != nil {
-				_ = e.store.CancelWriteIntent(intentKey, "mark_dispatched_failed")
-				rec.Status = model.ReflexStepFailed
-				rec.ErrorCode = "storage_error"
-				rec.Error = err.Error()
-				return rec
-			}
-		}
-
-		resp, execErr := e.ExecuteAction(ctx, caller, iterReq)
-		if execErr != nil {
 			if intentKey != "" {
-				if execErr.Code == "timeout" || execErr.Code == "cancelled" {
-					// Leave intent in dispatched_unverified and surface pending_verification so
-					// reconnect reconciles before any retry (V2-74).
-					rec.Status = model.ReflexStepPendingVerification
-					rec.WriteIntentKey = intentKey
-					rec.Retryable = false
-					rec.ErrorCode = "write_unverified"
-					rec.Error = "foreach write interrupted after dispatch; verify before retry"
-					return rec
+				if _, afterHook := e.getReflexHooks(); afterHook != nil {
+					if hookErr := afterHook(ctx, cs.step, intentKey); errors.Is(hookErr, ErrWriteReceiptLost) {
+						pend := makePendingForEach(idx, intentKey, "foreach write receipt lost after dispatch; verify on reconnect before retry")
+						earlyReturn = &pend
+						return
+					}
 				}
-				_ = e.store.CancelWriteIntent(intentKey, execErr.Code)
-			}
-			if isRevocationCode(execErr.Code) {
-				setHalt(execErr.Code, true)
-				rec.Status = model.ReflexStepFailed
-				rec.ErrorCode = execErr.Code
-				rec.Error = execErr.Message
-				return rec
-			}
-			incomplete = true
-			gaps = append(gaps, fmt.Sprintf("item_failed:%d:%s", idx, execErr.Code))
-			if policy == model.ReflexStopOnError {
-				rec.Status = model.ReflexStepFailed
-				rec.ErrorCode = execErr.Code
-				rec.Error = execErr.Message
-				return rec
-			}
-			continue
-		}
-		if intentKey != "" {
-			if _, afterHook := e.getReflexHooks(); afterHook != nil {
-				if hookErr := afterHook(ctx, cs.step, intentKey); errors.Is(hookErr, ErrWriteReceiptLost) {
-					rec.Status = model.ReflexStepPendingVerification
-					rec.WriteIntentKey = intentKey
-					rec.Retryable = false
-					rec.ErrorCode = "write_unverified"
-					rec.Error = "foreach write receipt lost after dispatch; verify on reconnect before retry"
-					return rec
+				_ = e.store.ConfirmWriteIntent(intentKey, summarizeActionEvidence(cs.op, iterTarget, resp.Data))
+			} else {
+				// Enforce shared MaxRecords budget across read-only foreach iterations (V2-75).
+				recCount := 1
+				if itemCov := coverageFromActionData(resp.Data); itemCov != nil && itemCov.ScannedRecords > 0 {
+					recCount = itemCov.ScannedRecords
+				}
+				if _, ok := tracker.consumeRecords(recCount); !ok {
+					incomplete = true
+					gaps = append(gaps, "budget_exceeded:max_records")
+					stopLoop = true
+					return
 				}
 			}
-			_ = e.store.ConfirmWriteIntent(intentKey, summarizeActionEvidence(cs.op, iterTarget, resp.Data))
-		} else {
-			// Enforce shared MaxRecords budget across read-only foreach iterations (V2-75).
-			recCount := 1
-			if itemCov := coverageFromActionData(resp.Data); itemCov != nil && itemCov.ScannedRecords > 0 {
-				recCount = itemCov.ScannedRecords
+			results = append(results, resp.Data)
+			if resp.Changed {
+				rec.Changed = true
 			}
-			if _, ok := tracker.consumeRecords(recCount); !ok {
-				incomplete = true
-				gaps = append(gaps, "budget_exceeded:max_records")
-				break
-			}
+		}()
+
+		if earlyReturn != nil {
+			return *earlyReturn
 		}
-		results = append(results, resp.Data)
-		if resp.Changed {
-			rec.Changed = true
+		if stopLoop {
+			break
 		}
 	}
 
@@ -2215,9 +2373,27 @@ func (e *Engine) executeForEachStep(
 	}
 	setEphemeral(cs.step.ID, results)
 	rec.Coverage = cov
-	rec.Status = model.ReflexStepSucceeded
-	if exposeData {
-		rec.Data = results
+
+	switch {
+	case len(matched) > 0 && len(results) == 0 && failedItems > 0:
+		rec.Status = model.ReflexStepFailed
+		rec.ErrorCode = firstErrCode
+		rec.Error = firstErrMsg
+	case failedItems > 0:
+		// Partial item failure under continue_independent: preserve succeeded items in Data,
+		// surface partial_item_failure so downstream depends_on steps skip safely and run status
+		// reports partial rather than succeeded/incomplete.
+		rec.Status = model.ReflexStepSucceeded
+		rec.ErrorCode = "partial_item_failure"
+		rec.Error = fmt.Sprintf("%d/%d foreach items failed (first: %s)", failedItems, len(matched), firstErrCode)
+		if exposeData {
+			rec.Data = results
+		}
+	default:
+		rec.Status = model.ReflexStepSucceeded
+		if exposeData {
+			rec.Data = results
+		}
 	}
 	return rec
 }
@@ -2548,12 +2724,14 @@ func coverageFromActionData(data any) *model.ReflexCoverage {
 }
 
 func deriveReflexRunStatus(receipts []model.ReflexStepReceipt, ctxErr error, budgetExceeded bool) model.ReflexRunStatus {
-	var succeeded, failed, skipped, pending, incomplete int
+	var succeeded, failed, partialFailed, skipped, pending, incomplete int
 	for _, r := range receipts {
 		switch r.Status {
 		case model.ReflexStepSucceeded:
 			succeeded++
-			if r.Coverage != nil && r.Coverage.Incomplete {
+			if r.Kind == model.ReflexStepKindForEach && r.ErrorCode == "partial_item_failure" {
+				partialFailed++
+			} else if r.Coverage != nil && r.Coverage.Incomplete {
 				incomplete++
 			}
 		case model.ReflexStepFailed:
@@ -2573,11 +2751,14 @@ func deriveReflexRunStatus(receipts []model.ReflexStepReceipt, ctxErr error, bud
 	if budgetExceeded {
 		return model.ReflexRunIncomplete
 	}
-	if incomplete > 0 {
-		return model.ReflexRunIncomplete
-	}
 	if failed > 0 && succeeded > 0 {
 		return model.ReflexRunPartial
+	}
+	if partialFailed > 0 {
+		return model.ReflexRunPartial
+	}
+	if incomplete > 0 {
+		return model.ReflexRunIncomplete
 	}
 	if failed > 0 {
 		return model.ReflexRunFailed
@@ -2653,6 +2834,31 @@ func (e *Engine) GetOrVerifyTemporaryReflexRun(ctx context.Context, caller model
 
 func (e *Engine) reconcileReflexRunRecord(ctx context.Context, caller model.CallerIdentity, rec model.TemporaryReflexRunRecord) model.TemporaryReflexRunRecord {
 	updated := false
+	applyVerified := func(st *model.ReflexStepReceipt, evidence string) {
+		st.Status = model.ReflexStepSucceeded
+		st.Changed = true
+		st.ErrorCode = ""
+		st.Error = ""
+		payload := map[string]any{"verified": true, "evidence": evidence}
+		if st.Coverage != nil {
+			if st.Coverage.MatchedRecords < st.Coverage.TotalKnown {
+				st.Coverage.MatchedRecords++
+			}
+			if st.Coverage.Incomplete {
+				// Preserve incomplete coverage when undispatched tail items remain so
+				// deriveReflexRunStatus reports incomplete rather than full succeeded.
+				st.Coverage.Complete = false
+				payload["incomplete"] = true
+				payload["gaps"] = st.Coverage.Gaps
+			} else if st.Coverage.MatchedRecords >= st.Coverage.TotalKnown {
+				st.Coverage.Complete = true
+			}
+			st.Coverage.Empty = !st.Coverage.Incomplete && st.Coverage.MatchedRecords == 0
+		}
+		st.Data = payload
+		updated = true
+	}
+
 	for i := range rec.Result.Steps {
 		st := &rec.Result.Steps[i]
 		if st.Status != model.ReflexStepPendingVerification || st.WriteIntentKey == "" {
@@ -2663,23 +2869,13 @@ func (e *Engine) reconcileReflexRunRecord(ctx context.Context, caller model.Call
 			continue
 		}
 		if intent.Status == model.WorkIntentConfirmed {
-			st.Status = model.ReflexStepSucceeded
-			st.Changed = true
-			st.ErrorCode = ""
-			st.Error = ""
-			st.Data = map[string]any{"verified": true, "evidence": intent.Evidence}
-			updated = true
+			applyVerified(st, intent.Evidence)
 			continue
 		}
 		if intent.Status == model.WorkIntentDispatchedUnverified {
 			if verified, evidence := e.verifyPendingWriteIntent(ctx, caller, intent); verified {
 				_ = e.store.ConfirmWriteIntent(intent.Key, evidence)
-				st.Status = model.ReflexStepSucceeded
-				st.Changed = true
-				st.ErrorCode = ""
-				st.Error = ""
-				st.Data = map[string]any{"verified": true, "evidence": evidence}
-				updated = true
+				applyVerified(st, evidence)
 			}
 		}
 	}
@@ -2977,8 +3173,9 @@ func (e *Engine) resolveBlockingIntentKey(action, targetID, fallbackKey string) 
 
 // preAuthorizeReflexStep mirrors ExecuteAction's exact target-scope resolution
 // (task.list params.workspace, authoritative task workspace, unbound task guard,
-// and reminder.ack trigger -> reminderID mapping) so dry-run, single mutating steps,
-// and foreach mutations enforce identical authorization before any write intent is recorded.
+// capability auth context resolution, and reminder.ack trigger -> reminderID mapping)
+// so dry-run, single mutating steps, and foreach mutations enforce identical
+// authorization before any write intent is recorded.
 func (e *Engine) preAuthorizeReflexStep(
 	ctx context.Context,
 	caller model.CallerIdentity,
@@ -3036,6 +3233,24 @@ func (e *Engine) preAuthorizeReflexStep(
 	}
 
 	authTargetID := targetID
+	if spec.Object == "app" {
+		var capAuthErr *ActionExecError
+		authTargetID, targetWS, capAuthErr = e.resolveCapabilityAuthContext(
+			caller,
+			model.ActionInvokeRequest{
+				Action:    spec.Name,
+				TargetID:  targetID,
+				Workspace: targetWS,
+				Params:    rawParams,
+			},
+			targetID,
+			targetWS,
+		)
+		if capAuthErr != nil {
+			return capAuthErr
+		}
+	}
+
 	if spec.Name == model.ActionReminderAck && targetID != "" &&
 		(caller.Kind == model.CallerAppView || caller.Kind == model.CallerReflexRule) &&
 		len(caller.AllowedObjects) > 0 && !slices.Contains(caller.AllowedObjects, targetID) {
