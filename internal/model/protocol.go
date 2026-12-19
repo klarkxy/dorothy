@@ -90,6 +90,8 @@ const (
 	EventMemoryChanged        EventKind = "memory_changed"
 	EventReminderChanged      EventKind = "reminder_changed"
 	EventReminderNotification EventKind = "reminder_notification"
+	EventReflexRuleChanged      EventKind = "reflex_rule_changed"
+	EventReflexNotification     EventKind = "reflex_notification"
 	EventConfigChanged          EventKind = "config_changed"
 	EventAgentsUpdated          EventKind = "agents_updated"
 	EventBranchHeadChanged      EventKind = "branch_head_changed"
@@ -117,6 +119,8 @@ type Event struct {
 	Status              *RuntimeStatus          `json:"status,omitempty"`
 	Reminder            *Reminder               `json:"reminder,omitempty"`
 	Trigger             *ReminderTrigger        `json:"trigger,omitempty"`
+	ReflexRule          *ReflexRule             `json:"reflex_rule,omitempty"`
+	ReflexRun           *ReflexRuleRun          `json:"reflex_run,omitempty"`
 	Config              *AppConfig              `json:"config,omitempty"`
 	Agents              []DiscoveredAgent       `json:"agents,omitempty"`
 	BranchChange        *BranchHeadChange       `json:"branch_change,omitempty"`

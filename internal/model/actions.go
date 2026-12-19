@@ -73,18 +73,31 @@ const (
 	ActionNotificationAck  ActionName = "notification.ack"
 	ActionBrowserAction    ActionName = "browser.action"
 	ActionSegmentRotate    ActionName = "segment.rotate"
-	ActionDreamTrigger     ActionName = "dream.trigger"
-	ActionDreamCandidate   ActionName = "dream.candidate"
-	ActionAppList          ActionName = "app.list"
-	ActionAppRegister      ActionName = "app.register"
-	ActionAppRemove        ActionName = "app.remove"
-	ActionAppProbe         ActionName = "app.probe"
-	ActionAppRevoke        ActionName = "app.revoke"
-	ActionAppInvoke        ActionName = "app.invoke"
-	ActionAppRefresh       ActionName = "app.refresh"
-	ActionAppWatch         ActionName = "app.watch"
-	ActionAppWatchList     ActionName = "app.watch.list"
-	ActionAppEvent         ActionName = "app.event"
+	ActionDreamTrigger        ActionName = "dream.trigger"
+	ActionDreamCandidate      ActionName = "dream.candidate"
+	ActionReflexList          ActionName = "reflex.list"
+	ActionReflexSave          ActionName = "reflex.save"
+	ActionReflexTestRun       ActionName = "reflex.test_run"
+	ActionReflexEnable        ActionName = "reflex.enable"
+	ActionReflexUpdate        ActionName = "reflex.update"
+	ActionReflexPause         ActionName = "reflex.pause"
+	ActionReflexResume        ActionName = "reflex.resume"
+	ActionReflexRollback      ActionName = "reflex.rollback"
+	ActionReflexRevoke        ActionName = "reflex.revoke"
+	ActionReflexRuns          ActionName = "reflex.runs"
+	ActionReflexCandidateList ActionName = "reflex.candidate.list"
+	ActionReflexCandidateAdd  ActionName = "reflex.candidate.add"
+	ActionReflexGrantManage   ActionName = "reflex.grant.manage"
+	ActionAppList             ActionName = "app.list"
+	ActionAppRegister         ActionName = "app.register"
+	ActionAppRemove           ActionName = "app.remove"
+	ActionAppProbe            ActionName = "app.probe"
+	ActionAppRevoke           ActionName = "app.revoke"
+	ActionAppInvoke           ActionName = "app.invoke"
+	ActionAppRefresh          ActionName = "app.refresh"
+	ActionAppWatch            ActionName = "app.watch"
+	ActionAppWatchList        ActionName = "app.watch.list"
+	ActionAppEvent            ActionName = "app.event"
 )
 
 type RetryClass string
@@ -153,6 +166,19 @@ var builtinActions = []ActionSpec{
 	{Name: ActionSegmentRotate, Object: "segment", Summary: "Seal or mark the active segment for rotation", CLIUsage: "doro segment rotate [--reason <r>] [--force]", HTTPMethod: "POST", HTTPPath: "/v1/segment/rotate", Mutating: true, Composable: false, Retry: RetryIdempotentWrite},
 	{Name: ActionDreamTrigger, Object: "dream", Summary: "Trigger a read-only dream reflection pass", CLIUsage: "doro dream trigger", HTTPMethod: "POST", HTTPPath: "/v1/dream/trigger", Mutating: true, Composable: false, Retry: RetryNonIdempotent},
 	{Name: ActionDreamCandidate, Object: "dream", Summary: "Submit cognition or reflex candidates from a dream segment", HTTPMethod: "POST", HTTPPath: "/v1/dream/candidates", Mutating: true, Composable: true, Retry: RetryNonIdempotent},
+	{Name: ActionReflexList, Object: "reflex", Summary: "List persistent reflex rules", CLIUsage: "doro reflex list [--all]", HTTPMethod: "GET", HTTPPath: "/v1/reflex/rules", Mutating: false, Composable: false, Retry: RetryIdempotentRead, ResultLimit: 200},
+	{Name: ActionReflexSave, Object: "reflex", Summary: "Save an eligible temporary reflex pipeline as a draft persistent rule", CLIUsage: "doro reflex save (--file <path> | --json-stdin | --stdin)", HTTPMethod: "POST", HTTPPath: "/v1/reflex/rules", Mutating: true, Composable: false, Retry: RetryNonIdempotent},
+	{Name: ActionReflexTestRun, Object: "reflex", Summary: "Dry-run a persistent reflex rule or candidate with zero side effects", CLIUsage: "doro reflex test-run --id <id>", HTTPMethod: "POST", HTTPPath: "/v1/reflex/rules/{id}/test-run", Mutating: false, Composable: false, Retry: RetryIdempotentRead},
+	{Name: ActionReflexEnable, Object: "reflex", Summary: "Enable a persistent reflex rule after verifying live owner grant and scope", CLIUsage: "doro reflex enable --id <id> [--grant <grant-id>]", HTTPMethod: "POST", HTTPPath: "/v1/reflex/rules/{id}/enable", Mutating: true, Composable: false, Retry: RetryIdempotentWrite},
+	{Name: ActionReflexUpdate, Object: "reflex", Summary: "Create a new monotonic version of a persistent reflex rule", CLIUsage: "doro reflex update --id <id> (--file <path> | --json-stdin | --stdin)", HTTPMethod: "POST", HTTPPath: "/v1/reflex/rules/{id}/update", Mutating: true, Composable: false, Retry: RetryNonIdempotent},
+	{Name: ActionReflexPause, Object: "reflex", Summary: "Pause an enabled persistent reflex rule immediately", CLIUsage: "doro reflex pause --id <id>", HTTPMethod: "POST", HTTPPath: "/v1/reflex/rules/{id}/pause", Mutating: true, Composable: false, Retry: RetryIdempotentWrite},
+	{Name: ActionReflexResume, Object: "reflex", Summary: "Resume a paused persistent reflex rule after re-verifying live grant", CLIUsage: "doro reflex resume --id <id>", HTTPMethod: "POST", HTTPPath: "/v1/reflex/rules/{id}/resume", Mutating: true, Composable: false, Retry: RetryIdempotentWrite},
+	{Name: ActionReflexRollback, Object: "reflex", Summary: "Roll back a persistent reflex rule to a prior version as a new revision", CLIUsage: "doro reflex rollback --id <id> --version <n>", HTTPMethod: "POST", HTTPPath: "/v1/reflex/rules/{id}/rollback", Mutating: true, Composable: false, Retry: RetryNonIdempotent},
+	{Name: ActionReflexRevoke, Object: "reflex", Summary: "Permanently revoke a persistent reflex rule", CLIUsage: "doro reflex revoke --id <id>", HTTPMethod: "POST", HTTPPath: "/v1/reflex/rules/{id}/revoke", Mutating: true, Composable: false, Retry: RetryIdempotentWrite},
+	{Name: ActionReflexRuns, Object: "reflex", Summary: "List durable execution ledger records for persistent reflex rules", CLIUsage: "doro reflex runs [--rule <id>]", HTTPMethod: "GET", HTTPPath: "/v1/reflex/runs", Mutating: false, Composable: false, Retry: RetryIdempotentRead, ResultLimit: 200},
+	{Name: ActionReflexCandidateList, Object: "reflex", Summary: "List isolated persistent reflex candidates", CLIUsage: "doro reflex candidate list", HTTPMethod: "GET", HTTPPath: "/v1/reflex/candidates", Mutating: false, Composable: false, Retry: RetryIdempotentRead, ResultLimit: 200},
+	{Name: ActionReflexCandidateAdd, Object: "reflex", Summary: "Propose an isolated persistent reflex candidate without scheduling privileges", CLIUsage: "doro reflex candidate add (--file <path> | --json-stdin | --stdin)", HTTPMethod: "POST", HTTPPath: "/v1/reflex/candidates", Mutating: true, Composable: false, Retry: RetryNonIdempotent},
+	{Name: ActionReflexGrantManage, Object: "reflex", Summary: "Create, narrow, or revoke durable owner authorization grants for persistent reflex rules", CLIUsage: "doro reflex grant <list|add|narrow|revoke>", HTTPMethod: "POST", HTTPPath: "/v1/reflex/grants", Mutating: true, Composable: false, Retry: RetryNonIdempotent},
 	{Name: ActionAppList, Object: "app", Summary: "List explicitly registered external CLI/MCP capability connections and managed operations", CLIUsage: "doro app list [--all]", HTTPMethod: "GET", HTTPPath: "/v1/apps", Mutating: false, Composable: true, Retry: RetryIdempotentRead, ResultLimit: 200},
 	{Name: ActionAppRegister, Object: "app", Summary: "Register or update an explicit CLI, standard MCP, or external page capability connection", CLIUsage: "doro app register (--json-stdin | --file <path>)", HTTPMethod: "POST", HTTPPath: "/v1/apps/register", Mutating: true, Composable: false, Retry: RetryIdempotentWrite},
 	{Name: ActionAppRemove, Object: "app", Summary: "Disconnect and remove a managed capability connection without killing external user services", CLIUsage: "doro app remove <connection>", HTTPMethod: "POST", HTTPPath: "/v1/apps/{name}/remove", Mutating: true, Composable: false, Retry: RetryIdempotentWrite},
@@ -273,6 +299,7 @@ func DefaultSegmentScope(role SegmentRole, workspace, taskID string) SegmentScop
 				ActionBranchList, ActionNotificationList,
 				ActionTaskList, ActionTaskCreate, ActionTaskGet, ActionTaskUpdate, ActionTaskReport, ActionTaskComplete, ActionTaskCancel,
 				ActionBrowserAction, ActionSegmentRotate, ActionDreamTrigger,
+				ActionReflexList, ActionReflexRuns, ActionReflexTestRun, ActionReflexCandidateList, ActionReflexCandidateAdd,
 				ActionAppList, ActionAppProbe, ActionAppInvoke, ActionAppRefresh, ActionAppWatchList,
 			},
 		}
@@ -288,6 +315,7 @@ func DefaultSegmentScope(role SegmentRole, workspace, taskID string) SegmentScop
 				ActionWorkspaceList, ActionWorkspaceGet, ActionBranchList,
 				ActionTaskList, ActionTaskCreate, ActionTaskGet, ActionTaskUpdate, ActionTaskReport, ActionTaskComplete,
 				ActionBrowserAction, ActionSegmentRotate,
+				ActionReflexCandidateAdd,
 				ActionAppList, ActionAppProbe, ActionAppInvoke, ActionAppRefresh, ActionAppWatchList,
 			},
 		}
@@ -301,6 +329,7 @@ func DefaultSegmentScope(role SegmentRole, workspace, taskID string) SegmentScop
 				ActionAgreementList, ActionCognitionList,
 				ActionWorkspaceGet,
 				ActionTaskList, ActionTaskGet, ActionTaskReport,
+				ActionReflexCandidateAdd,
 				ActionAppList,
 			},
 		}
@@ -312,6 +341,7 @@ func DefaultSegmentScope(role SegmentRole, workspace, taskID string) SegmentScop
 				ActionHistoryRecent, ActionHistorySearch, ActionHistoryGet,
 				ActionAgreementList, ActionCognitionList, ActionCognitionHistory,
 				ActionDreamCandidate,
+				ActionReflexCandidateAdd,
 			},
 		}
 	default:
