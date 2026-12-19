@@ -69,6 +69,7 @@ Commands:
   doro history recent [--limit N]
   doro history search <query> [--limit N]
   doro history get <msg-id>
+  doro history read --segment <id>
 
   doro reminder list [--all]
   doro reminder add (--when <time> | --cron <expr>) [--tz <iana>] [--missed-policy coalesce|skip|catch_up] (--text <text> | --stdin | --file <path> | --json-stdin)
@@ -89,6 +90,17 @@ Commands:
   doro browser eval (--script <js> | --stdin | --file <path>)
   doro browser close
 
+  doro segment list
+  doro segment tree
+  doro segment read --segment <id>
+  doro segment fork [--parent <id>] [--branch <ref>] [--role <branch|task>] [--brief <text>]
+  doro segment message --segment <id> (--text <text> | --stdin | --file <path>) [--expected-version <v>]
+  doro segment steer --segment <id> (--text <text> | --stdin | --file <path>) [--interrupt]
+  doro segment takeover --segment <id> --expected-version <v> [--reason <r>]
+  doro segment release --segment <id> --expected-version <v> [--note <n>]
+  doro segment pause|resume|cancel --segment <id> [--expected-version <v>] [--reason <r>]
+  doro segment seal --segment <id> [--summary <s>]
+  doro segment merge --segment <id> [--target <ref>]
   doro segment rotate [--reason <r>] [--force]
   doro dream trigger
 
@@ -408,7 +420,7 @@ func dispatch(ctx context.Context, cmd string, args []string, global ClientConfi
 	case "browser":
 		return handleBrowser(ctx, args, global, stdin, stdout, stderr)
 	case "segment":
-		return handleSegment(ctx, args, global, stdout, stderr)
+		return handleSegmentCmd(ctx, args, global, stdin, stdout, stderr)
 	case "dream":
 		return handleDream(ctx, args, global, stdout, stderr)
 	case "batch":
@@ -770,6 +782,9 @@ func handleHistory(ctx context.Context, args []string, global ClientConfig, stdo
 			return usageErr(stderr, err)
 		}
 		return callAndPrint(ctx, global, http.MethodGet, "/v1/history/msg/"+url.PathEscape(id), nil, stdout, stderr)
+
+	case "read":
+		return handleHistoryReadSegment(ctx, rest, global, stdout, stderr)
 
 	default:
 		return usageErr(stderr, fmt.Errorf("unknown history subcommand %q", sub))
@@ -1165,34 +1180,6 @@ func handleBrowser(ctx context.Context, args []string, global ClientConfig, stdi
 	}
 
 	return callAndPrint(ctx, global, http.MethodPost, "/v1/browser/action", req, stdout, stderr)
-}
-
-func handleSegment(ctx context.Context, args []string, global ClientConfig, stdout, stderr io.Writer) int {
-	if len(args) == 0 {
-		return usageErr(stderr, errors.New("segment requires a subcommand: rotate"))
-	}
-	sub := args[0]
-	rest := args[1:]
-	if sub != "rotate" {
-		return usageErr(stderr, fmt.Errorf("unknown segment subcommand %q", sub))
-	}
-
-	pf, help, err := parseFlags(rest, map[string]bool{"force": true}, map[string]bool{"reason": true}, &global)
-	if err != nil {
-		return usageErr(stderr, err)
-	}
-	if help {
-		_, _ = io.WriteString(stdout, helpText)
-		return 0
-	}
-	if len(pf.positionals) > 0 {
-		return usageErr(stderr, fmt.Errorf("unexpected arguments for segment rotate: %v", pf.positionals))
-	}
-	body := model.RotateRequest{
-		Reason: pf.strVal("reason"),
-		Force:  pf.boolVal("force"),
-	}
-	return callAndPrint(ctx, global, http.MethodPost, "/v1/segment/rotate", body, stdout, stderr)
 }
 
 func handleDream(ctx context.Context, args []string, global ClientConfig, stdout, stderr io.Writer) int {

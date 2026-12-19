@@ -98,6 +98,9 @@ const (
 	EventWorkspaceChanged       EventKind = "workspace_changed"
 	EventTaskChanged            EventKind = "task_changed"
 	EventNotificationPending    EventKind = "notification_pending"
+	EventSegmentChanged         EventKind = "segment_changed"
+	EventSegmentControlChanged  EventKind = "segment_control_changed"
+	EventSegmentSteered         EventKind = "segment_steered"
 	EventCapabilityChanged      EventKind = "capability_changed"
 	EventCapabilityNotification EventKind = "capability_notification"
 	EventError                  EventKind = "error"
@@ -126,6 +129,8 @@ type Event struct {
 	BranchChange        *BranchHeadChange       `json:"branch_change,omitempty"`
 	Workspace           *Workspace              `json:"workspace,omitempty"`
 	Task                *ManagedTask            `json:"task,omitempty"`
+	Segment             *SegmentNode            `json:"segment,omitempty"`
+	Steer               *SteerEntry             `json:"steer,omitempty"`
 	PendingNotification *PendingNotification    `json:"pending_notification,omitempty"`
 	Capability          *CapabilityEventPayload `json:"capability,omitempty"`
 	Error               string                  `json:"error,omitempty"`
