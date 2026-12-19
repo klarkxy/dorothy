@@ -146,6 +146,13 @@ type State struct {
 	// Window controls for frameless header
 	windowControls *WindowControls
 
+	// Side App WebView container & navigation shell (P2-14)
+	sidebar                  *SidebarManager
+	chatFollowEnd            bool
+	chatScrollSavedRow       int
+	restoreChatScrollPending bool
+	restoreComposerFocus     bool
+
 	// mygo widget state
 	chatList       ui.ListState
 	md             markdown.Options
@@ -171,6 +178,9 @@ func NewState(bridge CoreBridge) *State {
 		addressInput:       model.DefaultAddress,
 		personaInput:       persona.DefaultPersona,
 		reminderWhenInput:  "+30m",
+		sidebar:            NewSidebarManager(UnavailableWebViewBackend{}),
+		chatFollowEnd:      true,
+		chatScrollSavedRow: -1,
 		deepView:           newDeepViewStore(),
 		md: markdown.Options{
 			WrapCode: true,
@@ -196,6 +206,72 @@ func NewStateFromSnapshot(snap model.StateSnapshot, view OverlayKind) *State {
 		st.SetOverlay(view)
 	}
 	return st
+}
+
+// Sidebar returns the side App container & WebView navigation manager.
+func (s *State) Sidebar() *SidebarManager {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.sidebar == nil {
+		s.sidebar = NewSidebarManager(UnavailableWebViewBackend{})
+	}
+	return s.sidebar
+}
+
+// SetWebViewBackend binds the host WebView backend used for side App containers.
+func (s *State) SetWebViewBackend(backend WebViewBackend) {
+	s.Sidebar().SetBackend(backend)
+}
+
+// OpenSideApp opens (or switches to) a side App using a sanitized projection of
+// the current Core state without exposing global IPC credentials.
+func (s *State) OpenSideApp(appID string) (*SideAppSnapshot, error) {
+	s.mu.Lock()
+	proj := s.sanitizedViewProjectionLocked()
+	dark := strings.EqualFold(strings.TrimSpace(s.config.Theme), "dark")
+	sb := s.sidebar
+	if sb == nil {
+		sb = NewSidebarManager(UnavailableWebViewBackend{})
+		s.sidebar = sb
+	}
+	s.mu.Unlock()
+	return sb.OpenApp(appID, proj, dark)
+}
+
+// RefreshSideApp refreshes an open side App view without waking the Agent.
+func (s *State) RefreshSideApp(appID string) (*SideAppSnapshot, error) {
+	s.mu.Lock()
+	proj := s.sanitizedViewProjectionLocked()
+	dark := strings.EqualFold(strings.TrimSpace(s.config.Theme), "dark")
+	sb := s.sidebar
+	s.mu.Unlock()
+	if sb == nil {
+		return nil, ErrViewNotFound
+	}
+	return sb.RefreshApp(appID, proj, dark)
+}
+
+// BackToChatFromSide returns from the narrow-screen side App view to the main
+// conversation while preserving draft, attachments, scroll position, and focus.
+func (s *State) BackToChatFromSide() {
+	s.mu.Lock()
+	s.restoreChatScrollPending = true
+	s.restoreComposerFocus = true
+	sb := s.sidebar
+	s.mu.Unlock()
+	if sb != nil {
+		sb.BackToChat()
+	}
+}
+
+// Shutdown releases all host-managed side WebView instances and revokes channels.
+func (s *State) Shutdown() {
+	s.mu.Lock()
+	sb := s.sidebar
+	s.mu.Unlock()
+	if sb != nil {
+		sb.CloseAll()
+	}
 }
 
 // SetWindowControls wires the host window actions for the frameless header bar.

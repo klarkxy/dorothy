@@ -97,8 +97,11 @@ func Run(bridge CoreBridge, opts RunOptions) error {
 		}
 
 		st.SetWindowControls(&WindowControls{
-			Minimize: win.Minimize,
-			Close:    win.Close,
+			Minimize:   win.Minimize,
+			Close:      win.Close,
+			Resize:     win.SetSize,
+			Size:       win.Size,
+			Invalidate: win.Invalidate,
 			PickImages: func(onPick func([]string)) {
 				pickAsync(mygo.OpenDialogOptions{
 					Title:    "选择图片",
@@ -125,6 +128,12 @@ func Run(bridge CoreBridge, opts RunOptions) error {
 				}, onPick)
 			},
 		})
+		if opts.WebViewBackend != nil {
+			st.SetWebViewBackend(opts.WebViewBackend)
+		} else {
+			st.SetWebViewBackend(NewMyGoWebViewBackend(win, opts.DisableWebView))
+		}
+		st.Sidebar().SetInvalidateHook(win.Invalidate)
 
 		trayMenu := mygo.NewMenu([]*mygo.MenuItem{
 			{
@@ -210,6 +219,7 @@ func Run(bridge CoreBridge, opts RunOptions) error {
 				if unsub != nil {
 					unsub()
 				}
+				st.Shutdown()
 				if tray != nil {
 					tray.Destroy()
 				}
