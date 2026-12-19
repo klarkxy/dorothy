@@ -49,17 +49,27 @@ var (
 	bucketQueue            = []byte("queue")
 	bucketIntents          = []byte("intents")
 	bucketReflexRuns       = []byte("reflex_runs")
+	bucketReflexGrants     = []byte("reflex_grants")
+	bucketReflexCandidates = []byte("reflex_candidates")
+	bucketReflexRules      = []byte("reflex_rules")
+	bucketReflexRuleRuns   = []byte("reflex_rule_runs")
+	bucketReflexJudgments  = []byte("reflex_judgments")
 	bucketSegment          = []byte("segment")
 	bucketDream            = []byte("dream")
 	bucketMeta             = []byte("meta")
 	bucketCapabilities     = []byte("capabilities")
 	bucketCapabilityWaits  = []byte("capability_waits")
 
-	keySeqAgreement = []byte("seq:agreement")
-	keySeqCognition = []byte("seq:cognition")
-	keySeqReminder  = []byte("seq:reminder")
-	keySeqQueue     = []byte("seq:queue")
-	keySeqSegment   = []byte("seq:segment")
+	keySeqAgreement       = []byte("seq:agreement")
+	keySeqCognition       = []byte("seq:cognition")
+	keySeqReminder        = []byte("seq:reminder")
+	keySeqQueue           = []byte("seq:queue")
+	keySeqSegment         = []byte("seq:segment")
+	keySeqReflexGrant     = []byte("seq:reflex_grant")
+	keySeqReflexCandidate = []byte("seq:reflex_candidate")
+	keySeqReflexRule      = []byte("seq:reflex_rule")
+	keySeqReflexRuleRun   = []byte("seq:reflex_rule_run")
+	keySeqReflexJudgment  = []byte("seq:reflex_judgment")
 
 	keySegmentCurrent = []byte("current")
 	keyDreamState     = []byte("state")
@@ -73,6 +83,11 @@ var allBuckets = [][]byte{
 	bucketQueue,
 	bucketIntents,
 	bucketReflexRuns,
+	bucketReflexGrants,
+	bucketReflexCandidates,
+	bucketReflexRules,
+	bucketReflexRuleRuns,
+	bucketReflexJudgments,
 	bucketSegment,
 	bucketDream,
 	bucketMeta,
