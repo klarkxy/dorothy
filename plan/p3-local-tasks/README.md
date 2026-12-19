@@ -77,7 +77,7 @@
 
 把底座收紧到仅支持一个活跃轮次时明确显示排队。开发期记录测试并发峰值、响应时点、进程/轮次计数；真实容量与性能待实测。
 
-沿用[sessions.md](../p2-app-runtime/sessions.md)、[runtime.md](../p2-app-runtime/runtime.md)。
+沿用[sessions.md](../p2-app-runtime/sessions.md)、[Life Loop](../p2-app-runtime/runtime.md)。
 
 ### P3-03 · 让长任务让出执行资源并按票据恢复
 
@@ -91,7 +91,7 @@
 
 在登记前后、唤醒前后分别重启。已取消等待不复活，过期结果只作为证据，记录票据和轮次计数。
 
-沿用[runtime.md](../p2-app-runtime/runtime.md)、[reflex.md](../p2-app-runtime/reflex.md)、[segments.md](../p2-app-runtime/segments.md)。
+沿用[Life Loop](../p2-app-runtime/runtime.md)、[reflex.md](../p2-app-runtime/reflex.md)、[segments.md](../p2-app-runtime/segments.md)。
 
 ### P3-04 · 隔离并发写入，绑定工作副本与产物
 
