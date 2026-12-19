@@ -231,6 +231,13 @@ func (e *Engine) deliverTurn(ctx context.Context, triggerKind, msgID, text strin
 		if prevSegID != "" && prevSegID != newSegID && e.auth != nil {
 			e.auth.SealSegment(prevSegID)
 		}
+		if _, _, brErr := e.AdvanceBranchHead(model.BranchAdvanceRequest{
+			BranchRef:    "main",
+			NewSegmentID: newSegID,
+			Reason:       reason,
+		}); brErr != nil {
+			e.emitError(fmt.Sprintf("advance main branch head to %s: %v", newSegID, brErr))
+		}
 		isFreshSegment = true
 
 		// Record a segment divider only when rotating after at least one prior segment.

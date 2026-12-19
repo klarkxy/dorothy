@@ -1,6 +1,6 @@
 # 单 Core、多客户端与工作空间
 
-[阶段 2 总览](README.md) · [生命循环](runtime.md) · [段拓扑与作用域](sessions.md) · [业务操作](operations.md) · [任务与看板](tasks.md) · [失败接手](handoff.md) · [验证](validation.md)
+[阶段 2 总览](README.md) · [Life Loop](runtime.md) · [段拓扑与作用域](sessions.md) · [业务操作](operations.md) · [任务与看板](tasks.md) · [失败接手](handoff.md) · [验证](validation.md)
 
 **主人可以一直只用主对话。** 说「看看 Dorothy 项目还剩什么」时，Dot 根据已关联的仓库和工作记录找到项目。想直接参与时，主人可以在另一个终端切入同一个项目分支段或任务分叉段，查看任务和修改进度。日常使用不要求先建项目、选段号或分配机器。
 

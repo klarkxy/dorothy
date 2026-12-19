@@ -22,14 +22,22 @@ const helpText = `Tip: For text containing quotes, newlines, backslashes, or JSO
 doro - Dorothy Core CLI (localhost HTTP IPC)
 
 Global Flags:
-  --data-dir <dir>   Dorothy data directory (default: $DORO_HOME, $DOROTHY_HOME, or ~/.dorothy)
-  --addr <url>       Override Core IPC address (default: $DORO_ADDR or <data-dir>/ipc.json)
-  --token <token>    Override Bearer token (default: $DORO_TOKEN or <data-dir>/ipc.json)
-  -h, --help         Show this help message
+  --data-dir <dir>         Dorothy data directory (default: $DORO_HOME, $DOROTHY_HOME, or ~/.dorothy)
+  --addr <url>             Override Core IPC address (default: $DORO_ADDR or <data-dir>/ipc.json)
+  --token <token>          Override Bearer token (default: $DORO_TOKEN or <data-dir>/ipc.json)
+  --workspace <ws-id>      Target workspace ID header (X-Doro-Workspace)
+  --client-id <id>         Stable local client ID for idempotency/tracking (X-Doro-Client-ID)
+  --request-id <id>        Idempotent request key paired with --client-id (X-Doro-Request-ID)
+  --expected-version <n>   Optimistic lock version for updates (X-Doro-Expected-Version)
+  -h, --help               Show this help message
 
 Commands:
   doro serve
   doro status
+  doro clients
+  doro events [--after-seq N] [--limit N] [--branch <ref>] [--segment <id>] [--instance-id <id>]
+  doro notifications list [--all]
+  doro notifications ack --id <id>
   doro actions
   doro config get
   doro config set [--theme <t>] [--font-size <n>] [--address <a>] [--harness <h>] [--model <m>] [--effort <e>]
@@ -37,6 +45,17 @@ Commands:
   doro settings
   doro message (--text <text> | --stdin | --file <path>)
   doro message withdraw --id <msg-id>
+  doro workspace list
+  doro workspace get --id <ws-id>
+  doro workspace resolve --path <dir> [--name <name>] [--repo-hint <hint>]
+  doro branch list
+  doro task list [--workspace <ws-id>]
+  doro task create --title <title> [--workspace <ws-id>] [--path <dir>] [--branch <ref>]
+  doro task get --id <task-id>
+  doro task update --id <task-id> [--expected-version <n>] [--title <t>] [--status <s>] [--note <n>] [--evidence <e>]
+  doro task report --id <task-id> [--expected-version <n>] --note <n> [--evidence <e>]
+  doro task complete --id <task-id> [--expected-version <n>]
+  doro task cancel --id <task-id> [--expected-version <n>]
   doro agreement list [--all]
   doro agreement add --source-msg <id> (--text <text> | --stdin | --file <path> | --json-stdin)
   doro agreement remove --id <id>
@@ -72,6 +91,24 @@ Commands:
 
   doro segment rotate [--reason <r>] [--force]
   doro dream trigger
+
+  doro batch (--file <path> | --json-stdin | --stdin) [--request-id <id>] [--continue-independent] [--dry-run]
+  doro reflex run (--file <path> | --json-stdin | --stdin) [--request-id <id>] [--continue-independent] [--dry-run]
+  doro reflex status --request-id <id>
+  doro reflex list [--all]
+  doro reflex show --id <rule-id>
+  doro reflex save (--file <path> | --json-stdin | --stdin)
+  doro reflex test-run --id <rule-id> [--grant <grant-id>] [--file <path> | --json-stdin]
+  doro reflex enable --id <rule-id> [--grant <grant-id>]
+  doro reflex update --id <rule-id> (--file <path> | --json-stdin | --stdin)
+  doro reflex pause|resume|revoke --id <rule-id> [--reason <r>]
+  doro reflex rollback --id <rule-id> --version <n> [--reason <r>]
+  doro reflex runs [--rule <rule-id>]
+  doro reflex candidate (list | add | test-run | promote) ...
+  doro reflex grant (list | add | narrow | revoke) ...
+  doro reflex emit (--file <path> | --json-stdin | --stdin)
+  doro reflex judgments [--rule <rule-id>]
+  doro task list [--workspace <ws>] [--status <s>] [--page <n>] [--page-size <n>]
 
   doro app list [--all]
   doro app register (--json-stdin | --file <path>)
@@ -374,6 +411,10 @@ func dispatch(ctx context.Context, cmd string, args []string, global ClientConfi
 		return handleSegment(ctx, args, global, stdout, stderr)
 	case "dream":
 		return handleDream(ctx, args, global, stdout, stderr)
+	case "batch":
+		return handleBatch(ctx, args, global, stdin, stdout, stderr)
+	case "reflex":
+		return handleReflex(ctx, args, global, stdin, stdout, stderr)
 	case "app":
 		return handleApp(ctx, args, global, stdin, stdout, stderr)
 	default:
@@ -833,7 +874,7 @@ func handleReminder(ctx context.Context, args []string, global ClientConfig, std
 		return callAndPrint(ctx, global, http.MethodPost, "/v1/reminders/"+url.PathEscape(id)+"/"+sub, nil, stdout, stderr)
 
 	case "triggers":
-		pf, help, err := parseFlags(rest, map[string]bool{"pending-view": true}, map[string]bool{"reminder": true, "id": true}, &global)
+		pf, help, err := parseFlags(rest, map[string]bool{"pending-view": true}, map[string]bool{"reminder": true, "id": true, "limit": true}, &global)
 		if err != nil {
 			return usageErr(stderr, err)
 		}
@@ -854,6 +895,13 @@ func handleReminder(ctx context.Context, args []string, global ClientConfig, std
 		}
 		if pf.boolVal("pending-view") {
 			params.Set("pending_view", "true")
+		}
+		if pf.has("limit") {
+			limit, err := parsePositiveInt(pf.strVal("limit"), "limit")
+			if err != nil {
+				return usageErr(stderr, err)
+			}
+			params.Set("limit", strconv.Itoa(limit))
 		}
 		path := "/v1/reminders/triggers"
 		if encoded := params.Encode(); encoded != "" {
