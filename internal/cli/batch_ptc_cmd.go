@@ -38,6 +38,9 @@ func handleReflex(ctx context.Context, args []string, global ClientConfig, stdin
 		}
 		reqID := strings.TrimSpace(pf.strVal("request-id"))
 		if reqID == "" {
+			reqID = strings.TrimSpace(global.RequestID)
+		}
+		if reqID == "" {
 			reqID = strings.TrimSpace(pf.strVal("id"))
 		}
 		if reqID == "" && len(pf.positionals) == 1 {
@@ -100,6 +103,8 @@ func runTemporaryReflexCLI(ctx context.Context, args []string, defaultMode model
 
 	if pf.has("request-id") {
 		req.RequestID = strings.TrimSpace(pf.strVal("request-id"))
+	} else if strings.TrimSpace(global.RequestID) != "" {
+		req.RequestID = strings.TrimSpace(global.RequestID)
 	}
 	if pf.boolVal("dry-run") {
 		req.DryRun = true
