@@ -109,32 +109,44 @@ func (e *Engine) resolveCapabilityAuthContext(
 
 	connName := ""
 	opName := ""
+	cleanTarget := strings.TrimSpace(targetID)
 
 	switch req.Action {
 	case model.ActionAppRemove, model.ActionAppProbe:
-		connName = strings.ToLower(strings.TrimSpace(targetID))
+		connName = strings.ToLower(cleanTarget)
+		targetID = connName
 	case model.ActionAppRevoke, model.ActionAppInvoke, model.ActionAppRefresh:
-		if strings.Contains(targetID, "/") {
-			c, o, _ := strings.Cut(targetID, "/")
+		if cleanTarget != "" {
+			c, o := splitCapabilityTarget(cleanTarget)
 			connName = strings.ToLower(strings.TrimSpace(c))
 			opName = strings.ToLower(strings.TrimSpace(o))
 		}
-		if (connName == "" || opName == "") && len(req.Params) > 0 {
+		if len(req.Params) > 0 {
 			var probe struct {
 				Connection string `json:"connection"`
 				Operation  string `json:"operation"`
 			}
 			if json.Unmarshal(req.Params, &probe) == nil {
+				pConn := strings.ToLower(strings.TrimSpace(probe.Connection))
+				pOp := strings.ToLower(strings.TrimSpace(probe.Operation))
+				if connName != "" && pConn != "" && connName != pConn {
+					return targetID, targetWS, &ActionExecError{Status: http.StatusBadRequest, Code: "target_mismatch", Message: "request body connection does not match target connection"}
+				}
+				if opName != "" && pOp != "" && opName != pOp {
+					return targetID, targetWS, &ActionExecError{Status: http.StatusBadRequest, Code: "target_mismatch", Message: "request body operation does not match target operation"}
+				}
 				if connName == "" {
-					connName = strings.ToLower(strings.TrimSpace(probe.Connection))
+					connName = pConn
 				}
 				if opName == "" {
-					opName = strings.ToLower(strings.TrimSpace(probe.Operation))
+					opName = pOp
 				}
 			}
 		}
 		if connName != "" && opName != "" {
 			targetID = connName + "/" + opName
+		} else if connName != "" {
+			targetID = connName
 		}
 	case model.ActionAppWatch:
 		if len(req.Params) > 0 {
@@ -145,14 +157,28 @@ func (e *Engine) resolveCapabilityAuthContext(
 			if json.Unmarshal(req.Params, &probe) == nil {
 				connName = strings.ToLower(strings.TrimSpace(probe.Connection))
 				opName = strings.ToLower(strings.TrimSpace(probe.Operation))
-				if targetID == "" && connName != "" && opName != "" {
-					targetID = connName + "/" + opName
-				}
 			}
+		}
+		paramTarget := ""
+		if connName != "" && opName != "" {
+			paramTarget = connName + "/" + opName
+		} else if connName != "" {
+			paramTarget = connName
+		}
+		if cleanTarget != "" && paramTarget != "" && !strings.EqualFold(cleanTarget, paramTarget) {
+			return targetID, targetWS, &ActionExecError{
+				Status:  http.StatusBadRequest,
+				Code:    "target_mismatch",
+				Message: fmt.Sprintf("target_id %q does not match watch target %q", cleanTarget, paramTarget),
+			}
+		}
+		if paramTarget != "" {
+			targetID = paramTarget
 		}
 	case model.ActionAppRegister:
 		if len(req.Params) > 0 {
 			var probe struct {
+				Name      string `json:"name"`
 				Workspace string `json:"workspace"`
 			}
 			if json.Unmarshal(req.Params, &probe) == nil {
@@ -175,10 +201,20 @@ func (e *Engine) resolveCapabilityAuthContext(
 			}
 			if json.Unmarshal(req.Params, &probe) == nil {
 				connName = strings.ToLower(strings.TrimSpace(probe.Connection))
-				if targetID == "" && connName != "" {
-					targetID = connName
-				}
 			}
+		}
+		if cleanTarget != "" && connName != "" && !strings.EqualFold(cleanTarget, connName) {
+			return targetID, targetWS, &ActionExecError{
+				Status:  http.StatusBadRequest,
+				Code:    "target_mismatch",
+				Message: fmt.Sprintf("target_id %q does not match watch list connection %q", cleanTarget, connName),
+			}
+		}
+		if connName != "" {
+			targetID = connName
+		} else if cleanTarget != "" {
+			connName = strings.ToLower(cleanTarget)
+			targetID = connName
 		}
 	case model.ActionAppEvent:
 		if len(req.Params) > 0 {
@@ -187,26 +223,101 @@ func (e *Engine) resolveCapabilityAuthContext(
 			}
 			if json.Unmarshal(req.Params, &probe) == nil {
 				connName = strings.ToLower(strings.TrimSpace(probe.Connection))
-				if targetID == "" && connName != "" {
-					targetID = connName
-				}
 			}
+		}
+		if cleanTarget != "" && connName != "" && !strings.EqualFold(cleanTarget, connName) {
+			return targetID, targetWS, &ActionExecError{
+				Status:  http.StatusBadRequest,
+				Code:    "target_mismatch",
+				Message: fmt.Sprintf("target_id %q does not match event connection %q", cleanTarget, connName),
+			}
+		}
+		if connName != "" {
+			targetID = connName
+		} else if cleanTarget != "" {
+			connName = strings.ToLower(cleanTarget)
+			targetID = connName
+		}
+	}
+
+	// Unify connection-level ("gh-local") vs op-level ("gh-local/pr-view") AllowedObjects matching.
+	authTargetID := targetID
+	if (caller.Kind == model.CallerAppView || caller.Kind == model.CallerReflexRule) && len(caller.AllowedObjects) > 0 && targetID != "" {
+		if matched, ok := matchAppAllowedObject(caller.AllowedObjects, req.Action, targetID, connName); ok {
+			authTargetID = matched
 		}
 	}
 
 	if connName != "" {
-		if boundWS, exists := e.caps.ConnectionWorkspace(connName); exists && boundWS != "" {
-			if targetWS != "" && targetWS != boundWS {
-				return targetID, targetWS, &ActionExecError{
+		if boundWS, exists := e.caps.ConnectionWorkspace(connName); exists {
+			if boundWS != "" {
+				if targetWS != "" && targetWS != boundWS {
+					return authTargetID, targetWS, &ActionExecError{
+						Status:  http.StatusForbidden,
+						Code:    "workspace_out_of_scope",
+						Message: fmt.Sprintf("capability %q belongs to workspace %q, not %q", connName, boundWS, targetWS),
+					}
+				}
+				targetWS = boundWS
+			} else if !callerAllowsUnboundCapability(caller, targetID, connName) {
+				return authTargetID, targetWS, &ActionExecError{
 					Status:  http.StatusForbidden,
 					Code:    "workspace_out_of_scope",
-					Message: fmt.Sprintf("capability %q belongs to workspace %q, not %q", connName, boundWS, targetWS),
+					Message: fmt.Sprintf("unbound global capability %q is outside caller workspace scope", connName),
 				}
 			}
-			targetWS = boundWS
 		}
 	}
-	return targetID, targetWS, nil
+	return authTargetID, targetWS, nil
+}
+
+func matchAppAllowedObject(allowedObjects []string, action model.ActionName, targetID, connName string) (string, bool) {
+	for _, obj := range allowedObjects {
+		if obj == targetID {
+			return obj, true
+		}
+	}
+	// Connection-level grant ("gh-local") permits op-level targets ("gh-local/pr-view").
+	if c, _, ok := strings.Cut(targetID, "/"); ok && c != "" {
+		for _, obj := range allowedObjects {
+			if obj == c {
+				return obj, true
+			}
+		}
+	}
+	// Op-level grant ("gh-local/pr-view") permits connection-scoped watch listing (results filtered to granted ops).
+	if action == model.ActionAppWatchList && connName != "" && targetID == connName {
+		prefix := connName + "/"
+		for _, obj := range allowedObjects {
+			if strings.HasPrefix(obj, prefix) {
+				return obj, true
+			}
+		}
+	}
+	return "", false
+}
+
+func callerAllowsUnboundCapability(caller model.CallerIdentity, targetID, connName string) bool {
+	switch caller.Kind {
+	case model.CallerSegmentAttempt:
+		return !caller.Scope.IsProjectRestricted()
+	case model.CallerAppView, model.CallerReflexRule:
+		if strings.TrimSpace(caller.Workspace) == "" {
+			return true
+		}
+		if len(caller.AllowedObjects) == 0 {
+			return false
+		}
+		prefix := connName + "/"
+		for _, obj := range caller.AllowedObjects {
+			if obj == targetID || (connName != "" && (obj == connName || strings.HasPrefix(obj, prefix))) {
+				return true
+			}
+		}
+		return false
+	default:
+		return true
+	}
 }
 
 func fromCapabilityError(err *capability.Error) *ActionExecError {
@@ -250,14 +361,24 @@ func (e *Engine) executeCapabilityAction(
 			allowedObjects = caller.AllowedObjects
 		}
 		cat := e.caps.ListCatalog(p.All, wsFilter, allowedObjects)
-		if caller.Kind == model.CallerSegmentAttempt && caller.Scope.IsProjectRestricted() {
+		// Enforce unbound-connection default-deny for project/workspace-restricted callers (PR #55 review item 2).
+		needsFilter := (caller.Kind == model.CallerSegmentAttempt && caller.Scope.IsProjectRestricted()) ||
+			((caller.Kind == model.CallerAppView || caller.Kind == model.CallerReflexRule) && strings.TrimSpace(caller.Workspace) != "")
+		if needsFilter {
 			filteredConns := make([]model.CapabilityHealth, 0, len(cat.Connections))
 			allowedConns := make(map[string]bool)
 			for _, c := range cat.Connections {
-				if c.Workspace == "" || caller.Scope.AllowsProject(c.Workspace) {
-					filteredConns = append(filteredConns, c)
-					allowedConns[c.Connection] = true
+				if c.Workspace == "" {
+					if !callerAllowsUnboundCapability(caller, c.Connection, c.Connection) {
+						continue
+					}
+				} else if caller.Kind == model.CallerSegmentAttempt && !caller.Scope.AllowsProject(c.Workspace) {
+					continue
+				} else if (caller.Kind == model.CallerAppView || caller.Kind == model.CallerReflexRule) && c.Workspace != strings.TrimSpace(caller.Workspace) {
+					continue
 				}
+				filteredConns = append(filteredConns, c)
+				allowedConns[c.Connection] = true
 			}
 			filteredOps := make([]model.CapabilityOperationStatus, 0, len(cat.Operations))
 			for _, op := range cat.Operations {
@@ -392,12 +513,21 @@ func (e *Engine) executeCapabilityAction(
 			Connection string `json:"connection"`
 		}
 		_ = decodeRawParams(req.Params, &p, false)
-		waits := e.caps.ListWaits(p.Connection)
+		connFilter := strings.TrimSpace(p.Connection)
+		if connFilter == "" {
+			connFilter = strings.TrimSpace(targetID)
+		}
+		waits := e.caps.ListWaits(connFilter)
 		reqWS := strings.TrimSpace(targetWS)
 		filtered := make([]model.CapabilityWaitRecord, 0, len(waits))
 		for _, w := range waits {
 			connWS, _ := e.caps.ConnectionWorkspace(w.Connection)
-			if reqWS != "" && connWS != "" && connWS != reqWS {
+			addr := w.Connection + "/" + w.Operation
+			if connWS == "" {
+				if !callerAllowsUnboundCapability(caller, addr, w.Connection) {
+					continue
+				}
+			} else if reqWS != "" && connWS != reqWS {
 				continue
 			}
 			switch caller.Kind {
@@ -410,7 +540,6 @@ func (e *Engine) executeCapabilityAction(
 					continue
 				}
 				if len(caller.AllowedObjects) > 0 {
-					addr := w.Connection + "/" + w.Operation
 					allowed := false
 					for _, obj := range caller.AllowedObjects {
 						if obj == w.Connection || obj == addr || obj == w.ID {

@@ -389,9 +389,6 @@ func (e *Engine) registerWorkspaceAndTaskRoutes(mux *http.ServeMux) {
 		e.invokeHTTPAction(w, r, caller, model.ActionBranchAdvance, "", raw, http.StatusOK, true)
 	}))
 
-	mux.HandleFunc("GET /v1/tasks", e.withCallerAuth(func(w http.ResponseWriter, r *http.Request, caller model.CallerIdentity) {
-		e.invokeHTTPAction(w, r, caller, model.ActionTaskList, "", nil, http.StatusOK, true)
-	}))
 	mux.HandleFunc("POST /v1/tasks", e.withCallerAuth(func(w http.ResponseWriter, r *http.Request, caller model.CallerIdentity) {
 		raw, err := readRawIPCBody(r, true)
 		if err != nil {

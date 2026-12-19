@@ -36,9 +36,11 @@ func (m *Manager) RefreshOperation(ctx context.Context, req model.CapabilityInvo
 		}
 	}
 	cfg := cloneConnectionConfig(mc.cfg)
-	pollKey := buildRefreshPollKey(oKey, req.ObjectRef, req.ViewID)
+	viewID := strings.TrimSpace(req.ViewID)
+	isViewAutoPoll := cfg.Readback == model.ReadbackBoundedPoll && viewID != ""
+	pollKey := buildRefreshPollKey(oKey, req.ObjectRef, viewID)
 	var tracker *refreshPollTracker
-	if cfg.Readback == model.ReadbackBoundedPoll {
+	if isViewAutoPoll {
 		if mc.pollState == nil {
 			mc.pollState = make(map[string]*refreshPollTracker)
 		}
@@ -46,7 +48,7 @@ func (m *Manager) RefreshOperation(ctx context.Context, req model.CapabilityInvo
 		if tracker == nil {
 			tracker = &refreshPollTracker{
 				currentIntervalMS: cfg.PollIntervalMS,
-				viewID:            strings.TrimSpace(req.ViewID),
+				viewID:            viewID,
 			}
 			mc.pollState[pollKey] = tracker
 		}
@@ -70,7 +72,6 @@ func (m *Manager) RefreshOperation(ctx context.Context, req model.CapabilityInvo
 				Kind:               cfg.Kind,
 				Account:            cfg.Account,
 				ObjectRef:          strings.TrimSpace(req.ObjectRef),
-				TargetRevision:     strings.TrimSpace(req.ExpectedRevision),
 				Summary:            reason,
 				PollAttempts:       attempts,
 				PollMaxAttempts:    cfg.PollMaxAttempts,
@@ -90,7 +91,7 @@ func (m *Manager) RefreshOperation(ctx context.Context, req model.CapabilityInvo
 	}
 	res.WokeModel = false
 
-	if cfg.Readback == model.ReadbackBoundedPoll {
+	if isViewAutoPoll {
 		m.mu.Lock()
 		if cur, stillExists := m.connections[cKey]; stillExists {
 			if t := cur.pollState[pollKey]; t != nil {
@@ -117,9 +118,51 @@ func (m *Manager) RefreshOperation(ctx context.Context, req model.CapabilityInvo
 			}
 		}
 		m.mu.Unlock()
+	} else if cfg.Readback == model.ReadbackBoundedPoll && (res.State == model.CapabilityStateOK || res.State == model.CapabilityStateEmpty) {
+		// Explicit manual refresh succeeded: never locked out, and clears prior backoff state for matching object polls.
+		m.mu.Lock()
+		if cur, stillExists := m.connections[cKey]; stillExists {
+			for _, t := range cur.pollState {
+				if t != nil && t.viewID == "" {
+					t.attempts = 0
+					t.stopped = false
+					t.currentIntervalMS = cfg.PollIntervalMS
+				}
+			}
+		}
+		m.mu.Unlock()
 	}
 
+	// Converge matching active watching waits on verified refresh output (PR #55 review item 3).
+	m.convergeMatchingWaitsOnRefresh(cKey, oKey, strings.TrimSpace(req.ObjectRef), res)
+
 	return res, nil
+}
+
+func (m *Manager) convergeMatchingWaitsOnRefresh(cKey, oKey, objRef string, res model.CapabilityInvokeResult) {
+	resObj := strings.TrimSpace(res.ObjectRef)
+	if resObj == "" {
+		return
+	}
+	if objRef != "" && resObj != objRef {
+		return
+	}
+	m.mu.RLock()
+	var ids []string
+	for _, w := range m.waits {
+		if w.Connection != cKey || w.Operation != oKey || w.Status != "watching" {
+			continue
+		}
+		if w.ObjectRef != resObj {
+			continue
+		}
+		ids = append(ids, w.ID)
+	}
+	m.mu.RUnlock()
+	sort.Strings(ids)
+	for _, id := range ids {
+		_ = m.applyReadbackToWait(id, "", "", res)
+	}
 }
 
 // CloseView stops all view-scoped polling associated with viewID while leaving
@@ -176,6 +219,14 @@ func (m *Manager) RegisterWait(spec model.CapabilityWaitSpec) (model.CapabilityW
 			Message: fmt.Sprintf("managed capability connection %q is not registered", spec.Connection),
 		}
 	}
+	if !mc.cfg.Enabled {
+		m.mu.Unlock()
+		return model.CapabilityWaitRecord{}, &Error{
+			Status:  http.StatusServiceUnavailable,
+			Code:    "capability_disabled",
+			Message: fmt.Sprintf("cannot watch disabled capability connection %q", cKey),
+		}
+	}
 	var op *model.CapabilityOperationSpec
 	for i := range mc.cfg.Operations {
 		if mc.cfg.Operations[i].Name == oKey {
@@ -198,6 +249,15 @@ func (m *Manager) RegisterWait(spec model.CapabilityWaitSpec) (model.CapabilityW
 			Status:  http.StatusForbidden,
 			Code:    "action_revoked",
 			Message: fmt.Sprintf("cannot watch revoked/disabled operation %s/%s", cKey, oKey),
+		}
+	}
+	if mc.opIncompatible != nil && mc.opIncompatible[oKey] != "" {
+		reason := mc.opIncompatible[oKey]
+		m.mu.Unlock()
+		return model.CapabilityWaitRecord{}, &Error{
+			Status:  http.StatusConflict,
+			Code:    "operation_incompatible",
+			Message: fmt.Sprintf("cannot watch incompatible operation %s/%s: %s", cKey, oKey, reason),
 		}
 	}
 	if op.Mutating {
@@ -230,7 +290,7 @@ func (m *Manager) RegisterWait(spec model.CapabilityWaitSpec) (model.CapabilityW
 	}
 	now := m.nowFn().UTC()
 	source := fmt.Sprintf("app:%s/%s", cKey, oKey)
-	notifKey := buildWaitNotificationKey(source, objRef, targetRev, spec.Condition)
+	notifKey := buildWaitNotificationKey(id, source, objRef, targetRev, spec.Condition)
 
 	maxAttempts := spec.PollMaxAttempts
 	if maxAttempts <= 0 {
@@ -251,9 +311,13 @@ func (m *Manager) RegisterWait(spec model.CapabilityWaitSpec) (model.CapabilityW
 	status := "watching"
 	blockedReason := ""
 	trackable := mc.cfg.Kind != model.CapabilityKindExternalPage && mc.cfg.Readback != model.ReadbackUnobservable
+	var nextCheckAt *time.Time
 	if !trackable {
 		status = "cannot_auto_confirm"
 		blockedReason = "unobservable external page has no notification or readback path"
+	} else if mc.cfg.Readback == model.ReadbackBoundedPoll {
+		t := now.Add(time.Duration(intervalMS) * time.Millisecond)
+		nextCheckAt = &t
 	}
 
 	rec := model.CapabilityWaitRecord{
@@ -275,6 +339,7 @@ func (m *Manager) RegisterWait(spec model.CapabilityWaitSpec) (model.CapabilityW
 		PollIntervalMS:    intervalMS,
 		BackoffFactor:     backoff,
 		CurrentIntervalMS: intervalMS,
+		NextCheckAt:       nextCheckAt,
 		CreatedAt:         now,
 		UpdatedAt:         now,
 	}
@@ -525,13 +590,13 @@ func (m *Manager) evaluateWaitForEvent(
 	}
 
 	// Verify live object state via read-only readback (never trust raw notification without verifying revision!).
+	// Omit ExpectedRevision here so applyReadbackToWait inspects live res.TargetRevision directly.
 	res, execErr := m.invokeInternal(ctx, model.CapabilityInvokeRequest{
-		Connection:       snap.Connection,
-		Operation:        snap.Operation,
-		Args:             snap.Args,
-		Input:            snap.Input,
-		ObjectRef:        snap.ObjectRef,
-		ExpectedRevision: snap.TargetRevision,
+		Connection: snap.Connection,
+		Operation:  snap.Operation,
+		Args:       snap.Args,
+		Input:      snap.Input,
+		ObjectRef:  snap.ObjectRef,
 	}, true)
 	if execErr != nil {
 		m.mu.Lock()
@@ -562,6 +627,48 @@ func (m *Manager) evaluateWaitForEvent(
 	}
 
 	return m.applyReadbackToWait(snap.ID, evID, evRev, res)
+}
+
+// ProcessDueWaitPolls evaluates all active ReadbackBoundedPoll waits whose NextCheckAt <= now (PR #55 review item 3).
+// Invoked from Core's scheduler tick with zero LLM inference.
+func (m *Manager) ProcessDueWaitPolls(ctx context.Context, now time.Time) []model.CapabilityEventOutcome {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if ctx.Err() != nil {
+		return nil
+	}
+	if now.IsZero() {
+		now = m.nowFn().UTC()
+	}
+
+	m.mu.RLock()
+	if m.closed {
+		m.mu.RUnlock()
+		return nil
+	}
+	var dueIDs []string
+	for _, w := range m.waits {
+		if w.Status != "watching" || !w.Trackable || w.ReadbackMode != model.ReadbackBoundedPoll {
+			continue
+		}
+		if w.NextCheckAt != nil && !w.NextCheckAt.After(now) {
+			dueIDs = append(dueIDs, w.ID)
+		}
+	}
+	m.mu.RUnlock()
+
+	sort.Strings(dueIDs)
+	var outcomes []model.CapabilityEventOutcome
+	for _, id := range dueIDs {
+		if ctx.Err() != nil {
+			break
+		}
+		if out, err := m.EvaluateWaitPoll(ctx, id); err == nil {
+			outcomes = append(outcomes, out)
+		}
+	}
+	return outcomes
 }
 
 // EvaluateWaitPoll runs one bounded poll step for waitID (zero inference, backoff on failure, hard stop at PollMaxAttempts).
@@ -638,12 +745,11 @@ func (m *Manager) EvaluateWaitPoll(ctx context.Context, waitID string) (model.Ca
 	}
 
 	res, execErr := m.invokeInternal(ctx, model.CapabilityInvokeRequest{
-		Connection:       snap.Connection,
-		Operation:        snap.Operation,
-		Args:             snap.Args,
-		Input:            snap.Input,
-		ObjectRef:        snap.ObjectRef,
-		ExpectedRevision: snap.TargetRevision,
+		Connection: snap.Connection,
+		Operation:  snap.Operation,
+		Args:       snap.Args,
+		Input:      snap.Input,
+		ObjectRef:  snap.ObjectRef,
 	}, true)
 	if execErr != nil {
 		now := m.nowFn().UTC()
@@ -1046,9 +1152,9 @@ func extractStringSlice(raw any) []string {
 	return out
 }
 
-func buildWaitNotificationKey(source, objectRef, targetRevision string, cond model.CapabilityWaitCondition) string {
+func buildWaitNotificationKey(waitID, source, objectRef, targetRevision string, cond model.CapabilityWaitCondition) string {
 	condJSON, _ := json.Marshal(cond)
-	return fmt.Sprintf("%s|%s|%s|%s", source, objectRef, targetRevision, string(condJSON))
+	return fmt.Sprintf("%s|%s|%s|%s|%s", waitID, source, objectRef, targetRevision, string(condJSON))
 }
 
 func buildRefreshPollKey(opName, objectRef, viewID string) string {

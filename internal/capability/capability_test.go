@@ -1351,3 +1351,232 @@ func TestP213VerifierRegressions(t *testing.T) {
 		t.Fatalf("expected 409 wait_already_exists on duplicate explicit ID, got %v", dupErr)
 	}
 }
+
+// TestP213GeminiReviewRegressions covers Gemini App review findings #3, #4, #5, and #6 on PR #55:
+// - NextCheckAt initialization + ProcessDueWaitPolls + manual refresh never locked out + stopped poll no ExpectedRevision echo + refresh converges active waits
+// - ExpectedRevision mismatch/unconfirmed downgrade + RegisterWait disabled/incompatible guard + per-wait NotificationKey re-registration
+// - Failed MCP probe marks operations Available=false
+// - CLI and stdio MCP reject ownership=external
+func TestP213GeminiReviewRegressions(t *testing.T) {
+	now := time.Date(2026, 12, 18, 12, 0, 0, 0, time.UTC)
+	var nowMu sync.Mutex
+	nowFn := func() time.Time {
+		nowMu.Lock()
+		defer nowMu.Unlock()
+		return now
+	}
+	var notifiedMu sync.Mutex
+	var notifiedIDs []string
+
+	mgr := capability.NewManager(capability.ManagerOptions{
+		Now: nowFn,
+		OnNotify: func(wait model.CapabilityWaitRecord, _ model.CapabilityInvokeResult) {
+			notifiedMu.Lock()
+			notifiedIDs = append(notifiedIDs, wait.ID)
+			notifiedMu.Unlock()
+		},
+	})
+	defer mgr.Close()
+
+	// Item #6: CLI and stdio MCP MUST reject ownership=external.
+	if _, err := mgr.RegisterConnection(model.CapabilityConnectionConfig{
+		Name:      "bad-cli-ext",
+		Kind:      model.CapabilityKindCLI,
+		Ownership: model.OwnershipExternal,
+		Command:   helperBin(t),
+		Enabled:   true,
+	}); err == nil || err.Code != "invalid_ownership" {
+		t.Fatalf("expected invalid_ownership for CLI ownership=external, got %v", err)
+	}
+	if _, err := mgr.RegisterConnection(model.CapabilityConnectionConfig{
+		Name:      "bad-stdio-ext",
+		Kind:      model.CapabilityKindMCP,
+		Transport: "stdio",
+		Ownership: model.OwnershipExternal,
+		Command:   helperBin(t),
+		Enabled:   true,
+	}); err == nil || err.Code != "invalid_ownership" {
+		t.Fatalf("expected invalid_ownership for stdio MCP ownership=external, got %v", err)
+	}
+
+	// Item #5: Failed MCP probe marks MCP operations Available=false.
+	_, regErr := mgr.RegisterConnection(model.CapabilityConnectionConfig{
+		Name:      "broken-mcp",
+		Kind:      model.CapabilityKindMCP,
+		Transport: "in_memory",
+		Ownership: model.OwnershipExternal,
+		Enabled:   true,
+		Operations: []model.CapabilityOperationSpec{
+			{Name: "op1", ToolName: "op1", Exposure: model.ExposureAlways},
+		},
+	})
+	if regErr != nil {
+		t.Fatalf("register broken-mcp: %v", regErr)
+	}
+	brokenHealth, _ := mgr.ProbeConnection(context.Background(), "broken-mcp")
+	if brokenHealth.Available || len(brokenHealth.ManagedOperations) != 1 || brokenHealth.ManagedOperations[0].Available {
+		t.Fatalf("expected failed MCP probe to mark operations Available=false: %+v", brokenHealth)
+	}
+
+	// Register controllable in-memory MCP with ReadbackBoundedPoll.
+	var liveRev atomic.Value
+	liveRev.Store("rev-1")
+	var liveDec atomic.Value
+	liveDec.Store("PENDING")
+
+	pollSrv := mcp.NewServer(&mcp.Implementation{Name: "poll-mcp", Version: "1.0.0"}, nil)
+	pollSrv.AddTool(&mcp.Tool{
+		Name:        "status",
+		Description: "Poll PR status",
+		InputSchema: map[string]any{"type": "object"},
+	}, func(_ context.Context, _ *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+		raw, _ := json.Marshal(map[string]any{
+			"object_ref":     "pr#55",
+			"revision":       liveRev.Load().(string),
+			"reviewDecision": liveDec.Load().(string),
+		})
+		return &mcp.CallToolResult{
+			Content: []mcp.Content{&mcp.TextContent{Text: string(raw)}},
+		}, nil
+	})
+	mgr.RegisterInMemoryTransport("poll-mcp", func(ctx context.Context) (mcp.Transport, error) {
+		cTr, sTr := mcp.NewInMemoryTransports()
+		if _, err := pollSrv.Connect(ctx, sTr, nil); err != nil {
+			return nil, err
+		}
+		return cTr, nil
+	})
+	_, regErr = mgr.RegisterConnection(model.CapabilityConnectionConfig{
+		Name:            "poll-mcp",
+		Kind:            model.CapabilityKindMCP,
+		Transport:       "in_memory",
+		Ownership:       model.OwnershipExternal,
+		Readback:        model.ReadbackBoundedPoll,
+		PollMaxAttempts: 2,
+		PollIntervalMS:  1000,
+		Enabled:         true,
+		Operations: []model.CapabilityOperationSpec{
+			{Name: "status", ToolName: "status", Exposure: model.ExposureAlways},
+		},
+	})
+	if regErr != nil {
+		t.Fatalf("register poll-mcp: %v", regErr)
+	}
+
+	// Item #4a: ExpectedRevision mismatch downgrades to unknown/needs_check (`revision_mismatch`).
+	mismatchRes, err := mgr.Invoke(context.Background(), model.CapabilityInvokeRequest{
+		Connection:       "poll-mcp",
+		Operation:        "status",
+		ExpectedRevision: "rev-2",
+	})
+	if err != nil {
+		t.Fatalf("invoke mismatch: %v", err)
+	}
+	if mismatchRes.State != model.CapabilityStateUnknown || mismatchRes.Confirmation != model.ConfirmationNeedsCheck || mismatchRes.ErrorCode != "revision_mismatch" {
+		t.Fatalf("expected unknown/revision_mismatch when remote rev-1 != expected rev-2, got %+v", mismatchRes)
+	}
+
+	// Item #3: Manual refresh (ViewID == "") is NEVER locked out after > PollMaxAttempts successes!
+	for i := 0; i < 4; i++ {
+		mr, mErr := mgr.RefreshOperation(context.Background(), model.CapabilityInvokeRequest{
+			Connection: "poll-mcp",
+			Operation:  "status",
+			ObjectRef:  "pr#55",
+		})
+		if mErr != nil || mr.State != model.CapabilityStateOK || mr.PollStopped {
+			t.Fatalf("manual refresh %d should never be locked out: res=%+v err=%v", i, mr, mErr)
+		}
+	}
+
+	// View-scoped auto-poll stops at PollMaxAttempts=2 and MUST NOT echo ExpectedRevision!
+	_, _ = mgr.RefreshOperation(context.Background(), model.CapabilityInvokeRequest{Connection: "poll-mcp", Operation: "status", ObjectRef: "pr#55", ViewID: "v-auto"})
+	_, _ = mgr.RefreshOperation(context.Background(), model.CapabilityInvokeRequest{Connection: "poll-mcp", Operation: "status", ObjectRef: "pr#55", ViewID: "v-auto"})
+	stoppedRes, _ := mgr.RefreshOperation(context.Background(), model.CapabilityInvokeRequest{
+		Connection:       "poll-mcp",
+		Operation:        "status",
+		ObjectRef:        "pr#55",
+		ViewID:           "v-auto",
+		ExpectedRevision: "rev-unverified-99",
+	})
+	if !stoppedRes.PollStopped || stoppedRes.TargetRevision != "" {
+		t.Fatalf("stopped view poll must not echo ExpectedRevision: %+v", stoppedRes)
+	}
+
+	// Item #3: RegisterWait initializes NextCheckAt and ProcessDueWaitPolls converges wait!
+	w1, wErr := mgr.RegisterWait(model.CapabilityWaitSpec{
+		Connection:     "poll-mcp",
+		Operation:      "status",
+		ObjectRef:      "pr#55",
+		TargetRevision: "rev-2",
+		Condition:      model.CapabilityWaitCondition{ReviewDecision: "APPROVED"},
+		PollIntervalMS: 1000,
+	})
+	if wErr != nil || w1.NextCheckAt == nil {
+		t.Fatalf("expected NextCheckAt initialized on bounded_poll wait, got %+v err=%v", w1, wErr)
+	}
+	// Before due time -> ProcessDueWaitPolls runs 0 polls.
+	if outs := mgr.ProcessDueWaitPolls(context.Background(), nowFn()); len(outs) != 0 {
+		t.Fatalf("expected 0 due polls before NextCheckAt, got %+v", outs)
+	}
+	// Approve rev-2 and advance clock -> ProcessDueWaitPolls satisfies w1!
+	liveRev.Store("rev-2")
+	liveDec.Store("APPROVED")
+	nowMu.Lock()
+	now = now.Add(2 * time.Second)
+	nowMu.Unlock()
+	outs := mgr.ProcessDueWaitPolls(context.Background(), nowFn())
+	if len(outs) != 1 || outs[0].Action != "wait_satisfied_notified" || !outs[0].Notified {
+		t.Fatalf("expected ProcessDueWaitPolls to satisfy w1, got %+v", outs)
+	}
+
+	// Item #4b: Re-registering a brand-new wait for the same (object, condition) is NOT suppressed
+	// by completed w1, AND explicit manual RefreshOperation converges it!
+	w2, wErr := mgr.RegisterWait(model.CapabilityWaitSpec{
+		Connection: "poll-mcp",
+		Operation:  "status",
+		ObjectRef:  "pr#55",
+		Condition:  model.CapabilityWaitCondition{ReviewDecision: "APPROVED"},
+	})
+	if wErr != nil {
+		t.Fatalf("RegisterWait w2: %v", wErr)
+	}
+	if _, rfErr := mgr.RefreshOperation(context.Background(), model.CapabilityInvokeRequest{
+		Connection: "poll-mcp",
+		Operation:  "status",
+		ObjectRef:  "pr#55",
+	}); rfErr != nil {
+		t.Fatalf("manual refresh converging w2 failed: %v", rfErr)
+	}
+	w2After, _ := mgr.GetWait(w2.ID)
+	if w2After.Status != "satisfied" || w2After.NotifiedCount != 1 {
+		t.Fatalf("expected manual refresh to converge re-registered w2 without old NotificationKey collision, got %+v", w2After)
+	}
+
+	// Item #4b: RegisterWait rejects disabled connections and incompatible ops.
+	_, _ = mgr.RegisterConnection(model.CapabilityConnectionConfig{
+		Name:       "disabled-conn",
+		Kind:       model.CapabilityKindMCP,
+		Transport:  "in_memory",
+		Ownership:  model.OwnershipExternal,
+		Enabled:    false,
+		Operations: []model.CapabilityOperationSpec{{Name: "status", ToolName: "status"}},
+	})
+	if _, err := mgr.RegisterWait(model.CapabilityWaitSpec{
+		Connection: "disabled-conn",
+		Operation:  "status",
+		ObjectRef:  "pr#1",
+	}); err == nil || err.Code != "capability_disabled" {
+		t.Fatalf("expected capability_disabled on disabled connection wait, got %v", err)
+	}
+
+	// Remove upstream tool -> probe marks op incompatible -> RegisterWait rejects operation_incompatible!
+	pollSrv.RemoveTools("status")
+	_, _ = mgr.ProbeConnection(context.Background(), "poll-mcp")
+	if _, err := mgr.RegisterWait(model.CapabilityWaitSpec{
+		Connection: "poll-mcp",
+		Operation:  "status",
+		ObjectRef:  "pr#56",
+	}); err == nil || err.Code != "operation_incompatible" {
+		t.Fatalf("expected operation_incompatible on removed MCP tool wait, got %v", err)
+	}
+}

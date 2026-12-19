@@ -346,7 +346,7 @@ type CoreBridge interface {
 
 ---
 
-## 10. 核心主循环、换段与做梦状态机（`internal/core`）
+## 10. 生命循环（Life Loop）、换段与做梦状态机（`internal/core`）
 
 1. **单主队列串行执行（D20）**：
    - `Engine` 持有唯一串行 worker goroutine，从 `storage.Queue` 按序取出 `QueuePending` 项，标为 `QueueProcessing`，执行完成后标为 `QueueDone`（失败记录 `LastError` 与 `Attempts`）。

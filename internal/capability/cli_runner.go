@@ -379,6 +379,26 @@ func (m *Manager) classifyCapabilityPayload(
 		}
 	}
 
+	// Verify expected revision against confirmed remote revision (PR #55 review item 4).
+	if expRev := strings.TrimSpace(req.ExpectedRevision); expRev != "" {
+		if res.TargetRevision == "" {
+			res.State = model.CapabilityStateUnknown
+			res.Confirmation = model.ConfirmationNeedsCheck
+			res.ErrorCode = "revision_unconfirmed"
+			res.Error = fmt.Sprintf("output omitted target revision; cannot confirm expected_revision %q", expRev)
+			res.Summary = res.Error
+			return res
+		}
+		if res.TargetRevision != expRev {
+			res.State = model.CapabilityStateUnknown
+			res.Confirmation = model.ConfirmationNeedsCheck
+			res.ErrorCode = "revision_mismatch"
+			res.Error = fmt.Sprintf("remote revision %q does not match expected_revision %q", res.TargetRevision, expRev)
+			res.Summary = res.Error
+			return res
+		}
+	}
+
 	now := res.CheckedAt
 	res.State = model.CapabilityStateOK
 	res.Confirmation = model.ConfirmationConfirmed
