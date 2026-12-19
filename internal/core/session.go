@@ -260,16 +260,14 @@ func (e *Engine) deliverTurn(ctx context.Context, triggerKind, msgID, text strin
 					_, _ = e.store.SetSegmentMarkdownPathAtomic(newNode.SegmentID, nPath)
 				}
 			}
-			if br, okBr, bErr := e.store.GetBranchRef("main"); bErr == nil && okBr {
+			if br, okBr, bErr := e.store.GetBranch("main"); bErr == nil && okBr {
 				change := model.BranchHeadChange{
-					BranchRef:         br.Ref,
-					FullRef:           br.FullRef,
-					PreviousSegmentID: prevSegID,
-					NewSegmentID:      newSegID,
-					RefVersion:        br.RefVersion,
-					WorkspaceID:       br.WorkspaceID,
-					Reason:            reason,
-					UpdatedAt:         br.UpdatedAt,
+					BranchRef:    br.Ref,
+					OldSegmentID: prevSegID,
+					NewSegmentID: newSegID,
+					RefVersion:   br.RefVersion,
+					WorkspaceID:  br.WorkspaceID,
+					Reason:       reason,
 				}
 				e.broadcast(model.Event{
 					Kind:         model.EventBranchHeadChanged,
