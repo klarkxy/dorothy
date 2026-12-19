@@ -391,13 +391,19 @@ func TestP209_Regression_ForkLosslessRollbackAndPolicyMapping(t *testing.T) {
 	if failErr == nil || failErr.Code != "driver_unavailable" {
 		t.Fatalf("expected driver_unavailable on startup failure, got %+v", failErr)
 	}
-	failedBr, ok, err := eng.store.GetBranch("task/fail-start")
-	if err != nil || !ok {
-		t.Fatalf("expected branch record for rollback check: ok=%v err=%v", ok, err)
+	if _, ok, err := eng.store.GetBranch("task/fail-start"); err != nil || ok {
+		t.Fatalf("expected newly created branch task/fail-start deleted on rollback: ok=%v err=%v", ok, err)
 	}
-	failedNode, _, _ := eng.store.GetSegmentNode(failedBr.HeadSegmentID)
-	if failedNode.Status != model.SegmentStatusCancelled {
-		t.Fatalf("orphaned active segment leaked on ACP startup failure: status=%q", failedNode.Status)
+	allSegs, _ := eng.store.ListSegmentNodes()
+	var failedNode *model.SegmentNode
+	for i := range allSegs {
+		if allSegs[i].Ref == "task/fail-start" {
+			failedNode = &allSegs[i]
+			break
+		}
+	}
+	if failedNode == nil || failedNode.Status != model.SegmentStatusCancelled {
+		t.Fatalf("orphaned active segment leaked on ACP startup failure: %+v", failedNode)
 	}
 	eng.auth.mu.RLock()
 	sealedFailed := eng.auth.sealedSegs[failedNode.SegmentID]
@@ -418,10 +424,8 @@ func TestP209_Regression_ForkLosslessRollbackAndPolicyMapping(t *testing.T) {
 	if colErr == nil || colErr.Code != "session_id_collision" {
 		t.Fatalf("expected session_id_collision, got %+v", colErr)
 	}
-	colBr, _, _ := eng.store.GetBranch("task/fail-collision")
-	colNode, _, _ := eng.store.GetSegmentNode(colBr.HeadSegmentID)
-	if colNode.Status != model.SegmentStatusCancelled {
-		t.Fatalf("colliding fork segment not rolled back to cancelled: status=%q", colNode.Status)
+	if _, ok, _ := eng.store.GetBranch("task/fail-collision"); ok {
+		t.Fatalf("expected newly created branch task/fail-collision deleted on collision rollback")
 	}
 }
 
@@ -521,7 +525,8 @@ func TestP209_Regression_SealWithHandoffPreconditionsAndInFlightGuard(t *testing
 		t.Fatal(err)
 	}
 
-	// 3. While a turn is in flight on segID, SealSegmentWithHandoff must NOT send a concurrent handoff prompt!
+	// 3. While a turn is in flight on segID, non-forced seal rejects with 409 turn_in_flight (0 handoff prompts),
+	// and forced seal cancels/seals via core-checkpoint (0 concurrent handoff prompts).
 	turnDone := make(chan error, 1)
 	go func() {
 		_, err := eng.ExecuteSegmentTurn(context.Background(), segID, "HOLD_TURN")
@@ -529,18 +534,35 @@ func TestP209_Regression_SealWithHandoffPreconditionsAndInFlightGuard(t *testing
 	}()
 	<-inFlightStarted
 
-	sealed, sErr := eng.SealSegmentWithHandoff(context.Background(), owner, segID, "seal_during_inflight", false)
+	if _, nonForcedErr := eng.SealSegmentWithHandoffRequest(context.Background(), owner, model.SegmentSealRequest{
+		SegmentID: segID,
+		Force:     false,
+	}, "non_forced_inflight", false); nonForcedErr == nil || nonForcedErr.Code != "turn_in_flight" {
+		close(releaseInFlight)
+		<-turnDone
+		t.Fatalf("expected 409 turn_in_flight on non-forced mid-turn seal, got %+v", nonForcedErr)
+	}
+	if handoffPrompts.Load() != 0 {
+		close(releaseInFlight)
+		<-turnDone
+		t.Fatalf("expected 0 handoff prompts on rejected mid-turn seal, got %d", handoffPrompts.Load())
+	}
+
+	sealed, sErr := eng.SealSegmentWithHandoffRequest(context.Background(), owner, model.SegmentSealRequest{
+		SegmentID: segID,
+		Force:     true,
+	}, "force_seal_during_inflight", false)
 	close(releaseInFlight)
 	<-turnDone
 
 	if sErr != nil {
-		t.Fatalf("SealSegmentWithHandoff during in-flight turn: %+v", sErr)
+		t.Fatalf("forced SealSegmentWithHandoffRequest during in-flight turn: %+v", sErr)
 	}
 	if sealed.Handoff == nil || sealed.Handoff.Source != "core-checkpoint" {
 		t.Fatalf("expected core-checkpoint fallback while turn in flight, got %+v", sealed.Handoff)
 	}
 	if handoffPrompts.Load() != 0 {
-		t.Fatalf("SealSegmentWithHandoff dispatched %d concurrent handoff prompt(s) during active turn!", handoffPrompts.Load())
+		t.Fatalf("SealSegmentWithHandoffRequest dispatched %d concurrent handoff prompt(s) during active turn!", handoffPrompts.Load())
 	}
 }
 
