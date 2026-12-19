@@ -39,6 +39,21 @@ var (
 	// ErrIntentCancelled is returned by BeginWriteIntent when an intent with the
 	// same composite key was already cancelled (V2-12).
 	ErrIntentCancelled = errors.New("storage: write intent was cancelled")
+
+	// ErrObjectVersionConflict is returned when an optimistic expected_version check fails (V2-47).
+	ErrObjectVersionConflict = errors.New("storage: object version conflict")
+
+	// ErrRequestIDConflict is returned when a duplicate (client_id, request_id) is reused with different parameters (V2-47).
+	ErrRequestIDConflict = errors.New("storage: request_id already used with different parameters")
+
+	// ErrWorktreeLeaseConflict is returned when a local working copy is already held by another segment or needs verification (D164, V2-49).
+	ErrWorktreeLeaseConflict = errors.New("storage: worktree write lease conflict")
+
+	// ErrAlreadyExists is returned when CreateTask is called with an ID that already exists.
+	ErrAlreadyExists = errors.New("storage: entity already exists")
+
+	// ErrTaskNeedsVerification is returned when a task requiring worktree verification is advanced before verification completes (V2-49).
+	ErrTaskNeedsVerification = errors.New("storage: task requires verification before status transition")
 )
 
 var (
@@ -57,6 +72,11 @@ var (
 	bucketSegment          = []byte("segment")
 	bucketDream            = []byte("dream")
 	bucketMeta             = []byte("meta")
+	bucketWorkspaces       = []byte("workspaces")
+	bucketBranches         = []byte("branches")
+	bucketTasks            = []byte("tasks")
+	bucketRequestLedger    = []byte("request_ledger")
+	bucketNotifications    = []byte("notifications")
 	bucketCapabilities     = []byte("capabilities")
 	bucketCapabilityWaits  = []byte("capability_waits")
 
@@ -65,6 +85,9 @@ var (
 	keySeqReminder        = []byte("seq:reminder")
 	keySeqQueue           = []byte("seq:queue")
 	keySeqSegment         = []byte("seq:segment")
+	keySeqWorkspace       = []byte("seq:workspace")
+	keySeqTask            = []byte("seq:task")
+	keySeqNotification    = []byte("seq:notification")
 	keySeqReflexGrant     = []byte("seq:reflex_grant")
 	keySeqReflexCandidate = []byte("seq:reflex_candidate")
 	keySeqReflexRule      = []byte("seq:reflex_rule")
@@ -91,6 +114,11 @@ var allBuckets = [][]byte{
 	bucketSegment,
 	bucketDream,
 	bucketMeta,
+	bucketWorkspaces,
+	bucketBranches,
+	bucketTasks,
+	bucketRequestLedger,
+	bucketNotifications,
 	bucketCapabilities,
 	bucketCapabilityWaits,
 }

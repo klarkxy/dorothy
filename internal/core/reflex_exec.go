@@ -179,6 +179,20 @@ func mapContextOrActionError(err error) *ActionExecError {
 	return &ActionExecError{Status: http.StatusInternalServerError, Code: "action_error", Message: err.Error()}
 }
 
+func optInt64Ptr(v int64) *int64 {
+	if v <= 0 {
+		return nil
+	}
+	return &v
+}
+
+func optInt64Val(p *int64) int64 {
+	if p == nil {
+		return 0
+	}
+	return *p
+}
+
 func (e *Engine) lookupTask(ctx context.Context, id string) (model.ManagedTask, bool, error) {
 	id = strings.TrimSpace(id)
 	if id == "" {
@@ -190,6 +204,16 @@ func (e *Engine) lookupTask(ctx context.Context, id string) (model.ManagedTask, 
 	e.taskMu.RUnlock()
 	if exists {
 		return t, true, nil
+	}
+	if e.store != nil {
+		stored, ok, err := e.store.GetTask(id)
+		if err != nil {
+			return model.ManagedTask{}, false, err
+		}
+		if ok {
+			e.syncTaskCache(stored)
+			return stored, true, nil
+		}
 	}
 	if getter, ok := src.(TaskGetter); ok && getter != nil {
 		return getter.GetTask(ctx, id)
@@ -303,9 +327,24 @@ func (e *Engine) executeTaskList(ctx context.Context, caller model.CallerIdentit
 		}, nil
 	}
 
+	merged := make(map[string]model.ManagedTask)
+	if e.store != nil {
+		if stored, err := e.store.ListTasks(reqWS); err == nil {
+			for _, t := range stored {
+				merged[t.ID] = t
+			}
+		}
+	}
 	e.taskMu.RLock()
-	all := make([]model.ManagedTask, 0, len(e.tasks))
 	for _, t := range e.tasks {
+		if _, exists := merged[t.ID]; !exists {
+			merged[t.ID] = t
+		}
+	}
+	e.taskMu.RUnlock()
+
+	all := make([]model.ManagedTask, 0, len(merged))
+	for _, t := range merged {
 		if statusFilter != "" && !strings.EqualFold(strings.TrimSpace(t.Status), statusFilter) {
 			continue
 		}
@@ -314,7 +353,6 @@ func (e *Engine) executeTaskList(ctx context.Context, caller model.CallerIdentit
 		}
 		all = append(all, t)
 	}
-	e.taskMu.RUnlock()
 
 	sort.Slice(all, func(i, j int) bool {
 		return all[i].ID < all[j].ID
@@ -1515,7 +1553,7 @@ func (e *Engine) executeSingleActionStep(
 		OpID:            firstNonEmpty(reqID, runID) + ":" + cs.step.ID,
 		TargetID:        invokeReq.TargetID,
 		Action:          string(cs.op),
-		ExpectedVersion: invokeReq.ExpectedVersion,
+		ExpectedVersion: optInt64Val(invokeReq.ExpectedVersion),
 		Status:          model.WorkIntentPendingDispatch,
 	})
 	if intentErr != nil {
@@ -2148,7 +2186,7 @@ func (e *Engine) executeForEachStep(
 			Action:          cs.op,
 			TargetID:        iterTarget,
 			Workspace:       iterWS,
-			ExpectedVersion: cs.step.ExpectedVersion,
+			ExpectedVersion: optInt64Ptr(cs.step.ExpectedVersion),
 			ClaimedCaller:   cs.step.ClaimedCaller,
 			ClaimedSegment:  cs.step.ClaimedSegment,
 			Params:          rawParams,
@@ -2243,7 +2281,7 @@ func (e *Engine) executeForEachStep(
 					OpID:            firstNonEmpty(reqID, runID) + ":" + iterID,
 					TargetID:        iterTarget,
 					Action:          string(cs.op),
-					ExpectedVersion: iterReq.ExpectedVersion,
+					ExpectedVersion: optInt64Val(iterReq.ExpectedVersion),
 					Status:          model.WorkIntentPendingDispatch,
 				}); iErr != nil {
 					if errors.Is(iErr, storage.ErrUnverifiedIntentExists) {
@@ -2434,7 +2472,7 @@ func buildInvokeRequest(cs compiledReflexStep, getEphemeral func(string) (any, b
 		Action:          cs.op,
 		TargetID:        targetID,
 		Workspace:       strings.TrimSpace(cs.step.Workspace),
-		ExpectedVersion: cs.step.ExpectedVersion,
+		ExpectedVersion: optInt64Ptr(cs.step.ExpectedVersion),
 		ClaimedCaller:   cs.step.ClaimedCaller,
 		ClaimedSegment:  cs.step.ClaimedSegment,
 		Params:          rawParams,
@@ -2959,7 +2997,7 @@ func (e *Engine) executeActionStepsViaReflex(
 			Op:              st.Action,
 			TargetID:        st.TargetID,
 			Workspace:       st.Workspace,
-			ExpectedVersion: st.ExpectedVersion,
+			ExpectedVersion: optInt64Val(st.ExpectedVersion),
 			ClaimedCaller:   st.ClaimedCaller,
 			ClaimedSegment:  st.ClaimedSegment,
 			Params:          st.Params,

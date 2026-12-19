@@ -122,7 +122,11 @@ func (e *Engine) registerLocalRoutes(mux *http.ServeMux, ownerToken string) {
 	}))
 	mux.HandleFunc("POST /v1/local/messages", owner(func(w http.ResponseWriter, r *http.Request) {
 		var req struct {
-			Text string `json:"text"`
+			Text        string `json:"text"`
+			ClientID    string `json:"client_id,omitempty"`
+			RequestID   string `json:"request_id,omitempty"`
+			BranchRef   string `json:"branch_ref,omitempty"`
+			WorkspaceID string `json:"workspace_id,omitempty"`
 		}
 		if err := decodeIPCJSON(r, &req); err != nil {
 			writeIPCError(w, http.StatusBadRequest, "invalid_body", err.Error())
@@ -132,7 +136,28 @@ func (e *Engine) registerLocalRoutes(mux *http.ServeMux, ownerToken string) {
 			writeIPCError(w, http.StatusBadRequest, "empty_message", "message text is required")
 			return
 		}
-		if err := e.Send(model.Command{Kind: model.CmdSendMessage, Text: req.Text}); err != nil {
+		if req.ClientID == "" {
+			req.ClientID = strings.TrimSpace(r.Header.Get("X-Doro-Client-ID"))
+		}
+		if req.RequestID == "" {
+			req.RequestID = strings.TrimSpace(r.Header.Get("X-Doro-Request-ID"))
+		}
+		if req.WorkspaceID == "" {
+			req.WorkspaceID = strings.TrimSpace(r.Header.Get("X-Doro-Workspace"))
+		}
+		if err := e.Send(model.Command{
+			Kind:        model.CmdSendMessage,
+			Text:        req.Text,
+			ClientID:    req.ClientID,
+			RequestID:   req.RequestID,
+			BranchRef:   req.BranchRef,
+			WorkspaceID: req.WorkspaceID,
+		}); err != nil {
+			var execErr *ActionExecError
+			if errors.As(err, &execErr) {
+				writeIPCErrorWithDetails(w, execErr.Status, execErr.Code, execErr.Message, execErr.Details)
+				return
+			}
 			writeIPCError(w, http.StatusInternalServerError, "send_failed", err.Error())
 			return
 		}

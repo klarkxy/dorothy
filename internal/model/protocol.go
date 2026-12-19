@@ -55,20 +55,25 @@ const (
 
 // Command is a serializable message sent from the thin UI layer into Dorothy Core.
 type Command struct {
-	ID             string               `json:"id,omitempty"`
-	Kind           CommandKind          `json:"kind"`
-	Text           string               `json:"text,omitempty"`
-	TargetID       string               `json:"target_id,omitempty"`
-	Reason         string               `json:"reason,omitempty"`
-	Pinned         *bool                `json:"pinned,omitempty"`
-	FireAt         *time.Time           `json:"fire_at,omitempty"`
-	CronExpr       string               `json:"cron_expr,omitempty"`
-	Timezone       string               `json:"timezone,omitempty"`
-	MissedPolicy   ReminderMissedPolicy `json:"missed_policy,omitempty"`
-	NeedsInference bool                 `json:"needs_inference,omitempty"`
-	Harness        *HarnessConfig       `json:"harness,omitempty"`
-	Config         *AppConfig           `json:"config,omitempty"`
-	CustomAgent    *CustomAgentConfig   `json:"custom_agent,omitempty"`
+	ID              string               `json:"id,omitempty"`
+	ClientID        string               `json:"client_id,omitempty"`
+	RequestID       string               `json:"request_id,omitempty"`
+	ExpectedVersion *int64               `json:"expected_version,omitempty"`
+	BranchRef       string               `json:"branch_ref,omitempty"`
+	WorkspaceID     string               `json:"workspace_id,omitempty"`
+	Kind            CommandKind          `json:"kind"`
+	Text            string               `json:"text,omitempty"`
+	TargetID        string               `json:"target_id,omitempty"`
+	Reason          string               `json:"reason,omitempty"`
+	Pinned          *bool                `json:"pinned,omitempty"`
+	FireAt          *time.Time           `json:"fire_at,omitempty"`
+	CronExpr        string               `json:"cron_expr,omitempty"`
+	Timezone        string               `json:"timezone,omitempty"`
+	MissedPolicy    ReminderMissedPolicy `json:"missed_policy,omitempty"`
+	NeedsInference  bool                 `json:"needs_inference,omitempty"`
+	Harness         *HarnessConfig       `json:"harness,omitempty"`
+	Config          *AppConfig           `json:"config,omitempty"`
+	CustomAgent     *CustomAgentConfig   `json:"custom_agent,omitempty"`
 }
 
 // EventKind identifies a state or streaming event emitted by Dorothy Core to subscribers.
@@ -89,31 +94,51 @@ const (
 	EventReflexNotification     EventKind = "reflex_notification"
 	EventConfigChanged          EventKind = "config_changed"
 	EventAgentsUpdated          EventKind = "agents_updated"
+	EventBranchHeadChanged      EventKind = "branch_head_changed"
+	EventWorkspaceChanged       EventKind = "workspace_changed"
+	EventTaskChanged            EventKind = "task_changed"
+	EventNotificationPending    EventKind = "notification_pending"
 	EventCapabilityChanged      EventKind = "capability_changed"
 	EventCapabilityNotification EventKind = "capability_notification"
 	EventError                  EventKind = "error"
 )
 
-// Event is a serializable event pushed from Dorothy Core to the UI layer.
+// Event is a serializable event pushed from Dorothy Core to subscribers with a monotonic cursor Seq.
 type Event struct {
-	Kind       EventKind               `json:"kind"`
-	Timestamp  time.Time               `json:"timestamp"`
-	Message    *HistoryMessage         `json:"message,omitempty"`
-	Turn       *TurnEvent              `json:"turn,omitempty"`
-	Snapshot   *StateSnapshot          `json:"snapshot,omitempty"`
-	Status     *RuntimeStatus          `json:"status,omitempty"`
-	Reminder   *Reminder               `json:"reminder,omitempty"`
-	Trigger    *ReminderTrigger        `json:"trigger,omitempty"`
-	ReflexRule *ReflexRule             `json:"reflex_rule,omitempty"`
-	ReflexRun  *ReflexRuleRun          `json:"reflex_run,omitempty"`
-	Config     *AppConfig              `json:"config,omitempty"`
-	Agents     []DiscoveredAgent       `json:"agents,omitempty"`
-	Capability *CapabilityEventPayload `json:"capability,omitempty"`
-	Error      string                  `json:"error,omitempty"`
+	Seq                 uint64                  `json:"seq,omitempty"`
+	InstanceID          string                  `json:"instance_id,omitempty"`
+	Kind                EventKind               `json:"kind"`
+	Timestamp           time.Time               `json:"timestamp"`
+	BranchRef           string                  `json:"branch_ref,omitempty"`
+	SegmentID           string                  `json:"segment_id,omitempty"`
+	RefVersion          int64                   `json:"ref_version,omitempty"`
+	WorkspaceID         string                  `json:"workspace_id,omitempty"`
+	Message             *HistoryMessage         `json:"message,omitempty"`
+	Turn                *TurnEvent              `json:"turn,omitempty"`
+	Snapshot            *StateSnapshot          `json:"snapshot,omitempty"`
+	Status              *RuntimeStatus          `json:"status,omitempty"`
+	Reminder            *Reminder               `json:"reminder,omitempty"`
+	Trigger             *ReminderTrigger        `json:"trigger,omitempty"`
+	ReflexRule          *ReflexRule             `json:"reflex_rule,omitempty"`
+	ReflexRun           *ReflexRuleRun          `json:"reflex_run,omitempty"`
+	Config              *AppConfig              `json:"config,omitempty"`
+	Agents              []DiscoveredAgent       `json:"agents,omitempty"`
+	BranchChange        *BranchHeadChange       `json:"branch_change,omitempty"`
+	Workspace           *Workspace              `json:"workspace,omitempty"`
+	Task                *ManagedTask            `json:"task,omitempty"`
+	PendingNotification *PendingNotification    `json:"pending_notification,omitempty"`
+	Capability          *CapabilityEventPayload `json:"capability,omitempty"`
+	Error               string                  `json:"error,omitempty"`
 }
 
 // RuntimeStatus summarizes the live operational state of Dorothy Core.
 type RuntimeStatus struct {
+	InstanceID           string      `json:"instance_id,omitempty"`
+	LastEventSeq         uint64      `json:"last_event_seq,omitempty"`
+	ConnectedClients     int         `json:"connected_clients,omitempty"`
+	NotifiableClients    int         `json:"notifiable_clients,omitempty"`
+	PendingNotifications int         `json:"pending_notifications,omitempty"`
+	ActiveBranchRef      string      `json:"active_branch_ref,omitempty"`
 	Busy                 bool        `json:"busy"`
 	AgentConnected       bool        `json:"agent_connected"`
 	AgentStarting        bool        `json:"agent_starting"`
@@ -134,16 +159,22 @@ type RuntimeStatus struct {
 
 // StateSnapshot is the full serializable view sent to UI clients on initial subscribe or refresh.
 type StateSnapshot struct {
-	Status           RuntimeStatus     `json:"status"`
-	Config           AppConfig         `json:"config"`
-	Agents           []DiscoveredAgent `json:"agents,omitempty"`
-	Messages         []HistoryMessage  `json:"messages"`
-	Agreements       []Agreement       `json:"agreements"`
-	Cognitions       []Cognition       `json:"cognitions"`
-	Reminders        []Reminder        `json:"reminders"`
-	ReminderTriggers []ReminderTrigger `json:"reminder_triggers,omitempty"`
-	Dream            DreamState        `json:"dream"`
-	Segment          SegmentState      `json:"segment"`
+	InstanceID           string                `json:"instance_id,omitempty"`
+	LastEventSeq         uint64                `json:"last_event_seq,omitempty"`
+	Status               RuntimeStatus         `json:"status"`
+	Config               AppConfig             `json:"config"`
+	Agents               []DiscoveredAgent     `json:"agents,omitempty"`
+	Messages             []HistoryMessage      `json:"messages"`
+	Agreements           []Agreement           `json:"agreements"`
+	Cognitions           []Cognition           `json:"cognitions"`
+	Reminders            []Reminder            `json:"reminders"`
+	ReminderTriggers     []ReminderTrigger     `json:"reminder_triggers,omitempty"`
+	Dream                DreamState            `json:"dream"`
+	Segment              SegmentState          `json:"segment"`
+	Branches             []BranchRefState      `json:"branches,omitempty"`
+	Workspaces           []Workspace           `json:"workspaces,omitempty"`
+	Tasks                []ManagedTask         `json:"tasks,omitempty"`
+	PendingNotifications []PendingNotification `json:"pending_notifications,omitempty"`
 }
 
 // TurnEventType enumerates the streaming event types emitted by internal/acpclient and forwarded by internal/core.
@@ -176,16 +207,18 @@ type TurnEvent struct {
 
 // IPCInfo is written to <data-dir>/ipc.json by Core so the doro CLI can discover and authenticate against it.
 type IPCInfo struct {
-	Addr      string    `json:"addr"`
-	Token     string    `json:"token"`
-	PID       int       `json:"pid"`
-	StartedAt time.Time `json:"started_at"`
+	Addr       string    `json:"addr"`
+	Token      string    `json:"token"`
+	PID        int       `json:"pid"`
+	InstanceID string    `json:"instance_id,omitempty"`
+	StartedAt  time.Time `json:"started_at"`
 }
 
 // IPCError is the structured error envelope returned by the Core HTTP IPC server on non-2xx responses.
 type IPCError struct {
-	Code  string `json:"code"`
-	Error string `json:"error"`
+	Code    string `json:"code"`
+	Error   string `json:"error"`
+	Details any    `json:"details,omitempty"`
 }
 
 // AgreementAddRequest is the HTTP body for POST /v1/agreements.
