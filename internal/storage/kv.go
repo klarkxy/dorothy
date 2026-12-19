@@ -13,6 +13,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"dorothy/internal/model"
@@ -56,19 +57,23 @@ var (
 )
 
 var (
-	bucketAgreements    = []byte("agreements")
-	bucketCognitions    = []byte("cognitions")
-	bucketReminders     = []byte("reminders")
-	bucketQueue         = []byte("queue")
-	bucketIntents       = []byte("intents")
-	bucketSegment       = []byte("segment")
-	bucketDream         = []byte("dream")
-	bucketMeta          = []byte("meta")
-	bucketWorkspaces    = []byte("workspaces")
-	bucketBranches      = []byte("branches")
-	bucketTasks         = []byte("tasks")
-	bucketRequestLedger = []byte("request_ledger")
-	bucketNotifications = []byte("notifications")
+	bucketAgreements       = []byte("agreements")
+	bucketCognitions       = []byte("cognitions")
+	bucketReminders        = []byte("reminders")
+	bucketReminderTriggers = []byte("reminder_triggers")
+	bucketQueue            = []byte("queue")
+	bucketIntents          = []byte("intents")
+	bucketReflexRuns       = []byte("reflex_runs")
+	bucketSegment          = []byte("segment")
+	bucketDream            = []byte("dream")
+	bucketMeta             = []byte("meta")
+	bucketWorkspaces       = []byte("workspaces")
+	bucketBranches         = []byte("branches")
+	bucketTasks            = []byte("tasks")
+	bucketRequestLedger    = []byte("request_ledger")
+	bucketNotifications    = []byte("notifications")
+	bucketCapabilities     = []byte("capabilities")
+	bucketCapabilityWaits  = []byte("capability_waits")
 
 	keySeqAgreement    = []byte("seq:agreement")
 	keySeqCognition    = []byte("seq:cognition")
@@ -87,8 +92,10 @@ var allBuckets = [][]byte{
 	bucketAgreements,
 	bucketCognitions,
 	bucketReminders,
+	bucketReminderTriggers,
 	bucketQueue,
 	bucketIntents,
+	bucketReflexRuns,
 	bucketSegment,
 	bucketDream,
 	bucketMeta,
@@ -97,12 +104,16 @@ var allBuckets = [][]byte{
 	bucketTasks,
 	bucketRequestLedger,
 	bucketNotifications,
+	bucketCapabilities,
+	bucketCapabilityWaits,
 }
 
 // Store wraps a single-file bbolt database for Dorothy's structured state,
 // versioned cognitions, reminders, and persistent main queue.
 type Store struct {
-	db *bbolt.DB
+	db      *bbolt.DB
+	nowMu   sync.RWMutex
+	nowFunc func() time.Time
 }
 
 // Open creates parent directories if needed, opens the bbolt database at dbPath,
@@ -133,7 +144,34 @@ func Open(dbPath string) (*Store, error) {
 		return nil, fmt.Errorf("storage: init buckets: %w", err)
 	}
 
-	return &Store{db: db}, nil
+	return &Store{db: db, nowFunc: time.Now}, nil
+}
+
+// SetNowFunc injects a controllable clock for deterministic testing (P2-05).
+// Passing nil resets the store clock to time.Now.
+func (s *Store) SetNowFunc(fn func() time.Time) {
+	if s == nil {
+		return
+	}
+	if fn == nil {
+		fn = time.Now
+	}
+	s.nowMu.Lock()
+	s.nowFunc = fn
+	s.nowMu.Unlock()
+}
+
+func (s *Store) now() time.Time {
+	if s == nil {
+		return time.Now().UTC()
+	}
+	s.nowMu.RLock()
+	fn := s.nowFunc
+	s.nowMu.RUnlock()
+	if fn == nil {
+		return time.Now().UTC()
+	}
+	return fn().UTC()
 }
 
 // Close closes the underlying bbolt database.
@@ -696,10 +734,24 @@ func (s *Store) ApplyDreamOps(baseVersion int64, res model.DreamResult, lastHist
 
 // --- Reminders CRUD ---
 
-// AddReminder creates a new active Reminder.
+// AddReminder creates a new active Reminder with default timezone/missed policy.
 func (s *Store) AddReminder(text string, fireAt time.Time, cronExpr string) (model.Reminder, error) {
-	if strings.TrimSpace(text) == "" {
+	return s.AddReminderWithOptions(model.Reminder{
+		Text:     text,
+		FireAt:   fireAt,
+		CronExpr: cronExpr,
+	})
+}
+
+// AddReminderWithOptions creates a new active Reminder preserving optional
+// Timezone, MissedPolicy, and NeedsInference settings (P2-05).
+func (s *Store) AddReminderWithOptions(r model.Reminder) (model.Reminder, error) {
+	if strings.TrimSpace(r.Text) == "" {
 		return model.Reminder{}, errors.New("storage: reminder text must not be empty")
+	}
+	policy, ok := model.NormalizeReminderMissedPolicy(r.MissedPolicy)
+	if !ok {
+		return model.Reminder{}, fmt.Errorf("storage: invalid reminder missed_policy %q", r.MissedPolicy)
 	}
 	var out model.Reminder
 	err := s.db.Update(func(tx *bbolt.Tx) error {
@@ -707,19 +759,22 @@ func (s *Store) AddReminder(text string, fireAt time.Time, cronExpr string) (mod
 		if err != nil {
 			return err
 		}
-		now := time.Now().UTC()
+		now := s.now()
 		var normalizedFireAt time.Time
-		if !fireAt.IsZero() {
-			normalizedFireAt = fireAt.UTC()
+		if !r.FireAt.IsZero() {
+			normalizedFireAt = r.FireAt.UTC()
 		}
 		out = model.Reminder{
-			ID:        fmt.Sprintf("r%d", seq),
-			Text:      text,
-			FireAt:    normalizedFireAt,
-			CronExpr:  strings.TrimSpace(cronExpr),
-			Status:    model.ReminderActive,
-			CreatedAt: now,
-			UpdatedAt: now,
+			ID:             fmt.Sprintf("r%d", seq),
+			Text:           r.Text,
+			FireAt:         normalizedFireAt,
+			CronExpr:       strings.TrimSpace(r.CronExpr),
+			Timezone:       strings.TrimSpace(r.Timezone),
+			MissedPolicy:   policy,
+			NeedsInference: r.NeedsInference,
+			Status:         model.ReminderActive,
+			CreatedAt:      now,
+			UpdatedAt:      now,
 		}
 		return putJSON(tx.Bucket(bucketReminders), []byte(out.ID), out)
 	})
@@ -785,7 +840,7 @@ func (s *Store) UpdateReminder(r model.Reminder) error {
 		if !r.LastFiredAt.IsZero() {
 			r.LastFiredAt = r.LastFiredAt.UTC()
 		}
-		r.UpdatedAt = time.Now().UTC()
+		r.UpdatedAt = s.now()
 		return putJSON(b, []byte(r.ID), r)
 	})
 }
@@ -808,7 +863,7 @@ func (s *Store) SetReminderStatus(id string, st model.ReminderStatus) (model.Rem
 			return ErrNotFound
 		}
 		r.Status = st
-		r.UpdatedAt = time.Now().UTC()
+		r.UpdatedAt = s.now()
 		if err := putJSON(b, []byte(id), r); err != nil {
 			return err
 		}

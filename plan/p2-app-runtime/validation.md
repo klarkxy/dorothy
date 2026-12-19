@@ -1,6 +1,6 @@
 # 验证范围与待决项
 
-[阶段 2 总览](README.md) · [生命循环](runtime.md) · [工作空间](workspaces.md) · [底座与接手](handoff.md) · [段拓扑](sessions.md) · [换段、分叉与合入](segments.md) · [反射](reflex.md) · [统一操作](operations.md) · [能力接入](capabilities.md) · [App 交互](apps.md) · [通用观察](webview.md) · [可选增强](app-context.md) · [TS Bridge](ts-bridge.md) · [按段历史与记忆](context.md) · [任务](tasks.md)
+[阶段 2 总览](README.md) · [Life Loop](runtime.md) · [工作空间](workspaces.md) · [底座与接手](handoff.md) · [段拓扑](sessions.md) · [换段、分叉与合入](segments.md) · [反射](reflex.md) · [统一操作](operations.md) · [能力接入](capabilities.md) · [App 交互](apps.md) · [通用观察](webview.md) · [可选增强](app-context.md) · [TS Bridge](ts-bridge.md) · [按段历史与记忆](context.md) · [任务](tasks.md)
 
 **本页列出验收目标，不声明本阶段已经通过。** 开发证据与待实测按 [D158](../README.md#当前范围与验收决定)分层登记。 [阶段 1 的验收记录](../p1-single-bot/acceptance.md)用于回归对照。旧版 P2 与 HR 清单随旧方案作废。下文保持 V2-01 至 V2-78 编号不变，会话与历史语义按 [D159–D165](../README.md#当前范围与验收决定)对齐至段拓扑、主被动抢占分叉、近期摘要主干滑动窗与按段封存 Markdown 文档。
 
