@@ -11,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"dorothy/internal/core"
 	"dorothy/internal/model"
 	"dorothy/internal/storage"
 	"dorothy/internal/ui"
@@ -244,5 +245,44 @@ func TestRenderTabsWithExpandedCognitionHistory(t *testing.T) {
 	collapsedBytes, _ := os.ReadFile(collapsedPath)
 	if bytes.Equal(expandedBytes, collapsedBytes) {
 		t.Fatalf("expected expanded memory.png to differ from collapsed render")
+	}
+}
+
+func TestDesktopAttachFirstLeavesExistingCoreRunning(t *testing.T) {
+	dataDir := filepath.Join(t.TempDir(), "shared-core")
+	eng, _, err := core.StartLocal(t.Context(), core.LocalOptions{
+		DataDir:    dataDir,
+		Standalone: true,
+		OwnerToken: strings.Repeat("5", 64),
+	})
+	if err != nil {
+		t.Fatalf("StartLocal: %v", err)
+	}
+	defer eng.Close()
+
+	// Launching dorothy --headless against the same data-dir must attach to the
+	// already-running Core instead of failing on bbolt lock or starting a second Core (V2-45).
+	var stdoutBuf, stderrBuf bytes.Buffer
+	code := run(
+		[]string{"--data-dir", dataDir, "--headless"},
+		strings.NewReader(`{"kind":"request_snapshot"}`+"\n"),
+		&stdoutBuf,
+		&stderrBuf,
+	)
+	if code != 0 {
+		t.Fatalf("attached headless run failed with code %d, stderr=%s", code, stderrBuf.String())
+	}
+
+	// Exiting dorothy must ONLY detach; the existing Core and ipc.json MUST remain alive (V2-45, V2-49).
+	select {
+	case <-eng.Done():
+		t.Fatal("detaching attached dorothy client unexpectedly stopped existing Core")
+	default:
+	}
+	if _, err := os.Stat(filepath.Join(dataDir, "ipc.json")); err != nil {
+		t.Fatalf("expected ipc.json to remain intact for running Core, stat err=%v", err)
+	}
+	if !strings.Contains(stdoutBuf.String(), eng.InstanceID()) {
+		t.Fatalf("expected attached client output to reference existing Core instance %q, got:\n%s", eng.InstanceID(), stdoutBuf.String())
 	}
 }

@@ -62,15 +62,29 @@ type State struct {
 	bridge CoreBridge
 
 	// Projection from Core
-	status     model.RuntimeStatus
-	config     model.AppConfig
-	agents     []model.DiscoveredAgent
-	messages   []model.HistoryMessage
-	agreements []model.Agreement
-	cognitions []model.Cognition
-	reminders  []model.Reminder
-	dream      model.DreamState
-	segment    model.SegmentState
+	instanceID           string
+	lastEventSeq         uint64
+	status               model.RuntimeStatus
+	config               model.AppConfig
+	agents               []model.DiscoveredAgent
+	messages             []model.HistoryMessage
+	agreements           []model.Agreement
+	cognitions           []model.Cognition
+	reminders            []model.Reminder
+	dream                model.DreamState
+	segment              model.SegmentState
+	branches             []model.BranchRefState
+	workspaces           []model.Workspace
+	tasks                []model.ManagedTask
+	pendingNotifications []model.PendingNotification
+
+	// Client-local navigation, selection, and conflict state (never synced across clients, V2-47, V2-48)
+	activeBranchRef     string
+	selectedWorkspaceID string
+	selectedTaskID      string
+	localSelection      string
+	conflictBanner      string
+	coreOffline         bool
 
 	// Live streaming turn buffer
 	StreamingText             string
@@ -146,6 +160,7 @@ type State struct {
 func NewState(bridge CoreBridge) *State {
 	st := &State{
 		bridge:             bridge,
+		activeBranchRef:    "main",
 		activeOverlay:      OverlayNone,
 		probedOnOpen:       make(map[string]bool),
 		expandedThoughts:   make(map[string]bool),
@@ -190,7 +205,8 @@ func (s *State) SetWindowControls(ctrl *WindowControls) {
 	s.windowControls = ctrl
 }
 
-// Hydrate replaces the projected Core state from a full StateSnapshot.
+// Hydrate replaces the projected Core state from a full StateSnapshot without
+// clobbering client-local drafts, selections, or overlay focus (V2-47, V2-48).
 func (s *State) Hydrate(snap model.StateSnapshot) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -198,6 +214,17 @@ func (s *State) Hydrate(snap model.StateSnapshot) {
 }
 
 func (s *State) applySnapshotLocked(snap model.StateSnapshot) {
+	instanceChanged := snap.InstanceID != "" && s.instanceID != "" && snap.InstanceID != s.instanceID
+	if snap.InstanceID != "" {
+		s.instanceID = snap.InstanceID
+	}
+	if instanceChanged || snap.LastEventSeq > s.lastEventSeq {
+		s.lastEventSeq = snap.LastEventSeq
+	}
+	s.coreOffline = false
+	if strings.HasPrefix(s.errorBanner, "core_offline:") && snap.Status.LastError == "" {
+		s.errorBanner = ""
+	}
 	s.status = snap.Status
 	s.agents = cloneDiscoveredAgents(snap.Agents)
 	s.messages = append([]model.HistoryMessage(nil), snap.Messages...)
@@ -206,6 +233,10 @@ func (s *State) applySnapshotLocked(snap model.StateSnapshot) {
 	s.reminders = append([]model.Reminder(nil), snap.Reminders...)
 	s.dream = snap.Dream
 	s.segment = snap.Segment
+	s.branches = append([]model.BranchRefState(nil), snap.Branches...)
+	s.workspaces = append([]model.Workspace(nil), snap.Workspaces...)
+	s.tasks = append([]model.ManagedTask(nil), snap.Tasks...)
+	s.pendingNotifications = append([]model.PendingNotification(nil), snap.PendingNotifications...)
 	if snap.Status.LastError != "" && s.errorBanner == "" {
 		s.errorBanner = snap.Status.LastError
 	}
@@ -417,12 +448,24 @@ func (s *State) upsertStreamingToolLocked(turn model.TurnEvent, ts time.Time) {
 	}
 }
 
-// ApplyEvent applies a single Core event to the UI projection. It returns true
-// when the event signals an update without carrying full payload data and the
-// caller should pull a fresh snapshot from CoreBridge.
+// ApplyEvent applies a single Core event to the UI projection. It deduplicates
+// already-processed cursor sequence numbers (V2-47) and returns true when the
+// event signals an update without carrying full payload data.
 func (s *State) ApplyEvent(ev model.Event) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+
+	if ev.Kind != model.EventSnapshot && ev.Seq > 0 {
+		if ev.InstanceID == "" || s.instanceID == "" || ev.InstanceID == s.instanceID {
+			if ev.Seq <= s.lastEventSeq {
+				return false
+			}
+			s.lastEventSeq = ev.Seq
+		}
+	}
+	if ev.InstanceID != "" && s.instanceID == "" {
+		s.instanceID = ev.InstanceID
+	}
 
 	switch ev.Kind {
 	case model.EventSnapshot:
@@ -505,6 +548,10 @@ func (s *State) ApplyEvent(ev model.Event) bool {
 	case model.EventStatusChanged:
 		if ev.Status != nil {
 			s.status = *ev.Status
+			s.coreOffline = false
+			if strings.HasPrefix(s.errorBanner, "core_offline:") && s.status.LastError == "" {
+				s.errorBanner = ""
+			}
 			if !s.status.Busy && s.StreamingText == "" {
 				s.ActiveToolTitle = ""
 				s.streamingActive = false
@@ -560,13 +607,111 @@ func (s *State) ApplyEvent(ev model.Event) bool {
 			return true
 		}
 
+	case model.EventBranchHeadChanged:
+		if ev.BranchChange != nil {
+			bc := *ev.BranchChange
+			s.upsertBranchChangeLocked(bc, ev.Timestamp)
+			activeBranch := s.activeBranchRef
+			if activeBranch == "" {
+				activeBranch = "main"
+			}
+			if bc.BranchRef == activeBranch {
+				s.segment.SegmentID = bc.NewSegmentID
+			}
+		}
+
+	case model.EventWorkspaceChanged:
+		if ev.Workspace != nil {
+			s.upsertWorkspaceLocked(*ev.Workspace)
+		}
+
+	case model.EventTaskChanged:
+		if ev.Task != nil {
+			s.upsertTaskLocked(*ev.Task)
+		}
+
+	case model.EventNotificationPending:
+		if ev.PendingNotification != nil {
+			s.upsertNotificationLocked(*ev.PendingNotification)
+		}
+
 	case model.EventError:
 		if ev.Error != "" {
 			s.errorBanner = ev.Error
+			if strings.HasPrefix(ev.Error, "core_offline:") {
+				s.coreOffline = true
+			}
 		}
 	}
 
 	return false
+}
+
+func (s *State) upsertBranchChangeLocked(bc model.BranchHeadChange, ts time.Time) {
+	for i := range s.branches {
+		if s.branches[i].Ref == bc.BranchRef {
+			s.branches[i].HeadSegmentID = bc.NewSegmentID
+			s.branches[i].RefVersion = bc.RefVersion
+			if bc.WorkspaceID != "" {
+				s.branches[i].WorkspaceID = bc.WorkspaceID
+			}
+			if bc.BackgroundSegmentID != "" {
+				found := false
+				for _, bg := range s.branches[i].BackgroundSegments {
+					if bg == bc.BackgroundSegmentID {
+						found = true
+						break
+					}
+				}
+				if !found {
+					s.branches[i].BackgroundSegments = append(s.branches[i].BackgroundSegments, bc.BackgroundSegmentID)
+				}
+			}
+			s.branches[i].UpdatedAt = ts
+			return
+		}
+	}
+	br := model.BranchRefState{
+		Ref:           bc.BranchRef,
+		HeadSegmentID: bc.NewSegmentID,
+		RefVersion:    bc.RefVersion,
+		WorkspaceID:   bc.WorkspaceID,
+		UpdatedAt:     ts,
+	}
+	if bc.BackgroundSegmentID != "" {
+		br.BackgroundSegments = []string{bc.BackgroundSegmentID}
+	}
+	s.branches = append(s.branches, br)
+}
+
+func (s *State) upsertWorkspaceLocked(ws model.Workspace) {
+	for i := range s.workspaces {
+		if s.workspaces[i].ID == ws.ID {
+			s.workspaces[i] = ws
+			return
+		}
+	}
+	s.workspaces = append(s.workspaces, ws)
+}
+
+func (s *State) upsertTaskLocked(t model.ManagedTask) {
+	for i := range s.tasks {
+		if s.tasks[i].ID == t.ID {
+			s.tasks[i] = t
+			return
+		}
+	}
+	s.tasks = append(s.tasks, t)
+}
+
+func (s *State) upsertNotificationLocked(n model.PendingNotification) {
+	for i := range s.pendingNotifications {
+		if s.pendingNotifications[i].ID == n.ID {
+			s.pendingNotifications[i] = n
+			return
+		}
+	}
+	s.pendingNotifications = append(s.pendingNotifications, n)
 }
 
 func (s *State) upsertMessageLocked(msg model.HistoryMessage) {
@@ -591,6 +736,116 @@ func (s *State) upsertReminderLocked(rem model.Reminder) {
 		}
 	}
 	s.reminders = append(s.reminders, rem)
+}
+
+// --- Client-local draft, selection, branch, and cursor accessors (V2-47, V2-48) ---
+
+func (s *State) SetChatDraft(text string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.chatInput = text
+}
+
+func (s *State) ChatDraft() string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.chatInput
+}
+
+func (s *State) SetLocalSelection(sel string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.localSelection = sel
+}
+
+func (s *State) LocalSelection() string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.localSelection
+}
+
+func (s *State) SetActiveBranch(ref string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if strings.TrimSpace(ref) == "" {
+		ref = "main"
+	}
+	s.activeBranchRef = strings.TrimSpace(ref)
+}
+
+func (s *State) ActiveBranch() string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.activeBranchRef == "" {
+		return "main"
+	}
+	return s.activeBranchRef
+}
+
+func (s *State) SetSelectedWorkspace(wsID string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.selectedWorkspaceID = strings.TrimSpace(wsID)
+}
+
+func (s *State) SelectedWorkspace() string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.selectedWorkspaceID
+}
+
+func (s *State) LastEventSeq() uint64 {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.lastEventSeq
+}
+
+func (s *State) CoreOffline() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.coreOffline
+}
+
+func (s *State) ErrorBanner() string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.errorBanner
+}
+
+func (s *State) Messages() []model.HistoryMessage {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return append([]model.HistoryMessage(nil), s.messages...)
+}
+
+func (s *State) Tasks() []model.ManagedTask {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return append([]model.ManagedTask(nil), s.tasks...)
+}
+
+func (s *State) Workspaces() []model.Workspace {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return append([]model.Workspace(nil), s.workspaces...)
+}
+
+func (s *State) Branches() []model.BranchRefState {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return append([]model.BranchRefState(nil), s.branches...)
+}
+
+func (s *State) PendingNotifications() []model.PendingNotification {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return append([]model.PendingNotification(nil), s.pendingNotifications...)
+}
+
+func (s *State) SegmentID() string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.segment.SegmentID
 }
 
 // SetTab switches the active overlay sheet (TabChat closes any open sheet).

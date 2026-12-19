@@ -23,13 +23,16 @@ const defaultHTTPTimeout = 180 * time.Second
 // ClientConfig configures how DiscoverIPCClient locates and authenticates
 // against a running Dorothy Core HTTP IPC server.
 type ClientConfig struct {
-	Addr       string
-	Token      string
-	DataDir    string
-	Restricted bool
-	AsCaller   string
-	AsSegment  string
-	Workspace  string
+	Addr            string
+	Token           string
+	DataDir         string
+	Restricted      bool
+	AsCaller        string
+	AsSegment       string
+	Workspace       string
+	ClientID        string
+	RequestID       string
+	ExpectedVersion string
 }
 
 // IPCResponseError represents a non-2xx JSON or plain-text error returned by
@@ -38,6 +41,7 @@ type IPCResponseError struct {
 	StatusCode int
 	Code       string
 	Message    string
+	Details    any
 }
 
 // Error formats the HTTP IPC error cleanly for CLI stderr reporting.
@@ -170,6 +174,9 @@ func attachCallerHeaders(client *IPCClient, cfg ClientConfig) {
 	client.SetHeader("X-Doro-Caller", cfg.AsCaller)
 	client.SetHeader("X-Doro-Segment", cfg.AsSegment)
 	client.SetHeader("X-Doro-Workspace", cfg.Workspace)
+	client.SetHeader("X-Doro-Client-ID", cfg.ClientID)
+	client.SetHeader("X-Doro-Request-ID", cfg.RequestID)
+	client.SetHeader("X-Doro-Expected-Version", cfg.ExpectedVersion)
 }
 
 func resolveDataDir(explicit string) string {
@@ -293,6 +300,7 @@ func parseIPCError(statusCode int, body []byte) error {
 				StatusCode: statusCode,
 				Code:       ipcErr.Code,
 				Message:    ipcErr.Error,
+				Details:    ipcErr.Details,
 			}
 		}
 	}

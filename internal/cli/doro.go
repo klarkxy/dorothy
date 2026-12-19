@@ -22,14 +22,22 @@ const helpText = `Tip: For text containing quotes, newlines, backslashes, or JSO
 doro - Dorothy Core CLI (localhost HTTP IPC)
 
 Global Flags:
-  --data-dir <dir>   Dorothy data directory (default: $DORO_HOME, $DOROTHY_HOME, or ~/.dorothy)
-  --addr <url>       Override Core IPC address (default: $DORO_ADDR or <data-dir>/ipc.json)
-  --token <token>    Override Bearer token (default: $DORO_TOKEN or <data-dir>/ipc.json)
-  -h, --help         Show this help message
+  --data-dir <dir>         Dorothy data directory (default: $DORO_HOME, $DOROTHY_HOME, or ~/.dorothy)
+  --addr <url>             Override Core IPC address (default: $DORO_ADDR or <data-dir>/ipc.json)
+  --token <token>          Override Bearer token (default: $DORO_TOKEN or <data-dir>/ipc.json)
+  --workspace <ws-id>      Target workspace ID header (X-Doro-Workspace)
+  --client-id <id>         Stable local client ID for idempotency/tracking (X-Doro-Client-ID)
+  --request-id <id>        Idempotent request key paired with --client-id (X-Doro-Request-ID)
+  --expected-version <n>   Optimistic lock version for updates (X-Doro-Expected-Version)
+  -h, --help               Show this help message
 
 Commands:
   doro serve
   doro status
+  doro clients
+  doro events [--after-seq N] [--limit N] [--branch <ref>] [--segment <id>] [--instance-id <id>]
+  doro notifications list [--all]
+  doro notifications ack --id <id>
   doro actions
   doro config get
   doro config set [--theme <t>] [--font-size <n>] [--address <a>] [--harness <h>] [--model <m>] [--effort <e>]
@@ -37,6 +45,17 @@ Commands:
   doro settings
   doro message (--text <text> | --stdin | --file <path>)
   doro message withdraw --id <msg-id>
+  doro workspace list
+  doro workspace get --id <ws-id>
+  doro workspace resolve --path <dir> [--name <name>] [--repo-hint <hint>]
+  doro branch list
+  doro task list [--workspace <ws-id>]
+  doro task create --title <title> [--workspace <ws-id>] [--path <dir>] [--branch <ref>]
+  doro task get --id <task-id>
+  doro task update --id <task-id> [--expected-version <n>] [--title <t>] [--status <s>] [--note <n>] [--evidence <e>]
+  doro task report --id <task-id> [--expected-version <n>] --note <n> [--evidence <e>]
+  doro task complete --id <task-id> [--expected-version <n>]
+  doro task cancel --id <task-id> [--expected-version <n>]
   doro agreement list [--all]
   doro agreement add --source-msg <id> (--text <text> | --stdin | --file <path> | --json-stdin)
   doro agreement remove --id <id>
@@ -214,7 +233,7 @@ func consumeLeadingGlobals(args []string, global *ClientConfig) ([]string, bool,
 			}
 			global.Restricted = v
 			i++
-		case "data-dir", "addr", "token", "as-caller", "as-segment", "workspace":
+		case "data-dir", "addr", "token", "as-caller", "as-segment", "workspace", "client-id", "request-id", "expected-version":
 			val := inlineVal
 			if !hasEq {
 				if i+1 >= len(args) {
@@ -247,6 +266,12 @@ func applyGlobalFlag(global *ClientConfig, name, val string) {
 		global.AsSegment = val
 	case "workspace":
 		global.Workspace = val
+	case "client-id":
+		global.ClientID = val
+	case "request-id":
+		global.RequestID = val
+	case "expected-version":
+		global.ExpectedVersion = val
 	}
 }
 
@@ -274,7 +299,11 @@ func parseFlags(args []string, boolFlags, valueFlags map[string]bool, global *Cl
 	for k, v := range boolFlags {
 		allBool[k] = v
 	}
-	allVal := map[string]bool{"data-dir": true, "addr": true, "token": true, "as-caller": true, "as-segment": true, "workspace": true}
+	allVal := map[string]bool{
+		"data-dir": true, "addr": true, "token": true,
+		"as-caller": true, "as-segment": true, "workspace": true,
+		"client-id": true, "request-id": true, "expected-version": true,
+	}
 	for k, v := range valueFlags {
 		allVal[k] = v
 	}
@@ -324,7 +353,9 @@ func parseFlags(args []string, boolFlags, valueFlags map[string]bool, global *Cl
 				i++
 				val = args[i]
 			}
-			if name == "data-dir" || name == "addr" || name == "token" || name == "as-caller" || name == "as-segment" || name == "workspace" {
+			if name == "data-dir" || name == "addr" || name == "token" ||
+				name == "as-caller" || name == "as-segment" || name == "workspace" ||
+				name == "client-id" || name == "request-id" || name == "expected-version" {
 				applyGlobalFlag(global, name, val)
 			} else {
 				pf.values[name] = val
@@ -362,6 +393,18 @@ func dispatch(ctx context.Context, cmd string, args []string, global ClientConfi
 		return handleHistory(ctx, args, global, stdout, stderr)
 	case "reminder":
 		return handleReminder(ctx, args, global, stdin, stdout, stderr)
+	case "workspace":
+		return handleWorkspace(ctx, args, global, stdout, stderr)
+	case "task":
+		return handleTask(ctx, args, global, stdout, stderr)
+	case "branch":
+		return handleBranch(ctx, args, global, stdout, stderr)
+	case "events":
+		return handleEvents(ctx, args, global, stdout, stderr)
+	case "clients":
+		return handleClients(ctx, args, global, stdout, stderr)
+	case "notifications":
+		return handleNotifications(ctx, args, global, stdout, stderr)
 	case "browser":
 		return handleBrowser(ctx, args, global, stdin, stdout, stderr)
 	case "segment":
@@ -372,8 +415,6 @@ func dispatch(ctx context.Context, cmd string, args []string, global ClientConfi
 		return handleBatch(ctx, args, global, stdin, stdout, stderr)
 	case "reflex":
 		return handleReflex(ctx, args, global, stdin, stdout, stderr)
-	case "task":
-		return handleTask(ctx, args, global, stdout, stderr)
 	case "app":
 		return handleApp(ctx, args, global, stdin, stdout, stderr)
 	default:

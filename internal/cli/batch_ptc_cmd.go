@@ -9,7 +9,6 @@ import (
 	"io"
 	"net/http"
 	"net/url"
-	"strconv"
 	"strings"
 
 	"dorothy/internal/model"
@@ -38,6 +37,9 @@ func handleReflex(ctx context.Context, args []string, global ClientConfig, stdin
 			return 0
 		}
 		reqID := strings.TrimSpace(pf.strVal("request-id"))
+		if reqID == "" {
+			reqID = strings.TrimSpace(global.RequestID)
+		}
 		if reqID == "" {
 			reqID = strings.TrimSpace(pf.strVal("id"))
 		}
@@ -101,6 +103,8 @@ func runTemporaryReflexCLI(ctx context.Context, args []string, defaultMode model
 
 	if pf.has("request-id") {
 		req.RequestID = strings.TrimSpace(pf.strVal("request-id"))
+	} else if strings.TrimSpace(global.RequestID) != "" {
+		req.RequestID = strings.TrimSpace(global.RequestID)
 	}
 	if pf.boolVal("dry-run") {
 		req.DryRun = true
@@ -186,67 +190,4 @@ func parseCLIReflexPayload(raw []byte, defaultMode model.ReflexMode) (model.Temp
 		req.Mode = defaultMode
 	}
 	return req, nil
-}
-
-func handleTask(ctx context.Context, args []string, global ClientConfig, stdout, stderr io.Writer) int {
-	if len(args) == 0 {
-		return usageErr(stderr, errors.New("task requires a subcommand: list"))
-	}
-	sub := args[0]
-	rest := args[1:]
-	switch sub {
-	case "list":
-		pf, help, err := parseFlags(
-			rest,
-			nil,
-			map[string]bool{
-				"status":    true,
-				"cursor":    true,
-				"page":      true,
-				"page-size": true,
-			},
-			&global,
-		)
-		if err != nil {
-			return usageErr(stderr, err)
-		}
-		if help {
-			_, _ = io.WriteString(stdout, helpText)
-			return 0
-		}
-		if len(pf.positionals) > 0 {
-			return usageErr(stderr, fmt.Errorf("unexpected positional arguments for task list: %v", pf.positionals))
-		}
-		q := url.Values{}
-		if ws := strings.TrimSpace(global.Workspace); ws != "" {
-			q.Set("workspace", ws)
-		}
-		if st := strings.TrimSpace(pf.strVal("status")); st != "" {
-			q.Set("status", st)
-		}
-		if cur := strings.TrimSpace(pf.strVal("cursor")); cur != "" {
-			q.Set("cursor", cur)
-		}
-		if pf.has("page") {
-			n, err := parsePositiveInt(pf.strVal("page"), "page")
-			if err != nil {
-				return usageErr(stderr, err)
-			}
-			q.Set("page", strconv.Itoa(n))
-		}
-		if pf.has("page-size") {
-			n, err := parsePositiveInt(pf.strVal("page-size"), "page-size")
-			if err != nil {
-				return usageErr(stderr, err)
-			}
-			q.Set("page_size", strconv.Itoa(n))
-		}
-		path := "/v1/tasks"
-		if enc := q.Encode(); enc != "" {
-			path += "?" + enc
-		}
-		return callAndPrint(ctx, global, http.MethodGet, path, nil, stdout, stderr)
-	default:
-		return usageErr(stderr, fmt.Errorf("unknown task subcommand %q (expected list)", sub))
-	}
 }

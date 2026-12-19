@@ -23,6 +23,7 @@ import (
 
 	"github.com/egoist/mygo"
 	mygoui "github.com/egoist/mygo/ui"
+	"go.etcd.io/bbolt"
 
 	"dorothy/internal/core"
 	"dorothy/internal/model"
@@ -35,6 +36,7 @@ const (
 	renderHeight   = 780
 	smokePollStep  = 25 * time.Millisecond
 	smokePollLimit = 2 * time.Second
+	attachRetryMax = 1500 * time.Millisecond
 )
 
 type cliOptions struct {
@@ -66,6 +68,89 @@ type traySmokeSummary struct {
 	Passed       bool            `json:"passed"`
 	Error        string          `json:"error,omitempty"`
 	Timestamp    time.Time       `json:"timestamp"`
+}
+
+type connectedCore struct {
+	bridge    ui.CoreBridge
+	cfg       model.AppConfig
+	attached  bool
+	closeFunc func() error
+}
+
+// connectOrStartCore probes for an already-running local Dorothy Core first and
+// attaches via RemoteBridge (so exiting the desktop detaches without stopping Core).
+// Only when no healthy Core exists does it acquire the bbolt lock via StartLocal.
+// If another process wins the startup race (bbolt.ErrTimeout), it re-probes and
+// attaches rather than creating a second authoritative Core (V2-45, V2-49).
+func connectOrStartCore(ctx context.Context, dataDir, doroBinDir string, opts cliOptions) (*connectedCore, error) {
+	kind := model.ClientKindDesktop
+	if opts.headless {
+		kind = model.ClientKindHeadless
+	}
+
+	attachExisting := func(info model.IPCInfo) (*connectedCore, error) {
+		rb, err := ui.NewRemoteBridge(ctx, ui.RemoteBridgeOptions{
+			DataDir: dataDir,
+			Addr:    info.Addr,
+			Token:   info.Token,
+			Kind:    kind,
+		})
+		if err != nil {
+			return nil, err
+		}
+		snap := rb.Snapshot()
+		cfg := snap.Config
+		if strings.TrimSpace(cfg.DataDir) == "" {
+			cfg.DataDir = dataDir
+		}
+		return &connectedCore{
+			bridge:    rb,
+			cfg:       cfg,
+			attached:  true,
+			closeFunc: rb.Close,
+		}, nil
+	}
+
+	if info, ok, err := ui.ProbeLocalCore(ctx, dataDir); err == nil && ok {
+		if conn, attachErr := attachExisting(info); attachErr == nil {
+			return conn, nil
+		}
+	}
+
+	engine, cfg, err := core.StartLocal(ctx, core.LocalOptions{
+		DataDir:    dataDir,
+		DoroBinDir: doroBinDir,
+		PrepareConfig: func() (model.AppConfig, error) {
+			return loadAndPrepareConfig(dataDir, opts)
+		},
+	})
+	if err == nil {
+		return &connectedCore{
+			bridge:    engine,
+			cfg:       cfg,
+			attached:  false,
+			closeFunc: engine.Close,
+		}, nil
+	}
+
+	if errors.Is(err, bbolt.ErrTimeout) {
+		deadline := time.Now().Add(attachRetryMax)
+		for time.Now().Before(deadline) {
+			if info, ok, pErr := ui.ProbeLocalCore(ctx, dataDir); pErr == nil && ok {
+				if conn, attachErr := attachExisting(info); attachErr == nil {
+					return conn, nil
+				}
+			}
+			select {
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			case <-time.After(50 * time.Millisecond):
+			}
+		}
+		return nil, fmt.Errorf("local Core data directory is locked by an unreachable instance (refusing to start a second Core): %w", err)
+	}
+
+	return nil, err
 }
 
 func main() {
@@ -100,47 +185,51 @@ func run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	ctx, stopSignals := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stopSignals()
 
-	engine, cfg, err := core.StartLocal(ctx, core.LocalOptions{
-		DataDir:    dataDir,
-		DoroBinDir: doroBinDir,
-		PrepareConfig: func() (model.AppConfig, error) {
-			return loadAndPrepareConfig(dataDir, opts)
-		},
-	})
+	conn, err := connectOrStartCore(ctx, dataDir, doroBinDir, opts)
 	if err != nil {
 		fmt.Fprintf(stderr, "dorothy: start core engine: %v\n", err)
 		return 1
 	}
+	var closeOnce sync.Once
+	closeConn := func() error {
+		var closeErr error
+		closeOnce.Do(func() {
+			if conn.closeFunc != nil {
+				closeErr = conn.closeFunc()
+			}
+		})
+		return closeErr
+	}
 	defer func() {
-		if closeErr := engine.Close(); closeErr != nil {
-			fmt.Fprintf(stderr, "dorothy: close core engine: %v\n", closeErr)
+		if closeErr := closeConn(); closeErr != nil {
+			fmt.Fprintf(stderr, "dorothy: close core connection: %v\n", closeErr)
 		}
 	}()
 
 	switch {
 	case opts.renderDir != "":
-		if err := renderAllTabs(engine.Snapshot(), opts.renderDir, renderWidth, renderHeight); err != nil {
+		if err := renderAllTabs(conn.bridge.Snapshot(), opts.renderDir, renderWidth, renderHeight); err != nil {
 			fmt.Fprintf(stderr, "dorothy: render tabs: %v\n", err)
 			return 1
 		}
 		return 0
 
 	case opts.headless:
-		if err := runHeadless(ctx, engine, stdin, stdout, stderr); err != nil {
+		if err := runHeadless(ctx, conn.bridge, closeConn, stdin, stdout, stderr); err != nil {
 			fmt.Fprintf(stderr, "dorothy: headless mode error: %v\n", err)
 			return 1
 		}
 		return 0
 
 	case opts.smokeTrayDir != "":
-		if err := runSmokeTray(ctx, engine, cfg, opts.smokeTrayDir, stdout, stderr); err != nil {
+		if err := runSmokeTray(ctx, conn.bridge, conn.cfg, opts.smokeTrayDir, stdout, stderr); err != nil {
 			fmt.Fprintf(stderr, "dorothy: smoke-tray failed: %v\n", err)
 			return 1
 		}
 		return 0
 
 	default:
-		if err := runGUI(ctx, engine, cfg); err != nil {
+		if err := runGUI(ctx, conn.bridge, conn.cfg); err != nil {
 			fmt.Fprintf(stderr, "dorothy: ui error: %v\n", err)
 			return 1
 		}
@@ -300,11 +389,11 @@ func loadAndPrepareConfig(dataDir string, opts cliOptions) (model.AppConfig, err
 	return cfg, nil
 }
 
-func runGUI(ctx context.Context, engine *core.Engine, cfg model.AppConfig) error {
+func runGUI(ctx context.Context, bridge ui.CoreBridge, cfg model.AppConfig) error {
 	stopQuit := watchShutdownSignal(ctx)
 	defer stopQuit()
 
-	return ui.Run(engine, ui.RunOptions{
+	return ui.Run(bridge, ui.RunOptions{
 		DataDir: cfg.DataDir,
 		Title:   appTitle,
 	})
@@ -324,8 +413,8 @@ func watchShutdownSignal(ctx context.Context) func() {
 	}
 }
 
-func runHeadless(ctx context.Context, engine *core.Engine, stdin io.Reader, stdout, stderr io.Writer) error {
-	evCh, unsub := engine.Subscribe()
+func runHeadless(ctx context.Context, bridge ui.CoreBridge, closeConn func() error, stdin io.Reader, stdout, stderr io.Writer) error {
+	evCh, unsub := bridge.Subscribe()
 	defer unsub()
 
 	var writeMu sync.Mutex
@@ -371,7 +460,7 @@ func runHeadless(ctx context.Context, engine *core.Engine, stdin io.Reader, stdo
 				})
 				continue
 			}
-			if err := engine.Send(cmd); err != nil {
+			if err := bridge.Send(cmd); err != nil {
 				_ = writeEvent(model.Event{
 					Kind:      model.EventError,
 					Timestamp: time.Now().UTC(),
@@ -388,9 +477,12 @@ func runHeadless(ctx context.Context, engine *core.Engine, stdin io.Reader, stdo
 	case <-ctx.Done():
 	}
 
-	// Closing the engine drains and closes all subscriber channels so writerDone
-	// flushes every event emitted prior to shutdown.
-	closeErr := engine.Close()
+	// Closing the connection drains and closes all subscriber channels so writerDone
+	// flushes every event emitted prior to shutdown (or detaches cleanly when attached).
+	var closeErr error
+	if closeConn != nil {
+		closeErr = closeConn()
+	}
 	<-writerDone
 
 	if readErr != nil {
@@ -399,7 +491,7 @@ func runHeadless(ctx context.Context, engine *core.Engine, stdin io.Reader, stdo
 	return closeErr
 }
 
-func runSmokeTray(ctx context.Context, engine *core.Engine, cfg model.AppConfig, outDir string, stdout, stderr io.Writer) error {
+func runSmokeTray(ctx context.Context, bridge ui.CoreBridge, cfg model.AppConfig, outDir string, stdout, stderr io.Writer) error {
 	cleanOutDir := filepath.Clean(outDir)
 	if err := os.MkdirAll(cleanOutDir, 0o755); err != nil {
 		return fmt.Errorf("create smoke output dir %q: %w", cleanOutDir, err)
@@ -412,7 +504,7 @@ func runSmokeTray(ctx context.Context, engine *core.Engine, cfg model.AppConfig,
 	var smokeErr error
 	smokeCompleted := false
 
-	uiErr := ui.Run(engine, ui.RunOptions{
+	uiErr := ui.Run(bridge, ui.RunOptions{
 		DataDir: cfg.DataDir,
 		Title:   appTitle,
 		Width:   renderWidth,
@@ -420,7 +512,7 @@ func runSmokeTray(ctx context.Context, engine *core.Engine, cfg model.AppConfig,
 		SmokeScript: func(app *mygo.Application, win *mygo.Window, st *ui.State) {
 			defer app.Quit()
 
-			err := executeSmokeTray(engine, cfg.DataDir, cleanOutDir, win, st, stdout)
+			err := executeSmokeTray(bridge, cfg.DataDir, cleanOutDir, win, st, stdout)
 
 			smokeMu.Lock()
 			smokeErr = err
@@ -443,7 +535,7 @@ func runSmokeTray(ctx context.Context, engine *core.Engine, cfg model.AppConfig,
 	return err
 }
 
-func executeSmokeTray(engine *core.Engine, dataDir, outDir string, win *mygo.Window, st *ui.State, stdout io.Writer) error {
+func executeSmokeTray(bridge ui.CoreBridge, dataDir, outDir string, win *mygo.Window, st *ui.State, stdout io.Writer) error {
 	summary := traySmokeSummary{
 		DataDir:   dataDir,
 		OutputDir: outDir,
@@ -458,7 +550,7 @@ func executeSmokeTray(engine *core.Engine, dataDir, outDir string, win *mygo.Win
 		return recordSmokeFailure(outDir, summary, errors.New("window destroyed before smoke check"))
 	}
 
-	snap := engine.Snapshot()
+	snap := bridge.Snapshot()
 	st.Hydrate(snap)
 	win.Invalidate()
 
