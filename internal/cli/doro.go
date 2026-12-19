@@ -402,8 +402,6 @@ func dispatch(ctx context.Context, cmd string, args []string, global ClientConfi
 		return handleBatch(ctx, args, global, stdin, stdout, stderr)
 	case "reflex":
 		return handleReflex(ctx, args, global, stdin, stdout, stderr)
-	case "task":
-		return handleTask(ctx, args, global, stdout, stderr)
 	case "app":
 		return handleApp(ctx, args, global, stdin, stdout, stderr)
 	default:
