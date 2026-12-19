@@ -101,6 +101,7 @@ type Engine struct {
 	wg          sync.WaitGroup
 	store       *storage.Store
 	history     *storage.HistoryLog
+	segDocs     *storage.SegmentDocStore
 	ipcServer   *http.Server
 	ipcListener net.Listener
 	ipcPath     string
@@ -115,6 +116,11 @@ type Engine struct {
 	// segMu serializes read-modify-write updates to SegmentState so concurrent
 	// NeedsRotation flags from UI edits or dream passes are never clobbered.
 	segMu sync.Mutex
+
+	// slotsMu protects per-segment isolated runtime slots so pausing, cancelling,
+	// or running turns on one segment never blocks other active segments or Core (V2-60).
+	slotsMu sync.RWMutex
+	slots   map[string]*segmentSlot
 
 	// acpMu serializes main-session ACP lifecycle and prompt execution.
 	acpMu          sync.Mutex
@@ -282,6 +288,7 @@ func NewEngine(opts EngineOptions) (*Engine, error) {
 		inFlight:                 make(map[string]*inFlightRequest),
 		clients:                  make(map[string]*model.ClientSession),
 		clientStreams:            make(map[string]int),
+		slots:                    make(map[string]*segmentSlot),
 		reflexReqLocks:           make(map[string]*reflexRequestLock),
 		reflexWriteVerifier:      opts.ReflexWriteVerifier,
 		reflexAfterMutateHook:    opts.ReflexAfterMutateHook,
@@ -391,10 +398,10 @@ func (e *Engine) startLifeLoop(ctx context.Context, store *storage.Store) error 
 	if !e.standalone {
 		_, _ = store.ResumeWaitingQueueItems()
 	}
-	if _, brErr := store.EnsureDefaultBranch(seg.SegmentID); brErr != nil {
+	if _, _, dagErr := store.EnsureMainSegmentGraph(cfg.Harness.Kind, cfg.Harness.Model, cfg.WorkspaceDir, history.Segments()); dagErr != nil {
 		_ = store.Close()
 		e.lifeMu.Unlock()
-		return fmt.Errorf("core: ensure default main branch: %w", brErr)
+		return fmt.Errorf("core: ensure main segment graph: %w", dagErr)
 	}
 	if persistedTasks, tErr := store.ListTasks(""); tErr == nil {
 		e.taskMu.Lock()
@@ -414,6 +421,7 @@ func (e *Engine) startLifeLoop(ctx context.Context, store *storage.Store) error 
 	e.instanceID = "inst-" + instTok
 	e.store = store
 	e.history = history
+	e.segDocs = history.Segments()
 	e.auth = newAuthRegistry(e.standalone, e.ownerToken)
 	e.initCapabilitiesLocked()
 
@@ -520,6 +528,7 @@ func (e *Engine) Close() error {
 	e.acpMu.Lock()
 	recordErr(e.closeACPClientLocked())
 	e.acpMu.Unlock()
+	recordErr(e.closeAllSegmentSlots())
 
 	if e.browser != nil {
 		recordErr(e.browser.Close())

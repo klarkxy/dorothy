@@ -12,9 +12,12 @@ import (
 type Speaker string
 
 const (
-	SpeakerMaster Speaker = "master"
-	SpeakerDot    Speaker = "dot"
-	SpeakerSystem Speaker = "system"
+	SpeakerMaster    Speaker = "master"
+	SpeakerForkBrief Speaker = "fork-brief"
+	SpeakerSteer     Speaker = "steer"
+	SpeakerDot       Speaker = "dot"
+	SpeakerMerge     Speaker = "merge"
+	SpeakerSystem    Speaker = "system"
 )
 
 // MessageKind classifies special chat stream entries alongside normal chat messages.
@@ -47,22 +50,25 @@ type PlanEntry struct {
 	Status   string `json:"status,omitempty"`
 }
 
-// HistoryMessage is a single append-only entry recorded in daily history markdown.
+// HistoryMessage is a single append-only entry recorded in daily or per-segment history markdown.
 type HistoryMessage struct {
-	ID             string      `json:"id"`
-	Timestamp      time.Time   `json:"timestamp"`
-	Speaker        Speaker     `json:"speaker"`
-	Text           string      `json:"text"`
-	ResultSummary  string      `json:"result_summary,omitempty"`
-	SegmentID      string      `json:"segment_id,omitempty"`
-	Kind           MessageKind `json:"kind,omitempty"`
-	Thought        string      `json:"thought,omitempty"`
-	ThoughtSeconds int         `json:"thought_seconds,omitempty"`
-	Tools          []ToolStep  `json:"tools,omitempty"`
-	ReminderID     string      `json:"reminder_id,omitempty"`
-	TriggerID      string      `json:"trigger_id,omitempty"`
-	RotationReason string      `json:"rotation_reason,omitempty"`
-	ReplyToMsgID   string      `json:"reply_to_msg_id,omitempty"`
+	ID                 string      `json:"id"`
+	Timestamp          time.Time   `json:"timestamp"`
+	Speaker            Speaker     `json:"speaker"`
+	Text               string      `json:"text"`
+	ResultSummary      string      `json:"result_summary,omitempty"`
+	SegmentID          string      `json:"segment_id,omitempty"`
+	Kind               MessageKind `json:"kind,omitempty"`
+	Thought            string      `json:"thought,omitempty"`
+	ThoughtSeconds     int         `json:"thought_seconds,omitempty"`
+	Tools              []ToolStep  `json:"tools,omitempty"`
+	ReminderID         string      `json:"reminder_id,omitempty"`
+	TriggerID          string      `json:"trigger_id,omitempty"`
+	RotationReason     string      `json:"rotation_reason,omitempty"`
+	ReplyToMsgID       string      `json:"reply_to_msg_id,omitempty"`
+	AnchorMasterMsgID  string      `json:"anchor_master_msg_id,omitempty"`
+	SourceSegmentID    string      `json:"source_segment_id,omitempty"`
+	MergeFromSegmentID string      `json:"merge_from_segment_id,omitempty"`
 }
 
 // HistorySearchHit represents a match returned by history search across daily markdown files.
@@ -127,6 +133,7 @@ type DreamResult struct {
 type DreamState struct {
 	LastDreamAt           time.Time `json:"last_dream_at,omitempty"`
 	LastDreamHistoryMsgID string    `json:"last_dream_history_msg_id,omitempty"`
+	DreamedSegmentIDs     []string  `json:"dreamed_segment_ids,omitempty"`
 	LastFailureAt         time.Time `json:"last_failure_at,omitempty"`
 	CognitionStoreVersion int64     `json:"cognition_store_version"`
 	PendingAgreementNotes string    `json:"pending_agreement_notes,omitempty"`

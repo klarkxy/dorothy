@@ -72,6 +72,19 @@ const (
 	ActionNotificationList ActionName = "notification.list"
 	ActionNotificationAck  ActionName = "notification.ack"
 	ActionBrowserAction    ActionName = "browser.action"
+	ActionSegmentList      ActionName = "segment.list"
+	ActionSegmentTree      ActionName = "segment.tree"
+	ActionSegmentRead      ActionName = "segment.read"
+	ActionSegmentFork      ActionName = "segment.fork"
+	ActionSegmentMessage   ActionName = "segment.message"
+	ActionSegmentSteer     ActionName = "segment.steer"
+	ActionSegmentTakeover  ActionName = "segment.takeover"
+	ActionSegmentRelease   ActionName = "segment.release"
+	ActionSegmentPause     ActionName = "segment.pause"
+	ActionSegmentResume    ActionName = "segment.resume"
+	ActionSegmentCancel    ActionName = "segment.cancel"
+	ActionSegmentSeal      ActionName = "segment.seal"
+	ActionSegmentMerge     ActionName = "segment.merge"
 	ActionSegmentRotate    ActionName = "segment.rotate"
 	ActionDreamTrigger        ActionName = "dream.trigger"
 	ActionDreamCandidate      ActionName = "dream.candidate"
@@ -163,6 +176,19 @@ var builtinActions = []ActionSpec{
 	{Name: ActionTaskComplete, Object: "task", Summary: "Accept and close a managed task", CLIUsage: "doro task complete --id <task-id>", HTTPMethod: "POST", HTTPPath: "/v1/tasks/{id}/complete", Mutating: true, Composable: true, Retry: RetryIdempotentWrite},
 	{Name: ActionTaskCancel, Object: "task", Summary: "Cancel a managed task", CLIUsage: "doro task cancel --id <task-id>", HTTPMethod: "POST", HTTPPath: "/v1/tasks/{id}/cancel", Mutating: true, Composable: true, Retry: RetryIdempotentWrite},
 	{Name: ActionBrowserAction, Object: "browser", Summary: "Execute a managed Playwright browser action", CLIUsage: "doro browser <subcommand>", HTTPMethod: "POST", HTTPPath: "/v1/browser/action", Mutating: true, Composable: false, Retry: RetryNonIdempotent},
+	{Name: ActionSegmentList, Object: "segment", Summary: "List active branch refs and segment nodes within caller scope", CLIUsage: "doro segment list", HTTPMethod: "GET", HTTPPath: "/v1/segments", Mutating: false, Composable: true, Retry: RetryIdempotentRead, ResultLimit: 200},
+	{Name: ActionSegmentTree, Object: "segment", Summary: "Inspect the Segment DAG topology tree", CLIUsage: "doro segment tree", HTTPMethod: "GET", HTTPPath: "/v1/segments/tree", Mutating: false, Composable: true, Retry: RetryIdempotentRead, ResultLimit: 200},
+	{Name: ActionSegmentRead, Object: "segment", Summary: "Read a segment document and metadata without preempting its controller", CLIUsage: "doro history read --segment <id>", HTTPMethod: "GET", HTTPPath: "/v1/segments/{id}", Mutating: false, Composable: true, Retry: RetryIdempotentRead},
+	{Name: ActionSegmentFork, Object: "segment", Summary: "Fork a derived segment with monotonic-narrowing scope", CLIUsage: "doro segment fork [--parent <id>] [--branch <ref>] [--role <branch|task>] [--brief <text>]", HTTPMethod: "POST", HTTPPath: "/v1/segments/fork", Mutating: true, Composable: false, Retry: RetryNonIdempotent},
+	{Name: ActionSegmentMessage, Object: "segment", Summary: "Append a message to a target segment with control-version verification", CLIUsage: "doro segment message --id <id> (--text <text> | --stdin | --file <path>)", HTTPMethod: "POST", HTTPPath: "/v1/segments/{id}/messages", Mutating: true, Composable: false, Retry: RetryNonIdempotent},
+	{Name: ActionSegmentSteer, Object: "segment", Summary: "Send soft boundary or --interrupt hard steering guidance to a running background segment", CLIUsage: "doro segment steer --id <id> (--text <text> | --stdin | --file <path>) [--interrupt]", HTTPMethod: "POST", HTTPPath: "/v1/segments/{id}/steer", Mutating: true, Composable: false, Retry: RetryNonIdempotent},
+	{Name: ActionSegmentTakeover, Object: "segment", Summary: "Take over a branch segment with expected control version", CLIUsage: "doro segment takeover --id <id|ref> --expected-version <v>", HTTPMethod: "POST", HTTPPath: "/v1/segments/{id}/takeover", Mutating: true, Composable: false, Retry: RetryIdempotentWrite},
+	{Name: ActionSegmentRelease, Object: "segment", Summary: "Hand back a taken-over branch segment and sync updated task requirements", CLIUsage: "doro segment release --id <id|ref> --expected-version <v> [--note <n>]", HTTPMethod: "POST", HTTPPath: "/v1/segments/{id}/release", Mutating: true, Composable: false, Retry: RetryIdempotentWrite},
+	{Name: ActionSegmentPause, Object: "segment", Summary: "Pause an active segment without blocking other segments", CLIUsage: "doro segment pause --id <id|ref> [--reason <r>]", HTTPMethod: "POST", HTTPPath: "/v1/segments/{id}/pause", Mutating: true, Composable: false, Retry: RetryIdempotentWrite},
+	{Name: ActionSegmentResume, Object: "segment", Summary: "Resume a paused segment", CLIUsage: "doro segment resume --id <id|ref>", HTTPMethod: "POST", HTTPPath: "/v1/segments/{id}/resume", Mutating: true, Composable: false, Retry: RetryIdempotentWrite},
+	{Name: ActionSegmentCancel, Object: "segment", Summary: "Cancel an active segment and revoke its attempt credentials", CLIUsage: "doro segment cancel --id <id|ref> [--reason <r>]", HTTPMethod: "POST", HTTPPath: "/v1/segments/{id}/cancel", Mutating: true, Composable: false, Retry: RetryIdempotentWrite},
+	{Name: ActionSegmentSeal, Object: "segment", Summary: "Write handoff footer and permanently seal a segment read-only", CLIUsage: "doro segment seal --id <id> [--summary <s>]", HTTPMethod: "POST", HTTPPath: "/v1/segments/{id}/seal", Mutating: true, Composable: false, Retry: RetryIdempotentWrite},
+	{Name: ActionSegmentMerge, Object: "segment", Summary: "Merge a sealed segment handoff into the latest head of target branch", CLIUsage: "doro segment merge --id <id> [--target <ref>]", HTTPMethod: "POST", HTTPPath: "/v1/segments/{id}/merge", Mutating: true, Composable: false, Retry: RetryIdempotentWrite},
 	{Name: ActionSegmentRotate, Object: "segment", Summary: "Seal or mark the active segment for rotation", CLIUsage: "doro segment rotate [--reason <r>] [--force]", HTTPMethod: "POST", HTTPPath: "/v1/segment/rotate", Mutating: true, Composable: false, Retry: RetryIdempotentWrite},
 	{Name: ActionDreamTrigger, Object: "dream", Summary: "Trigger a read-only dream reflection pass", CLIUsage: "doro dream trigger", HTTPMethod: "POST", HTTPPath: "/v1/dream/trigger", Mutating: true, Composable: false, Retry: RetryNonIdempotent},
 	{Name: ActionDreamCandidate, Object: "dream", Summary: "Submit cognition or reflex candidates from a dream segment", HTTPMethod: "POST", HTTPPath: "/v1/dream/candidates", Mutating: true, Composable: true, Retry: RetryNonIdempotent},
@@ -280,10 +306,9 @@ func (s SegmentScope) AllowsProject(targetWorkspace string) bool {
 func DefaultSegmentScope(role SegmentRole, workspace, taskID string) SegmentScope {
 	ws := strings.TrimSpace(workspace)
 	var projects []string
-	restrictProjects := false
+	restrictProjects := role == SegmentRoleBranch || role == SegmentRoleTask
 	if ws != "" && role != SegmentRoleMain {
 		projects = []string{ws}
-		restrictProjects = true
 	}
 	switch role {
 	case SegmentRoleMain:
@@ -298,7 +323,11 @@ func DefaultSegmentScope(role SegmentRole, workspace, taskID string) SegmentScop
 				ActionWorkspaceList, ActionWorkspaceGet, ActionWorkspaceResolve,
 				ActionBranchList, ActionNotificationList,
 				ActionTaskList, ActionTaskCreate, ActionTaskGet, ActionTaskUpdate, ActionTaskReport, ActionTaskComplete, ActionTaskCancel,
-				ActionBrowserAction, ActionSegmentRotate, ActionDreamTrigger,
+				ActionBrowserAction,
+				ActionSegmentList, ActionSegmentTree, ActionSegmentRead, ActionSegmentFork,
+				ActionSegmentSteer, ActionSegmentPause, ActionSegmentResume, ActionSegmentCancel,
+				ActionSegmentSeal, ActionSegmentMerge, ActionSegmentRotate,
+				ActionDreamTrigger,
 				ActionReflexList, ActionReflexRuns, ActionReflexTestRun, ActionReflexCandidateList, ActionReflexCandidateAdd,
 				ActionAppList, ActionAppProbe, ActionAppInvoke, ActionAppRefresh, ActionAppWatchList,
 			},
@@ -314,7 +343,10 @@ func DefaultSegmentScope(role SegmentRole, workspace, taskID string) SegmentScop
 				ActionReminderList, ActionReminderAdd, ActionReminderPause, ActionReminderResume, ActionReminderTriggers, ActionReminderAck,
 				ActionWorkspaceList, ActionWorkspaceGet, ActionBranchList,
 				ActionTaskList, ActionTaskCreate, ActionTaskGet, ActionTaskUpdate, ActionTaskReport, ActionTaskComplete,
-				ActionBrowserAction, ActionSegmentRotate,
+				ActionBrowserAction,
+				ActionSegmentList, ActionSegmentTree, ActionSegmentRead, ActionSegmentFork,
+				ActionSegmentSteer, ActionSegmentPause, ActionSegmentResume, ActionSegmentCancel,
+				ActionSegmentSeal, ActionSegmentMerge, ActionSegmentRotate,
 				ActionReflexCandidateAdd,
 				ActionAppList, ActionAppProbe, ActionAppInvoke, ActionAppRefresh, ActionAppWatchList,
 			},
@@ -329,6 +361,7 @@ func DefaultSegmentScope(role SegmentRole, workspace, taskID string) SegmentScop
 				ActionAgreementList, ActionCognitionList,
 				ActionWorkspaceGet,
 				ActionTaskList, ActionTaskGet, ActionTaskReport,
+				ActionSegmentRead, ActionSegmentSeal,
 				ActionReflexCandidateAdd,
 				ActionAppList,
 			},
@@ -340,6 +373,7 @@ func DefaultSegmentScope(role SegmentRole, workspace, taskID string) SegmentScop
 				ActionList,
 				ActionHistoryRecent, ActionHistorySearch, ActionHistoryGet,
 				ActionAgreementList, ActionCognitionList, ActionCognitionHistory,
+				ActionSegmentList, ActionSegmentRead,
 				ActionDreamCandidate,
 				ActionReflexCandidateAdd,
 			},
