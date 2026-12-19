@@ -122,4 +122,19 @@ func TestCLIWorkspaceTaskIdempotencyVersionConflictAndEvents(t *testing.T) {
 	if code != 0 || !strings.Contains(clOut, `"instance_id"`) {
 		t.Fatalf("clients failed (%d): out=%s err=%s", code, clOut, errOut)
 	}
+
+	// 5. Help text advertises P2-06 global flags and subcommands.
+	code, helpOut, errOut := runDoro(t, "--help")
+	if code != 0 {
+		t.Fatalf("--help failed (%d): %s", code, errOut)
+	}
+	for _, want := range []string{
+		"--client-id", "--request-id", "--expected-version",
+		"doro workspace resolve", "doro task create", "doro branch list",
+		"doro events", "doro clients", "doro notifications ack",
+	} {
+		if !strings.Contains(helpOut, want) {
+			t.Errorf("doro --help missing %q", want)
+		}
+	}
 }

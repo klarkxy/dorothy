@@ -170,9 +170,11 @@ func handleConfig(ctx context.Context, args []string, global ClientConfig, stdin
 func renderHelpText() string {
 	var b strings.Builder
 	b.WriteString(helpText)
-	b.WriteString("\nAction Catalog & Config:\n")
+	b.WriteString("\nAction Catalog, Config & Workspaces:\n")
 	for _, spec := range model.BuiltinActionSpecs() {
-		if spec.Name == model.ActionList || spec.Object == "config" {
+		if spec.Name == model.ActionList || spec.Object == "config" ||
+			spec.Object == "workspace" || spec.Object == "task" ||
+			spec.Object == "branch" || spec.Object == "notification" {
 			if spec.CLIUsage != "" {
 				b.WriteString("  ")
 				b.WriteString(spec.CLIUsage)

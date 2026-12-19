@@ -22,8 +22,9 @@ import (
 type deepViewStore struct {
 	cards        map[string]*deepViewCardState
 	images       map[string]*ui.Bitmap
-	workspaceDir string
-	onCopy       func(string) // optional hook used by tests alongside c.WriteClipboard
+	workspaceDir     string
+	onCopy           func(string) // optional hook used by tests alongside c.WriteClipboard
+	onOpenSideDetail func(cardKey, title, summary string)
 }
 
 type deepViewCardState struct {
@@ -188,7 +189,8 @@ func renderDeepUICard(c *ui.Context, store *deepViewStore, cardKey, src string, 
 	}
 
 	hasCopy := docHasTabularOrChart(doc.Root)
-	showHeader := strings.TrimSpace(doc.Title) != "" || hasCopy
+	hasSideDetail := !streaming && store.onOpenSideDetail != nil
+	showHeader := strings.TrimSpace(doc.Title) != "" || hasCopy || hasSideDetail
 
 	ui.Column(c.Key(cardKey)).
 		FillWidth().
@@ -198,7 +200,7 @@ func renderDeepUICard(c *ui.Context, store *deepViewStore, cardKey, src string, 
 		Clip().
 		Children(func() {
 			if showHeader {
-				renderDeepCardHeader(c, store, st, cardKey, doc, env, hasCopy, colors)
+				renderDeepCardHeader(c, store, st, cardKey, doc, env, hasCopy, hasSideDetail, colors)
 			}
 			ui.Column(c.Key(cardKey + "-body")).
 				FillWidth().
@@ -210,7 +212,7 @@ func renderDeepUICard(c *ui.Context, store *deepViewStore, cardKey, src string, 
 		})
 }
 
-func renderDeepCardHeader(c *ui.Context, store *deepViewStore, st *deepViewCardState, cardKey string, doc *deepui.Doc, env deepui.Env, hasCopy bool, colors palette) {
+func renderDeepCardHeader(c *ui.Context, store *deepViewStore, st *deepViewCardState, cardKey string, doc *deepui.Doc, env deepui.Env, hasCopy, hasSideDetail bool, colors palette) {
 	ui.Row(c.Key(cardKey+"-head")).
 		FillWidth().
 		AlignItems(ui.Center).
@@ -230,6 +232,19 @@ func renderDeepCardHeader(c *ui.Context, store *deepViewStore, st *deepViewCardS
 					MinWidth(0)
 			} else {
 				ui.Spacer(c)
+			}
+			if hasSideDetail {
+				if uiIconButton(c, cardKey+"-side-detail", "在侧边查看详情", iconArrowUpRight, iconBtnSmall, colors, false).Clicked() {
+					detailTitle := title
+					if detailTitle == "" {
+						detailTitle = "卡片详情"
+					}
+					summary := strings.TrimSpace(st.src)
+					if len(summary) > 600 {
+						summary = truncateRunes(summary, 600)
+					}
+					store.onOpenSideDetail(cardKey, detailTitle, summary)
+				}
 			}
 			if hasCopy {
 				copied := !st.copiedUntil.IsZero() && time.Now().Before(st.copiedUntil)

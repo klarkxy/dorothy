@@ -260,6 +260,29 @@ func (e *Engine) deliverTurn(ctx context.Context, triggerKind, msgID, text strin
 					_, _ = e.store.SetSegmentMarkdownPathAtomic(newNode.SegmentID, nPath)
 				}
 			}
+			if br, okBr, bErr := e.store.GetBranchRef("main"); bErr == nil && okBr {
+				change := model.BranchHeadChange{
+					BranchRef:         br.Ref,
+					FullRef:           br.FullRef,
+					PreviousSegmentID: prevSegID,
+					NewSegmentID:      newSegID,
+					RefVersion:        br.RefVersion,
+					WorkspaceID:       br.WorkspaceID,
+					Reason:            reason,
+					UpdatedAt:         br.UpdatedAt,
+				}
+				e.broadcast(model.Event{
+					Kind:         model.EventBranchHeadChanged,
+					Timestamp:    e.now().UTC(),
+					BranchRef:    change.BranchRef,
+					SegmentID:    change.NewSegmentID,
+					RefVersion:   change.RefVersion,
+					WorkspaceID:  change.WorkspaceID,
+					BranchChange: &change,
+				})
+			}
+		} else {
+			e.emitError(fmt.Sprintf("sync main rotation to segment graph (%s): %v", newSegID, gErr))
 		}
 		isFreshSegment = true
 
