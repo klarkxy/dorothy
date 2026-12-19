@@ -216,6 +216,7 @@ type SidebarManager struct {
 	bindings          map[string]*ViewBinding
 	activeAppID       string
 	narrowShowingSide bool
+	wideLayoutMode    bool
 	drawerOpen        bool
 	activeSelection   *ViewSelectionRef
 	pendingDraftQuote *ViewSelectionRef
@@ -227,6 +228,7 @@ type SidebarManager struct {
 	auditLog          []ViewAuditEntry
 	onInvalidate      func()
 	nowFn             func() time.Time
+	observer          *WebViewObserver
 }
 
 // NewSidebarManager creates a SidebarManager initialized with the built-in
@@ -237,11 +239,12 @@ func NewSidebarManager(backend WebViewBackend) *SidebarManager {
 		backend = UnavailableWebViewBackend{}
 	}
 	m := &SidebarManager{
-		backend:  backend,
-		catalog:  make(map[string]SideAppDescriptor),
-		panels:   make(map[string]*SideAppPanel),
-		bindings: make(map[string]*ViewBinding),
-		nowFn:    time.Now,
+		backend:        backend,
+		catalog:        make(map[string]SideAppDescriptor),
+		panels:         make(map[string]*SideAppPanel),
+		bindings:       make(map[string]*ViewBinding),
+		wideLayoutMode: true,
+		nowFn:          time.Now,
 	}
 	for _, desc := range BuiltinSampleApps() {
 		m.catalog[desc.AppID] = desc.clone()
@@ -1081,11 +1084,23 @@ func (m *SidebarManager) CloseAll() {
 	m.drawerOpen = false
 	m.activeSelection = nil
 	m.pendingDraftQuote = nil
+	if m.observer != nil {
+		m.observer.clearAllEphemeral()
+	}
 	m.mu.Unlock()
 
 	for _, inst := range instances {
 		inst.Destroy()
 	}
+}
+
+// SetWideLayoutMode synchronizes whether the host window is currently wide enough
+// (>= wideSplitBreakpoint) to render the side App alongside chat, or in narrow
+// single-column mode where visibility depends on narrowShowingSide.
+func (m *SidebarManager) SetWideLayoutMode(wide bool) {
+	m.mu.Lock()
+	m.wideLayoutMode = wide
+	m.mu.Unlock()
 }
 
 // BackToChat returns to the main conversation thread in narrow-screen mode
@@ -1194,6 +1209,9 @@ func (m *SidebarManager) ClearPanelSelection(appID string) {
 	if m.activeSelection != nil && m.activeSelection.ViewID == viewID {
 		m.activeSelection = nil
 	}
+	if m.observer != nil {
+		m.observer.invalidateSelection(viewID, "selection_cleared")
+	}
 }
 
 // DismissActiveSelection explicitly removes the active selection pill above the
@@ -1202,10 +1220,15 @@ func (m *SidebarManager) DismissActiveSelection() {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if m.activeSelection != nil {
-		if panel := m.findPanelByViewIDLocked(m.activeSelection.ViewID); panel != nil {
+		dismissed := *m.activeSelection
+		viewID := dismissed.ViewID
+		if panel := m.findPanelByViewIDLocked(viewID); panel != nil {
 			panel.Selection = nil
 		}
 		m.activeSelection = nil
+		if m.observer != nil {
+			m.observer.dismissSelectionRef(viewID, &dismissed)
+		}
 	}
 }
 
@@ -1227,11 +1250,26 @@ func (m *SidebarManager) AttachActiveSelectionToDraft() bool {
 	return true
 }
 
-// ClearPendingDraftQuote removes the attached draft quote without sending.
+// ClearPendingDraftQuote removes the attached draft quote without sending,
+// and synchronously clears matching activeSelection / panel.Selection so the
+// UI selection pill stays consistent with WebViewObserver's dismissed state.
 func (m *SidebarManager) ClearPendingDraftQuote() {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	m.pendingDraftQuote = nil
+	if m.pendingDraftQuote != nil {
+		dismissed := *m.pendingDraftQuote
+		viewID := dismissed.ViewID
+		m.pendingDraftQuote = nil
+		if m.activeSelection != nil && m.activeSelection.ViewID == viewID {
+			m.activeSelection = nil
+		}
+		if panel := m.findPanelByViewIDLocked(viewID); panel != nil && panel.Selection != nil && panel.Selection.ViewID == viewID {
+			panel.Selection = nil
+		}
+		if m.observer != nil {
+			m.observer.dismissSelectionRef(viewID, &dismissed)
+		}
+	}
 }
 
 // TakePendingDraftQuote consumes and returns the pending draft quote if its
@@ -1597,6 +1635,9 @@ func (m *SidebarManager) bumpEpochAndClearSelectionLocked(panel *SideAppPanel, n
 	if m.pendingDraftQuote != nil && m.pendingDraftQuote.ViewID == viewID {
 		m.pendingDraftQuote = nil
 	}
+	if m.observer != nil {
+		m.observer.invalidateView(viewID, "epoch_changed")
+	}
 }
 
 func (m *SidebarManager) revokeBindingLocked(panel *SideAppPanel) {
@@ -1610,6 +1651,9 @@ func (m *SidebarManager) revokeBindingLocked(panel *SideAppPanel) {
 	panel.Selection = nil
 	if m.activeSelection != nil && m.activeSelection.ViewID == viewID {
 		m.activeSelection = nil
+	}
+	if m.observer != nil {
+		m.observer.invalidateView(viewID, "view_revoked")
 	}
 }
 
