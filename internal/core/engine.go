@@ -154,6 +154,7 @@ type Engine struct {
 	dreamCandidates []map[string]any
 
 	reflexMu              sync.Mutex
+	reflexRuleSchedMu     sync.Mutex
 	reflexRunSeq          atomic.Uint64
 	reflexReqLocks        map[string]*reflexRequestLock
 	reflexWriteVerifier   ReflexWriteVerifier
@@ -409,9 +410,10 @@ func (e *Engine) startLifeLoop(ctx context.Context, store *storage.Store) error 
 
 	e.lifeMu.Unlock()
 
-	// Immediately reconcile interrupted reminder triggers and recover any due
-	// reminders missed during downtime according to their MissedPolicy (V2-35).
+	// Immediately reconcile interrupted reminder triggers and persistent reflex rules
+	// and recover any due items missed during downtime according to their MissedPolicy (V2-35, V2-77).
 	e.checkDueReminders(runCtx, e.now())
+	e.checkDueReflexRules(runCtx, e.now())
 
 	if !e.standalone {
 		// Discover ACP and wake both control and turn queues only in desktop/runtime mode.
