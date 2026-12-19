@@ -20,7 +20,7 @@ func handleBatch(ctx context.Context, args []string, global ClientConfig, stdin 
 
 func handleReflex(ctx context.Context, args []string, global ClientConfig, stdin io.Reader, stdout, stderr io.Writer) int {
 	if len(args) == 0 {
-		return usageErr(stderr, errors.New("reflex requires a subcommand: run or status"))
+		return usageErr(stderr, errors.New("reflex requires a subcommand: run, status, list, show, save, test-run, enable, update, pause, resume, rollback, revoke, runs, candidate, grant, emit, or judgments"))
 	}
 	sub := args[0]
 	rest := args[1:]
@@ -53,7 +53,7 @@ func handleReflex(ctx context.Context, args []string, global ClientConfig, stdin
 		}
 		return callAndPrint(ctx, global, http.MethodGet, "/v1/reflex/runs/"+url.PathEscape(reqID), nil, stdout, stderr)
 	default:
-		return usageErr(stderr, fmt.Errorf("unknown reflex subcommand %q (expected run or status)", sub))
+		return handleReflexRuleSubcommand(ctx, sub, rest, global, stdin, stdout, stderr)
 	}
 }
 

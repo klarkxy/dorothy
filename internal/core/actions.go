@@ -1282,6 +1282,156 @@ func (e *Engine) executeAuthorizedAction(
 		e.taskMu.Unlock()
 		return model.ActionInvokeResponse{ID: req.ID, Action: req.Action, Source: source, Changed: true, Data: cand}, nil
 
+	case model.ActionReflexList:
+		var in struct {
+			All bool `json:"all"`
+		}
+		_ = decodeRawParams(req.Params, &in, false)
+		items, execErr := e.ListReflexRules(caller, in.All)
+		if execErr != nil {
+			return model.ActionInvokeResponse{}, execErr
+		}
+		return model.ActionInvokeResponse{ID: req.ID, Action: req.Action, Source: source, Data: items}, nil
+
+	case model.ActionReflexSave:
+		var in model.ReflexRuleCreateRequest
+		if err := decodeRawParams(req.Params, &in, true); err != nil {
+			return model.ActionInvokeResponse{}, err
+		}
+		rule, execErr := e.CreateReflexRule(caller, in)
+		if execErr != nil {
+			return model.ActionInvokeResponse{}, execErr
+		}
+		return model.ActionInvokeResponse{ID: req.ID, Action: req.Action, Source: source, Changed: true, Data: rule}, nil
+
+	case model.ActionReflexTestRun:
+		if targetID == "" {
+			return model.ActionInvokeResponse{}, &ActionExecError{Status: http.StatusBadRequest, Code: "invalid_request", Message: "rule id is required"}
+		}
+		var in model.ReflexTrialRequest
+		_ = decodeRawParams(req.Params, &in, false)
+		rep, execErr := e.TestRunReflexRule(ctx, caller, targetID, in)
+		if execErr != nil {
+			return model.ActionInvokeResponse{}, execErr
+		}
+		return model.ActionInvokeResponse{ID: req.ID, Action: req.Action, Source: source, Changed: false, Data: rep}, nil
+
+	case model.ActionReflexEnable:
+		if targetID == "" {
+			return model.ActionInvokeResponse{}, &ActionExecError{Status: http.StatusBadRequest, Code: "invalid_request", Message: "rule id is required"}
+		}
+		var in model.ReflexRuleEnableRequest
+		_ = decodeRawParams(req.Params, &in, false)
+		rule, execErr := e.EnableReflexRule(caller, targetID, in)
+		if execErr != nil {
+			return model.ActionInvokeResponse{}, execErr
+		}
+		return model.ActionInvokeResponse{ID: req.ID, Action: req.Action, Source: source, Changed: true, Data: rule}, nil
+
+	case model.ActionReflexUpdate:
+		if targetID == "" {
+			return model.ActionInvokeResponse{}, &ActionExecError{Status: http.StatusBadRequest, Code: "invalid_request", Message: "rule id is required"}
+		}
+		var in model.ReflexRuleUpdateRequest
+		if err := decodeRawParams(req.Params, &in, true); err != nil {
+			return model.ActionInvokeResponse{}, err
+		}
+		rule, execErr := e.UpdateReflexRule(caller, targetID, in)
+		if execErr != nil {
+			return model.ActionInvokeResponse{}, execErr
+		}
+		return model.ActionInvokeResponse{ID: req.ID, Action: req.Action, Source: source, Changed: true, Data: rule}, nil
+
+	case model.ActionReflexPause:
+		if targetID == "" {
+			return model.ActionInvokeResponse{}, &ActionExecError{Status: http.StatusBadRequest, Code: "invalid_request", Message: "rule id is required"}
+		}
+		var in model.ReflexRuleReasonRequest
+		_ = decodeRawParams(req.Params, &in, false)
+		rule, execErr := e.PauseReflexRule(caller, targetID, in.Reason)
+		if execErr != nil {
+			return model.ActionInvokeResponse{}, execErr
+		}
+		return model.ActionInvokeResponse{ID: req.ID, Action: req.Action, Source: source, Changed: true, Data: rule}, nil
+
+	case model.ActionReflexResume:
+		if targetID == "" {
+			return model.ActionInvokeResponse{}, &ActionExecError{Status: http.StatusBadRequest, Code: "invalid_request", Message: "rule id is required"}
+		}
+		var in model.ReflexRuleReasonRequest
+		_ = decodeRawParams(req.Params, &in, false)
+		rule, execErr := e.ResumeReflexRule(caller, targetID, in.Reason)
+		if execErr != nil {
+			return model.ActionInvokeResponse{}, execErr
+		}
+		return model.ActionInvokeResponse{ID: req.ID, Action: req.Action, Source: source, Changed: true, Data: rule}, nil
+
+	case model.ActionReflexRollback:
+		if targetID == "" {
+			return model.ActionInvokeResponse{}, &ActionExecError{Status: http.StatusBadRequest, Code: "invalid_request", Message: "rule id is required"}
+		}
+		var in model.ReflexRuleRollbackRequest
+		if err := decodeRawParams(req.Params, &in, true); err != nil {
+			return model.ActionInvokeResponse{}, err
+		}
+		rule, execErr := e.RollbackReflexRule(caller, targetID, in)
+		if execErr != nil {
+			return model.ActionInvokeResponse{}, execErr
+		}
+		return model.ActionInvokeResponse{ID: req.ID, Action: req.Action, Source: source, Changed: true, Data: rule}, nil
+
+	case model.ActionReflexRevoke:
+		if targetID == "" {
+			return model.ActionInvokeResponse{}, &ActionExecError{Status: http.StatusBadRequest, Code: "invalid_request", Message: "rule id is required"}
+		}
+		var in model.ReflexRuleReasonRequest
+		_ = decodeRawParams(req.Params, &in, false)
+		rule, execErr := e.RevokeReflexRule(caller, targetID, in.Reason)
+		if execErr != nil {
+			return model.ActionInvokeResponse{}, execErr
+		}
+		return model.ActionInvokeResponse{ID: req.ID, Action: req.Action, Source: source, Changed: true, Data: rule}, nil
+
+	case model.ActionReflexRuns:
+		items, execErr := e.ListReflexRuleRuns(caller, targetID)
+		if execErr != nil {
+			return model.ActionInvokeResponse{}, execErr
+		}
+		return model.ActionInvokeResponse{ID: req.ID, Action: req.Action, Source: source, Data: items}, nil
+
+	case model.ActionReflexCandidateList:
+		var in struct {
+			All bool `json:"all"`
+		}
+		_ = decodeRawParams(req.Params, &in, false)
+		items, execErr := e.ListReflexCandidates(caller, in.All)
+		if execErr != nil {
+			return model.ActionInvokeResponse{}, execErr
+		}
+		return model.ActionInvokeResponse{ID: req.ID, Action: req.Action, Source: source, Data: items}, nil
+
+	case model.ActionReflexCandidateAdd:
+		var in model.ReflexCandidateCreateRequest
+		if err := decodeRawParams(req.Params, &in, true); err != nil {
+			return model.ActionInvokeResponse{}, err
+		}
+		cand, execErr := e.CreateReflexCandidate(caller, in)
+		if execErr != nil {
+			return model.ActionInvokeResponse{}, execErr
+		}
+		return model.ActionInvokeResponse{ID: req.ID, Action: req.Action, Source: source, Changed: true, Data: cand}, nil
+
+	case model.ActionReflexGrantManage:
+		var in model.ReflexGrantCreateRequest
+		if err := decodeRawParams(req.Params, &in, true); err != nil {
+			return model.ActionInvokeResponse{}, err
+		}
+		g, execErr := e.CreateReflexGrant(caller, in)
+		if execErr != nil {
+			return model.ActionInvokeResponse{}, execErr
+		}
+		return model.ActionInvokeResponse{ID: req.ID, Action: req.Action, Source: source, Changed: true, Data: g}, nil
+
 	case model.ActionAppList,
 		model.ActionAppRegister,
 		model.ActionAppRemove,
