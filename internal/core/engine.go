@@ -21,16 +21,18 @@ import (
 
 	"dorothy/internal/acpclient"
 	"dorothy/internal/browser"
+	"dorothy/internal/capability"
 	"dorothy/internal/model"
 	"dorothy/internal/persona"
 	"dorothy/internal/storage"
 )
 
 const (
-	defaultSchedulerInterval = time.Second
-	defaultSnapshotMessages  = 200
-	defaultSubscriberBuffer  = 64
-	defaultRecentTurns       = 4
+	defaultSchedulerInterval        = time.Second
+	defaultSnapshotMessages         = 200
+	defaultSnapshotReminderTriggers = 200
+	defaultSubscriberBuffer         = 64
+	defaultRecentTurns              = 4
 )
 
 var (
@@ -74,6 +76,7 @@ type Engine struct {
 	doroBinDir               string
 	newACPClient             func() acpclient.SessionRunner
 	browser                  browser.BrowserController
+	caps                     *capability.Manager
 	schedulerInterval        time.Duration
 	nowFn                    func() time.Time
 	discoverAgents           func([]model.CustomAgentConfig) []model.DiscoveredAgent
@@ -272,11 +275,12 @@ func NewEngine(opts EngineOptions) (*Engine, error) {
 // Start opens persistence, syncs workspace persona files, recovers stranded
 // queue work, starts the local HTTP IPC server, and launches background loops.
 func (e *Engine) Start(ctx context.Context) error {
-	return e.start(ctx, nil)
+	return e.startLifeLoop(ctx, nil)
 }
 
-// start takes ownership of a pre-opened store (when supplied by StartLocal).
-func (e *Engine) start(ctx context.Context, store *storage.Store) error {
+// startLifeLoop starts Dorothy's Life Loop in both desktop and standalone modes.
+// It takes ownership of the pre-opened store when called by StartLocal.
+func (e *Engine) startLifeLoop(ctx context.Context, store *storage.Store) error {
 	e.lifeMu.Lock()
 
 	if e.closed {
@@ -368,6 +372,7 @@ func (e *Engine) start(ctx context.Context, store *storage.Store) error {
 	e.store = store
 	e.history = history
 	e.auth = newAuthRegistry(e.standalone, e.ownerToken)
+	e.initCapabilitiesLocked()
 
 	baseCtx := ctx
 	if baseCtx == nil {
@@ -476,6 +481,9 @@ func (e *Engine) Close() error {
 	if e.browser != nil {
 		recordErr(e.browser.Close())
 	}
+	if e.caps != nil {
+		recordErr(e.caps.Close())
+	}
 
 	if store != nil {
 		recordErr(store.Close())
@@ -566,7 +574,7 @@ func (e *Engine) Snapshot() model.StateSnapshot {
 		if rems, err := e.store.ListReminders(true); err == nil && rems != nil {
 			snap.Reminders = rems
 		}
-		if trigs, err := e.store.ListReminderTriggers("", false); err == nil && trigs != nil {
+		if trigs, err := e.store.ListRecentReminderTriggers("", false, defaultSnapshotReminderTriggers); err == nil && trigs != nil {
 			snap.ReminderTriggers = trigs
 		}
 		if dream, err := e.store.GetDreamState(); err == nil {

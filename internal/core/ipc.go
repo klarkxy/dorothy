@@ -303,6 +303,7 @@ func (e *Engine) registerIPCRoutes(mux *http.ServeMux) {
 		e.invokeHTTPAction(w, r, caller, model.ActionReminderTriggers, remID, map[string]any{
 			"reminder_id":  remID,
 			"pending_view": parseBoolQuery(r, "pending_view"),
+			"limit":        parseLimitQuery(r, 0),
 		}, http.StatusOK, true)
 	}))
 	mux.HandleFunc("POST /v1/reminders/triggers/{id}/ack", e.withCallerAuth(func(w http.ResponseWriter, r *http.Request, caller model.CallerIdentity) {
@@ -355,6 +356,8 @@ func (e *Engine) registerIPCRoutes(mux *http.ServeMux) {
 			e.invokeHTTPAction(w, r, caller, model.ActionDreamTrigger, "", nil, http.StatusOK, true)
 		}))
 	}
+
+	e.registerCapabilityRoutes(mux)
 }
 
 func (e *Engine) handleIPCHealth(w http.ResponseWriter, r *http.Request) {

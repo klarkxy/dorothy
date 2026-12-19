@@ -104,29 +104,62 @@ func pruneReflexRunsLocked(b *bbolt.Bucket, maxKeep int) error {
 		key       []byte
 		updatedAt int64
 	}
-	var entries []entry
+	var terminal []entry
+	pendingCount := 0
 	if err := b.ForEach(func(k, v []byte) error {
 		var rec model.TemporaryReflexRunRecord
 		if err := json.Unmarshal(v, &rec); err != nil {
-			entries = append(entries, entry{key: append([]byte(nil), k...), updatedAt: 0})
+			terminal = append(terminal, entry{key: append([]byte(nil), k...), updatedAt: 0})
 			return nil
 		}
-		entries = append(entries, entry{key: append([]byte(nil), k...), updatedAt: rec.UpdatedAt.UnixNano()})
+		if rec.Result.Status == model.ReflexRunPendingVerification {
+			pendingCount++
+			return nil
+		}
+		terminal = append(terminal, entry{key: append([]byte(nil), k...), updatedAt: rec.UpdatedAt.UnixNano()})
 		return nil
 	}); err != nil {
 		return err
 	}
-	if len(entries) <= maxKeep {
+	total := len(terminal) + pendingCount
+	if total <= maxKeep || len(terminal) == 0 {
 		return nil
 	}
-	sort.Slice(entries, func(i, j int) bool {
-		return entries[i].updatedAt < entries[j].updatedAt
+	sort.Slice(terminal, func(i, j int) bool {
+		return terminal[i].updatedAt < terminal[j].updatedAt
 	})
-	excess := len(entries) - maxKeep
+	excess := total - maxKeep
+	if excess > len(terminal) {
+		excess = len(terminal)
+	}
 	for i := 0; i < excess; i++ {
-		if err := b.Delete(entries[i].key); err != nil {
+		if err := b.Delete(terminal[i].key); err != nil {
 			return err
 		}
 	}
 	return nil
+}
+
+// AbortReflexWriteIntent removes a cleanly rejected or pre-dispatch aborted temporary
+// reflex write intent so a caller can retry with the same IdempotencyKey after resolving
+// a transient error. It refuses to delete confirmed or non-reflex intents.
+func (s *Store) AbortReflexWriteIntent(key string) error {
+	key = strings.TrimSpace(key)
+	if !strings.HasPrefix(key, "reflex:") {
+		return nil
+	}
+	return s.db.Update(func(tx *bbolt.Tx) error {
+		b := tx.Bucket(bucketIntents)
+		if b == nil {
+			return nil
+		}
+		rec, ok, err := getJSON[model.WriteIntentRecord](b, []byte(key))
+		if err != nil || !ok {
+			return err
+		}
+		if rec.Status == model.WorkIntentConfirmed {
+			return nil
+		}
+		return b.Delete([]byte(key))
+	})
 }

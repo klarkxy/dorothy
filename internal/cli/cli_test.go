@@ -447,6 +447,13 @@ func TestReminderCommands(t *testing.T) {
 	if trigReq.Query != "pending_view=true&reminder_id=r2" {
 		t.Fatalf("unexpected reminder triggers query: %q", trigReq.Query)
 	}
+	if code, _, errOut := runCLI(t, "", "reminder", "triggers", "--reminder", "r2", "--pending-view", "--limit", "5"); code != 0 {
+		t.Fatalf("reminder triggers --limit failed: code=%d err=%s", code, errOut)
+	}
+	trigLimitReq := (*reqs)[len(*reqs)-1]
+	if trigLimitReq.Query != "limit=5&pending_view=true&reminder_id=r2" {
+		t.Fatalf("unexpected reminder triggers --limit query: %q", trigLimitReq.Query)
+	}
 	if code, _, errOut := runCLI(t, "", "reminder", "ack", "--id", "r2@2026-12-18T00:00:00Z"); code != 0 {
 		t.Fatalf("reminder ack failed: code=%d err=%s", code, errOut)
 	}

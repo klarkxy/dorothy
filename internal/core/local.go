@@ -71,7 +71,7 @@ func StartLocal(ctx context.Context, opts LocalOptions) (*Engine, model.AppConfi
 	engine.standalone = opts.Standalone
 	engine.ownerToken = opts.OwnerToken
 	release = false // start owns the lock from this point
-	if err := engine.start(ctx, store); err != nil {
+	if err := engine.startLifeLoop(ctx, store); err != nil {
 		return nil, model.AppConfig{}, err
 	}
 	return engine, engine.getConfig(), nil

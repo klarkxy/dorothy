@@ -57,6 +57,8 @@ var (
 	bucketSegment          = []byte("segment")
 	bucketDream            = []byte("dream")
 	bucketMeta             = []byte("meta")
+	bucketCapabilities     = []byte("capabilities")
+	bucketCapabilityWaits  = []byte("capability_waits")
 
 	keySeqAgreement       = []byte("seq:agreement")
 	keySeqCognition       = []byte("seq:cognition")
@@ -89,6 +91,8 @@ var allBuckets = [][]byte{
 	bucketSegment,
 	bucketDream,
 	bucketMeta,
+	bucketCapabilities,
+	bucketCapabilityWaits,
 }
 
 // Store wraps a single-file bbolt database for Dorothy's structured state,

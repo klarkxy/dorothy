@@ -78,6 +78,16 @@ const (
 	ActionReflexCandidateList ActionName = "reflex.candidate.list"
 	ActionReflexCandidateAdd  ActionName = "reflex.candidate.add"
 	ActionReflexGrantManage   ActionName = "reflex.grant.manage"
+	ActionAppList             ActionName = "app.list"
+	ActionAppRegister         ActionName = "app.register"
+	ActionAppRemove           ActionName = "app.remove"
+	ActionAppProbe            ActionName = "app.probe"
+	ActionAppRevoke           ActionName = "app.revoke"
+	ActionAppInvoke           ActionName = "app.invoke"
+	ActionAppRefresh          ActionName = "app.refresh"
+	ActionAppWatch            ActionName = "app.watch"
+	ActionAppWatchList        ActionName = "app.watch.list"
+	ActionAppEvent            ActionName = "app.event"
 )
 
 type RetryClass string
@@ -149,6 +159,16 @@ var builtinActions = []ActionSpec{
 	{Name: ActionReflexCandidateList, Object: "reflex", Summary: "List isolated persistent reflex candidates", CLIUsage: "doro reflex candidate list", HTTPMethod: "GET", HTTPPath: "/v1/reflex/candidates", Mutating: false, Composable: false, Retry: RetryIdempotentRead, ResultLimit: 200},
 	{Name: ActionReflexCandidateAdd, Object: "reflex", Summary: "Propose an isolated persistent reflex candidate without scheduling privileges", CLIUsage: "doro reflex candidate add (--file <path> | --json-stdin | --stdin)", HTTPMethod: "POST", HTTPPath: "/v1/reflex/candidates", Mutating: true, Composable: false, Retry: RetryNonIdempotent},
 	{Name: ActionReflexGrantManage, Object: "reflex", Summary: "Create, narrow, or revoke durable owner authorization grants for persistent reflex rules", CLIUsage: "doro reflex grant <list|add|narrow|revoke>", HTTPMethod: "POST", HTTPPath: "/v1/reflex/grants", Mutating: true, Composable: false, Retry: RetryNonIdempotent},
+	{Name: ActionAppList, Object: "app", Summary: "List explicitly registered external CLI/MCP capability connections and managed operations", CLIUsage: "doro app list [--all]", HTTPMethod: "GET", HTTPPath: "/v1/apps", Mutating: false, Composable: true, Retry: RetryIdempotentRead, ResultLimit: 200},
+	{Name: ActionAppRegister, Object: "app", Summary: "Register or update an explicit CLI, standard MCP, or external page capability connection", CLIUsage: "doro app register (--json-stdin | --file <path>)", HTTPMethod: "POST", HTTPPath: "/v1/apps/register", Mutating: true, Composable: false, Retry: RetryIdempotentWrite},
+	{Name: ActionAppRemove, Object: "app", Summary: "Disconnect and remove a managed capability connection without killing external user services", CLIUsage: "doro app remove <connection>", HTTPMethod: "POST", HTTPPath: "/v1/apps/{name}/remove", Mutating: true, Composable: false, Retry: RetryIdempotentWrite},
+	{Name: ActionAppProbe, Object: "app", Summary: "Probe connection health, credentials presence, and discover MCP tool schemas", CLIUsage: "doro app probe <connection>", HTTPMethod: "POST", HTTPPath: "/v1/apps/{name}/probe", Mutating: false, Composable: true, Retry: RetryIdempotentRead},
+	{Name: ActionAppRevoke, Object: "app", Summary: "Revoke a single doro app operation immediately without touching harness config", CLIUsage: "doro app revoke <connection> <operation> [--reason <r>]", HTTPMethod: "POST", HTTPPath: "/v1/apps/{name}/ops/{op}/revoke", Mutating: true, Composable: false, Retry: RetryIdempotentWrite},
+	{Name: ActionAppInvoke, Object: "app", Summary: "Invoke an explicitly exposed managed CLI or MCP operation with four-state readback", CLIUsage: "doro app <connection> <operation> [--object <ref>] [--revision <rev>] [--stdin | --json-stdin | --file <path>] [-- <args...>]", HTTPMethod: "POST", HTTPPath: "/v1/apps/{name}/ops/{op}/invoke", Mutating: true, Composable: true, Retry: RetryNonIdempotent},
+	{Name: ActionAppRefresh, Object: "app", Summary: "Refresh read-only external object state without re-executing writes or waking the model", CLIUsage: "doro app refresh <connection> <operation> [--object <ref>] [--revision <rev>]", HTTPMethod: "POST", HTTPPath: "/v1/apps/{name}/ops/{op}/refresh", Mutating: false, Composable: true, Retry: RetryIdempotentRead},
+	{Name: ActionAppWatch, Object: "app", Summary: "Register a deterministic version-anchored external wait (zero inference)", CLIUsage: "doro app watch add (--json-stdin | --file <path>)", HTTPMethod: "POST", HTTPPath: "/v1/apps/watches", Mutating: true, Composable: true, Retry: RetryIdempotentWrite},
+	{Name: ActionAppWatchList, Object: "app", Summary: "List deterministic external capability waits and readback status", CLIUsage: "doro app watch list", HTTPMethod: "GET", HTTPPath: "/v1/apps/watches", Mutating: false, Composable: true, Retry: RetryIdempotentRead, ResultLimit: 200},
+	{Name: ActionAppEvent, Object: "app", Summary: "Deliver an external MCP notification, review/check event, or reconnect signal for deterministic readback", CLIUsage: "doro app event (--json-stdin | --file <path>)", HTTPMethod: "POST", HTTPPath: "/v1/apps/events", Mutating: true, Composable: true, Retry: RetryIdempotentWrite},
 }
 
 func BuiltinActionSpecs() []ActionSpec {
@@ -258,6 +278,7 @@ func DefaultSegmentScope(role SegmentRole, workspace, taskID string) SegmentScop
 				ActionTaskList, ActionTaskGet, ActionTaskReport, ActionTaskComplete,
 				ActionBrowserAction, ActionSegmentRotate, ActionDreamTrigger,
 				ActionReflexList, ActionReflexRuns, ActionReflexTestRun, ActionReflexCandidateList, ActionReflexCandidateAdd,
+				ActionAppList, ActionAppProbe, ActionAppInvoke, ActionAppRefresh, ActionAppWatchList,
 			},
 		}
 	case SegmentRoleBranch:
@@ -272,6 +293,7 @@ func DefaultSegmentScope(role SegmentRole, workspace, taskID string) SegmentScop
 				ActionTaskList, ActionTaskGet, ActionTaskReport, ActionTaskComplete,
 				ActionBrowserAction, ActionSegmentRotate,
 				ActionReflexCandidateAdd,
+				ActionAppList, ActionAppProbe, ActionAppInvoke, ActionAppRefresh, ActionAppWatchList,
 			},
 		}
 	case SegmentRoleTask:
@@ -284,6 +306,7 @@ func DefaultSegmentScope(role SegmentRole, workspace, taskID string) SegmentScop
 				ActionAgreementList, ActionCognitionList,
 				ActionTaskList, ActionTaskGet, ActionTaskReport,
 				ActionReflexCandidateAdd,
+				ActionAppList,
 			},
 		}
 	case SegmentRoleDream:

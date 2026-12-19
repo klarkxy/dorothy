@@ -736,6 +736,17 @@ func ValidatePersistentReflexSpec(
 			reasons = append(reasons, fmt.Sprintf("scope target %q must be resolved explicitly", target))
 		}
 	}
+	if notif != nil {
+		if errMsg := scanStringForEphemeralCreds(notif.Title); errMsg != "" {
+			reasons = append(reasons, "notification title rejected: "+errMsg)
+		}
+		if errMsg := scanStringForEphemeralCreds(notif.Template); errMsg != "" {
+			reasons = append(reasons, "notification template rejected: "+errMsg)
+		}
+		if errMsg := scanValueForForbiddenContent(notif.EmitEventData, "emit_event_data"); errMsg != "" {
+			reasons = append(reasons, "notification emit_event_data rejected: "+errMsg)
+		}
+	}
 	if requireExplicitScope {
 		if isUnresolvedRelativeRef(scope.Workspace) {
 			reasons = append(reasons, fmt.Sprintf("scope workspace %q must be resolved explicitly", scope.Workspace))
@@ -750,9 +761,6 @@ func ValidatePersistentReflexSpec(
 			}
 			if recip == "" || isUnresolvedRelativeRef(recip) {
 				reasons = append(reasons, "notification recipient must be resolved explicitly (e.g. master)")
-			}
-			if errMsg := scanStringForEphemeralCreds(notif.Template); errMsg != "" {
-				reasons = append(reasons, "notification template rejected: "+errMsg)
 			}
 		}
 	}

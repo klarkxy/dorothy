@@ -404,6 +404,13 @@ func (e *Engine) CreateReflexCandidate(caller model.CallerIdentity, req model.Re
 			Message: strings.Join(elig.Reasons, "; "),
 		}
 	}
+	if strings.TrimSpace(req.Scope.Workspace) == "" && caller.Kind == model.CallerSegmentAttempt && caller.Scope.IsProjectRestricted() {
+		if cws := strings.TrimSpace(caller.Workspace); cws != "" {
+			req.Scope.Workspace = cws
+		} else if len(caller.Scope.AllowedProjects) == 1 {
+			req.Scope.Workspace = strings.TrimSpace(caller.Scope.AllowedProjects[0])
+		}
+	}
 	if !callerAllowsReflexWorkspace(caller, req.Scope.Workspace) {
 		return model.ReflexCandidate{}, &ActionExecError{
 			Status:  http.StatusForbidden,
@@ -1438,22 +1445,25 @@ func (e *Engine) previewPlanActionsReadOnly(
 				}
 			}
 			var previewTargets []string
+			targetsOK := true
 			if verifiedGrant != nil {
-				previewTargets = intersectGrantAndRuleTargets(verifiedGrant.AllowedTargets, rule.Scope.TargetObjects)
+				previewTargets, targetsOK = intersectGrantAndRuleTargets(verifiedGrant.AllowedTargets, rule.Scope.TargetObjects)
 			} else {
-				previewTargets = slices.Clone(rule.Scope.TargetObjects)
+				previewTargets = normalizeNonEmptyStrings(rule.Scope.TargetObjects)
 			}
-			if scopedGrant, issueErr := e.auth.IssueReflexGrant("preview:"+firstNonEmpty(rule.ID, "candidate"), previewWS, readOnlyActions, previewTargets); issueErr == nil {
-				defer e.auth.RevokeScopedToken(scopedGrant.Token)
-				planCopy := sanitizePlanForPersistence(rule.Plan, previewWS)
-				planCopy = resolvePlanRelativeWindow(planCopy, rule.Scope.RelativeWindow, e.now().UTC())
-				planCopy.RequestID = ""
-				planCopy.DryRun = false
-				if res, err := e.ExecuteTemporaryReflex(ctx, scopedGrant.Identity, planCopy); err == nil {
-					for i := len(res.Steps) - 1; i >= 0; i-- {
-						if res.Steps[i].Data != nil {
-							summaryPreview = res.Steps[i].Data
-							break
+			if targetsOK {
+				if scopedGrant, issueErr := e.auth.IssueReflexGrant("preview:"+firstNonEmpty(rule.ID, "candidate"), previewWS, readOnlyActions, previewTargets); issueErr == nil {
+					defer e.auth.RevokeScopedToken(scopedGrant.Token)
+					planCopy := sanitizePlanForPersistence(rule.Plan, previewWS)
+					planCopy = resolvePlanRelativeWindow(planCopy, rule.Scope.RelativeWindow, e.now().UTC())
+					planCopy.RequestID = ""
+					planCopy.DryRun = false
+					if res, err := e.ExecuteTemporaryReflex(ctx, scopedGrant.Identity, planCopy); err == nil {
+						for i := len(res.Steps) - 1; i >= 0; i-- {
+							if res.Steps[i].Data != nil {
+								summaryPreview = res.Steps[i].Data
+								break
+							}
 						}
 					}
 				}
@@ -2155,20 +2165,60 @@ func canonicalJSONParams(raw json.RawMessage) string {
 	return string(encoded)
 }
 
-func intersectGrantAndRuleTargets(grantTargets, ruleTargets []string) []string {
-	if len(grantTargets) == 0 {
-		return slices.Clone(ruleTargets)
+func normalizeNonEmptyStrings(items []string) []string {
+	if len(items) == 0 {
+		return nil
 	}
-	if len(ruleTargets) == 0 {
-		return slices.Clone(grantTargets)
+	out := make([]string, 0, len(items))
+	for _, item := range items {
+		t := strings.TrimSpace(item)
+		if t == "" || slices.Contains(out, t) {
+			continue
+		}
+		out = append(out, t)
 	}
-	out := make([]string, 0, len(ruleTargets))
-	for _, t := range ruleTargets {
-		if slices.Contains(grantTargets, t) && !slices.Contains(out, t) {
+	return out
+}
+
+func intersectGrantAndRuleTargets(grantTargets, ruleTargets []string) ([]string, bool) {
+	gNorm := normalizeNonEmptyStrings(grantTargets)
+	rNorm := normalizeNonEmptyStrings(ruleTargets)
+	if len(gNorm) == 0 {
+		return rNorm, true
+	}
+	if len(rNorm) == 0 {
+		return gNorm, true
+	}
+	out := make([]string, 0, len(rNorm))
+	for _, t := range rNorm {
+		if slices.Contains(gNorm, t) {
 			out = append(out, t)
 		}
 	}
-	return out
+	if len(out) == 0 {
+		return nil, false
+	}
+	return out, true
+}
+
+func isReflexStepAuthErrorCode(code string) bool {
+	switch strings.TrimSpace(code) {
+	case "target_out_of_scope",
+		"workspace_out_of_scope",
+		"action_out_of_scope",
+		"task_out_of_scope",
+		"forbidden_action",
+		"nested_reflex_forbidden",
+		"credential_revoked",
+		"credential_unknown",
+		"owner_capability_required",
+		"config_write_forbidden",
+		"task_self_accept_forbidden",
+		"identity_spoof_rejected":
+		return true
+	default:
+		return false
+	}
 }
 
 func collectMutatingTargets(rule model.ReflexRule) []mutatingTargetOp {
@@ -2295,7 +2345,13 @@ func (e *Engine) finalizeReflexRuleRunLocked(
 				effectiveWorkspace = strings.TrimSpace(grant.AllowedWorkspaces[0])
 			}
 		}
-		effectiveTargets := intersectGrantAndRuleTargets(grant.AllowedTargets, rule.Scope.TargetObjects)
+		effectiveTargets, targetsOK := intersectGrantAndRuleTargets(grant.AllowedTargets, rule.Scope.TargetObjects)
+		if !targetsOK {
+			run.Status = model.ReflexRuleRunBlockedAuth
+			run.Reason = "target_scope_disjoint: grant allowed_targets and rule target_objects have no common target"
+			updated, _ := e.store.UpdateReflexRuleRun(run)
+			return updated, nil
+		}
 		scopedGrant, issueErr := e.auth.IssueReflexGrant(rule.ID, effectiveWorkspace, effectiveActions, effectiveTargets)
 		if issueErr != nil {
 			run.Status = model.ReflexRuleRunFailed
@@ -2339,14 +2395,30 @@ func (e *Engine) finalizeReflexRuleRunLocked(
 			updated, _ := e.store.UpdateReflexRuleRun(run)
 			return updated, nil
 		}
-		if res.Status == model.ReflexRunFailed || res.Status == model.ReflexRunCancelled {
-			run.Status = model.ReflexRuleRunFailed
-			run.Reason = "plan_execution_" + string(res.Status)
-			for _, st := range res.Steps {
-				if st.ErrorCode != "" {
-					run.Reason = st.ErrorCode + ": " + st.Error
-					break
+		hasFailedStep := false
+		hasAuthError := false
+		firstFailureReason := ""
+		for _, st := range res.Steps {
+			if st.Status == model.ReflexStepFailed || st.ErrorCode != "" {
+				hasFailedStep = true
+				if isReflexStepAuthErrorCode(st.ErrorCode) {
+					hasAuthError = true
 				}
+				if firstFailureReason == "" && st.ErrorCode != "" {
+					firstFailureReason = st.ErrorCode + ": " + st.Error
+				}
+			}
+		}
+		if res.Status == model.ReflexRunFailed || res.Status == model.ReflexRunCancelled || res.Status == model.ReflexRunPartial || hasFailedStep {
+			if hasAuthError {
+				run.Status = model.ReflexRuleRunBlockedAuth
+			} else {
+				run.Status = model.ReflexRuleRunFailed
+			}
+			if firstFailureReason != "" {
+				run.Reason = firstFailureReason
+			} else {
+				run.Reason = "plan_execution_" + string(res.Status)
 			}
 			updated, _ := e.store.UpdateReflexRuleRun(run)
 			return updated, nil
