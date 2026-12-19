@@ -915,6 +915,14 @@ func (m *Manager) buildHealthLocked(mc *managedConnection) model.CapabilityHealt
 		if (cfg.Kind == model.CapabilityKindCLI || cfg.Kind == model.CapabilityKindMCP) && !mc.lastProbedAt.IsZero() && !mc.available {
 			avail = false
 		}
+		uiURI := ""
+		toolName := strings.TrimSpace(op.ToolName)
+		if toolName == "" {
+			toolName = op.Name
+		}
+		if info, hasTool := mc.discoveredTools[toolName]; hasTool {
+			uiURI = info.meta.UIResourceURI
+		}
 		ops = append(ops, model.CapabilityOperationStatus{
 			Connection:         cfg.Name,
 			Operation:          op.Name,
@@ -930,6 +938,9 @@ func (m *Manager) buildHealthLocked(mc *managedConnection) model.CapabilityHealt
 			RevokedReason:      op.RevokedReason,
 			IncompatibleReason: incompat,
 			ReadbackOperation:  op.ReadbackOperation,
+			UIResourceURI:      uiURI,
+			RequiredArgs:       slices.Clone(op.RequiredArgs),
+			AllowedArgs:        slices.Clone(op.AllowedArgs),
 		})
 	}
 

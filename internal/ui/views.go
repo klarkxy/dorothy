@@ -661,11 +661,29 @@ func (s *State) renderComposer(c *ui.Context, colors palette, sb SidebarSnapshot
 										ic = iconFolder
 									}
 									base := filepath.Base(item.Path)
-									if base == "" || base == "." || base == string(filepath.Separator) {
-										base = item.Path
-									}
-									if item.Kind == attachFolder {
-										base += "/"
+									tooltip := item.Path
+									if item.Kind == attachExternal {
+										base = strings.TrimSpace(item.Title)
+										if base == "" {
+											base = strings.TrimSpace(item.Preview)
+										}
+										if base == "" {
+											base = item.SourceOrigin
+										}
+										if item.SourceOrigin != "" {
+											base = "外部 · " + base
+										}
+										tooltip = strings.TrimSpace(item.SourceOrigin + " " + item.Preview)
+										if tooltip == "" {
+											tooltip = base
+										}
+									} else {
+										if base == "" || base == "." || base == string(filepath.Separator) {
+											base = item.Path
+										}
+										if item.Kind == attachFolder {
+											base += "/"
+										}
 									}
 									ui.Row(c.Key(fmt.Sprintf("att-chip-%d", i))).
 										Height(26).
@@ -675,7 +693,7 @@ func (s *State) renderComposer(c *ui.Context, colors palette, sb SidebarSnapshot
 										Radius(7).
 										Background(colors.Surface2).
 										Border(1, colors.Line).
-										Tooltip(item.Path).
+										Tooltip(tooltip).
 										Children(func() {
 											ui.Icon(c, ic).FontSize(13).TextColor(colors.Text2).Shrink(0)
 											ui.Text(c, truncateRunes(base, 24)).MaxWidth(winW - 126).MaxLines(1).Ellipsis("…").
@@ -696,7 +714,11 @@ func (s *State) renderComposer(c *ui.Context, colors palette, sb SidebarSnapshot
 												ui.Icon(c, iconX).FontSize(11).TextColor(rmFg)
 											})
 											if rm.Clicked() {
-												s.removeAttachmentLocked(item.Path)
+												if item.Kind == attachExternal && item.ID != "" {
+													s.removeAttachmentByIDLocked(item.ID)
+												} else {
+													s.removeAttachmentLocked(item.Path)
+												}
 											}
 										})
 								}

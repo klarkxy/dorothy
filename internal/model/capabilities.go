@@ -127,7 +127,21 @@ type CapabilityDiscoveredTool struct {
 	RequiredInputKeys  []string `json:"required_input_keys,omitempty"`
 	PropertyKeys       []string `json:"property_keys,omitempty"`
 	DisallowExtraInput bool     `json:"disallow_extra_input,omitempty"`
+	UIResourceURI      string   `json:"ui_resource_uri,omitempty"`
+	UIVisibility       []string `json:"ui_visibility,omitempty"`
 	Untrusted          bool     `json:"untrusted"`
+}
+
+// MCPAppResource holds a host-verified standard MCP Apps `ui://` resource payload (P2-17, V2-06).
+type MCPAppResource struct {
+	Connection string    `json:"connection"`
+	URI        string    `json:"uri"`
+	MIMEType   string    `json:"mime_type"`
+	HTML       string    `json:"html"`
+	Digest     string    `json:"digest"`
+	ByteSize   int       `json:"byte_size"`
+	CSPNote    string    `json:"csp_note,omitempty"`
+	FetchedAt  time.Time `json:"fetched_at"`
 }
 
 // CapabilityOperationStatus reports the live discoverable state of one managed operation.
@@ -146,6 +160,9 @@ type CapabilityOperationStatus struct {
 	RevokedReason      string            `json:"revoked_reason,omitempty"`
 	IncompatibleReason string            `json:"incompatible_reason,omitempty"`
 	ReadbackOperation  string            `json:"readback_operation,omitempty"`
+	UIResourceURI      string            `json:"ui_resource_uri,omitempty"`
+	RequiredArgs       []string          `json:"required_args,omitempty"`
+	AllowedArgs        []string          `json:"allowed_args,omitempty"`
 }
 
 // CapabilityCredentialStatus reports whether referenced env vars exist without disclosing values.
