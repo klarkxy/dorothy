@@ -55,22 +55,25 @@ const (
 
 // Command is a serializable message sent from the thin UI layer into Dorothy Core.
 type Command struct {
-	ID              string             `json:"id,omitempty"`
-	ClientID        string             `json:"client_id,omitempty"`
-	RequestID       string             `json:"request_id,omitempty"`
-	ExpectedVersion *int64             `json:"expected_version,omitempty"`
-	BranchRef       string             `json:"branch_ref,omitempty"`
-	WorkspaceID     string             `json:"workspace_id,omitempty"`
-	Kind            CommandKind        `json:"kind"`
-	Text            string             `json:"text,omitempty"`
-	TargetID        string             `json:"target_id,omitempty"`
-	Reason          string             `json:"reason,omitempty"`
-	Pinned          *bool              `json:"pinned,omitempty"`
-	FireAt          *time.Time         `json:"fire_at,omitempty"`
-	CronExpr        string             `json:"cron_expr,omitempty"`
-	Harness         *HarnessConfig     `json:"harness,omitempty"`
-	Config          *AppConfig         `json:"config,omitempty"`
-	CustomAgent     *CustomAgentConfig `json:"custom_agent,omitempty"`
+	ID              string               `json:"id,omitempty"`
+	ClientID        string               `json:"client_id,omitempty"`
+	RequestID       string               `json:"request_id,omitempty"`
+	ExpectedVersion *int64               `json:"expected_version,omitempty"`
+	BranchRef       string               `json:"branch_ref,omitempty"`
+	WorkspaceID     string               `json:"workspace_id,omitempty"`
+	Kind            CommandKind          `json:"kind"`
+	Text            string               `json:"text,omitempty"`
+	TargetID        string               `json:"target_id,omitempty"`
+	Reason          string               `json:"reason,omitempty"`
+	Pinned          *bool                `json:"pinned,omitempty"`
+	FireAt          *time.Time           `json:"fire_at,omitempty"`
+	CronExpr        string               `json:"cron_expr,omitempty"`
+	Timezone        string               `json:"timezone,omitempty"`
+	MissedPolicy    ReminderMissedPolicy `json:"missed_policy,omitempty"`
+	NeedsInference  bool                 `json:"needs_inference,omitempty"`
+	Harness         *HarnessConfig       `json:"harness,omitempty"`
+	Config          *AppConfig           `json:"config,omitempty"`
+	CustomAgent     *CustomAgentConfig   `json:"custom_agent,omitempty"`
 }
 
 // EventKind identifies a state or streaming event emitted by Dorothy Core to subscribers.
@@ -87,37 +90,41 @@ const (
 	EventMemoryChanged        EventKind = "memory_changed"
 	EventReminderChanged      EventKind = "reminder_changed"
 	EventReminderNotification EventKind = "reminder_notification"
-	EventConfigChanged        EventKind = "config_changed"
-	EventAgentsUpdated        EventKind = "agents_updated"
-	EventBranchHeadChanged    EventKind = "branch_head_changed"
-	EventWorkspaceChanged     EventKind = "workspace_changed"
-	EventTaskChanged          EventKind = "task_changed"
-	EventNotificationPending  EventKind = "notification_pending"
-	EventError                EventKind = "error"
+	EventConfigChanged          EventKind = "config_changed"
+	EventAgentsUpdated          EventKind = "agents_updated"
+	EventBranchHeadChanged      EventKind = "branch_head_changed"
+	EventWorkspaceChanged       EventKind = "workspace_changed"
+	EventTaskChanged            EventKind = "task_changed"
+	EventNotificationPending    EventKind = "notification_pending"
+	EventCapabilityChanged      EventKind = "capability_changed"
+	EventCapabilityNotification EventKind = "capability_notification"
+	EventError                  EventKind = "error"
 )
 
 // Event is a serializable event pushed from Dorothy Core to subscribers with a monotonic cursor Seq.
 type Event struct {
-	Seq                 uint64               `json:"seq,omitempty"`
-	InstanceID          string               `json:"instance_id,omitempty"`
-	Kind                EventKind            `json:"kind"`
-	Timestamp           time.Time            `json:"timestamp"`
-	BranchRef           string               `json:"branch_ref,omitempty"`
-	SegmentID           string               `json:"segment_id,omitempty"`
-	RefVersion          int64                `json:"ref_version,omitempty"`
-	WorkspaceID         string               `json:"workspace_id,omitempty"`
-	Message             *HistoryMessage      `json:"message,omitempty"`
-	Turn                *TurnEvent           `json:"turn,omitempty"`
-	Snapshot            *StateSnapshot       `json:"snapshot,omitempty"`
-	Status              *RuntimeStatus       `json:"status,omitempty"`
-	Reminder            *Reminder            `json:"reminder,omitempty"`
-	Config              *AppConfig           `json:"config,omitempty"`
-	Agents              []DiscoveredAgent    `json:"agents,omitempty"`
-	BranchChange        *BranchHeadChange    `json:"branch_change,omitempty"`
-	Workspace           *Workspace           `json:"workspace,omitempty"`
-	Task                *ManagedTask         `json:"task,omitempty"`
-	PendingNotification *PendingNotification `json:"pending_notification,omitempty"`
-	Error               string               `json:"error,omitempty"`
+	Seq                 uint64                  `json:"seq,omitempty"`
+	InstanceID          string                  `json:"instance_id,omitempty"`
+	Kind                EventKind               `json:"kind"`
+	Timestamp           time.Time               `json:"timestamp"`
+	BranchRef           string                  `json:"branch_ref,omitempty"`
+	SegmentID           string                  `json:"segment_id,omitempty"`
+	RefVersion          int64                   `json:"ref_version,omitempty"`
+	WorkspaceID         string                  `json:"workspace_id,omitempty"`
+	Message             *HistoryMessage         `json:"message,omitempty"`
+	Turn                *TurnEvent              `json:"turn,omitempty"`
+	Snapshot            *StateSnapshot          `json:"snapshot,omitempty"`
+	Status              *RuntimeStatus          `json:"status,omitempty"`
+	Reminder            *Reminder               `json:"reminder,omitempty"`
+	Trigger             *ReminderTrigger        `json:"trigger,omitempty"`
+	Config              *AppConfig              `json:"config,omitempty"`
+	Agents              []DiscoveredAgent       `json:"agents,omitempty"`
+	BranchChange        *BranchHeadChange       `json:"branch_change,omitempty"`
+	Workspace           *Workspace              `json:"workspace,omitempty"`
+	Task                *ManagedTask            `json:"task,omitempty"`
+	PendingNotification *PendingNotification    `json:"pending_notification,omitempty"`
+	Capability          *CapabilityEventPayload `json:"capability,omitempty"`
+	Error               string                  `json:"error,omitempty"`
 }
 
 // RuntimeStatus summarizes the live operational state of Dorothy Core.
@@ -140,6 +147,7 @@ type RuntimeStatus struct {
 	EstimatedTokens      int         `json:"estimated_tokens"`
 	PendingQueue         int         `json:"pending_queue"`
 	WaitingQueue         int         `json:"waiting_queue,omitempty"`
+	PendingViewReminders int         `json:"pending_view_reminders,omitempty"`
 	TurnPhase            TurnPhase   `json:"turn_phase,omitempty"`
 	IPCAddr              string      `json:"ipc_addr,omitempty"`
 	LastError            string      `json:"last_error,omitempty"`
@@ -156,6 +164,7 @@ type StateSnapshot struct {
 	Agreements           []Agreement           `json:"agreements"`
 	Cognitions           []Cognition           `json:"cognitions"`
 	Reminders            []Reminder            `json:"reminders"`
+	ReminderTriggers     []ReminderTrigger     `json:"reminder_triggers,omitempty"`
 	Dream                DreamState            `json:"dream"`
 	Segment              SegmentState          `json:"segment"`
 	Branches             []BranchRefState      `json:"branches,omitempty"`
@@ -233,10 +242,13 @@ type CognitionUpdateRequest struct {
 
 // ReminderAddRequest is the HTTP body for POST /v1/reminders.
 type ReminderAddRequest struct {
-	Text     string     `json:"text"`
-	When     string     `json:"when,omitempty"`
-	FireAt   *time.Time `json:"fire_at,omitempty"`
-	CronExpr string     `json:"cron_expr,omitempty"`
+	Text           string               `json:"text"`
+	When           string               `json:"when,omitempty"`
+	FireAt         *time.Time           `json:"fire_at,omitempty"`
+	CronExpr       string               `json:"cron_expr,omitempty"`
+	Timezone       string               `json:"timezone,omitempty"`
+	MissedPolicy   ReminderMissedPolicy `json:"missed_policy,omitempty"`
+	NeedsInference bool                 `json:"needs_inference,omitempty"`
 }
 
 // BrowserActionRequest is the HTTP body for POST /v1/browser/action.

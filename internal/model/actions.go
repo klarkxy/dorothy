@@ -55,6 +55,8 @@ const (
 	ActionReminderPause    ActionName = "reminder.pause"
 	ActionReminderResume   ActionName = "reminder.resume"
 	ActionReminderDelete   ActionName = "reminder.delete"
+	ActionReminderTriggers ActionName = "reminder.triggers"
+	ActionReminderAck      ActionName = "reminder.ack"
 	ActionTaskList         ActionName = "task.list"
 	ActionTaskCreate       ActionName = "task.create"
 	ActionTaskGet          ActionName = "task.get"
@@ -73,6 +75,16 @@ const (
 	ActionSegmentRotate    ActionName = "segment.rotate"
 	ActionDreamTrigger     ActionName = "dream.trigger"
 	ActionDreamCandidate   ActionName = "dream.candidate"
+	ActionAppList          ActionName = "app.list"
+	ActionAppRegister      ActionName = "app.register"
+	ActionAppRemove        ActionName = "app.remove"
+	ActionAppProbe         ActionName = "app.probe"
+	ActionAppRevoke        ActionName = "app.revoke"
+	ActionAppInvoke        ActionName = "app.invoke"
+	ActionAppRefresh       ActionName = "app.refresh"
+	ActionAppWatch         ActionName = "app.watch"
+	ActionAppWatchList     ActionName = "app.watch.list"
+	ActionAppEvent         ActionName = "app.event"
 )
 
 type RetryClass string
@@ -93,51 +105,64 @@ type ActionSpec struct {
 	HTTPMethod  string     `json:"http_method"`
 	HTTPPath    string     `json:"http_path"`
 	Mutating    bool       `json:"mutating"`
+	Composable  bool       `json:"composable,omitempty"`
 	Retry       RetryClass `json:"retry"`
 	ResultLimit int        `json:"result_limit,omitempty"`
 }
 
 var builtinActions = []ActionSpec{
-	{Name: ActionList, Object: "action", Summary: "List permitted doro actions for current caller", CLIUsage: "doro actions", HTTPMethod: "GET", HTTPPath: "/v1/actions", Mutating: false, Retry: RetryIdempotentRead, ResultLimit: 64},
-	{Name: ActionStatusGet, Object: "status", Summary: "Read Core runtime, segment, and memory counts", CLIUsage: "doro status", HTTPMethod: "GET", HTTPPath: "/v1/status", Mutating: false, Retry: RetryIdempotentRead},
-	{Name: ActionAgentList, Object: "agent", Summary: "List discovered local ACP harnesses and models", HTTPMethod: "GET", HTTPPath: "/v1/agents", Mutating: false, Retry: RetryIdempotentRead, ResultLimit: 64},
-	{Name: ActionConfigGet, Object: "config", Summary: "Read redacted Core configuration", CLIUsage: "doro config get", HTTPMethod: "GET", HTTPPath: "/v1/config", Mutating: false, Retry: RetryIdempotentRead},
-	{Name: ActionConfigSet, Object: "config", Summary: "Update Core configuration with secret redaction", CLIUsage: "doro config set [--theme <t>] [--font-size <n>] [--address <a>] [--harness <h>] [--model <m>] [--effort <e>]", HTTPMethod: "POST", HTTPPath: "/v1/config", Mutating: true, Retry: RetryIdempotentWrite},
-	{Name: ActionMessageWithdraw, Object: "message", Summary: "Withdraw a pending, waiting, or in-flight master message", CLIUsage: "doro message withdraw --id <msg-id>", HTTPMethod: "POST", HTTPPath: "/v1/messages/{id}/withdraw", Mutating: true, Retry: RetryIdempotentWrite},
-	{Name: ActionHistoryRecent, Object: "history", Summary: "Read recent conversation turns within allowed scope", CLIUsage: "doro history recent [--limit N]", HTTPMethod: "GET", HTTPPath: "/v1/history/recent", Mutating: false, Retry: RetryIdempotentRead, ResultLimit: 200},
-	{Name: ActionHistorySearch, Object: "history", Summary: "Search conversation history within allowed scope", CLIUsage: "doro history search <query> [--limit N]", HTTPMethod: "GET", HTTPPath: "/v1/history/search", Mutating: false, Retry: RetryIdempotentRead, ResultLimit: 200},
-	{Name: ActionHistoryGet, Object: "history", Summary: "Fetch a history message by ID within allowed scope", CLIUsage: "doro history get <msg-id>", HTTPMethod: "GET", HTTPPath: "/v1/history/msg/{id}", Mutating: false, Retry: RetryIdempotentRead},
-	{Name: ActionAgreementList, Object: "agreement", Summary: "List active or all master agreements", CLIUsage: "doro agreement list [--all]", HTTPMethod: "GET", HTTPPath: "/v1/agreements", Mutating: false, Retry: RetryIdempotentRead, ResultLimit: 200},
-	{Name: ActionAgreementAdd, Object: "agreement", Summary: "Record a standing agreement backed by a verified master message", CLIUsage: "doro agreement add --source-msg <id> (--text <text> | --stdin | --file <path> | --json-stdin)", HTTPMethod: "POST", HTTPPath: "/v1/agreements", Mutating: true, Retry: RetryNonIdempotent},
-	{Name: ActionAgreementRemove, Object: "agreement", Summary: "Deactivate an agreement by ID", CLIUsage: "doro agreement remove --id <id>", HTTPMethod: "POST", HTTPPath: "/v1/agreements/{id}/remove", Mutating: true, Retry: RetryIdempotentWrite},
-	{Name: ActionCognitionList, Object: "cognition", Summary: "List active or all cognitions within scope", CLIUsage: "doro cognition list [--all]", HTTPMethod: "GET", HTTPPath: "/v1/cognitions", Mutating: false, Retry: RetryIdempotentRead, ResultLimit: 200},
-	{Name: ActionCognitionHistory, Object: "cognition", Summary: "Read version history of a cognition", CLIUsage: "doro cognition history --id <id>", HTTPMethod: "GET", HTTPPath: "/v1/cognitions/{id}/history", Mutating: false, Retry: RetryIdempotentRead, ResultLimit: 200},
-	{Name: ActionCognitionAdd, Object: "cognition", Summary: "Add a versioned cognition entry", CLIUsage: "doro cognition add (--text <text> | --stdin | --file <path> | --json-stdin) [--reason <r>] [--pinned]", HTTPMethod: "POST", HTTPPath: "/v1/cognitions", Mutating: true, Retry: RetryNonIdempotent},
-	{Name: ActionCognitionUpdate, Object: "cognition", Summary: "Update or pin an existing cognition entry", CLIUsage: "doro cognition update --id <id> (--text <text> | --stdin | --file <path> | --json-stdin) [--reason <r>]", HTTPMethod: "POST", HTTPPath: "/v1/cognitions/{id}", Mutating: true, Retry: RetryNonIdempotent},
-	{Name: ActionCognitionRemove, Object: "cognition", Summary: "Deactivate a cognition entry", CLIUsage: "doro cognition remove --id <id>", HTTPMethod: "POST", HTTPPath: "/v1/cognitions/{id}/remove", Mutating: true, Retry: RetryIdempotentWrite},
-	{Name: ActionReminderList, Object: "reminder", Summary: "List scheduled reminders", CLIUsage: "doro reminder list [--all]", HTTPMethod: "GET", HTTPPath: "/v1/reminders", Mutating: false, Retry: RetryIdempotentRead, ResultLimit: 200},
-	{Name: ActionReminderAdd, Object: "reminder", Summary: "Schedule a one-shot or recurring reminder", CLIUsage: "doro reminder add (--when <time> | --cron <expr>) (--text <text> | --stdin | --file <path> | --json-stdin)", HTTPMethod: "POST", HTTPPath: "/v1/reminders", Mutating: true, Retry: RetryNonIdempotent},
-	{Name: ActionReminderPause, Object: "reminder", Summary: "Pause an active reminder", CLIUsage: "doro reminder pause --id <id>", HTTPMethod: "POST", HTTPPath: "/v1/reminders/{id}/pause", Mutating: true, Retry: RetryIdempotentWrite},
-	{Name: ActionReminderResume, Object: "reminder", Summary: "Resume a paused reminder", CLIUsage: "doro reminder resume --id <id>", HTTPMethod: "POST", HTTPPath: "/v1/reminders/{id}/resume", Mutating: true, Retry: RetryIdempotentWrite},
-	{Name: ActionReminderDelete, Object: "reminder", Summary: "Cancel a reminder", CLIUsage: "doro reminder delete --id <id>", HTTPMethod: "POST", HTTPPath: "/v1/reminders/{id}/delete", Mutating: true, Retry: RetryIdempotentWrite},
-	{Name: ActionWorkspaceList, Object: "workspace", Summary: "List local workspaces within caller scope", CLIUsage: "doro workspace list", HTTPMethod: "GET", HTTPPath: "/v1/workspaces", Mutating: false, Retry: RetryIdempotentRead, ResultLimit: 200},
-	{Name: ActionWorkspaceGet, Object: "workspace", Summary: "Read a workspace and its write-lease status by ID", CLIUsage: "doro workspace get --id <ws-id>", HTTPMethod: "GET", HTTPPath: "/v1/workspaces/{id}", Mutating: false, Retry: RetryIdempotentRead},
-	{Name: ActionWorkspaceResolve, Object: "workspace", Summary: "Resolve or implicitly create a workspace for a local path", CLIUsage: "doro workspace resolve --path <dir> [--name <name>]", HTTPMethod: "POST", HTTPPath: "/v1/workspaces/resolve", Mutating: true, Retry: RetryIdempotentWrite},
-	{Name: ActionBranchList, Object: "branch", Summary: "List branch refs and current head segments", CLIUsage: "doro branch list", HTTPMethod: "GET", HTTPPath: "/v1/branches", Mutating: false, Retry: RetryIdempotentRead, ResultLimit: 200},
-	{Name: ActionBranchAdvance, Object: "branch", Summary: "Atomically advance a branch head segment with optimistic ref version", HTTPMethod: "POST", HTTPPath: "/v1/branches/advance", Mutating: true, Retry: RetryIdempotentWrite},
-	{Name: ActionNotificationList, Object: "notification", Summary: "List pending-view or all Core notifications", CLIUsage: "doro notifications list [--all]", HTTPMethod: "GET", HTTPPath: "/v1/notifications/pending", Mutating: false, Retry: RetryIdempotentRead, ResultLimit: 200},
-	{Name: ActionNotificationAck, Object: "notification", Summary: "Acknowledge a pending notification as viewed by master", CLIUsage: "doro notifications ack --id <id>", HTTPMethod: "POST", HTTPPath: "/v1/notifications/{id}/ack", Mutating: true, Retry: RetryIdempotentWrite},
-	{Name: ActionTaskList, Object: "task", Summary: "List managed tasks within caller scope", CLIUsage: "doro task list [--workspace <ws-id>]", HTTPMethod: "GET", HTTPPath: "/v1/tasks", Mutating: false, Retry: RetryIdempotentRead, ResultLimit: 200},
-	{Name: ActionTaskCreate, Object: "task", Summary: "Create a managed task (auto-resolving workspace from path when provided)", CLIUsage: "doro task create --title <t> [--workspace <ws-id>] [--path <dir>] [--branch <ref>]", HTTPMethod: "POST", HTTPPath: "/v1/tasks", Mutating: true, Retry: RetryNonIdempotent},
-	{Name: ActionTaskGet, Object: "task", Summary: "Read a managed task within caller scope", CLIUsage: "doro task get --id <task-id>", HTTPMethod: "GET", HTTPPath: "/v1/tasks/{id}", Mutating: false, Retry: RetryIdempotentRead},
-	{Name: ActionTaskUpdate, Object: "task", Summary: "Update a managed task with optimistic version check", CLIUsage: "doro task update --id <task-id> --expected-version <v> [--status <s>] [--note <n>]", HTTPMethod: "POST", HTTPPath: "/v1/tasks/{id}", Mutating: true, Retry: RetryIdempotentWrite},
-	{Name: ActionTaskReport, Object: "task", Summary: "Report progress or evidence for an assigned task", CLIUsage: "doro task report --id <task-id> --note <n> [--evidence <e>]", HTTPMethod: "POST", HTTPPath: "/v1/tasks/{id}/report", Mutating: true, Retry: RetryIdempotentWrite},
-	{Name: ActionTaskComplete, Object: "task", Summary: "Accept and close a managed task", CLIUsage: "doro task complete --id <task-id>", HTTPMethod: "POST", HTTPPath: "/v1/tasks/{id}/complete", Mutating: true, Retry: RetryIdempotentWrite},
-	{Name: ActionTaskCancel, Object: "task", Summary: "Cancel a managed task", CLIUsage: "doro task cancel --id <task-id>", HTTPMethod: "POST", HTTPPath: "/v1/tasks/{id}/cancel", Mutating: true, Retry: RetryIdempotentWrite},
-	{Name: ActionBrowserAction, Object: "browser", Summary: "Execute a managed Playwright browser action", CLIUsage: "doro browser <subcommand>", HTTPMethod: "POST", HTTPPath: "/v1/browser/action", Mutating: true, Retry: RetryNonIdempotent},
-	{Name: ActionSegmentRotate, Object: "segment", Summary: "Seal or mark the active segment for rotation", CLIUsage: "doro segment rotate [--reason <r>] [--force]", HTTPMethod: "POST", HTTPPath: "/v1/segment/rotate", Mutating: true, Retry: RetryIdempotentWrite},
-	{Name: ActionDreamTrigger, Object: "dream", Summary: "Trigger a read-only dream reflection pass", CLIUsage: "doro dream trigger", HTTPMethod: "POST", HTTPPath: "/v1/dream/trigger", Mutating: true, Retry: RetryNonIdempotent},
-	{Name: ActionDreamCandidate, Object: "dream", Summary: "Submit cognition or reflex candidates from a dream segment", HTTPMethod: "POST", HTTPPath: "/v1/dream/candidates", Mutating: true, Retry: RetryNonIdempotent},
+	{Name: ActionList, Object: "action", Summary: "List permitted doro actions for current caller", CLIUsage: "doro actions", HTTPMethod: "GET", HTTPPath: "/v1/actions", Mutating: false, Composable: true, Retry: RetryIdempotentRead, ResultLimit: 64},
+	{Name: ActionStatusGet, Object: "status", Summary: "Read Core runtime, segment, and memory counts", CLIUsage: "doro status", HTTPMethod: "GET", HTTPPath: "/v1/status", Mutating: false, Composable: true, Retry: RetryIdempotentRead},
+	{Name: ActionAgentList, Object: "agent", Summary: "List discovered local ACP harnesses and models", HTTPMethod: "GET", HTTPPath: "/v1/agents", Mutating: false, Composable: true, Retry: RetryIdempotentRead, ResultLimit: 64},
+	{Name: ActionConfigGet, Object: "config", Summary: "Read redacted Core configuration", CLIUsage: "doro config get", HTTPMethod: "GET", HTTPPath: "/v1/config", Mutating: false, Composable: true, Retry: RetryIdempotentRead},
+	{Name: ActionConfigSet, Object: "config", Summary: "Update Core configuration with secret redaction", CLIUsage: "doro config set [--theme <t>] [--font-size <n>] [--address <a>] [--harness <h>] [--model <m>] [--effort <e>]", HTTPMethod: "POST", HTTPPath: "/v1/config", Mutating: true, Composable: true, Retry: RetryIdempotentWrite},
+	{Name: ActionMessageWithdraw, Object: "message", Summary: "Withdraw a pending, waiting, or in-flight master message", CLIUsage: "doro message withdraw --id <msg-id>", HTTPMethod: "POST", HTTPPath: "/v1/messages/{id}/withdraw", Mutating: true, Composable: true, Retry: RetryIdempotentWrite},
+	{Name: ActionHistoryRecent, Object: "history", Summary: "Read recent conversation turns within allowed scope", CLIUsage: "doro history recent [--limit N]", HTTPMethod: "GET", HTTPPath: "/v1/history/recent", Mutating: false, Composable: true, Retry: RetryIdempotentRead, ResultLimit: 200},
+	{Name: ActionHistorySearch, Object: "history", Summary: "Search conversation history within allowed scope", CLIUsage: "doro history search <query> [--limit N]", HTTPMethod: "GET", HTTPPath: "/v1/history/search", Mutating: false, Composable: true, Retry: RetryIdempotentRead, ResultLimit: 200},
+	{Name: ActionHistoryGet, Object: "history", Summary: "Fetch a history message by ID within allowed scope", CLIUsage: "doro history get <msg-id>", HTTPMethod: "GET", HTTPPath: "/v1/history/msg/{id}", Mutating: false, Composable: true, Retry: RetryIdempotentRead},
+	{Name: ActionAgreementList, Object: "agreement", Summary: "List active or all master agreements", CLIUsage: "doro agreement list [--all]", HTTPMethod: "GET", HTTPPath: "/v1/agreements", Mutating: false, Composable: true, Retry: RetryIdempotentRead, ResultLimit: 200},
+	{Name: ActionAgreementAdd, Object: "agreement", Summary: "Record a standing agreement backed by a verified master message", CLIUsage: "doro agreement add --source-msg <id> (--text <text> | --stdin | --file <path> | --json-stdin)", HTTPMethod: "POST", HTTPPath: "/v1/agreements", Mutating: true, Composable: true, Retry: RetryNonIdempotent},
+	{Name: ActionAgreementRemove, Object: "agreement", Summary: "Deactivate an agreement by ID", CLIUsage: "doro agreement remove --id <id>", HTTPMethod: "POST", HTTPPath: "/v1/agreements/{id}/remove", Mutating: true, Composable: true, Retry: RetryIdempotentWrite},
+	{Name: ActionCognitionList, Object: "cognition", Summary: "List active or all cognitions within scope", CLIUsage: "doro cognition list [--all]", HTTPMethod: "GET", HTTPPath: "/v1/cognitions", Mutating: false, Composable: true, Retry: RetryIdempotentRead, ResultLimit: 200},
+	{Name: ActionCognitionHistory, Object: "cognition", Summary: "Read version history of a cognition", CLIUsage: "doro cognition history --id <id>", HTTPMethod: "GET", HTTPPath: "/v1/cognitions/{id}/history", Mutating: false, Composable: true, Retry: RetryIdempotentRead, ResultLimit: 200},
+	{Name: ActionCognitionAdd, Object: "cognition", Summary: "Add a versioned cognition entry", CLIUsage: "doro cognition add (--text <text> | --stdin | --file <path> | --json-stdin) [--reason <r>] [--pinned]", HTTPMethod: "POST", HTTPPath: "/v1/cognitions", Mutating: true, Composable: true, Retry: RetryNonIdempotent},
+	{Name: ActionCognitionUpdate, Object: "cognition", Summary: "Update or pin an existing cognition entry", CLIUsage: "doro cognition update --id <id> (--text <text> | --stdin | --file <path> | --json-stdin) [--reason <r>]", HTTPMethod: "POST", HTTPPath: "/v1/cognitions/{id}", Mutating: true, Composable: true, Retry: RetryNonIdempotent},
+	{Name: ActionCognitionRemove, Object: "cognition", Summary: "Deactivate a cognition entry", CLIUsage: "doro cognition remove --id <id>", HTTPMethod: "POST", HTTPPath: "/v1/cognitions/{id}/remove", Mutating: true, Composable: true, Retry: RetryIdempotentWrite},
+	{Name: ActionReminderList, Object: "reminder", Summary: "List scheduled reminders", CLIUsage: "doro reminder list [--all]", HTTPMethod: "GET", HTTPPath: "/v1/reminders", Mutating: false, Composable: true, Retry: RetryIdempotentRead, ResultLimit: 200},
+	{Name: ActionReminderAdd, Object: "reminder", Summary: "Schedule a one-shot or recurring reminder", CLIUsage: "doro reminder add (--when <time> | --cron <expr>) [--tz <iana>] [--missed-policy coalesce|skip|catch_up] (--text <text> | --stdin | --file <path> | --json-stdin)", HTTPMethod: "POST", HTTPPath: "/v1/reminders", Mutating: true, Composable: true, Retry: RetryNonIdempotent},
+	{Name: ActionReminderPause, Object: "reminder", Summary: "Pause an active reminder", CLIUsage: "doro reminder pause --id <id>", HTTPMethod: "POST", HTTPPath: "/v1/reminders/{id}/pause", Mutating: true, Composable: true, Retry: RetryIdempotentWrite},
+	{Name: ActionReminderResume, Object: "reminder", Summary: "Resume a paused reminder", CLIUsage: "doro reminder resume --id <id>", HTTPMethod: "POST", HTTPPath: "/v1/reminders/{id}/resume", Mutating: true, Composable: true, Retry: RetryIdempotentWrite},
+	{Name: ActionReminderDelete, Object: "reminder", Summary: "Cancel a reminder", CLIUsage: "doro reminder delete --id <id>", HTTPMethod: "POST", HTTPPath: "/v1/reminders/{id}/delete", Mutating: true, Composable: true, Retry: RetryIdempotentWrite},
+	{Name: ActionReminderTriggers, Object: "reminder", Summary: "List durable reminder trigger records and delivery state", CLIUsage: "doro reminder triggers [--reminder <id>] [--pending-view]", HTTPMethod: "GET", HTTPPath: "/v1/reminders/triggers", Mutating: false, Composable: true, Retry: RetryIdempotentRead, ResultLimit: 200},
+	{Name: ActionReminderAck, Object: "reminder", Summary: "Acknowledge viewing a delivered or pending reminder trigger", CLIUsage: "doro reminder ack --id <trigger-id>", HTTPMethod: "POST", HTTPPath: "/v1/reminders/triggers/{id}/ack", Mutating: true, Composable: true, Retry: RetryIdempotentWrite},
+	{Name: ActionWorkspaceList, Object: "workspace", Summary: "List local workspaces within caller scope", CLIUsage: "doro workspace list", HTTPMethod: "GET", HTTPPath: "/v1/workspaces", Mutating: false, Composable: true, Retry: RetryIdempotentRead, ResultLimit: 200},
+	{Name: ActionWorkspaceGet, Object: "workspace", Summary: "Read a workspace and its write-lease status by ID", CLIUsage: "doro workspace get --id <ws-id>", HTTPMethod: "GET", HTTPPath: "/v1/workspaces/{id}", Mutating: false, Composable: true, Retry: RetryIdempotentRead},
+	{Name: ActionWorkspaceResolve, Object: "workspace", Summary: "Resolve or implicitly create a workspace for a local path", CLIUsage: "doro workspace resolve --path <dir> [--name <name>]", HTTPMethod: "POST", HTTPPath: "/v1/workspaces/resolve", Mutating: true, Composable: true, Retry: RetryIdempotentWrite},
+	{Name: ActionBranchList, Object: "branch", Summary: "List branch refs and current head segments", CLIUsage: "doro branch list", HTTPMethod: "GET", HTTPPath: "/v1/branches", Mutating: false, Composable: true, Retry: RetryIdempotentRead, ResultLimit: 200},
+	{Name: ActionBranchAdvance, Object: "branch", Summary: "Atomically advance a branch head segment with optimistic ref version", HTTPMethod: "POST", HTTPPath: "/v1/branches/advance", Mutating: true, Composable: true, Retry: RetryIdempotentWrite},
+	{Name: ActionNotificationList, Object: "notification", Summary: "List pending-view or all Core notifications", CLIUsage: "doro notifications list [--all]", HTTPMethod: "GET", HTTPPath: "/v1/notifications/pending", Mutating: false, Composable: true, Retry: RetryIdempotentRead, ResultLimit: 200},
+	{Name: ActionNotificationAck, Object: "notification", Summary: "Acknowledge a pending notification as viewed by master", CLIUsage: "doro notifications ack --id <id>", HTTPMethod: "POST", HTTPPath: "/v1/notifications/{id}/ack", Mutating: true, Composable: true, Retry: RetryIdempotentWrite},
+	{Name: ActionTaskList, Object: "task", Summary: "List managed tasks within caller scope (paginated)", CLIUsage: "doro task list [--workspace <ws>] [--status <s>] [--page <n>] [--page-size <n>]", HTTPMethod: "GET", HTTPPath: "/v1/tasks", Mutating: false, Composable: true, Retry: RetryIdempotentRead, ResultLimit: 200},
+	{Name: ActionTaskCreate, Object: "task", Summary: "Create a managed task (auto-resolving workspace from path when provided)", CLIUsage: "doro task create --title <t> [--workspace <ws-id>] [--path <dir>] [--branch <ref>]", HTTPMethod: "POST", HTTPPath: "/v1/tasks", Mutating: true, Composable: true, Retry: RetryNonIdempotent},
+	{Name: ActionTaskGet, Object: "task", Summary: "Read a managed task within caller scope", CLIUsage: "doro task get --id <task-id>", HTTPMethod: "GET", HTTPPath: "/v1/tasks/{id}", Mutating: false, Composable: true, Retry: RetryIdempotentRead},
+	{Name: ActionTaskUpdate, Object: "task", Summary: "Update a managed task with optimistic version check", CLIUsage: "doro task update --id <task-id> --expected-version <v> [--status <s>] [--note <n>]", HTTPMethod: "POST", HTTPPath: "/v1/tasks/{id}", Mutating: true, Composable: true, Retry: RetryIdempotentWrite},
+	{Name: ActionTaskReport, Object: "task", Summary: "Report progress or evidence for an assigned task", CLIUsage: "doro task report --id <task-id> --note <n> [--evidence <e>]", HTTPMethod: "POST", HTTPPath: "/v1/tasks/{id}/report", Mutating: true, Composable: true, Retry: RetryIdempotentWrite},
+	{Name: ActionTaskComplete, Object: "task", Summary: "Accept and close a managed task", CLIUsage: "doro task complete --id <task-id>", HTTPMethod: "POST", HTTPPath: "/v1/tasks/{id}/complete", Mutating: true, Composable: true, Retry: RetryIdempotentWrite},
+	{Name: ActionTaskCancel, Object: "task", Summary: "Cancel a managed task", CLIUsage: "doro task cancel --id <task-id>", HTTPMethod: "POST", HTTPPath: "/v1/tasks/{id}/cancel", Mutating: true, Composable: true, Retry: RetryIdempotentWrite},
+	{Name: ActionBrowserAction, Object: "browser", Summary: "Execute a managed Playwright browser action", CLIUsage: "doro browser <subcommand>", HTTPMethod: "POST", HTTPPath: "/v1/browser/action", Mutating: true, Composable: false, Retry: RetryNonIdempotent},
+	{Name: ActionSegmentRotate, Object: "segment", Summary: "Seal or mark the active segment for rotation", CLIUsage: "doro segment rotate [--reason <r>] [--force]", HTTPMethod: "POST", HTTPPath: "/v1/segment/rotate", Mutating: true, Composable: false, Retry: RetryIdempotentWrite},
+	{Name: ActionDreamTrigger, Object: "dream", Summary: "Trigger a read-only dream reflection pass", CLIUsage: "doro dream trigger", HTTPMethod: "POST", HTTPPath: "/v1/dream/trigger", Mutating: true, Composable: false, Retry: RetryNonIdempotent},
+	{Name: ActionDreamCandidate, Object: "dream", Summary: "Submit cognition or reflex candidates from a dream segment", HTTPMethod: "POST", HTTPPath: "/v1/dream/candidates", Mutating: true, Composable: true, Retry: RetryNonIdempotent},
+	{Name: ActionAppList, Object: "app", Summary: "List explicitly registered external CLI/MCP capability connections and managed operations", CLIUsage: "doro app list [--all]", HTTPMethod: "GET", HTTPPath: "/v1/apps", Mutating: false, Composable: true, Retry: RetryIdempotentRead, ResultLimit: 200},
+	{Name: ActionAppRegister, Object: "app", Summary: "Register or update an explicit CLI, standard MCP, or external page capability connection", CLIUsage: "doro app register (--json-stdin | --file <path>)", HTTPMethod: "POST", HTTPPath: "/v1/apps/register", Mutating: true, Composable: false, Retry: RetryIdempotentWrite},
+	{Name: ActionAppRemove, Object: "app", Summary: "Disconnect and remove a managed capability connection without killing external user services", CLIUsage: "doro app remove <connection>", HTTPMethod: "POST", HTTPPath: "/v1/apps/{name}/remove", Mutating: true, Composable: false, Retry: RetryIdempotentWrite},
+	{Name: ActionAppProbe, Object: "app", Summary: "Probe connection health, credentials presence, and discover MCP tool schemas", CLIUsage: "doro app probe <connection>", HTTPMethod: "POST", HTTPPath: "/v1/apps/{name}/probe", Mutating: false, Composable: true, Retry: RetryIdempotentRead},
+	{Name: ActionAppRevoke, Object: "app", Summary: "Revoke a single doro app operation immediately without touching harness config", CLIUsage: "doro app revoke <connection> <operation> [--reason <r>]", HTTPMethod: "POST", HTTPPath: "/v1/apps/{name}/ops/{op}/revoke", Mutating: true, Composable: false, Retry: RetryIdempotentWrite},
+	{Name: ActionAppInvoke, Object: "app", Summary: "Invoke an explicitly exposed managed CLI or MCP operation with four-state readback", CLIUsage: "doro app <connection> <operation> [--object <ref>] [--revision <rev>] [--stdin | --json-stdin | --file <path>] [-- <args...>]", HTTPMethod: "POST", HTTPPath: "/v1/apps/{name}/ops/{op}/invoke", Mutating: true, Composable: true, Retry: RetryNonIdempotent},
+	{Name: ActionAppRefresh, Object: "app", Summary: "Refresh read-only external object state without re-executing writes or waking the model", CLIUsage: "doro app refresh <connection> <operation> [--object <ref>] [--revision <rev>]", HTTPMethod: "POST", HTTPPath: "/v1/apps/{name}/ops/{op}/refresh", Mutating: false, Composable: true, Retry: RetryIdempotentRead},
+	{Name: ActionAppWatch, Object: "app", Summary: "Register a deterministic version-anchored external wait (zero inference)", CLIUsage: "doro app watch add (--json-stdin | --file <path>)", HTTPMethod: "POST", HTTPPath: "/v1/apps/watches", Mutating: true, Composable: true, Retry: RetryIdempotentWrite},
+	{Name: ActionAppWatchList, Object: "app", Summary: "List deterministic external capability waits and readback status", CLIUsage: "doro app watch list", HTTPMethod: "GET", HTTPPath: "/v1/apps/watches", Mutating: false, Composable: true, Retry: RetryIdempotentRead, ResultLimit: 200},
+	{Name: ActionAppEvent, Object: "app", Summary: "Deliver an external MCP notification, review/check event, or reconnect signal for deterministic readback", CLIUsage: "doro app event (--json-stdin | --file <path>)", HTTPMethod: "POST", HTTPPath: "/v1/apps/events", Mutating: true, Composable: true, Retry: RetryIdempotentWrite},
 }
 
 func BuiltinActionSpecs() []ActionSpec {
@@ -243,11 +268,12 @@ func DefaultSegmentScope(role SegmentRole, workspace, taskID string) SegmentScop
 				ActionHistoryRecent, ActionHistorySearch, ActionHistoryGet,
 				ActionAgreementList, ActionAgreementAdd, ActionAgreementRemove,
 				ActionCognitionList, ActionCognitionHistory, ActionCognitionAdd, ActionCognitionUpdate, ActionCognitionRemove,
-				ActionReminderList, ActionReminderAdd, ActionReminderPause, ActionReminderResume, ActionReminderDelete,
+				ActionReminderList, ActionReminderAdd, ActionReminderPause, ActionReminderResume, ActionReminderDelete, ActionReminderTriggers, ActionReminderAck,
 				ActionWorkspaceList, ActionWorkspaceGet, ActionWorkspaceResolve,
 				ActionBranchList, ActionNotificationList,
 				ActionTaskList, ActionTaskCreate, ActionTaskGet, ActionTaskUpdate, ActionTaskReport, ActionTaskComplete, ActionTaskCancel,
 				ActionBrowserAction, ActionSegmentRotate, ActionDreamTrigger,
+				ActionAppList, ActionAppProbe, ActionAppInvoke, ActionAppRefresh, ActionAppWatchList,
 			},
 		}
 	case SegmentRoleBranch:
@@ -258,10 +284,11 @@ func DefaultSegmentScope(role SegmentRole, workspace, taskID string) SegmentScop
 				ActionHistoryRecent, ActionHistorySearch, ActionHistoryGet,
 				ActionAgreementList,
 				ActionCognitionList, ActionCognitionHistory, ActionCognitionAdd, ActionCognitionUpdate,
-				ActionReminderList, ActionReminderAdd, ActionReminderPause, ActionReminderResume,
+				ActionReminderList, ActionReminderAdd, ActionReminderPause, ActionReminderResume, ActionReminderTriggers, ActionReminderAck,
 				ActionWorkspaceList, ActionWorkspaceGet, ActionBranchList,
 				ActionTaskList, ActionTaskCreate, ActionTaskGet, ActionTaskUpdate, ActionTaskReport, ActionTaskComplete,
 				ActionBrowserAction, ActionSegmentRotate,
+				ActionAppList, ActionAppProbe, ActionAppInvoke, ActionAppRefresh, ActionAppWatchList,
 			},
 		}
 	case SegmentRoleTask:
@@ -273,7 +300,8 @@ func DefaultSegmentScope(role SegmentRole, workspace, taskID string) SegmentScop
 				ActionHistoryRecent, ActionHistorySearch, ActionHistoryGet,
 				ActionAgreementList, ActionCognitionList,
 				ActionWorkspaceGet,
-				ActionTaskGet, ActionTaskReport,
+				ActionTaskList, ActionTaskGet, ActionTaskReport,
+				ActionAppList,
 			},
 		}
 	case SegmentRoleDream:
@@ -444,21 +472,41 @@ type ConfigSetRequest struct {
 }
 
 type ManagedTask struct {
-	ID                 string    `json:"id"`
-	Workspace          string    `json:"workspace"`
-	BranchRef          string    `json:"branch_ref,omitempty"`
-	SegmentID          string    `json:"segment_id,omitempty"`
-	WorktreePath       string    `json:"worktree_path,omitempty"`
-	Title              string    `json:"title"`
-	Status             string    `json:"status"`
-	ProgressNote       string    `json:"progress_note,omitempty"`
-	Evidence           string    `json:"evidence,omitempty"`
-	NeedsVerification  bool      `json:"needs_verification,omitempty"`
-	VerificationReason string    `json:"verification_reason,omitempty"`
-	UpdatedBy          string    `json:"updated_by,omitempty"`
-	Version            int       `json:"version"`
-	CreatedAt          time.Time `json:"created_at,omitempty"`
-	UpdatedAt          time.Time `json:"updated_at"`
+	ID                 string            `json:"id"`
+	Workspace          string            `json:"workspace"`
+	ParentTaskID       string            `json:"parent_task_id,omitempty"`
+	BranchRef          string            `json:"branch_ref,omitempty"`
+	SegmentID          string            `json:"segment_id,omitempty"`
+	WorktreePath       string            `json:"worktree_path,omitempty"`
+	Title              string            `json:"title"`
+	Status             string            `json:"status"`
+	FailureReason      string            `json:"failure_reason,omitempty"`
+	ProgressNote       string            `json:"progress_note,omitempty"`
+	Evidence           string            `json:"evidence,omitempty"`
+	NeedsVerification  bool              `json:"needs_verification,omitempty"`
+	VerificationReason string            `json:"verification_reason,omitempty"`
+	UpdatedBy          string            `json:"updated_by,omitempty"`
+	Version            int               `json:"version"`
+	Metadata           map[string]string `json:"metadata,omitempty"`
+	CreatedAt          time.Time         `json:"created_at,omitempty"`
+	UpdatedAt          time.Time         `json:"updated_at"`
+}
+
+type TaskListRequest struct {
+	Workspace string `json:"workspace,omitempty"`
+	Status    string `json:"status,omitempty"`
+	Cursor    string `json:"cursor,omitempty"`
+	Page      int    `json:"page,omitempty"`
+	PageSize  int    `json:"page_size,omitempty"`
+}
+
+type TaskListResponse struct {
+	Items      []ManagedTask `json:"items"`
+	Page       int           `json:"page"`
+	PageSize   int           `json:"page_size"`
+	NextCursor string        `json:"next_cursor,omitempty"`
+	Total      int           `json:"total"`
+	HasMore    bool          `json:"has_more"`
 }
 
 type TaskReportRequest struct {
@@ -512,13 +560,17 @@ type ActionInvokeResponse struct {
 }
 
 type ActionStepResult struct {
-	ID        string     `json:"id,omitempty"`
-	Action    ActionName `json:"action"`
-	OK        bool       `json:"ok"`
-	Skipped   bool       `json:"skipped,omitempty"`
-	Source    string     `json:"source,omitempty"`
-	Changed   bool       `json:"changed,omitempty"`
-	Data      any        `json:"data,omitempty"`
-	ErrorCode string     `json:"error_code,omitempty"`
-	Error     string     `json:"error,omitempty"`
+	ID             string     `json:"id,omitempty"`
+	Action         ActionName `json:"action"`
+	OK             bool       `json:"ok"`
+	Skipped        bool       `json:"skipped,omitempty"`
+	Status         string     `json:"status,omitempty"`
+	Source         string     `json:"source,omitempty"`
+	Changed        bool       `json:"changed,omitempty"`
+	Data           any        `json:"data,omitempty"`
+	WriteIntentKey string     `json:"write_intent_key,omitempty"`
+	Retryable      bool       `json:"retryable,omitempty"`
+	ErrorCode      string     `json:"error_code,omitempty"`
+	Error          string     `json:"error,omitempty"`
+	SkipReason     string     `json:"skip_reason,omitempty"`
 }

@@ -260,6 +260,7 @@ func (e *Engine) registerIPCRoutes(mux *http.ServeMux) {
 		results := e.ExecuteActionSteps(r.Context(), caller, req.Steps, req.ContinueOnError)
 		writeIPCJSON(w, http.StatusOK, results)
 	}))
+	e.registerReflexRoutes(mux)
 
 	mux.HandleFunc("GET /v1/status", e.withCallerAuth(func(w http.ResponseWriter, r *http.Request, caller model.CallerIdentity) {
 		e.invokeHTTPAction(w, r, caller, model.ActionStatusGet, "", nil, http.StatusOK, true)
@@ -357,6 +358,17 @@ func (e *Engine) registerIPCRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("POST /v1/reminders/{id}/delete", e.withCallerAuth(func(w http.ResponseWriter, r *http.Request, caller model.CallerIdentity) {
 		e.invokeHTTPAction(w, r, caller, model.ActionReminderDelete, r.PathValue("id"), nil, http.StatusOK, true)
 	}))
+	mux.HandleFunc("GET /v1/reminders/triggers", e.withCallerAuth(func(w http.ResponseWriter, r *http.Request, caller model.CallerIdentity) {
+		remID := strings.TrimSpace(r.URL.Query().Get("reminder_id"))
+		e.invokeHTTPAction(w, r, caller, model.ActionReminderTriggers, remID, map[string]any{
+			"reminder_id":  remID,
+			"pending_view": parseBoolQuery(r, "pending_view"),
+			"limit":        parseLimitQuery(r, 0),
+		}, http.StatusOK, true)
+	}))
+	mux.HandleFunc("POST /v1/reminders/triggers/{id}/ack", e.withCallerAuth(func(w http.ResponseWriter, r *http.Request, caller model.CallerIdentity) {
+		e.invokeHTTPAction(w, r, caller, model.ActionReminderAck, r.PathValue("id"), nil, http.StatusOK, true)
+	}))
 
 	mux.HandleFunc("GET /v1/tasks/{id}", e.withCallerAuth(func(w http.ResponseWriter, r *http.Request, caller model.CallerIdentity) {
 		e.invokeHTTPAction(w, r, caller, model.ActionTaskGet, r.PathValue("id"), nil, http.StatusOK, true)
@@ -407,6 +419,8 @@ func (e *Engine) registerIPCRoutes(mux *http.ServeMux) {
 			e.invokeHTTPAction(w, r, caller, model.ActionDreamTrigger, "", nil, http.StatusOK, true)
 		}))
 	}
+
+	e.registerCapabilityRoutes(mux)
 }
 
 func (e *Engine) handleIPCHealth(w http.ResponseWriter, r *http.Request) {

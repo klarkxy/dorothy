@@ -35,67 +35,340 @@ func (e *Engine) runSchedulerTick(ctx context.Context) {
 		return
 	}
 	now := e.now()
-	e.checkDueReminders(now)
+	e.checkDueReminders(ctx, now)
+	if e.caps != nil {
+		e.caps.ProcessDueWaitPolls(ctx, now)
+	}
 	if !e.standalone {
 		e.reapIdleAgent(now)
 		e.checkPeriodicDream(now)
 	}
 }
 
-func (e *Engine) checkDueReminders(now time.Time) {
+func (e *Engine) checkDueReminders(ctx context.Context, now time.Time) {
+	if e.store == nil || (ctx != nil && ctx.Err() != nil) {
+		return
+	}
+
+	e.schedMu.Lock()
+	defer e.schedMu.Unlock()
+
+	// 1. Reconcile any triggers durably recorded before a prior crash/restart
+	// before scanning newly due reminders so unfinished history/delivery work
+	// finishes idempotently without duplicate writes (V2-35).
+	e.reconcilePendingReminderTriggersLocked(ctx, now)
+
+	// 2. Plan and atomically commit all currently due reminders.
 	due, err := e.store.DueReminders(now)
 	if err != nil || len(due) == 0 {
 		return
 	}
 
 	for _, r := range due {
-		r.LastFiredAt = now.UTC()
-		if strings.TrimSpace(r.CronExpr) != "" {
-			nextFire, cronErr := nextCronFire(r.CronExpr, now)
-			if cronErr == nil {
-				r.FireAt = nextFire.UTC()
-				r.Status = model.ReminderActive
-			} else {
-				r.Status = model.ReminderFired
-			}
-		} else {
-			r.Status = model.ReminderFired
+		if ctx != nil && ctx.Err() != nil {
+			return
 		}
-
-		if err := e.store.UpdateReminder(r); err != nil {
-			e.emitError(fmt.Sprintf("update fired reminder %s: %v", r.ID, err))
+		plan, planErr := planReminderFire(r, now)
+		if planErr != nil {
+			// Never silently terminate a recurring reminder on schedule error.
+			e.emitError(fmt.Sprintf("plan reminder %s: %v", r.ID, planErr))
+			continue
+		}
+		if len(plan.Triggers) == 0 {
 			continue
 		}
 
-		remCopy := r
-		e.broadcast(model.Event{
-			Kind:      model.EventReminderNotification,
-			Timestamp: now.UTC(),
-			Reminder:  &remCopy,
-		})
-		e.emitReminderChanged(&remCopy)
-
-		if e.history != nil {
-			seg, _ := e.store.GetSegmentState()
-			if remMsg, appendErr := e.history.AppendMessage(model.HistoryMessage{
-				Speaker:    model.SpeakerSystem,
-				Kind:       model.MessageKindReminder,
-				Text:       r.Text,
-				SegmentID:  seg.SegmentID,
-				ReminderID: r.ID,
-			}); appendErr == nil {
-				e.broadcast(model.Event{
-					Kind:      model.EventMessageAdded,
-					Timestamp: now.UTC(),
-					Message:   &remMsg,
-				})
-			}
+		updatedRem, createdTriggers, committed, commitErr := e.store.CommitReminderFire(plan)
+		if commitErr != nil {
+			e.emitError(fmt.Sprintf("commit fired reminder %s: %v", r.ID, commitErr))
+			continue
+		}
+		if !committed {
+			// Reminder was paused, cancelled, or concurrently updated before commit.
+			continue
 		}
 
-		if err := e.enqueueReminderFired(r.ID, r.Text); err != nil {
-			e.emitError(fmt.Sprintf("enqueue fired reminder %s: %v", r.ID, err))
+		if len(createdTriggers) == 0 {
+			// Triggers for these slots already existed (idempotent replay); emit
+			// updated reminder schedule only.
+			remCopy := updatedRem
+			e.emitReminderChangedWithTrigger(&remCopy, nil)
+			continue
+		}
+
+		allSkipped := true
+		for _, tr := range createdTriggers {
+			if tr.Status == model.ReminderTriggerSkipped {
+				continue
+			}
+			allSkipped = false
+			e.finalizeReminderTriggerLocked(ctx, tr, updatedRem, now)
+		}
+		if allSkipped {
+			remCopy := updatedRem
+			lastSkipped := createdTriggers[len(createdTriggers)-1]
+			e.emitReminderChangedWithTrigger(&remCopy, &lastSkipped)
+			e.emitStatusChanged()
 		}
 	}
+}
+
+func (e *Engine) reconcilePendingReminderTriggersLocked(ctx context.Context, now time.Time) {
+	pending, err := e.store.ListIncompleteReminderTriggers()
+	if err != nil || len(pending) == 0 {
+		return
+	}
+	for _, tr := range pending {
+		if ctx != nil && ctx.Err() != nil {
+			return
+		}
+		rem, found, remErr := e.store.GetReminder(tr.ReminderID)
+		if remErr != nil {
+			e.emitError(fmt.Sprintf("load reminder %s for trigger %s: %v", tr.ReminderID, tr.ID, remErr))
+			continue
+		}
+		if !found || rem.Status == model.ReminderPaused || rem.Status == model.ReminderCancelled {
+			if skipped, sErr := e.store.MarkReminderTriggerSkipped(tr.ID, "reminder_paused_or_cancelled"); sErr == nil {
+				remCopy := rem
+				if found {
+					e.emitReminderChangedWithTrigger(&remCopy, &skipped)
+				}
+			}
+			continue
+		}
+		e.finalizeReminderTriggerLocked(ctx, tr, rem, now)
+	}
+}
+
+func (e *Engine) finalizeReminderTriggerLocked(ctx context.Context, tr model.ReminderTrigger, rem model.Reminder, now time.Time) {
+	// Re-verify live reminder and trigger status before writing history,
+	// executing external side effects, notifying, or enqueuing follow-ups.
+	curRem, found, err := e.store.GetReminder(tr.ReminderID)
+	if err != nil {
+		e.emitError(fmt.Sprintf("recheck reminder %s: %v", tr.ReminderID, err))
+		return
+	}
+	if !found || curRem.Status == model.ReminderPaused || curRem.Status == model.ReminderCancelled {
+		if skipped, sErr := e.store.MarkReminderTriggerSkipped(tr.ID, "reminder_paused_or_cancelled"); sErr == nil && found {
+			remCopy := curRem
+			e.emitReminderChangedWithTrigger(&remCopy, &skipped)
+		}
+		return
+	}
+	if latestTr, trFound, trErr := e.store.GetReminderTrigger(tr.ID); trErr == nil && trFound {
+		if latestTr.Status != model.ReminderTriggerRecorded {
+			return
+		}
+		tr = latestTr
+	}
+
+	// Idempotent history write: verify by TriggerID before appending so a crash
+	// between HistoryLog.AppendMessage and ConfirmReminderTrigger never duplicates.
+	historyMsgID := strings.TrimSpace(tr.HistoryMsgID)
+	var newlyAppended *model.HistoryMessage
+	if e.history != nil && historyMsgID == "" {
+		existing, exists, findErr := e.history.FindByTriggerID(tr.ID)
+		if findErr != nil {
+			e.emitError(fmt.Sprintf("verify reminder history %s: %v", tr.ID, findErr))
+			return
+		}
+		if exists {
+			historyMsgID = existing.ID
+		} else {
+			seg, _ := e.store.GetSegmentState()
+			remMsg, appendErr := e.history.AppendMessage(model.HistoryMessage{
+				Speaker:    model.SpeakerSystem,
+				Kind:       model.MessageKindReminder,
+				Text:       tr.ReminderText,
+				SegmentID:  seg.SegmentID,
+				ReminderID: tr.ReminderID,
+				TriggerID:  tr.ID,
+			})
+			if appendErr != nil {
+				e.emitError(fmt.Sprintf("append reminder history %s: %v", tr.ID, appendErr))
+				return
+			}
+			historyMsgID = remMsg.ID
+			newlyAppended = &remMsg
+		}
+	}
+
+	if newlyAppended != nil {
+		e.broadcast(model.Event{
+			Kind:      model.EventMessageAdded,
+			Timestamp: now.UTC(),
+			Message:   newlyAppended,
+		})
+	}
+
+	remCopy := curRem
+	trSnapshot := tr
+	trSnapshot.HistoryMsgID = historyMsgID
+
+	// Deterministic fixed reminders default to NeedsInference=false and NEVER
+	// enqueue QueueReminderFired or wake ACP (V2-33, V2-34). Only reminders that
+	// explicitly opt into semantic follow-up atomically deduplicate & register
+	// an async follow-up item BEFORE external notifier convergence so an external
+	// delivery failure never drops the local follow-up.
+	followUpQueueID := strings.TrimSpace(tr.FollowUpQueueID)
+	if curRem.NeedsInference && !e.standalone {
+		qItem, newlyEnqueued, qErr := e.store.EnqueueReminderFollowUpIdempotent(
+			tr.ReminderID,
+			tr.ID,
+			reminderFiredPayload{
+				ReminderID:  tr.ReminderID,
+				TriggerID:   tr.ID,
+				ScheduledAt: tr.ScheduledAt.UTC(),
+				Text:        tr.ReminderText,
+			},
+			e.currentSegmentID(),
+			e.driverEpoch.Load(),
+		)
+		if qErr != nil {
+			if errors.Is(qErr, storage.ErrReminderTriggerSkipped) {
+				return
+			}
+			// Leave trigger unconfirmed so a transient queue error never silently drops follow-up.
+			e.emitError(fmt.Sprintf("enqueue reminder follow-up %s: %v", tr.ID, qErr))
+			return
+		}
+		followUpQueueID = qItem.ID
+		trSnapshot.FollowUpQueueID = followUpQueueID
+		if newlyEnqueued {
+			e.signalTurn()
+		}
+	}
+
+	markUnverified := func(intentKey, detail string, emitNotif bool) {
+		unverified, uErr := e.store.MarkReminderTriggerUnverified(
+			tr.ID,
+			historyMsgID,
+			model.ReminderDeliveryPendingView,
+			0,
+			intentKey,
+			detail,
+		)
+		if uErr != nil {
+			if !errors.Is(uErr, storage.ErrReminderTriggerSkipped) {
+				e.emitError(fmt.Sprintf("mark reminder trigger unverified %s: %v", tr.ID, uErr))
+			}
+			return
+		}
+		if emitNotif {
+			trCopy := unverified
+			if reachable := e.broadcastDeliverCount(model.Event{
+				Kind:      model.EventReminderNotification,
+				Timestamp: now.UTC(),
+				Reminder:  &remCopy,
+				Trigger:   &trCopy,
+			}); reachable > 0 {
+				if updated, dErr := e.store.RecordReminderTriggerDelivered(tr.ID, reachable); dErr == nil {
+					unverified = updated
+				}
+			}
+		}
+		e.emitReminderChangedWithTrigger(&remCopy, &unverified)
+		e.emitStatusChanged()
+	}
+
+	// Optional external side-effect path guarded by the 4-state WriteIntent ledger
+	// scoped per trigger occurrence (tr.ID) so one unverified occurrence prevents
+	// replay of that occurrence across crashes without permanently locking out
+	// future occurrences of a recurring reminder (V2-35).
+	intentOpID := "reminder:" + tr.ID
+	intentKey := storage.WriteIntentKey("", "", intentOpID)
+	writeIntentKey := strings.TrimSpace(tr.WriteIntentKey)
+	existingIntent, hasIntent, intentErr := e.store.GetWriteIntent(intentKey)
+	if intentErr != nil {
+		e.emitError(fmt.Sprintf("check reminder write intent %s: %v", tr.ID, intentErr))
+		return
+	}
+	if hasIntent && existingIntent.Status == model.WorkIntentDispatchedUnverified {
+		markUnverified(
+			existingIntent.Key,
+			"external_side_effect_unverified: dispatched without confirmation before restart",
+			false,
+		)
+		return
+	}
+	if hasIntent && existingIntent.Status == model.WorkIntentConfirmed {
+		writeIntentKey = existingIntent.Key
+	} else if e.reminderExternalNotifier != nil {
+		rec, bErr := e.store.BeginWriteIntent(model.WriteIntentRecord{
+			OpID:     intentOpID,
+			TargetID: tr.ID,
+			Action:   "reminder.external_notify",
+		})
+		if bErr != nil {
+			if errors.Is(bErr, storage.ErrUnverifiedIntentExists) {
+				blockingKey := ""
+				if prior, ok, _ := e.store.HasUnverifiedIntentForTarget("reminder.external_notify", tr.ID); ok {
+					blockingKey = prior.Key
+				}
+				markUnverified(
+					blockingKey,
+					"external_side_effect_unverified: blocked by prior unverified intent",
+					true,
+				)
+				return
+			}
+			e.emitError(fmt.Sprintf("begin reminder write intent %s: %v", tr.ID, bErr))
+			return
+		}
+		writeIntentKey = rec.Key
+		if dErr := e.store.MarkWriteIntentDispatched(rec.Key); dErr != nil {
+			e.emitError(fmt.Sprintf("mark reminder write intent dispatched %s: %v", tr.ID, dErr))
+			return
+		}
+		notifyCtx := ctx
+		if notifyCtx == nil {
+			notifyCtx = context.Background()
+		}
+		evidence, extErr := e.reminderExternalNotifier(notifyCtx, trSnapshot)
+		if extErr != nil {
+			markUnverified(
+				rec.Key,
+				fmt.Sprintf("external_side_effect_unverified: %v", extErr),
+				true,
+			)
+			return
+		}
+		_ = e.store.ConfirmWriteIntent(rec.Key, evidence)
+	}
+
+	// Commit confirmed state FIRST (guarded against concurrent pause/delete skip),
+	// then broadcast EventReminderNotification carrying the final confirmed trigger
+	// and upgrade delivery to "delivered" only if >=1 client actually received it (V2-46).
+	confirmed, confirmErr := e.store.ConfirmReminderTrigger(
+		tr.ID,
+		historyMsgID,
+		model.ReminderDeliveryPendingView,
+		0,
+		followUpQueueID,
+		writeIntentKey,
+		tr.Detail,
+	)
+	if confirmErr != nil {
+		if !errors.Is(confirmErr, storage.ErrReminderTriggerSkipped) {
+			e.emitError(fmt.Sprintf("confirm reminder trigger %s: %v", tr.ID, confirmErr))
+		}
+		return
+	}
+
+	notifTrig := confirmed
+	if reachable := e.broadcastDeliverCount(model.Event{
+		Kind:      model.EventReminderNotification,
+		Timestamp: now.UTC(),
+		Reminder:  &remCopy,
+		Trigger:   &notifTrig,
+	}); reachable > 0 {
+		if delivered, dErr := e.store.RecordReminderTriggerDelivered(tr.ID, reachable); dErr == nil {
+			confirmed = delivered
+		}
+	}
+
+	e.emitReminderChangedWithTrigger(&remCopy, &confirmed)
+	e.emitStatusChanged()
 }
 
 // reapIdleAgent closes the ACP subprocess after IdleReapMinutes of inactivity
@@ -194,49 +467,82 @@ func isPeriodicDreamEligible(cfg model.DreamConfig, dreamState model.DreamState,
 }
 
 func (e *Engine) resolveReminderSchedule(fireAt *time.Time, when, cronExpr string) (time.Time, error) {
+	t, _, _, err := e.resolveReminderScheduleWithOptions(fireAt, when, cronExpr, "", "")
+	return t, err
+}
+
+func (e *Engine) resolveReminderScheduleWithOptions(
+	fireAt *time.Time,
+	when string,
+	cronExpr string,
+	rawTZ string,
+	rawPolicy model.ReminderMissedPolicy,
+) (time.Time, string, model.ReminderMissedPolicy, error) {
 	now := e.now()
 	cronExpr = strings.TrimSpace(cronExpr)
 	when = strings.TrimSpace(when)
 
+	policy, ok := model.NormalizeReminderMissedPolicy(rawPolicy)
+	if !ok {
+		return time.Time{}, "", "", fmt.Errorf("invalid missed_policy %q (expected coalesce, skip, or catch_up)", rawPolicy)
+	}
+
+	tzName, loc, err := resolveReminderTimezone(rawTZ, now)
+	if err != nil {
+		return time.Time{}, "", "", err
+	}
+	nowInLoc := now.In(loc)
+
 	if cronExpr != "" {
-		if _, err := nextCronFire(cronExpr, now); err != nil {
-			return time.Time{}, err
+		if _, err := nextCronFireInLocation(cronExpr, nowInLoc, loc); err != nil {
+			return time.Time{}, "", "", err
 		}
 	}
 
 	if fireAt != nil && !fireAt.IsZero() {
-		return *fireAt, nil
+		return *fireAt, tzName, policy, nil
 	}
 	if when != "" {
-		return parseReminderTime(when, now)
+		t, err := parseReminderTime(when, nowInLoc)
+		return t, tzName, policy, err
 	}
 	if cronExpr != "" {
-		return nextCronFire(cronExpr, now)
+		t, err := nextCronFireInLocation(cronExpr, nowInLoc, loc)
+		return t, tzName, policy, err
 	}
-	return time.Time{}, errors.New("fire_at, when, or cron_expr is required")
+	return time.Time{}, "", "", errors.New("fire_at, when, or cron_expr is required")
 }
 
-func (e *Engine) resumeReminder(id string) (model.Reminder, error) {
+var errReminderNotResumable = errors.New("core: reminder cannot be resumed from its current status")
+
+func (e *Engine) resumeReminder(id string) (model.Reminder, bool, error) {
 	rem, found, err := e.store.GetReminder(id)
 	if err != nil {
-		return model.Reminder{}, err
+		return model.Reminder{}, false, err
 	}
 	if !found {
-		return model.Reminder{}, storage.ErrNotFound
+		return model.Reminder{}, false, storage.ErrNotFound
+	}
+	switch rem.Status {
+	case model.ReminderActive:
+		return rem, false, nil
+	case model.ReminderCancelled, model.ReminderFired:
+		return model.Reminder{}, false, fmt.Errorf("%w (%s)", errReminderNotResumable, rem.Status)
 	}
 	now := e.now()
+	loc := reminderLocation(rem, now.Location())
 	rem.Status = model.ReminderActive
 	if strings.TrimSpace(rem.CronExpr) != "" && (rem.FireAt.IsZero() || !rem.FireAt.After(now)) {
-		nextFire, cronErr := nextCronFire(rem.CronExpr, now)
+		nextFire, cronErr := nextCronFireInLocation(rem.CronExpr, now.In(loc), loc)
 		if cronErr != nil {
-			return model.Reminder{}, cronErr
+			return model.Reminder{}, false, cronErr
 		}
 		rem.FireAt = nextFire.UTC()
 	}
 	if err := e.store.UpdateReminder(rem); err != nil {
-		return model.Reminder{}, err
+		return model.Reminder{}, false, err
 	}
-	return rem, nil
+	return rem, true, nil
 }
 
 // parseReminderTime parses absolute timestamps, local date/time strings, clock
@@ -255,6 +561,9 @@ func parseReminderTime(raw string, now time.Time) (time.Time, error) {
 	}
 
 	loc := now.Location()
+	if loc == nil {
+		loc = time.Local
+	}
 
 	// Local date + time
 	for _, layout := range []string{
@@ -319,45 +628,4 @@ func parseRelativeDuration(raw string) (time.Duration, bool) {
 		return 0, false
 	}
 	return d, true
-}
-
-// nextCronFire computes the next trigger time for supported recurring expressions:
-// - "daily HH:MM" or "daily HH:MM:SS"
-// - "every <duration>" (e.g. "every 30s", "every 5m", "every 2h", "every 1d")
-func nextCronFire(expr string, now time.Time) (time.Time, error) {
-	fields := strings.Fields(strings.TrimSpace(expr))
-	if len(fields) != 2 {
-		return time.Time{}, fmt.Errorf("unsupported cron_expr %q (expected 'daily HH:MM' or 'every <duration>')", expr)
-	}
-
-	keyword := strings.ToLower(fields[0])
-	arg := fields[1]
-
-	switch keyword {
-	case "daily":
-		for _, layout := range []string{"15:04:05", "15:04"} {
-			if parsed, err := time.Parse(layout, arg); err == nil {
-				loc := now.Location()
-				candidate := time.Date(
-					now.Year(), now.Month(), now.Day(),
-					parsed.Hour(), parsed.Minute(), parsed.Second(), 0, loc,
-				)
-				if !candidate.After(now) {
-					candidate = candidate.AddDate(0, 0, 1)
-				}
-				return candidate, nil
-			}
-		}
-		return time.Time{}, fmt.Errorf("invalid daily time %q in cron_expr %q", arg, expr)
-
-	case "every":
-		dur, ok := parseRelativeDuration(arg)
-		if !ok || dur <= 0 {
-			return time.Time{}, fmt.Errorf("invalid interval %q in cron_expr %q", arg, expr)
-		}
-		return now.Add(dur), nil
-
-	default:
-		return time.Time{}, fmt.Errorf("unsupported cron_expr %q (expected 'daily HH:MM' or 'every <duration>')", expr)
-	}
 }

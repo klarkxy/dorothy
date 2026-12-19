@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"net/http"
 	"reflect"
+	"slices"
 	"strings"
 
 	"dorothy/internal/model"
@@ -137,10 +138,27 @@ func (e *Engine) ExecuteAction(ctx context.Context, caller model.CallerIdentity,
 		targetWS = targetID
 	}
 
+	if req.Action == model.ActionTaskList && len(req.Params) > 0 {
+		var listParams model.TaskListRequest
+		if err := decodeRawParams(req.Params, &listParams, false); err != nil {
+			return model.ActionInvokeResponse{}, err
+		}
+		if pWS := strings.TrimSpace(listParams.Workspace); pWS != "" {
+			if targetWS != "" && targetWS != pWS {
+				return model.ActionInvokeResponse{}, &ActionExecError{
+					Status:  http.StatusForbidden,
+					Code:    "workspace_out_of_scope",
+					Message: fmt.Sprintf("conflicting workspace %q vs %q", targetWS, pWS),
+				}
+			}
+			targetWS = pWS
+		}
+	}
+
 	if spec.Object == "task" && targetID != "" {
-		t, exists, loadErr := e.loadTaskAuthoritative(targetID)
-		if loadErr != nil {
-			return model.ActionInvokeResponse{}, translateStorageError(loadErr)
+		t, exists, lookupErr := e.lookupTask(ctx, targetID)
+		if lookupErr != nil {
+			return model.ActionInvokeResponse{}, translateStorageError(lookupErr)
 		}
 		if exists {
 			authWS := strings.TrimSpace(t.Workspace)
@@ -163,12 +181,35 @@ func (e *Engine) ExecuteAction(ctx context.Context, caller model.CallerIdentity,
 		}
 	}
 
-	if authErr := e.auth.AuthorizeAction(caller, spec, targetWS, targetID, req.ClaimedCaller, req.ClaimedSegment); authErr != nil {
+	authTargetID := targetID
+	if spec.Object == "app" {
+		var capAuthErr *ActionExecError
+		authTargetID, targetWS, capAuthErr = e.resolveCapabilityAuthContext(caller, req, targetID, targetWS)
+		if capAuthErr != nil {
+			return model.ActionInvokeResponse{}, capAuthErr
+		}
+	}
+
+	if req.Action == model.ActionReminderAck && targetID != "" &&
+		(caller.Kind == model.CallerAppView || caller.Kind == model.CallerReflexRule) &&
+		len(caller.AllowedObjects) > 0 && !slices.Contains(caller.AllowedObjects, targetID) {
+		if tr, exists, tErr := e.store.GetReminderTrigger(targetID); tErr == nil && exists && slices.Contains(caller.AllowedObjects, tr.ReminderID) {
+			authTargetID = tr.ReminderID
+		}
+	}
+
+	if authErr := e.auth.AuthorizeAction(caller, spec, targetWS, authTargetID, req.ClaimedCaller, req.ClaimedSegment); authErr != nil {
 		return model.ActionInvokeResponse{}, fromAuthError(authErr)
 	}
 
 	if bodyAuthErr := e.authorizeBodyWorkspace(caller, req.Action, targetWS, req.Params); bodyAuthErr != nil {
 		return model.ActionInvokeResponse{}, bodyAuthErr
+	}
+
+	if obs := e.getReflexActionObserver(); obs != nil {
+		if err := obs(ctx, caller, req); err != nil {
+			return model.ActionInvokeResponse{}, mapContextOrActionError(err)
+		}
 	}
 
 	if spec.Mutating && strings.TrimSpace(req.ClientID) != "" && strings.TrimSpace(req.RequestID) != "" {
@@ -626,11 +667,18 @@ func (e *Engine) executeAuthorizedAction(
 		if strings.TrimSpace(in.Text) == "" {
 			return model.ActionInvokeResponse{}, &ActionExecError{Status: http.StatusBadRequest, Code: "invalid_request", Message: "reminder text is required"}
 		}
-		fireAt, err := e.resolveReminderSchedule(in.FireAt, in.When, in.CronExpr)
+		fireAt, tzName, policy, err := e.resolveReminderScheduleWithOptions(in.FireAt, in.When, in.CronExpr, in.Timezone, in.MissedPolicy)
 		if err != nil {
 			return model.ActionInvokeResponse{}, &ActionExecError{Status: http.StatusBadRequest, Code: "invalid_schedule", Message: err.Error()}
 		}
-		created, err := e.store.AddReminder(in.Text, fireAt, in.CronExpr)
+		created, err := e.store.AddReminderWithOptions(model.Reminder{
+			Text:           in.Text,
+			FireAt:         fireAt,
+			CronExpr:       in.CronExpr,
+			Timezone:       tzName,
+			MissedPolicy:   policy,
+			NeedsInference: in.NeedsInference,
+		})
 		if err != nil {
 			return model.ActionInvokeResponse{}, &ActionExecError{Status: http.StatusInternalServerError, Code: "storage_error", Message: err.Error()}
 		}
@@ -649,6 +697,7 @@ func (e *Engine) executeAuthorizedAction(
 			return model.ActionInvokeResponse{}, &ActionExecError{Status: http.StatusNotFound, Code: "not_found", Message: "reminder not found"}
 		}
 		if before.Status == model.ReminderPaused {
+			_, _ = e.store.CancelReminderFollowUps(targetID, "reminder_paused")
 			return model.ActionInvokeResponse{ID: req.ID, Action: req.Action, Source: source, Changed: false, Data: before}, nil
 		}
 		updated, err := e.store.SetReminderStatus(targetID, model.ReminderPaused)
@@ -658,6 +707,7 @@ func (e *Engine) executeAuthorizedAction(
 			}
 			return model.ActionInvokeResponse{}, &ActionExecError{Status: http.StatusInternalServerError, Code: "storage_error", Message: err.Error()}
 		}
+		_, _ = e.store.CancelReminderFollowUps(targetID, "reminder_paused")
 		e.emitReminderChanged(&updated)
 		return model.ActionInvokeResponse{ID: req.ID, Action: req.Action, Source: source, Changed: true, Data: updated}, nil
 
@@ -665,19 +715,35 @@ func (e *Engine) executeAuthorizedAction(
 		if targetID == "" {
 			return model.ActionInvokeResponse{}, &ActionExecError{Status: http.StatusBadRequest, Code: "invalid_request", Message: "reminder id is required"}
 		}
-		updated, err := e.resumeReminder(targetID)
+		updated, changed, err := e.resumeReminder(targetID)
 		if err != nil {
 			if errors.Is(err, storage.ErrNotFound) {
 				return model.ActionInvokeResponse{}, &ActionExecError{Status: http.StatusNotFound, Code: "not_found", Message: "reminder not found"}
 			}
+			if errors.Is(err, errReminderNotResumable) {
+				return model.ActionInvokeResponse{}, &ActionExecError{Status: http.StatusConflict, Code: "reminder_not_resumable", Message: err.Error()}
+			}
 			return model.ActionInvokeResponse{}, &ActionExecError{Status: http.StatusBadRequest, Code: "invalid_schedule", Message: err.Error()}
 		}
-		e.emitReminderChanged(&updated)
-		return model.ActionInvokeResponse{ID: req.ID, Action: req.Action, Source: source, Changed: true, Data: updated}, nil
+		if changed {
+			e.emitReminderChanged(&updated)
+		}
+		return model.ActionInvokeResponse{ID: req.ID, Action: req.Action, Source: source, Changed: changed, Data: updated}, nil
 
 	case model.ActionReminderDelete:
 		if targetID == "" {
 			return model.ActionInvokeResponse{}, &ActionExecError{Status: http.StatusBadRequest, Code: "invalid_request", Message: "reminder id is required"}
+		}
+		before, found, err := e.store.GetReminder(targetID)
+		if err != nil {
+			return model.ActionInvokeResponse{}, &ActionExecError{Status: http.StatusInternalServerError, Code: "storage_error", Message: err.Error()}
+		}
+		if !found {
+			return model.ActionInvokeResponse{}, &ActionExecError{Status: http.StatusNotFound, Code: "not_found", Message: "reminder not found"}
+		}
+		if before.Status == model.ReminderCancelled {
+			_, _ = e.store.CancelReminderFollowUps(targetID, "reminder_cancelled")
+			return model.ActionInvokeResponse{ID: req.ID, Action: req.Action, Source: source, Changed: false, Data: before}, nil
 		}
 		updated, err := e.store.SetReminderStatus(targetID, model.ReminderCancelled)
 		if err != nil {
@@ -686,8 +752,87 @@ func (e *Engine) executeAuthorizedAction(
 			}
 			return model.ActionInvokeResponse{}, &ActionExecError{Status: http.StatusInternalServerError, Code: "storage_error", Message: err.Error()}
 		}
+		_, _ = e.store.CancelReminderFollowUps(targetID, "reminder_cancelled")
 		e.emitReminderChanged(&updated)
 		return model.ActionInvokeResponse{ID: req.ID, Action: req.Action, Source: source, Changed: true, Data: updated}, nil
+
+	case model.ActionReminderTriggers:
+		var p struct {
+			ReminderID  string `json:"reminder_id"`
+			PendingView bool   `json:"pending_view"`
+			Limit       int    `json:"limit"`
+		}
+		_ = decodeRawParams(req.Params, &p, false)
+		remID := strings.TrimSpace(p.ReminderID)
+		if remID == "" {
+			remID = targetID
+		}
+		limit := p.Limit
+		if limit <= 0 || (spec.ResultLimit > 0 && limit > spec.ResultLimit) {
+			limit = spec.ResultLimit
+		}
+		isObjectScoped := (caller.Kind == model.CallerAppView || caller.Kind == model.CallerReflexRule) && len(caller.AllowedObjects) > 0
+		if isObjectScoped && remID != "" {
+			if !slices.Contains(caller.AllowedObjects, remID) {
+				return model.ActionInvokeResponse{}, &ActionExecError{
+					Status:  http.StatusForbidden,
+					Code:    "target_out_of_scope",
+					Message: fmt.Sprintf("reminder %q is not in %s allowed objects", remID, caller.SourceLabel()),
+				}
+			}
+		}
+		var (
+			items []model.ReminderTrigger
+			err   error
+		)
+		if isObjectScoped && remID == "" {
+			items, err = e.store.ListRecentReminderTriggers("", p.PendingView, 0)
+		} else {
+			items, err = e.store.ListRecentReminderTriggers(remID, p.PendingView, limit)
+		}
+		if err != nil {
+			return model.ActionInvokeResponse{}, &ActionExecError{Status: http.StatusInternalServerError, Code: "storage_error", Message: err.Error()}
+		}
+		if isObjectScoped {
+			filtered := make([]model.ReminderTrigger, 0, len(items))
+			for _, tr := range items {
+				if slices.Contains(caller.AllowedObjects, tr.ReminderID) || slices.Contains(caller.AllowedObjects, tr.ID) {
+					filtered = append(filtered, tr)
+				}
+			}
+			items = filtered
+			if limit > 0 && len(items) > limit {
+				items = items[len(items)-limit:]
+			}
+		}
+		if items == nil {
+			items = []model.ReminderTrigger{}
+		}
+		return model.ActionInvokeResponse{ID: req.ID, Action: req.Action, Source: source, Data: items}, nil
+
+	case model.ActionReminderAck:
+		if targetID == "" {
+			return model.ActionInvokeResponse{}, &ActionExecError{Status: http.StatusBadRequest, Code: "invalid_request", Message: "trigger id is required"}
+		}
+		updated, changed, err := e.store.AckReminderTriggerViewed(targetID)
+		if err != nil {
+			if errors.Is(err, storage.ErrNotFound) {
+				return model.ActionInvokeResponse{}, &ActionExecError{Status: http.StatusNotFound, Code: "not_found", Message: "reminder trigger not found"}
+			}
+			if errors.Is(err, storage.ErrTriggerNotAckable) {
+				return model.ActionInvokeResponse{}, &ActionExecError{Status: http.StatusConflict, Code: "trigger_not_ackable", Message: err.Error()}
+			}
+			return model.ActionInvokeResponse{}, &ActionExecError{Status: http.StatusInternalServerError, Code: "storage_error", Message: err.Error()}
+		}
+		if changed {
+			var remPtr *model.Reminder
+			if rem, ok, gErr := e.store.GetReminder(updated.ReminderID); gErr == nil && ok {
+				remPtr = &rem
+			}
+			e.emitReminderChangedWithTrigger(remPtr, &updated)
+			e.emitStatusChanged()
+		}
+		return model.ActionInvokeResponse{ID: req.ID, Action: req.Action, Source: source, Changed: changed, Data: updated}, nil
 
 	case model.ActionWorkspaceList:
 		items, err := e.store.ListWorkspaces()
@@ -808,21 +953,20 @@ func (e *Engine) executeAuthorizedAction(
 		return model.ActionInvokeResponse{ID: req.ID, Action: req.Action, Source: source, Changed: true, Data: updated}, nil
 
 	case model.ActionTaskList:
-		items, err := e.store.ListTasks(targetWS)
-		if err != nil {
-			return model.ActionInvokeResponse{}, translateStorageError(err)
-		}
-		filtered := make([]model.ManagedTask, 0, len(items))
-		for _, t := range items {
-			if !e.callerAllowsWorkspace(caller, t.Workspace) {
-				continue
+		var in model.TaskListRequest
+		if len(req.Params) > 0 {
+			if err := decodeRawParams(req.Params, &in, false); err != nil {
+				return model.ActionInvokeResponse{}, err
 			}
-			if caller.Kind == model.CallerSegmentAttempt && caller.Scope.Role == model.SegmentRoleTask && t.ID != caller.Scope.TaskID {
-				continue
-			}
-			filtered = append(filtered, t)
 		}
-		return model.ActionInvokeResponse{ID: req.ID, Action: req.Action, Source: source, Data: filtered}, nil
+		if strings.TrimSpace(in.Workspace) == "" {
+			in.Workspace = targetWS
+		}
+		pageResp, execErr := e.executeTaskList(ctx, caller, in, spec.ResultLimit)
+		if execErr != nil {
+			return model.ActionInvokeResponse{}, execErr
+		}
+		return model.ActionInvokeResponse{ID: req.ID, Action: req.Action, Source: source, Data: pageResp}, nil
 
 	case model.ActionTaskCreate:
 		var in model.TaskCreateRequest
@@ -908,12 +1052,18 @@ func (e *Engine) executeAuthorizedAction(
 		return model.ActionInvokeResponse{ID: req.ID, Action: req.Action, Source: source, Changed: true, Data: created}, nil
 
 	case model.ActionTaskGet:
-		t, found, err := e.loadTaskAuthoritative(targetID)
+		if targetID == "" {
+			return model.ActionInvokeResponse{}, &ActionExecError{Status: http.StatusBadRequest, Code: "invalid_request", Message: "task id is required"}
+		}
+		t, found, err := e.lookupTask(ctx, targetID)
 		if err != nil {
 			return model.ActionInvokeResponse{}, translateStorageError(err)
 		}
 		if !found {
 			return model.ActionInvokeResponse{}, &ActionExecError{Status: http.StatusNotFound, Code: "not_found", Message: "task not found"}
+		}
+		if !e.taskAllowedForCaller(caller, t, targetWS) {
+			return model.ActionInvokeResponse{}, &ActionExecError{Status: http.StatusForbidden, Code: "workspace_out_of_scope", Message: "task is outside caller scope"}
 		}
 		return model.ActionInvokeResponse{ID: req.ID, Action: req.Action, Source: source, Data: t}, nil
 
@@ -981,6 +1131,9 @@ func (e *Engine) executeAuthorizedAction(
 		return model.ActionInvokeResponse{ID: req.ID, Action: req.Action, Source: source, Changed: true, Data: updated}, nil
 
 	case model.ActionTaskReport:
+		if targetID == "" {
+			return model.ActionInvokeResponse{}, &ActionExecError{Status: http.StatusBadRequest, Code: "invalid_request", Message: "task id is required"}
+		}
 		var in model.TaskReportRequest
 		if err := decodeRawParams(req.Params, &in, true); err != nil {
 			return model.ActionInvokeResponse{}, err
@@ -1011,6 +1164,9 @@ func (e *Engine) executeAuthorizedAction(
 		return model.ActionInvokeResponse{ID: req.ID, Action: req.Action, Source: source, Changed: true, Data: updated}, nil
 
 	case model.ActionTaskComplete:
+		if targetID == "" {
+			return model.ActionInvokeResponse{}, &ActionExecError{Status: http.StatusBadRequest, Code: "invalid_request", Message: "task id is required"}
+		}
 		var expVer *int
 		if req.ExpectedVersion != nil {
 			v := int(*req.ExpectedVersion)
@@ -1126,51 +1282,29 @@ func (e *Engine) executeAuthorizedAction(
 		e.taskMu.Unlock()
 		return model.ActionInvokeResponse{ID: req.ID, Action: req.Action, Source: source, Changed: true, Data: cand}, nil
 
+	case model.ActionAppList,
+		model.ActionAppRegister,
+		model.ActionAppRemove,
+		model.ActionAppProbe,
+		model.ActionAppRevoke,
+		model.ActionAppInvoke,
+		model.ActionAppRefresh,
+		model.ActionAppWatch,
+		model.ActionAppWatchList,
+		model.ActionAppEvent:
+		return e.executeCapabilityAction(ctx, caller, req, targetID, targetWS)
+
 	default:
 		return model.ActionInvokeResponse{}, &ActionExecError{Status: http.StatusBadRequest, Code: "unknown_action", Message: string(req.Action)}
 	}
 }
 
-// ExecuteActionSteps runs a bounded sequence of actions (used by Batch and PTC paths)
-// while re-verifying caller authority on every step so composite calls never widen scope
-// or survive mid-run revocation (D134, D136, D137, V2-72).
+// ExecuteActionSteps runs a bounded sequence of actions through the shared
+// temporary reflex execution path (used by Batch and PTC) while re-verifying
+// caller authority on every step so composite calls never widen scope or
+// survive mid-run revocation (D134, D136, D137, V2-72, V2-73, V2-74).
 func (e *Engine) ExecuteActionSteps(ctx context.Context, caller model.CallerIdentity, steps []model.ActionInvokeRequest, continueOnError bool) []model.ActionStepResult {
-	results := make([]model.ActionStepResult, 0, len(steps))
-	halted := false
-	for _, step := range steps {
-		if halted {
-			results = append(results, model.ActionStepResult{
-				ID:      step.ID,
-				Action:  step.Action,
-				OK:      false,
-				Skipped: true,
-			})
-			continue
-		}
-		resp, execErr := e.ExecuteAction(ctx, caller, step)
-		if execErr != nil {
-			results = append(results, model.ActionStepResult{
-				ID:        step.ID,
-				Action:    step.Action,
-				OK:        false,
-				ErrorCode: execErr.Code,
-				Error:     execErr.Message,
-			})
-			if !continueOnError || execErr.Status == http.StatusForbidden || execErr.Status == http.StatusUnauthorized {
-				halted = true
-			}
-			continue
-		}
-		results = append(results, model.ActionStepResult{
-			ID:      step.ID,
-			Action:  step.Action,
-			OK:      true,
-			Source:  resp.Source,
-			Changed: resp.Changed,
-			Data:    resp.Data,
-		})
-	}
-	return results
+	return e.executeActionStepsViaReflex(ctx, caller, steps, continueOnError)
 }
 
 func (e *Engine) buildStatusResponse() model.StatusResponse {
