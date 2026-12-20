@@ -481,8 +481,15 @@ func (e *Engine) AssertManagedWriteAllowed(
 
 // WriteManagedFile writes a file through Dorothy's managed write gate, refusing
 // writes when lease ownership, isolation, target scope, or passive-background
-// lease rules are violated (D147, D163, P3-04).
+// lease rules are violated (D147, D163, P3-04). Serialized under globalP304Locks
+// against concurrent ReleaseWorkCopyLease and CleanupOwnedWorkCopy operations.
 func (e *Engine) WriteManagedFile(req ManagedWriteRequest) (string, *ActionExecError) {
+	if err := e.ensureRunning(); err != nil {
+		return "", &ActionExecError{Status: http.StatusServiceUnavailable, Code: "engine_not_running", Message: err.Error()}
+	}
+	unlock := globalP304Locks.lock(e.p304DataDir())
+	defer unlock()
+
 	lease, resolvedAbs, execErr := e.AssertManagedWriteAllowed(req.LeaseID, req.SegmentID, req.AttemptID, req.TargetPath)
 	if execErr != nil {
 		return "", execErr
@@ -567,6 +574,9 @@ func (e *Engine) ReleaseWorkCopyLease(leaseID, segmentID, reason string) (model.
 	if err := e.ensureRunning(); err != nil {
 		return model.WorkCopyLease{}, &ActionExecError{Status: http.StatusServiceUnavailable, Code: "engine_not_running", Message: err.Error()}
 	}
+	unlock := globalP304Locks.lock(e.p304DataDir())
+	defer unlock()
+
 	lease, err := e.store.ReleaseWorkCopyLeaseAtomic(leaseID, segmentID, reason)
 	if err != nil {
 		return model.WorkCopyLease{}, translateWorkCopyError(err)
@@ -703,15 +713,26 @@ func (e *Engine) SubmitWorkCopyResult(
 	if err != nil {
 		return model.WorkCopyArtifactBundle{}, translateWorkCopyError(err)
 	}
+	artID, err := e.store.AllocateWorkCopyArtifactID()
+	if err != nil {
+		return model.WorkCopyArtifactBundle{}, translateWorkCopyError(err)
+	}
 
-	scopeSlug := sanitizeSlugPart(firstNonEmptyString(lease.TaskID, lease.LeaseID))
+	scopeKey := firstNonEmptyString(lease.TaskID, lease.LeaseID)
+	artRef := fmt.Sprintf("artifact:%s:v%d:%s", scopeKey, nextVer, artID)
+
+	scopeSlug := sanitizeSlugPart(scopeKey)
 	archiveDir := filepath.Join(e.p304ArtifactsRoot(), scopeSlug, fmt.Sprintf("v%d", nextVer))
 	if mkErr := os.MkdirAll(archiveDir, 0o755); mkErr != nil {
 		return model.WorkCopyArtifactBundle{}, &ActionExecError{Status: http.StatusInternalServerError, Code: "artifact_archive_failed", Message: mkErr.Error()}
 	}
+	cleanupArchiveOnErr := func() {
+		_ = os.RemoveAll(archiveDir)
+	}
 
 	patchPath := filepath.Join(archiveDir, "changes.patch")
-	if err := os.WriteFile(patchPath, []byte(unifiedDiff), 0o644); err != nil {
+	if err := writeFileAtomicP304(patchPath, []byte(unifiedDiff), 0o644); err != nil {
+		cleanupArchiveOnErr()
 		return model.WorkCopyArtifactBundle{}, &ActionExecError{Status: http.StatusInternalServerError, Code: "artifact_archive_failed", Message: err.Error()}
 	}
 
@@ -724,10 +745,14 @@ func (e *Engine) SubmitWorkCopyResult(
 		testEvidence = append(testEvidence, ev)
 	}
 	testEvidencePath := filepath.Join(archiveDir, "test_evidence.json")
-	if rawTest, mErr := json.MarshalIndent(testEvidence, "", "  "); mErr == nil {
-		if wErr := os.WriteFile(testEvidencePath, rawTest, 0o644); wErr != nil {
-			return model.WorkCopyArtifactBundle{}, &ActionExecError{Status: http.StatusInternalServerError, Code: "artifact_archive_failed", Message: wErr.Error()}
-		}
+	rawTest, mTestErr := json.MarshalIndent(testEvidence, "", "  ")
+	if mTestErr != nil {
+		cleanupArchiveOnErr()
+		return model.WorkCopyArtifactBundle{}, &ActionExecError{Status: http.StatusInternalServerError, Code: "artifact_archive_failed", Message: mTestErr.Error()}
+	}
+	if wErr := writeFileAtomicP304(testEvidencePath, rawTest, 0o644); wErr != nil {
+		cleanupArchiveOnErr()
+		return model.WorkCopyArtifactBundle{}, &ActionExecError{Status: http.StatusInternalServerError, Code: "artifact_archive_failed", Message: wErr.Error()}
 	}
 
 	locations := []string{patchPath, testEvidencePath}
@@ -738,6 +763,7 @@ func (e *Engine) SubmitWorkCopyResult(
 		}
 		_, absPath, pErr := resolveManagedTargetInsideWorkCopy(lease.WorkCopyPath, trimmed)
 		if pErr != nil {
+			cleanupArchiveOnErr()
 			return model.WorkCopyArtifactBundle{}, &ActionExecError{
 				Status:  http.StatusForbidden,
 				Code:    "target_out_of_scope",
@@ -758,6 +784,8 @@ func (e *Engine) SubmitWorkCopyResult(
 	}
 
 	bundle := model.WorkCopyArtifactBundle{
+		ArtifactID:          artID,
+		ArtifactRef:         artRef,
 		LeaseID:             lease.LeaseID,
 		TaskID:              lease.TaskID,
 		AttemptID:           lease.AttemptID,
@@ -790,18 +818,22 @@ func (e *Engine) SubmitWorkCopyResult(
 		CreatedAt:           now,
 	}
 
-	savedBundle, updatedTask, _, sErr := e.store.SaveWorkCopyArtifactAtomic(bundle, caller.SourceLabel())
-	if sErr != nil {
-		return model.WorkCopyArtifactBundle{}, translateWorkCopyError(sErr)
-	}
-
-	// Write final manifest.json with authoritative ArtifactID & ArtifactRef.
-	rawManifest, mErr := json.MarshalIndent(savedBundle, "", "  ")
+	// Write manifest.json atomically to disk BEFORE committing the bbolt record so
+	// bbolt never references a missing manifest file if disk I/O fails.
+	rawManifest, mErr := json.MarshalIndent(bundle, "", "  ")
 	if mErr != nil {
+		cleanupArchiveOnErr()
 		return model.WorkCopyArtifactBundle{}, &ActionExecError{Status: http.StatusInternalServerError, Code: "artifact_archive_failed", Message: mErr.Error()}
 	}
-	if wErr := os.WriteFile(manifestPath, rawManifest, 0o644); wErr != nil {
+	if wErr := writeFileAtomicP304(manifestPath, rawManifest, 0o644); wErr != nil {
+		cleanupArchiveOnErr()
 		return model.WorkCopyArtifactBundle{}, &ActionExecError{Status: http.StatusInternalServerError, Code: "artifact_archive_failed", Message: wErr.Error()}
+	}
+
+	savedBundle, updatedTask, _, sErr := e.store.SaveWorkCopyArtifactAtomic(bundle, caller.SourceLabel())
+	if sErr != nil {
+		cleanupArchiveOnErr()
+		return model.WorkCopyArtifactBundle{}, translateWorkCopyError(sErr)
 	}
 
 	if updatedTask != nil {
@@ -876,16 +908,29 @@ func (e *Engine) DetectWorkCopyConflicts(
 		cp := rl
 		rightLease = &cp
 	} else {
-		// Compare left worktree against the moved HEAD of SourceRootPath (read-only).
+		// Compare left worktree against the moved HEAD of SourceRootPath (read-only, fail-closed on Git errors).
 		srcGit := inspectGitDirectory(ctx, leftLease.SourceRootPath)
+		if !srcGit.IsGitRepo || srcGit.HeadCommit == "" {
+			return model.WorkCopyConflictReport{}, &ActionExecError{
+				Status:  http.StatusInternalServerError,
+				Code:    "diff_collection_failed",
+				Message: fmt.Sprintf("unable to resolve current HEAD of source repository %q", leftLease.SourceRootPath),
+			}
+		}
 		rightSourceHead = srcGit.HeadCommit
 		rightLabel = firstNonEmptyString(strings.TrimSpace(req.RightLabel), "HEAD:"+shortSHA(rightSourceHead))
 		rightMap = make(map[string]model.WorkCopyFileChange)
-		if rightSourceHead != "" && rightSourceHead != leftLease.BaseCommit {
-			if out, dErr := runGitCommand(ctx, leftLease.SourceRootPath, "diff", "--name-status", "--no-renames", "-z", leftLease.BaseCommit, rightSourceHead); dErr == nil {
-				for _, ch := range parseGitNameStatusZ(out) {
-					rightMap[ch.Path] = ch
+		if rightSourceHead != leftLease.BaseCommit {
+			out, dErr := runGitCommand(ctx, leftLease.SourceRootPath, "diff", "--name-status", "--no-renames", "-z", leftLease.BaseCommit, rightSourceHead)
+			if dErr != nil {
+				return model.WorkCopyConflictReport{}, &ActionExecError{
+					Status:  http.StatusInternalServerError,
+					Code:    "diff_collection_failed",
+					Message: fmt.Sprintf("diff base %s against source HEAD %s: %v", shortSHA(leftLease.BaseCommit), shortSHA(rightSourceHead), dErr),
 				}
+			}
+			for _, ch := range parseGitNameStatusZ(out) {
+				rightMap[ch.Path] = ch
 			}
 		}
 	}
@@ -916,7 +961,7 @@ func (e *Engine) DetectWorkCopyConflicts(
 	var conflicts []model.WorkCopyConflictEntry
 	var cleanAuto []string
 
-	for _, relPath := range overlapping {
+	for idx, relPath := range overlapping {
 		baseData, baseExists := readGitBlobAtCommit(ctx, leftLease.SourceRootPath, baseCommit, relPath)
 		leftData, leftExists := readFileBytesOptional(filepath.Join(leftLease.WorkCopyPath, filepath.FromSlash(relPath)))
 
@@ -949,12 +994,18 @@ func (e *Engine) DetectWorkCopyConflicts(
 			continue
 		}
 
-		baseFile := filepath.Join(tmpDir, "base")
-		leftFile := filepath.Join(tmpDir, "left")
-		rightFile := filepath.Join(tmpDir, "right")
-		_ = os.WriteFile(baseFile, baseData, 0o600)
-		_ = os.WriteFile(leftFile, leftData, 0o600)
-		_ = os.WriteFile(rightFile, rightData, 0o600)
+		baseFile := filepath.Join(tmpDir, fmt.Sprintf("base-%d", idx))
+		leftFile := filepath.Join(tmpDir, fmt.Sprintf("left-%d", idx))
+		rightFile := filepath.Join(tmpDir, fmt.Sprintf("right-%d", idx))
+		if wErr := os.WriteFile(baseFile, baseData, 0o600); wErr != nil {
+			return model.WorkCopyConflictReport{}, &ActionExecError{Status: http.StatusInternalServerError, Code: "conflict_check_failed", Message: fmt.Sprintf("write scratch base for %q: %v", relPath, wErr)}
+		}
+		if wErr := os.WriteFile(leftFile, leftData, 0o600); wErr != nil {
+			return model.WorkCopyConflictReport{}, &ActionExecError{Status: http.StatusInternalServerError, Code: "conflict_check_failed", Message: fmt.Sprintf("write scratch left for %q: %v", relPath, wErr)}
+		}
+		if wErr := os.WriteFile(rightFile, rightData, 0o600); wErr != nil {
+			return model.WorkCopyConflictReport{}, &ActionExecError{Status: http.StatusInternalServerError, Code: "conflict_check_failed", Message: fmt.Sprintf("write scratch right for %q: %v", relPath, wErr)}
+		}
 
 		mergedOut, hasConflict, mErr := runGitMergeFile(ctx, leftFile, baseFile, rightFile, leftLabel, "base:"+shortSHA(baseCommit), rightLabel)
 		if mErr != nil {
@@ -1270,18 +1321,23 @@ func (e *Engine) CleanupOwnedWorkCopy(
 	}
 
 	// Guard 4: Refuse to discard unarchived dirty changes unless explicitly confirmed.
+	// Fail CLOSED when diff collection errors (e.g. corrupt repo, unreachable BaseCommit,
+	// or permission errors) so unreadable/dirty worktrees are never deleted accidentally.
 	// Also verify that any previously archived artifact snapshot still covers the current
 	// dirty file hashes so post-submission edits are never silently discarded.
 	if info, sErr := os.Stat(lease.WorkCopyPath); sErr == nil && info.IsDir() {
 		var currentChanges []model.WorkCopyFileChange
+		var diffErr error
 		if lease.IsGitRepo && lease.BaseCommit != "" {
-			if changes, _, _, _, cErr := collectGitWorkCopyDiff(ctx, lease); cErr == nil {
-				currentChanges = changes
-			}
+			currentChanges, _, _, _, diffErr = collectGitWorkCopyDiff(ctx, lease)
 		} else {
-			if changes, _, _, cErr := collectNonGitWorkCopyDiff(ctx, lease); cErr == nil {
-				currentChanges = changes
-			}
+			currentChanges, _, _, diffErr = collectNonGitWorkCopyDiff(ctx, lease)
+		}
+		explicitDiscard := req.AllowDiscardUnarchived && strings.TrimSpace(req.ConfirmReason) != ""
+		if diffErr != nil && !explicitDiscard {
+			res.RefusedCode = "cleanup_refused_diff_failed"
+			res.Reason = fmt.Sprintf("refusing cleanup of work copy %q: unable to verify dirty state (%v)", lease.WorkCopyPath, diffErr)
+			return res, &ActionExecError{Status: http.StatusConflict, Code: res.RefusedCode, Message: res.Reason}
 		}
 		dirty := len(currentChanges) > 0
 		coveredByArchive := false
@@ -1290,7 +1346,7 @@ func (e *Engine) CleanupOwnedWorkCopy(
 				coveredByArchive = fileChangesMatchArchive(currentChanges, art.ChangedFiles)
 			}
 		}
-		if dirty && !coveredByArchive && !(req.AllowDiscardUnarchived && strings.TrimSpace(req.ConfirmReason) != "") {
+		if dirty && !coveredByArchive && !explicitDiscard {
 			res.RefusedCode = "cleanup_refused_unarchived_dirty"
 			res.Reason = fmt.Sprintf("refusing cleanup of dirty work copy %q without matching archived artifact snapshot or explicit discard confirmation", lease.WorkCopyPath)
 			return res, &ActionExecError{Status: http.StatusConflict, Code: res.RefusedCode, Message: res.Reason}
@@ -1694,9 +1750,14 @@ func (e *Engine) DelegateTaskWithIsolatedWorkCopy(
 		att.ID,
 		childNode.SegmentID,
 	)
-	if uErr == nil {
-		prep.Lease = boundLease
+	if uErr != nil {
+		// Fail closed: never return Delegated=true while the persisted work-copy lease
+		// remains orphaned on provisionalSeg.
+		e.rollbackFailedFork(childNode, childBr.Ref, prevBr, prevBrExisted, prevTask, true, "workcopy_lease_rebind_failed")
+		rollbackWorkCopy()
+		return DelegateWithWorkCopyResult{}, translateWorkCopyError(uErr)
 	}
+	prep.Lease = boundLease
 
 	slotInfo, _ := e.InspectDriverSlot(childNode.SegmentID)
 	slotInfo.AttemptID = att.ID
@@ -1741,6 +1802,37 @@ func (e *Engine) DelegateTaskWithIsolatedWorkCopy(
 		Delegation: delRes,
 		WorkCopy:   prep,
 	}, nil
+}
+
+// ReconcileWorkCopyLeasesOnStartup inspects all persisted active WorkCopyLeases
+// after Core startup/restart and transitions any lease whose working directory
+// is missing or whose recorded ExecutorPID is no longer alive to needs_verification.
+func (e *Engine) ReconcileWorkCopyLeasesOnStartup(
+	ctx context.Context,
+	processAlive func(int) bool,
+) ([]model.WorkCopyVerificationReport, error) {
+	if err := e.ensureRunning(); err != nil {
+		return nil, err
+	}
+	leases, err := e.store.ListWorkCopyLeases("", "")
+	if err != nil {
+		return nil, err
+	}
+	reports := make([]model.WorkCopyVerificationReport, 0)
+	for _, lease := range leases {
+		if lease.Status != model.WorktreeLeaseActive {
+			continue
+		}
+		rep, rErr := e.ReverifyWorkCopy(ctx, ReverifyWorkCopyRequest{
+			LeaseID:             lease.LeaseID,
+			Trigger:             "startup_reconcile",
+			ProcessAliveChecker: processAlive,
+		})
+		if rErr == nil {
+			reports = append(reports, rep)
+		}
+	}
+	return reports, nil
 }
 
 // --- Internal Git, Diff, Hashing & Path Helpers ---
@@ -1875,7 +1967,8 @@ func captureMasterDirtySnapshots(ctx context.Context, repoRoot string) ([]model.
 			continue
 		}
 		statusCode := string(raw[:2])
-		relPath := filepath.ToSlash(strings.TrimSpace(string(raw[3:])))
+		// Preserve exact NUL-delimited filename bytes (including any leading/trailing spaces).
+		relPath := filepath.ToSlash(string(raw[3:]))
 		// For rename/copy entries in -z mode, the next NUL-delimited token is the original path.
 		if len(statusCode) == 2 && (statusCode[0] == 'R' || statusCode[0] == 'C' || statusCode[1] == 'R' || statusCode[1] == 'C') {
 			i++
@@ -1942,7 +2035,10 @@ func collectGitWorkCopyDiff(
 	}
 	var untrackedPaths []string
 	for _, raw := range bytes.Split(untrackedOut, []byte{0}) {
-		rel := filepath.ToSlash(strings.TrimSpace(string(raw)))
+		if len(raw) == 0 {
+			continue
+		}
+		rel := filepath.ToSlash(string(raw))
 		if rel == "" || seen[rel] {
 			continue
 		}
@@ -2092,7 +2188,7 @@ func parseGitNameStatusZ(raw []byte) []model.WorkCopyFileChange {
 	var out []model.WorkCopyFileChange
 	for i := 0; i+1 < len(tokens); i += 2 {
 		code := strings.TrimSpace(string(tokens[i]))
-		rel := filepath.ToSlash(strings.TrimSpace(string(tokens[i+1])))
+		rel := filepath.ToSlash(string(tokens[i+1]))
 		if code == "" || rel == "" {
 			continue
 		}
@@ -2132,10 +2228,12 @@ func enrichFileChange(workCopyDir string, ch *model.WorkCopyFileChange) {
 		ch.SHA256 = hash
 	}
 	if f, oErr := os.Open(abs); oErr == nil {
-		buf := make([]byte, p304BinaryProbeBytes)
+		// Read one byte past p304BinaryProbeBytes so we know accurately whether
+		// the probe truncated mid-file (protecting multibyte UTF-8 at byte 8192).
+		buf := make([]byte, p304BinaryProbeBytes+1)
 		n, _ := f.Read(buf)
 		_ = f.Close()
-		if isBinaryBytes(buf[:n]) {
+		if isBinaryProbe(buf[:min(n, p304BinaryProbeBytes)], n > p304BinaryProbeBytes) {
 			ch.IsBinary = true
 			ch.Note = fmt.Sprintf("binary file (%d bytes); summarized by SHA-256", ch.SizeBytes)
 		}
@@ -2185,14 +2283,98 @@ func isBinaryBytes(data []byte) bool {
 	if len(data) == 0 {
 		return false
 	}
+	truncated := len(data) > p304BinaryProbeBytes
 	probe := data
-	if len(probe) > p304BinaryProbeBytes {
+	if truncated {
 		probe = probe[:p304BinaryProbeBytes]
+	}
+	return isBinaryProbe(probe, truncated)
+}
+
+func isBinaryProbe(probe []byte, truncated bool) bool {
+	if len(probe) == 0 {
+		return false
 	}
 	if bytes.IndexByte(probe, 0) >= 0 {
 		return true
 	}
+	if truncated {
+		probe = trimTrailingIncompleteUTF8(probe)
+	}
 	return !utf8.Valid(probe)
+}
+
+// trimTrailingIncompleteUTF8 trims an incomplete trailing UTF-8 multibyte sequence
+// produced when slicing a valid UTF-8 text file at a fixed byte boundary (e.g. 8192).
+func trimTrailingIncompleteUTF8(b []byte) []byte {
+	n := len(b)
+	if n == 0 {
+		return b
+	}
+	// Walk back over at most 3 UTF-8 continuation bytes (10xxxxxx) to find the lead byte.
+	start := n - 1
+	cont := 0
+	for start >= 0 && (b[start]&0xC0) == 0x80 && cont < 3 {
+		start--
+		cont++
+	}
+	if start < 0 {
+		return b
+	}
+	lead := b[start]
+	if lead < 0x80 {
+		return b
+	}
+	var expected int
+	switch {
+	case lead&0xE0 == 0xC0:
+		expected = 2
+	case lead&0xF0 == 0xE0:
+		expected = 3
+	case lead&0xF8 == 0xF0:
+		expected = 4
+	default:
+		// Invalid lead byte; leave untouched so utf8.Valid reports invalid.
+		return b
+	}
+	if n-start < expected {
+		return b[:start]
+	}
+	return b
+}
+
+func writeFileAtomicP304(path string, data []byte, perm os.FileMode) error {
+	dir := filepath.Dir(path)
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return err
+	}
+	tmp, err := os.CreateTemp(dir, ".p304-tmp-*")
+	if err != nil {
+		return err
+	}
+	tmpPath := tmp.Name()
+	cleanup := true
+	defer func() {
+		if cleanup {
+			_ = os.Remove(tmpPath)
+		}
+	}()
+	if _, err := tmp.Write(data); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Chmod(perm); err != nil && runtime.GOOS != "windows" {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+	if err := os.Rename(tmpPath, path); err != nil {
+		return err
+	}
+	cleanup = false
+	return nil
 }
 
 func sha256Hex(data []byte) string {
@@ -2311,16 +2493,45 @@ func copyNonGitDirectorySafe(srcRoot, dstRoot string) error {
 			return nil
 		}
 		if d.Type()&os.ModeSymlink != 0 {
-			// Skip symlinks that could escape the project root.
+			// Fail closed on symlinks escaping canonSrc; preserve safe internal symlinks.
 			resolved, sErr := filepath.EvalSymlinks(path)
 			if sErr != nil {
+				return fmt.Errorf("symlink %q cannot be resolved safely: %w", rel, sErr)
+			}
+			ok, wErr := storage.IsStrictlyWithinDir(canonSrc, resolved)
+			if wErr != nil || !ok {
+				return fmt.Errorf("symlink %q escapes source root %q", rel, canonSrc)
+			}
+			target := filepath.Join(dstRoot, rel)
+			if err := os.MkdirAll(filepath.Dir(target), 0o755); err != nil {
+				return err
+			}
+			relLinkTarget, rErr := filepath.Rel(filepath.Dir(path), resolved)
+			if rErr != nil {
+				return rErr
+			}
+			if symErr := os.Symlink(relLinkTarget, target); symErr == nil {
 				return nil
 			}
-			ok, _ := storage.IsStrictlyWithinDir(canonSrc, resolved)
-			if !ok {
+			// Fallback when host OS disallows unprivileged symlink creation: copy safe internal file target.
+			info, stErr := os.Stat(resolved)
+			if stErr != nil || info.IsDir() {
 				return nil
 			}
-			return nil
+			in, oErr := os.Open(resolved)
+			if oErr != nil {
+				return oErr
+			}
+			defer in.Close()
+			out, cErr := os.Create(target)
+			if cErr != nil {
+				return cErr
+			}
+			if _, cpErr := io.Copy(out, in); cpErr != nil {
+				_ = out.Close()
+				return cpErr
+			}
+			return out.Close()
 		}
 		target := filepath.Join(dstRoot, rel)
 		if d.IsDir() {

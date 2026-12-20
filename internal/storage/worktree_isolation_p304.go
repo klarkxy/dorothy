@@ -1103,6 +1103,22 @@ func (s *Store) CheckManagedWriteAccess(leaseID, segmentID, attemptID, cleanRel 
 	return out, err
 }
 
+// AllocateWorkCopyArtifactID allocates the next monotonic art-NNNN identifier
+// before writing immutable artifact files to disk so manifest.json can be
+// persisted atomically prior to committing the bbolt bundle record.
+func (s *Store) AllocateWorkCopyArtifactID() (string, error) {
+	var id string
+	err := s.db.Update(func(tx *bbolt.Tx) error {
+		seq, cErr := nextCounter(tx, keySeqWorkCopyArtifact)
+		if cErr != nil {
+			return cErr
+		}
+		id = fmt.Sprintf("art-%04d", seq)
+		return nil
+	})
+	return id, err
+}
+
 // NextWorkCopyArtifactVersion returns the next monotonic artifact version number
 // for taskID (or leaseID when unbound to a task).
 func (s *Store) NextWorkCopyArtifactVersion(taskID, leaseID string) (int, error) {
