@@ -1602,5 +1602,224 @@ func TestGV04_2_CrossWorkspaceIsolationSanitizedHandoffReplayDreamAndRestartDura
 	}
 }
 
+// TestGV04_ReviewRegressions_FailClosedEmptySnapshotRowFilterBoundedMergeAndAtomicControl
+// covers all fail-closed boundaries flagged in PR #98 Gemini App review:
+//  1. Empty ViewTrustHostVerified snapshot rejects forged ObjectRef (never fails open).
+//  2. filterSnapshotRowsForObjectRef excludes rows with missing or non-string "id".
+//  3. Bounded parent reachability excludes merged branches whose MergedInto is empty,
+//     unparseable, cross-segment, or > fork anchor, while allowing positively proven <= anchor.
+//  4. AcceptPresentationRevisionProposal and RollbackPresentationRevision enforce
+//     ExpectedControlVersion atomically inside the bbolt write transaction.
+func TestGV04_ReviewRegressions_FailClosedEmptySnapshotRowFilterBoundedMergeAndAtomicControl(t *testing.T) {
+	baseTime := time.Date(2026, 12, 20, 16, 0, 0, 0, time.UTC)
+	eng, _ := startGV04TestEngine(t, t.TempDir(), func() time.Time { return baseTime })
+	owner := model.CallerIdentity{Kind: model.CallerOwnerClient, ID: "owner-gemini-reg"}
+
+	s1, _, err := eng.store.ResolveSegmentOrRef("main")
+	if err != nil {
+		t.Fatalf("ResolveSegmentOrRef(main): %v", err)
+	}
+	msgEmpty, execErr := eng.SendSegmentMessage(context.Background(), owner, model.SegmentMessageRequest{
+		SegmentID: s1.SegmentID,
+		Text:      "Query empty verified result",
+		Speaker:   model.SpeakerMaster,
+	})
+	if execErr != nil {
+		t.Fatalf("SendSegmentMessage: %v", execErr)
+	}
+
+	// 1. Empty ViewTrustHostVerified snapshot (0 rows, 0 objects) must REJECT any ObjectRef.
+	seedGV04VerifiedTaskRun(t, eng.store, "run-empty-1", "ws-empty", s1.SegmentID, owner.ID, "turn-empty", []any{}, baseTime)
+	srcEmpty := model.GeneratedViewSourceKey{
+		WorkspaceID: "ws-empty",
+		SegmentID:   s1.SegmentID,
+		MessageID:   msgEmpty.Message.ID,
+		BlockID:     "dv-empty",
+	}
+	emptyView, err := eng.CreateGeneratedViewForSegment(owner, storage.CreateGeneratedViewRequest{
+		SourceKey: srcEmpty,
+		RawSource: "title = \"Empty Verified\"",
+		Layout:    buildGV04TaskTableLayout("Empty Verified", []string{"id", "failure_reason"}, 10, false),
+		Bindings: []model.ViewBindingRequest{{
+			SourceExecutionID: "run-empty-1",
+			ResultStepID:      "step-list-failed",
+			AllowedFields:     []string{"id", "failure_reason"},
+			WorkspaceID:       "ws-empty",
+			SegmentID:         s1.SegmentID,
+			TurnID:            "turn-empty",
+			BlockID:           "dv-empty",
+			CallerKind:        owner.Kind,
+			CallerID:          owner.ID,
+		}},
+	})
+	if err != nil {
+		t.Fatalf("CreateGeneratedViewForSegment(empty): %v", err)
+	}
+	if !emptyView.Snapshot.IsVerified() || len(emptyView.Snapshot.Objects) != 0 || len(emptyView.Snapshot.ProjectedRows) != 0 {
+		t.Fatalf("expected empty verified snapshot, got %+v", emptyView.Snapshot)
+	}
+	if _, err := eng.FreezeTargetForRequest(owner, FreezeGeneratedViewRefRequest{
+		RequestID:        "req-forged-on-empty-verified",
+		TriggerKind:      model.ViewInteractionExplicitSend,
+		WorkspaceID:      "ws-empty",
+		RequestSegmentID: s1.SegmentID,
+		DefinitionID:     emptyView.Definition.DefinitionID,
+		ObjectRef:        &model.GeneratedViewObjectRef{ObjectKind: "task", ObjectID: "forged-task-999", WorkspaceID: "ws-empty"},
+	}); !errors.Is(err, ErrViewRefInvalid) {
+		t.Fatalf("expected ErrViewRefInvalid for forged ObjectRef on empty verified snapshot, got %v", err)
+	}
+	// Freezing the empty card WITHOUT an ObjectRef (whole-card ref) still succeeds.
+	if _, err := eng.FreezeTargetForRequest(owner, FreezeGeneratedViewRefRequest{
+		RequestID:        "req-whole-card-empty-verified",
+		TriggerKind:      model.ViewInteractionExplicitSend,
+		WorkspaceID:      "ws-empty",
+		RequestSegmentID: s1.SegmentID,
+		DefinitionID:     emptyView.Definition.DefinitionID,
+	}); err != nil {
+		t.Fatalf("whole-card freeze without ObjectRef on empty snapshot should succeed, got %v", err)
+	}
+
+	// 2. filterSnapshotRowsForObjectRef must exclude rows missing "id" or having non-string "id".
+	mixedSnap := model.GeneratedViewResultSnapshot{
+		ProjectedRows: []map[string]model.ProjectedValue{
+			{"failure_reason": model.ProjectedString("missing_id_row")},
+			{"id": model.ProjectedNumber(123, "123"), "failure_reason": model.ProjectedString("numeric_id_row")},
+			{"id": model.ProjectedNull(), "failure_reason": model.ProjectedString("null_id_row")},
+			{"id": model.ProjectedString("task-B"), "failure_reason": model.ProjectedString("other_task_row")},
+			{"id": model.ProjectedString("task-A"), "failure_reason": model.ProjectedString("target_task_row")},
+		},
+	}
+	matched := filterSnapshotRowsForObjectRef(mixedSnap, &model.GeneratedViewObjectRef{
+		ObjectKind: "task",
+		ObjectID:   "task-A",
+		Field:      "failure_reason",
+	})
+	if len(matched) != 1 || matched[0]["id"].Str != "task-A" || matched[0]["failure_reason"].Str != "target_task_row" {
+		t.Fatalf("filterSnapshotRowsForObjectRef leaked non-matching/missing-id rows: %+v", matched)
+	}
+
+	// 3. Bounded parent reachability must fail closed on missing/unparseable/cross-segment MergedInto.
+	// Create 4 sealed branches and attach all 4 to S1.MergedSegments with different MergedInto values:
+	//   - bProven:     MergedInto = "<s1>#001" (positively <= anchor #002 -> REACHABLE)
+	//   - bEmptyMeta:  MergedInto = ""          (missing metadata -> UNREACHABLE)
+	//   - bUnparse:    MergedInto = "<s1>"      (no #seq -> UNREACHABLE)
+	//   - bCrossSeg:   MergedInto = "other#001" (wrong segment -> UNREACHABLE)
+	//   - bAfterFork:  MergedInto = "<s1>#003"  (> anchor #002 -> UNREACHABLE)
+	msgAnchor, _ := eng.SendSegmentMessage(context.Background(), owner, model.SegmentMessageRequest{
+		SegmentID: s1.SegmentID,
+		Text:      "Fork anchor #002",
+		Speaker:   model.SpeakerMaster,
+	})
+	makeSealedBranch := func(segID, mergedInto string) model.SegmentNode {
+		n, err := eng.store.SaveSegmentNode(model.SegmentNode{
+			SegmentID:       segID,
+			Ref:             "branch/" + segID,
+			Role:            model.SegmentRoleBranch,
+			Status:          model.SegmentStatusSealed,
+			ParentSegmentID: s1.SegmentID,
+			MergedInto:      mergedInto,
+			WorkspaceID:     "ws-empty",
+			Handoff:         &model.SegmentHandoff{SegmentID: segID, Source: "core-checkpoint", Summary: "sealed " + segID},
+		})
+		if err != nil {
+			t.Fatalf("SaveSegmentNode(%s): %v", segID, err)
+		}
+		return n
+	}
+	bProven := makeSealedBranch("seg-b-proven", s1.SegmentID+"#001")
+	bEmptyMeta := makeSealedBranch("seg-b-emptymeta", "")
+	bUnparse := makeSealedBranch("seg-b-unparse", s1.SegmentID)
+	bCrossSeg := makeSealedBranch("seg-b-crossseg", "seg-other#001")
+	bAfterFork := makeSealedBranch("seg-b-afterfork", s1.SegmentID+"#003")
+
+	s1Reloaded, _, _ := eng.store.GetSegmentNode(s1.SegmentID)
+	s1Reloaded.MergedSegments = append(s1Reloaded.MergedSegments,
+		bProven.SegmentID,
+		bEmptyMeta.SegmentID,
+		bUnparse.SegmentID,
+		bCrossSeg.SegmentID,
+		bAfterFork.SegmentID,
+	)
+	if _, err := eng.store.SaveSegmentNode(s1Reloaded); err != nil {
+		t.Fatalf("SaveSegmentNode(s1): %v", err)
+	}
+	childBounded, _, execErr := eng.ForkSegmentWithGrant(context.Background(), owner, model.SegmentForkRequest{
+		ParentSegmentID: s1.SegmentID,
+		Role:            model.SegmentRoleTask,
+		WorkspaceID:     "ws-empty",
+		ForkFromMsgID:   msgAnchor.Message.ID, // #002
+		Brief:           "Bounded fork for merge-metadata fail-closed test",
+	})
+	if execErr != nil {
+		t.Fatalf("ForkSegmentWithGrant: %v", execErr)
+	}
+	reach, err := eng.store.ComputeSegmentReachability(childBounded.Segment.SegmentID)
+	if err != nil {
+		t.Fatalf("ComputeSegmentReachability: %v", err)
+	}
+	if _, ok := reach[bProven.SegmentID]; !ok {
+		t.Fatalf("expected positively proven pre-anchor merge %s to be reachable", bProven.SegmentID)
+	}
+	for _, blocked := range []string{bEmptyMeta.SegmentID, bUnparse.SegmentID, bCrossSeg.SegmentID, bAfterFork.SegmentID} {
+		if _, leaked := reach[blocked]; leaked {
+			t.Fatalf("bounded parent must fail closed and exclude %s from reachability, got reach=%v", blocked, reach)
+		}
+	}
+
+	// 4. Atomic ExpectedControlVersion inside AcceptPresentationRevisionProposal & RollbackPresentationRevision.
+	prop, err := eng.ProposePresentationRevision(owner, ProposePresentationRevisionRequest{
+		DefinitionID:   emptyView.Definition.DefinitionID,
+		ProposedLayout: buildGV04TaskTableLayout("Empty Reordered", []string{"failure_reason", "id"}, 10, false),
+		ChangeSummary:  "reorder",
+	})
+	if err != nil {
+		t.Fatalf("ProposePresentationRevision: %v", err)
+	}
+	wrongCtrlVer := int64(999)
+	if _, err := eng.AcceptPresentationRevisionProposal(owner, AcceptPresentationProposalRequest{
+		ProposalID:             prop.ProposalID,
+		ExpectedPointerVersion: 1,
+		ExpectedControlVersion: &wrongCtrlVer,
+		ViewerSegmentID:        s1.SegmentID,
+	}); !errors.Is(err, ErrViewRefControlConflict) {
+		t.Fatalf("expected ErrViewRefControlConflict on stale ExpectedControlVersion in accept, got %v", err)
+	}
+	// Proposal must still be pending and PointerVersion still 1!
+	if ptrNow, _, _ := eng.store.GetGeneratedViewActivePointer(emptyView.Definition.DefinitionID); ptrNow.PointerVersion != 1 {
+		t.Fatalf("failed control check mutated pointer version: %+v", ptrNow)
+	}
+	// Accept with matching control version succeeds!
+	s1Latest, s1Br, _ := eng.store.ResolveSegmentOrRef(s1.SegmentID)
+	curCtrl := segmentControlVersion(s1Br, s1Latest)
+	if _, err := eng.AcceptPresentationRevisionProposal(owner, AcceptPresentationProposalRequest{
+		ProposalID:             prop.ProposalID,
+		ExpectedPointerVersion: 1,
+		ExpectedControlVersion: &curCtrl,
+		ViewerSegmentID:        s1.SegmentID,
+	}); err != nil {
+		t.Fatalf("AcceptPresentationRevisionProposal with matching control version: %v", err)
+	}
+	// Rollback with stale ExpectedControlVersion fails atomically!
+	if _, err := eng.RollbackPresentationRevision(owner, RollbackPresentationRequest{
+		DefinitionID:           emptyView.Definition.DefinitionID,
+		TargetRevision:         1,
+		ExpectedPointerVersion: 2,
+		ExpectedControlVersion: &wrongCtrlVer,
+		ViewerSegmentID:        s1.SegmentID,
+	}); !errors.Is(err, ErrViewRefControlConflict) {
+		t.Fatalf("expected ErrViewRefControlConflict on stale ExpectedControlVersion in rollback, got %v", err)
+	}
+	// Rollback with matching control version succeeds!
+	if rolled, err := eng.RollbackPresentationRevision(owner, RollbackPresentationRequest{
+		DefinitionID:           emptyView.Definition.DefinitionID,
+		TargetRevision:         1,
+		ExpectedPointerVersion: 2,
+		ExpectedControlVersion: &curCtrl,
+		ViewerSegmentID:        s1.SegmentID,
+	}); err != nil || rolled.ActivePresentationRev != 1 {
+		t.Fatalf("RollbackPresentationRevision with matching control version: err=%v ptr=%+v", err, rolled)
+	}
+}
+
 // Compile-time check that fakeACPFactory satisfies acpclient.SessionRunner factory signature.
 var _ func() acpclient.SessionRunner = (*fakeACPFactory)(nil).New
