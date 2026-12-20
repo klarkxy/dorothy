@@ -149,6 +149,26 @@ func (e *Engine) SendSegmentMessage(
 			if pErr != nil {
 				return model.SegmentMessageResponse{}, translateStorageError(pErr)
 			}
+			// Reset legacy SegmentState counters for newly forked main head S2 and detach
+			// any live deliverTurn main ACP client onto S1's background slot so a subsequent
+			// foreground turn on S2 starts cleanly without contending on S1's process.
+			if newBr.Ref == "main" {
+				_, _ = e.updateSegmentState(func(st *model.SegmentState) {
+					st.SegmentID = newHead.SegmentID
+					st.ACPSessionID = ""
+					st.TurnCount = 0
+					st.EstimatedTokens = 0
+					st.NeedsRotation = false
+					st.RotationReason = ""
+					st.TurnPhase = model.TurnPhaseIdle
+				})
+				e.detachMainForegroundToBackgroundSlot(demoted.SegmentID)
+			}
+			// P3-02 (D146, D163): Atomically transfer S1's active foreground turn lease
+			// into the background ledger (draining if bg slots are full), demote any
+			// S1-pinned queued foreground waiters, and rebind FollowBranchHead master waiters
+			// to newHead so S2 immediately acquires the reserved foreground slot.
+			e.Concurrency().DemoteForegroundToBackgroundWithNewHead(demoted.SegmentID, newHead.SegmentID)
 			preempted = true
 			demotedID = demoted.SegmentID
 			newFGID = newHead.SegmentID
@@ -188,7 +208,9 @@ func (e *Engine) SendSegmentMessage(
 		case model.TurnPhaseStreamingDebounce:
 			// Pure text just started without tool side effects: debounce-cancel in-flight
 			// output on the same segment without triggering a passive fork storm (D163).
-			_, _ = e.cancelSegmentSlotTurn(node.SegmentID)
+			if cancelled, _ := e.cancelSegmentSlotTurn(node.SegmentID); !cancelled && e.currentSegmentID() == node.SegmentID {
+				e.cancelCurrentTurn()
+			}
 		}
 	}
 
@@ -711,8 +733,9 @@ func (e *Engine) CancelSegment(caller model.CallerIdentity, req model.SegmentCon
 	if err != nil {
 		return model.SegmentControlResponse{}, translateStorageError(err)
 	}
+	e.CancelSegmentQueuedTurns(node.SegmentID)
 	_, _ = e.cancelSegmentSlotTurn(node.SegmentID)
-	_ = e.closeSegmentSlot(node.SegmentID)
+	_ = e.closeSegmentSlotWithReason(node.SegmentID, ReleaseReasonCancelled)
 	if e.auth != nil {
 		e.auth.SealSegment(node.SegmentID)
 	}
