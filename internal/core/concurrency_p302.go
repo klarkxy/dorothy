@@ -158,18 +158,19 @@ func NormalizeConcurrencyConfig(in ConcurrencyConfig) ConcurrencyConfig {
 
 // TurnAcquireRequest describes a segment inference turn requesting a concurrency slot.
 type TurnAcquireRequest struct {
-	QueueID     string
-	RefID       string // optional message ID or external correlation key for cancellation
-	SegmentID   string
-	BranchRef   string
-	TaskID      string
-	Harness     model.HarnessKind
-	SlotClass   TurnSlotClass
-	WakeupRole  model.WakeupRole
-	EventSource string
-	Priority    int
-	AllowQueue  bool
-	OnQueued    func(QueuedTurnInfo)
+	QueueID          string
+	RefID            string // optional message ID or external correlation key for cancellation
+	SegmentID        string
+	BranchRef        string
+	TaskID           string
+	Harness          model.HarnessKind
+	SlotClass        TurnSlotClass
+	WakeupRole       model.WakeupRole
+	EventSource      string
+	Priority         int
+	AllowQueue       bool
+	FollowBranchHead bool // when true (e.g. main deliverTurn), follows HEAD(main) across D163 demotion
+	OnQueued         func(QueuedTurnInfo)
 }
 
 // ActiveTurnInfo describes one currently active inference turn lease.
@@ -417,15 +418,18 @@ type queuedTurnEntry struct {
 // interactive capacity, D163 foreground-to-background draining demotion, priority+aging
 // background scheduling, dream deferral, and per-harness concurrency limits (D146, V3-02).
 type ConcurrencyManager struct {
-	mu          sync.Mutex
-	nowFn       func() time.Time
-	cfg         ConcurrencyConfig
-	closed      bool
-	nextSeq     uint64
-	active      map[string]*TurnLease
-	queued      []*queuedTurnEntry
-	metrics     ConcurrencyMetrics
-	onSlotFreed func()
+	mu           sync.Mutex
+	reapMu       sync.Mutex
+	nowFn        func() time.Time
+	cfg          ConcurrencyConfig
+	closed       bool
+	nextSeq      uint64
+	active       map[string]*TurnLease
+	queued       []*queuedTurnEntry
+	metrics      ConcurrencyMetrics
+	onSlotFreed  func()
+	dreamRunner  acpclient.SessionRunner
+	dreamHarness model.HarnessKind
 }
 
 func newConcurrencyManager(cfg ConcurrencyConfig, nowFn func() time.Time) *ConcurrencyManager {
@@ -468,6 +472,13 @@ func (cm *ConcurrencyManager) SetOnSlotFreed(fn func()) {
 // be admitted without waiting (used by turnWorkerLoop to avoid head-of-line blocking
 // foreground master turns behind background-only work).
 func (cm *ConcurrencyManager) CanAdmitBackground(harness model.HarnessKind) bool {
+	return cm.CanAdmitBackgroundForSegment("", harness)
+}
+
+// CanAdmitBackgroundForSegment reports whether a background turn targeting segmentID and
+// harness can currently be admitted without waiting (checking segment-busy as well as
+// background slots and harness cap so turnWorkerLoop never busy-loops on a busy segment).
+func (cm *ConcurrencyManager) CanAdmitBackgroundForSegment(segmentID string, harness model.HarnessKind) bool {
 	if cm == nil {
 		return true
 	}
@@ -477,12 +488,34 @@ func (cm *ConcurrencyManager) CanAdmitBackground(harness model.HarnessKind) bool
 		return false
 	}
 	admitted, _, _, _, _ := cm.canAdmitLocked(TurnAcquireRequest{
+		SegmentID:   strings.TrimSpace(segmentID),
 		Harness:     harness,
 		SlotClass:   TurnSlotBackground,
 		WakeupRole:  model.WakeupRoleNonHuman,
 		EventSource: "reminder",
 	}, cm.now())
 	return admitted
+}
+
+// SetActiveDreamRunner registers or clears the live short-lived ACP runner used by
+// TriggerDream so resident process snapshots account for it accurately.
+func (cm *ConcurrencyManager) SetActiveDreamRunner(runner acpclient.SessionRunner, harness model.HarnessKind) {
+	if cm == nil {
+		return
+	}
+	cm.mu.Lock()
+	cm.dreamRunner = runner
+	cm.dreamHarness = harness
+	cm.mu.Unlock()
+}
+
+func (cm *ConcurrencyManager) activeDreamRunner() (acpclient.SessionRunner, model.HarnessKind) {
+	if cm == nil {
+		return nil, ""
+	}
+	cm.mu.Lock()
+	defer cm.mu.Unlock()
+	return cm.dreamRunner, cm.dreamHarness
 }
 
 // SetConfig updates the concurrency limits and immediately dispatches any newly eligible queued turns.
@@ -672,14 +705,20 @@ func (cm *ConcurrencyManager) AcquireTurnSlot(ctx context.Context, req TurnAcqui
 			lease.Release(ReleaseReasonCancelled)
 			return nil, ctx.Err()
 		}
-		if !entry.cancelled {
-			entry.cancelled = true
-			entry.cancelErr = ctx.Err()
-			cm.removeQueuedLocked(entry.queueID)
-			cm.metrics.QueuedCancelledBeforeRun++
-			cm.metrics.LastUpdatedAt = cm.now()
-			close(entry.ready)
+		if entry.cancelled {
+			cancelErr := entry.cancelErr
+			cm.mu.Unlock()
+			if cancelErr != nil {
+				return nil, cancelErr
+			}
+			return nil, ErrTurnQueueCancelled
 		}
+		entry.cancelled = true
+		entry.cancelErr = ctx.Err()
+		cm.removeQueuedLocked(entry.queueID)
+		cm.metrics.QueuedCancelledBeforeRun++
+		cm.metrics.LastUpdatedAt = cm.now()
+		close(entry.ready)
 		cm.mu.Unlock()
 		return nil, ctx.Err()
 	}
@@ -721,17 +760,25 @@ func (cm *ConcurrencyManager) ShouldDeferDream() bool {
 
 // DemoteForegroundToBackground atomically transfers an active foreground segment's
 // turn lease into the background ledger without interrupting its in-flight turn (D163, D146).
-// If background slots are already at capacity, background enters controlled draining
-// (bgActive == MaxBackgroundActiveTurns + 1), blocking new background/dream admissions
-// while immediately freeing the reserved foreground slot for the newly forked HEAD(main).
+// Segment-pinned queued foreground waiters for segmentID are also demoted to background
+// so they cannot steal the reserved foreground slot from the new HEAD(main); queued
+// head-following master turns (FollowBranchHead) are unbound/rebound to follow the new head.
 func (cm *ConcurrencyManager) DemoteForegroundToBackground(segmentID string) bool {
+	return cm.DemoteForegroundToBackgroundWithNewHead(segmentID, "")
+}
+
+// DemoteForegroundToBackgroundWithNewHead performs D163 demotion of oldSegmentID while
+// rebinding any queued FollowBranchHead foreground master turns to newHeadSegmentID so
+// they immediately acquire the freed foreground slot without stalling on oldSegmentID.
+func (cm *ConcurrencyManager) DemoteForegroundToBackgroundWithNewHead(oldSegmentID, newHeadSegmentID string) bool {
 	if cm == nil {
 		return false
 	}
-	segID := strings.TrimSpace(segmentID)
+	segID := strings.TrimSpace(oldSegmentID)
 	if segID == "" {
 		return false
 	}
+	newHead := strings.TrimSpace(newHeadSegmentID)
 
 	cm.mu.Lock()
 	defer cm.mu.Unlock()
@@ -749,13 +796,39 @@ func (cm *ConcurrencyManager) DemoteForegroundToBackground(segmentID string) boo
 		}
 		lease.mu.Unlock()
 	}
-	if !demotedAny {
+
+	// Update queued foreground entries targeting oldSegmentID:
+	//  - FollowBranchHead entries (e.g. main deliverTurn) follow HEAD(main) -> rebind to newHead.
+	//  - Segment-pinned entries targeting oldSegmentID demote to background so they never
+	//    steal the reserved foreground slot from new HEAD(main).
+	updatedQueued := false
+	for _, entry := range cm.queued {
+		if entry == nil || entry.cancelled || entry.granted != nil {
+			continue
+		}
+		if entry.req.SegmentID == segID && entry.req.SlotClass == TurnSlotForeground {
+			if entry.req.FollowBranchHead {
+				entry.req.SegmentID = newHead
+			} else {
+				entry.req.SlotClass = TurnSlotBackground
+				entry.req.WakeupRole = model.WakeupRoleNonHuman
+				if entry.req.Priority == PriorityUrgent {
+					entry.req.Priority = PriorityNormal
+				}
+			}
+			updatedQueued = true
+		}
+	}
+
+	if !demotedAny && !updatedQueued {
 		return false
 	}
-	cm.metrics.ForegroundDemotions++
-	cm.updatePeaksLocked(cm.now())
+	if demotedAny {
+		cm.metrics.ForegroundDemotions++
+		cm.updatePeaksLocked(cm.now())
+	}
 	cm.dispatchLocked()
-	return true
+	return demotedAny
 }
 
 // CancelQueuedTurn removes a waiting item from the queue before it can ever start.
@@ -1641,7 +1714,11 @@ func (s *SubmittedSegmentTurn) Cancel() {
 		return
 	}
 	if s.engine != nil && s.queueID != "" {
-		s.engine.CancelQueuedTurn(s.queueID)
+		if s.engine.CancelQueuedTurn(s.queueID) {
+			// Cancelled cleanly while still queued: skip cancelFn() so AcquireTurnSlot
+			// wakes deterministically on entry.ready with ErrTurnQueueCancelled (no select race).
+			return
+		}
 	}
 	if s.cancelFn != nil {
 		s.cancelFn()
@@ -2019,6 +2096,20 @@ func (e *Engine) collectResidentProcesses() (activeCount int, idleCount int, inf
 		}
 	}
 
+	if dreamClient, dreamHarness := e.Concurrency().activeDreamRunner(); dreamClient != nil && dreamClient.Alive() {
+		if _, exists := byClient[dreamClient]; !exists {
+			byClient[dreamClient] = &procRec{
+				inFlight: true,
+				info: ResidentProcessInfo{
+					SegmentID: "dream",
+					Harness:   dreamHarness,
+					InFlight:  true,
+					Idle:      false,
+				},
+			}
+		}
+	}
+
 	infos = make([]ResidentProcessInfo, 0, len(byClient))
 	for _, rec := range byClient {
 		if rec.inFlight {
@@ -2052,8 +2143,12 @@ func (e *Engine) reapIdleSegmentSlotsInternal(now time.Time, checkTimeout bool) 
 	if e == nil || e.standalone {
 		return 0
 	}
+	cm := e.Concurrency()
+	cm.reapMu.Lock()
+	defer cm.reapMu.Unlock()
+
 	appCfg := e.getConfig()
-	concCfg := e.ConcurrencyConfig()
+	concCfg := cm.Config()
 	idleTimeout := time.Duration(appCfg.IdleReapMinutes) * time.Minute
 
 	e.slotsMu.RLock()

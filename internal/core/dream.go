@@ -193,6 +193,8 @@ func (e *Engine) TriggerDream(ctx context.Context, force bool) (model.DreamTrigg
 	}); err != nil {
 		return recordFailure(fmt.Errorf("core: start dream acp runner: %w", err))
 	}
+	e.Concurrency().SetActiveDreamRunner(runner, cfg.Harness.Kind)
+	defer e.Concurrency().SetActiveDreamRunner(nil, "")
 
 	sessionID, err := runner.NewSession(dreamCtx, dreamDir, cfg.Harness.Model, cfg.Harness.Effort)
 	if err != nil {
