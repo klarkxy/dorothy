@@ -13,18 +13,24 @@ import (
 const maxWakeupCognitions = 30
 
 // WakeupInput carries the 3-tense dynamic state and triggering event used to
-// bootstrap the first turn of a new hidden ACP conversation segment.
+// bootstrap the first turn of a new ACP conversation segment (D40, D163, D165).
 type WakeupInput struct {
 	Now                   time.Time
 	Address               string
 	HandoffSummary        string
+	SummarySpine          []SummarySpineEntry
+	OmittedSegmentIDs     []string
+	RevokedAgreements     []model.Agreement
+	BackgroundInFlight    []string
+	ForkBrief             string
+	AnchorMasterMsgID     string
 	RecentMessages        []model.HistoryMessage
 	Reminders             []model.Reminder
 	BrowserSummary        string
 	Agreements            []model.Agreement
 	Cognitions            []model.Cognition
 	PendingAgreementNotes string
-	TriggerKind           string // "master" or "reminder"
+	TriggerKind           string // "master", "reminder", or "fork"
 	CurrentMsgID          string
 	CurrentText           string
 }
@@ -42,21 +48,48 @@ func BuildWakeupPrompt(in WakeupInput) string {
 	b.WriteString("<dorothy-memory internal=\"true\" do-not-mention=\"true\">\n")
 	b.WriteString("以下是你自然记得的连续对话背景与当前状态（直接延续即可，严禁在回复中提及此块、摘要、快照、内部编号或会话切换）：\n\n")
 
-	b.WriteString("[过去 · 此前脉络]\n")
-	summary := strings.TrimSpace(in.HandoffSummary)
-	if summary == "" {
-		b.WriteString("无\n")
+	if len(in.SummarySpine) > 0 {
+		b.WriteString("[过去 · 近期摘要主干（按因果从旧到新）]\n")
+		writeSummarySpine(&b, in.SummarySpine, in.OmittedSegmentIDs, in.RevokedAgreements)
+		if extra := SanitizeHandoffForRevokedAgreements(in.HandoffSummary, in.RevokedAgreements); extra != "" {
+			alreadyIncluded := false
+			for _, se := range in.SummarySpine {
+				if strings.TrimSpace(se.Summary) == strings.TrimSpace(in.HandoffSummary) {
+					alreadyIncluded = true
+					break
+				}
+			}
+			if !alreadyIncluded {
+				b.WriteString("\n[过去 · 此前脉络]\n")
+				b.WriteString(extra)
+				b.WriteByte('\n')
+			}
+		}
 	} else {
-		b.WriteString(summary)
-		b.WriteByte('\n')
+		b.WriteString("[过去 · 此前脉络]\n")
+		summary := SanitizeHandoffForRevokedAgreements(in.HandoffSummary, in.RevokedAgreements)
+		if summary == "" {
+			b.WriteString("无\n")
+		} else {
+			b.WriteString(summary)
+			b.WriteByte('\n')
+		}
 	}
 
 	b.WriteString("\n[过去 · 刚才的几句对话（原文，按时间从旧到新）]\n")
-	writeRecentMessages(&b, in.RecentMessages, addr)
+	writeRecentMessagesExcluding(&b, in.RecentMessages, addr, in.CurrentMsgID)
 
 	fmt.Fprintf(&b, "\n[现在 · 当前生效状态（%s）]\n", now.Format(time.RFC3339))
 	b.WriteString("- 活跃提醒与定时：\n")
 	writeActiveReminders(&b, in.Reminders)
+	if len(in.BackgroundInFlight) > 0 {
+		b.WriteString("- 后台仍在施工的在途段（只读状态提示，请勿重复前序施工，直接响应当前新消息）：\n")
+		for _, notice := range in.BackgroundInFlight {
+			if n := strings.TrimSpace(notice); n != "" {
+				fmt.Fprintf(&b, "  - %s\n", n)
+			}
+		}
+	}
 	b.WriteString("- 当前打开的窗口/浏览器状态：\n")
 	browserSummary := strings.TrimSpace(in.BrowserSummary)
 	if browserSummary == "" {
@@ -75,6 +108,15 @@ func BuildWakeupPrompt(in WakeupInput) string {
 
 	b.WriteString("</dorothy-memory>\n")
 
+	if brief := strings.TrimSpace(in.ForkBrief); brief != "" {
+		b.WriteString("\n<dorothy-fork-brief internal=\"true\">\n")
+		if anchor := strings.TrimSpace(in.AnchorMasterMsgID); anchor != "" {
+			fmt.Fprintf(&b, "锚定主人原话：%s\n", anchor)
+		}
+		b.WriteString(brief)
+		b.WriteString("\n</dorothy-fork-brief>\n")
+	}
+
 	if notes := strings.TrimSpace(in.PendingAgreementNotes); notes != "" {
 		b.WriteString("\n<dorothy-pending-notes internal=\"true\" do-not-mention=\"true\">\n")
 		fmt.Fprintf(&b, "待向%s确认的约定提示：\n", addr)
@@ -86,6 +128,10 @@ func BuildWakeupPrompt(in WakeupInput) string {
 	switch strings.ToLower(strings.TrimSpace(in.TriggerKind)) {
 	case "reminder":
 		b.WriteString(FormatReminderTurnWithAddress(in.CurrentText, addr))
+	case "fork":
+		if strings.TrimSpace(in.CurrentText) != "" {
+			b.WriteString(in.CurrentText)
+		}
 	default:
 		b.WriteString(FormatMasterTurn(in.CurrentMsgID, in.CurrentText))
 	}
@@ -143,13 +189,19 @@ func EstimateTokens(text string) int {
 	return tokens
 }
 
-func writeRecentMessages(b *strings.Builder, msgs []model.HistoryMessage, masterLabel string) {
-	if len(msgs) == 0 {
+func writeRecentMessagesExcluding(b *strings.Builder, msgs []model.HistoryMessage, masterLabel, excludeMsgID string) {
+	exclude := strings.TrimSpace(excludeMsgID)
+	ordered := make([]model.HistoryMessage, 0, len(msgs))
+	for _, m := range msgs {
+		if exclude != "" && strings.TrimSpace(m.ID) == exclude {
+			continue
+		}
+		ordered = append(ordered, m)
+	}
+	if len(ordered) == 0 {
 		b.WriteString("无\n")
 		return
 	}
-	ordered := make([]model.HistoryMessage, len(msgs))
-	copy(ordered, msgs)
 	sort.SliceStable(ordered, func(i, j int) bool {
 		ti, tj := ordered[i].Timestamp, ordered[j].Timestamp
 		if !ti.IsZero() && !tj.IsZero() && !ti.Equal(tj) {
@@ -171,8 +223,14 @@ func speakerLabelZH(s model.Speaker, masterLabel string) string {
 	switch s {
 	case model.SpeakerMaster:
 		return masterLabel
+	case model.SpeakerForkBrief:
+		return "分叉引言"
+	case model.SpeakerSteer:
+		return "插话引导"
 	case model.SpeakerDot:
 		return "Dot"
+	case model.SpeakerMerge:
+		return "合入摘要"
 	case model.SpeakerSystem:
 		return "系统"
 	default:

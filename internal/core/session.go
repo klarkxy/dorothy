@@ -23,47 +23,27 @@ const (
 	turnDebounceRuneThreshold = 256
 )
 
-// needsRotationBeforeDelivery evaluates D40 pre-delivery rotation conditions:
-// initial session, explicit NeedsRotation flag, harness/model mismatch,
-// calendar day rollover, or idle expiry above token threshold.
+// needsRotationBeforeDelivery evaluates P2-09/D160 pre-delivery rotation conditions:
+// initial session, explicit NeedsRotation flag, harness/model mismatch, hard budget
+// overflow for incoming text, soft token watermark, turn limit, or idle+min-tokens expiry.
+// Calendar day rollover and cache state never force rotation on their own (V2-62, V2-63).
 func needsRotationBeforeDelivery(seg model.SegmentState, cfg model.AppConfig, now time.Time) (bool, string) {
-	if strings.TrimSpace(seg.SegmentID) == "" {
-		return true, "initial_session"
-	}
-	if seg.NeedsRotation {
-		reason := strings.TrimSpace(seg.RotationReason)
-		if reason == "" {
-			reason = "needs_rotation"
-		}
-		return true, reason
-	}
-	if strings.TrimSpace(seg.ACPSessionID) == "" {
-		reason := strings.TrimSpace(seg.RotationReason)
-		if reason == "" {
-			reason = "initial_session"
-		}
-		return true, reason
-	}
-	if seg.Harness != "" && seg.Harness != cfg.Harness.Kind {
-		return true, "harness_switched"
-	}
-	if cfg.Harness.Model != "" && seg.Model != "" && seg.Model != cfg.Harness.Model {
-		return true, "model_switched"
-	}
-	if !seg.LastReplyAt.IsZero() {
-		lastLocal := seg.LastReplyAt.In(now.Location())
-		y1, m1, d1 := lastLocal.Date()
-		y2, m2, d2 := now.Date()
-		if (y1 != y2 || m1 != m2 || d1 != d2) && lastLocal.Before(now) {
-			return true, "day_rollover"
-		}
-		if cfg.Rotation.IdleMinutes > 0 &&
-			now.Sub(seg.LastReplyAt) >= time.Duration(cfg.Rotation.IdleMinutes)*time.Minute &&
-			seg.EstimatedTokens >= cfg.Rotation.IdleMinTokens {
-			return true, "idle_expired"
-		}
-	}
-	return false, ""
+	dec := EvaluateSegmentRotation(RotationEvalInput{
+		Seg: seg,
+		Cfg: cfg,
+		Now: now,
+	})
+	return dec.ShouldRotate, dec.Reason
+}
+
+func needsRotationBeforeDeliveryWithInput(seg model.SegmentState, cfg model.AppConfig, now time.Time, incomingTokens int) (bool, string) {
+	dec := EvaluateSegmentRotation(RotationEvalInput{
+		Seg:            seg,
+		Cfg:            cfg,
+		Now:            now,
+		IncomingTokens: incomingTokens,
+	})
+	return dec.ShouldRotate, dec.Reason
 }
 
 // deliverTurn executes a single master message or proactive reminder turn on
@@ -112,7 +92,8 @@ func (e *Engine) deliverTurn(ctx context.Context, triggerKind, msgID, text strin
 		return fmt.Errorf("%w: %s", ErrModelPolicyBlocked, preDec.Reason)
 	}
 
-	shouldRotate, reason := needsRotationBeforeDelivery(seg, cfg, now)
+	incomingTokens := persona.EstimateTokens(text)
+	shouldRotate, reason := needsRotationBeforeDeliveryWithInput(seg, cfg, now, incomingTokens)
 	isFreshSegment := false
 
 	// Branch 1: Attempt to reuse or D39-restore the existing ACP session.
@@ -136,7 +117,14 @@ func (e *Engine) deliverTurn(ctx context.Context, triggerKind, msgID, text strin
 				}
 				return startErr
 			}
-			_, restoreErr := client.RestoreSession(ctx, seg.ACPSessionID, cfg.WorkspaceDir, cfg.Harness.Model, cfg.Harness.Effort)
+			// V2-64: Only call RestoreSession if the driver advertises CanResume or CanLoad.
+			caps := client.Capabilities()
+			var restoreErr error
+			if !caps.CanResume && !caps.CanLoad {
+				restoreErr = acpclient.ErrRestoreUnsupported
+			} else {
+				_, restoreErr = client.RestoreSession(ctx, seg.ACPSessionID, cfg.WorkspaceDir, cfg.Harness.Model, cfg.Harness.Effort)
+			}
 			if e.driverEpoch.Load() != turnEpoch {
 				if seg.SegmentID != "" && e.auth != nil {
 					e.auth.RevokeAttempt(seg.SegmentID, "")
@@ -172,29 +160,36 @@ func (e *Engine) deliverTurn(ctx context.Context, triggerKind, msgID, text strin
 		return errStaleBeforeDispatch
 	}
 
-	// Branch 2: Rotate into a fresh ACP segment with 3-tense wakeup (or bind ACP session
-	// directly onto the pre-seeded initial root segment on the very first turn).
+	// Branch 2: Rotate into a fresh ACP segment with 3-tense wakeup and D165 Summary Spine
+	// (or bind ACP session directly onto a pre-seeded 0-turn head such as initial boot or rotate_merge join head).
 	if shouldRotate {
 		prevSegID := strings.TrimSpace(seg.SegmentID)
-		isInitialBoot := prevSegID != "" && strings.TrimSpace(seg.ACPSessionID) == "" && seg.TurnCount == 0 && !seg.NeedsRotation
+		adoptingEmptyHead := prevSegID != "" && strings.TrimSpace(seg.ACPSessionID) == "" && seg.TurnCount == 0 && !seg.NeedsRotation
 		handoff := seg.HandoffSummary
+		handoffSource := "core-checkpoint"
 		if e.acpClient != nil && e.acpClient.Alive() && seg.ACPSessionID != "" && seg.TurnCount > 0 {
 			oldHarness := firstNonEmptyHarness(seg.ActualHarness, seg.Harness, cfg.Harness.Kind)
 			oldModel := firstNonEmptyString(seg.ActualModel, seg.Model)
 			if e.CanUseModelForHandoff(string(oldHarness), oldModel) {
 				if fresh, hErr := e.generateHandoffLocked(ctx, seg.ACPSessionID); hErr == nil && strings.TrimSpace(fresh) != "" {
 					handoff = strings.TrimSpace(fresh)
+					handoffSource = "model-cached"
 				}
 			} else {
-				// P2-08 (D160, V2-59): Old model revoked or unavailable — skip model-cached
+				// P2-08/D160 (V2-59): Old model revoked or unavailable — skip model-cached
 				// summary completely (zero new requests) and fall back to core-checkpoint!
 				handoff = BuildCoreCheckpointSummary(seg, nil, reason)
+				handoffSource = "core-checkpoint"
 			}
+		}
+		if prevSegID != "" && !adoptingEmptyHead && strings.TrimSpace(handoff) == "" {
+			handoff = BuildCoreCheckpointSummary(seg, nil, reason)
+			handoffSource = "core-checkpoint"
 		}
 
 		// Revoke active attempt credentials on prevSegID before closing the old process,
 		// deferring irreversible SealSegment until newSegID is durably committed.
-		if !isInitialBoot && prevSegID != "" && e.auth != nil {
+		if !adoptingEmptyHead && prevSegID != "" && e.auth != nil {
 			e.auth.RevokeAttempt(prevSegID, "")
 		}
 		_ = e.closeACPClientLocked()
@@ -203,11 +198,17 @@ func (e *Engine) deliverTurn(ctx context.Context, triggerKind, msgID, text strin
 			return errStaleBeforeDispatch
 		}
 
+		// On the very first turn of an empty workspace or after a rotate_merge join head,
+		// adopt the already-allocated active main head without double-rotating or sealing it.
 		var newSegID string
-		if isInitialBoot {
+		if adoptingEmptyHead {
 			newSegID = prevSegID
-			prevSegID = ""
-		} else {
+		} else if prevSegID == "" {
+			if mainBr, okMain, bErr := e.store.GetBranch("main"); bErr == nil && okMain && strings.TrimSpace(mainBr.HeadSegmentID) != "" {
+				newSegID = strings.TrimSpace(mainBr.HeadSegmentID)
+			}
+		}
+		if newSegID == "" {
 			var idErr error
 			newSegID, idErr = e.store.NextSegmentID()
 			if idErr != nil {
@@ -309,52 +310,62 @@ func (e *Engine) deliverTurn(ctx context.Context, triggerKind, msgID, text strin
 		if prevSegID != "" && prevSegID != newSegID && e.auth != nil {
 			e.auth.SealSegment(prevSegID)
 		}
-		if newNode, sealedPrev, gErr := e.store.SyncMainRotationToSegmentGraph(
+		// Sync Segment DAG + per-segment Markdown archives & broadcast branch head advance (D160, D162).
+		var prevHandoff *model.SegmentHandoff
+		if prevSegID != "" && prevSegID != newSegID {
+			prevHandoff = &model.SegmentHandoff{
+				SegmentID:        prevSegID,
+				Source:           handoffSource,
+				Summary:          handoff,
+				AgreementVersion: e.store.AgreementVersion(),
+				CreatedAt:        now.UTC(),
+			}
+		}
+		sealedPrev, newDAGNode, _, branchChange, dagErr := e.store.AdvanceMainSegmentForRotationAtomic(
 			prevSegID,
 			newSegID,
-			newSessionID,
-			cfg.Harness.Kind,
-			cfg.Harness.Model,
-			cfg.WorkspaceDir,
-			handoff,
-			now.UTC(),
-		); gErr == nil {
+			prevHandoff,
+			model.SegmentNode{
+				Harness:          cfg.Harness.Kind,
+				Model:            cfg.Harness.Model,
+				ACPSessionID:     newSessionID,
+				WorkspaceDir:     cfg.WorkspaceDir,
+				AgreementVersion: e.store.AgreementVersion(),
+			},
+		)
+		if dagErr == nil {
 			if e.segDocs != nil {
-				if sealedPrev != nil && sealedPrev.Handoff != nil {
-					if pPath, wErr := e.segDocs.WriteSegmentHandoffAndSeal(*sealedPrev, *sealedPrev.Handoff); wErr == nil && pPath != "" {
+				if sealedPrev != nil && prevHandoff != nil {
+					if pPath, wErr := e.segDocs.WriteSegmentHandoffAndSeal(*sealedPrev, *prevHandoff); wErr == nil && pPath != "" {
 						_, _ = e.store.SetSegmentMarkdownPathAtomic(sealedPrev.SegmentID, pPath)
 					}
 				}
-				if nPath, docErr := e.segDocs.EnsureSegmentFile(newNode); docErr == nil && nPath != "" {
-					_, _ = e.store.SetSegmentMarkdownPathAtomic(newNode.SegmentID, nPath)
+				if nPath, docErr := e.segDocs.EnsureSegmentFile(newDAGNode); docErr == nil && nPath != "" && newDAGNode.MarkdownPath != nPath {
+					_, _ = e.store.SetSegmentMarkdownPathAtomic(newDAGNode.SegmentID, nPath)
 				}
 			}
-			if br, okBr, bErr := e.store.GetBranch("main"); bErr == nil && okBr {
-				change := model.BranchHeadChange{
-					BranchRef:    br.Ref,
-					OldSegmentID: prevSegID,
-					NewSegmentID: newSegID,
-					RefVersion:   br.RefVersion,
-					WorkspaceID:  br.WorkspaceID,
-					Reason:       reason,
+			if branchChange != nil {
+				chCopy := *branchChange
+				if strings.TrimSpace(reason) != "" {
+					chCopy.Reason = reason
 				}
 				e.broadcast(model.Event{
 					Kind:         model.EventBranchHeadChanged,
 					Timestamp:    e.now().UTC(),
-					BranchRef:    change.BranchRef,
-					SegmentID:    change.NewSegmentID,
-					RefVersion:   change.RefVersion,
-					WorkspaceID:  change.WorkspaceID,
-					BranchChange: &change,
+					BranchRef:    chCopy.BranchRef,
+					SegmentID:    chCopy.NewSegmentID,
+					RefVersion:   chCopy.RefVersion,
+					WorkspaceID:  chCopy.WorkspaceID,
+					BranchChange: &chCopy,
 				})
 			}
 		} else {
-			e.emitError(fmt.Sprintf("sync main rotation to segment graph (%s): %v", newSegID, gErr))
+			e.emitError(fmt.Sprintf("sync main rotation to segment graph (%s): %v", newSegID, dagErr))
 		}
 		isFreshSegment = true
 
 		// Record a segment divider only when rotating after at least one prior segment.
-		if prevSegID != "" && e.history != nil {
+		if prevSegID != "" && prevSegID != newSegID && e.history != nil {
 			if rotMsg, appendErr := e.history.AppendMessage(model.HistoryMessage{
 				Speaker:        model.SpeakerSystem,
 				Kind:           model.MessageKindSegment,
@@ -454,6 +465,7 @@ func (e *Engine) deliverTurn(ctx context.Context, triggerKind, msgID, text strin
 		reminders, _ := e.store.ListReminders(false)
 		dreamState, _ := e.store.GetDreamState()
 		recentMsgs := e.recentMessagesExcluding(cfg.Rotation.RecentTurns, msgID)
+		spineView, _ := e.BuildSummarySpineForSegment(seg.SegmentID, "main", persona.DefaultSpineMaxSegments, persona.DefaultSpineTokenBudget)
 		browserSummary := ""
 		if e.browser != nil {
 			browserSummary = e.browser.Summary()
@@ -463,6 +475,10 @@ func (e *Engine) deliverTurn(ctx context.Context, triggerKind, msgID, text strin
 			Now:                   now,
 			Address:               cfg.Address,
 			HandoffSummary:        seg.HandoffSummary,
+			SummarySpine:          spineView.Entries,
+			OmittedSegmentIDs:     spineView.OmittedSegmentIDs,
+			RevokedAgreements:     spineView.RevokedAgreements,
+			BackgroundInFlight:    spineView.BackgroundInFlight,
 			RecentMessages:        recentMsgs,
 			Reminders:             reminders,
 			BrowserSummary:        browserSummary,
@@ -812,7 +828,7 @@ func (e *Engine) deliverTurn(ctx context.Context, triggerKind, msgID, text strin
 		_ = e.store.ConfirmWriteIntent(intentKey, lastMsgID)
 	}
 
-	_, err = e.updateSegmentState(func(st *model.SegmentState) {
+	updatedSeg, err := e.updateSegmentState(func(st *model.SegmentState) {
 		if st.DriverEpoch > turnEpoch {
 			return
 		}
@@ -840,6 +856,20 @@ func (e *Engine) deliverTurn(ctx context.Context, triggerKind, msgID, text strin
 	if err != nil {
 		e.emitError(fmt.Sprintf("update segment state after turn: %v", err))
 		return err
+	}
+	if e.store != nil && updatedSeg.SegmentID != "" {
+		_, _ = e.store.UpdateSegmentCheckpointAtomic(updatedSeg.SegmentID, model.SegmentCheckpoint{
+			BranchRef:          "main",
+			SegmentID:          updatedSeg.SegmentID,
+			LastConfirmedMsgID: lastMsgID,
+			EstimatedTokens:    updatedSeg.EstimatedTokens,
+			AgreementVersion:   e.store.AgreementVersion(),
+			WorkspaceDir:       cfg.WorkspaceDir,
+			CacheState:         "warm",
+			LastRequestAt:      doneTime,
+			ToolSummaries:      toolsRun,
+			UpdatedAt:          doneTime,
+		})
 	}
 
 	e.setLastError("")
