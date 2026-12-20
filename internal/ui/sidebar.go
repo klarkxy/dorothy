@@ -77,13 +77,60 @@ func (d SideAppDescriptor) clone() SideAppDescriptor {
 
 // PinnedAppEntry records a pinned navigation shortcut and its ordering.
 // Pinning preserves only the shortcut metadata; it never starts a WebView,
-// background worker, polling loop, or Agent wake (V2-14, apps.md §3).
+// background worker, polling loop, or Agent wake (V2-14, apps.md §3, D169, GV-05).
 type PinnedAppEntry struct {
 	AppID    string
 	Title    string
 	Trust    AppTrustLevel
 	Origin   string
 	PinnedAt time.Time
+
+	// GV-05 durable GeneratedView pin metadata (zero-valued for regular apps).
+	// QueryRef and RuleRefs are strictly non-granting; no channel tokens,
+	// credentials, raw HTML, selections, sensitive inputs, or drafts are stored.
+	PinID             string                            `json:"pin_id,omitempty"`
+	WorkspaceID       string                            `json:"workspace_id,omitempty"`
+	DefinitionID      string                            `json:"definition_id,omitempty"`
+	PresentationRev   int64                             `json:"presentation_rev,omitempty"`
+	SnapshotID        string                            `json:"snapshot_id,omitempty"`
+	SourceKey         *model.GeneratedViewSourceKey     `json:"source_key,omitempty"`
+	Order             int                               `json:"order,omitempty"`
+	Version           int64                             `json:"version,omitempty"`
+	Capability        model.PinnedViewRefreshCapability `json:"capability,omitempty"`
+	DataTrust         model.GeneratedViewTrustLevel     `json:"data_trust,omitempty"`
+	ObservedAt        time.Time                         `json:"observed_at,omitempty"`
+	QueryRef          *model.PinnedViewQueryRef         `json:"query_ref,omitempty"`
+	RuleRefs          []model.PinnedViewRuleNavRef      `json:"rule_refs,omitempty"`
+	Preferences       *model.PinnedViewPreferences      `json:"preferences,omitempty"`
+	Availability      model.PinnedViewAvailability      `json:"availability,omitempty"`
+	UnavailableReason string                            `json:"unavailable_reason,omitempty"`
+	StatusLabel       string                            `json:"status_label,omitempty"`
+	Dormant           bool                              `json:"dormant,omitempty"`
+}
+
+// Clone returns a deep copy of PinnedAppEntry with non-granting invariants enforced.
+func (e PinnedAppEntry) Clone() PinnedAppEntry {
+	cp := e
+	if e.SourceKey != nil {
+		sk := *e.SourceKey
+		cp.SourceKey = &sk
+	}
+	if e.QueryRef != nil {
+		q := e.QueryRef.Clone()
+		cp.QueryRef = &q
+	}
+	if len(e.RuleRefs) > 0 {
+		cp.RuleRefs = make([]model.PinnedViewRuleNavRef, len(e.RuleRefs))
+		for i, r := range e.RuleRefs {
+			r.GrantsAuthority = false
+			cp.RuleRefs[i] = r
+		}
+	}
+	if e.Preferences != nil {
+		p := e.Preferences.Clone()
+		cp.Preferences = &p
+	}
+	return cp
 }
 
 // SideAppPanel holds the live per-instance state of an open side App.
@@ -1187,13 +1234,29 @@ func (m *SidebarManager) PinApp(appID string) error {
 			return fmt.Errorf("%w: %s", ErrViewNotFound, appID)
 		}
 	}
-	m.pinned = append(m.pinned, PinnedAppEntry{
+	entry := PinnedAppEntry{
 		AppID:    desc.AppID,
 		Title:    desc.Title,
 		Trust:    desc.Trust,
 		Origin:   desc.Origin,
 		PinnedAt: m.nowLocked(),
-	})
+		Order:    len(m.pinned),
+		Dormant:  true,
+	}
+	if IsDeepViewSideAppID(desc.AppID) {
+		entry.DefinitionID = desc.GeneratedViewID
+		entry.PresentationRev = desc.PresentationRev
+		entry.SnapshotID = desc.SnapshotID
+		entry.DataTrust = desc.DataTrust
+		entry.ObservedAt = desc.ObservedAt
+		entry.Capability = model.PinnedViewSnapshotOnly
+		entry.Availability = model.PinnedViewAvailable
+		entry.StatusLabel = model.PinnedViewDormancyLabel
+		if entry.Version < 1 {
+			entry.Version = 1
+		}
+	}
+	m.pinned = append(m.pinned, entry)
 	return nil
 }
 
@@ -1237,18 +1300,24 @@ func (m *SidebarManager) isPinnedLocked(appID string) bool {
 
 // RestorePinnedApps restores pinned shortcuts after a desktop restart.
 // Restored pins are strictly dormant: zero mounted WebViews, zero active
-// selections, and zero carried-over channel tokens (apps.md §3).
+// selections, zero carried-over channel tokens, and zero queries (apps.md §3, D169, GV-05).
 func (m *SidebarManager) RestorePinnedApps(entries []PinnedAppEntry) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.pinned = nil
 	seen := make(map[string]bool)
-	for _, e := range entries {
+	for _, raw := range entries {
+		e := sanitizeRestoredPinnedAppEntry(raw)
 		id := strings.TrimSpace(e.AppID)
-		if id == "" || seen[id] {
+		if id == "" {
 			continue
 		}
-		seen[id] = true
+		dedupeKey := pinnedAppDedupeKey(e)
+		if seen[dedupeKey] {
+			continue
+		}
+		seen[dedupeKey] = true
+		e.Order = len(m.pinned)
 		m.pinned = append(m.pinned, e)
 	}
 	m.activeSelection = nil
@@ -1257,12 +1326,14 @@ func (m *SidebarManager) RestorePinnedApps(entries []PinnedAppEntry) {
 	m.connectPopoverOpen = false
 }
 
-// PinnedApps returns a copy of the pinned entries in display order.
+// PinnedApps returns a deep copy of the pinned entries in display order.
 func (m *SidebarManager) PinnedApps() []PinnedAppEntry {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	out := make([]PinnedAppEntry, len(m.pinned))
-	copy(out, m.pinned)
+	for i, e := range m.pinned {
+		out[i] = e.Clone()
+	}
 	return out
 }
 
