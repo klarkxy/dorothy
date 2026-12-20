@@ -126,6 +126,23 @@ const (
 	ActionAppWatch            ActionName = "app.watch"
 	ActionAppWatchList        ActionName = "app.watch.list"
 	ActionAppEvent            ActionName = "app.event"
+	ActionWorkflowPlan             ActionName = "workflow.plan"
+	ActionWorkflowGet              ActionName = "workflow.get"
+	ActionWorkflowInspect          ActionName = "workflow.inspect"
+	ActionWorkflowDispatch         ActionName = "workflow.dispatch"
+	ActionWorkflowArtifactSubmit   ActionName = "workflow.artifact.submit"
+	ActionWorkflowAcceptanceUpdate ActionName = "workflow.acceptance.update"
+	ActionWorkflowReviewStart      ActionName = "workflow.review.start"
+	ActionWorkflowReviewVerdict    ActionName = "workflow.review.verdict"
+	ActionWorkflowRework           ActionName = "workflow.rework"
+	ActionWorkflowAccept           ActionName = "workflow.accept"
+	ActionWorkflowDisconnect       ActionName = "workflow.disconnect"
+	ActionWorkflowVerify           ActionName = "workflow.verify"
+	ActionWorkflowTakeover         ActionName = "workflow.takeover"
+	ActionWorkflowMasterTakeover   ActionName = "workflow.master.takeover"
+	ActionWorkflowMasterPrompt     ActionName = "workflow.master.prompt"
+	ActionWorkflowMasterRelease    ActionName = "workflow.master.release"
+	ActionWorkflowCancel           ActionName = "workflow.cancel"
 )
 
 type RetryClass string
@@ -245,6 +262,23 @@ var builtinActions = []ActionSpec{
 	{Name: ActionAppWatch, Object: "app", Summary: "Register a deterministic version-anchored external wait (zero inference)", CLIUsage: "doro app watch add (--json-stdin | --file <path>)", HTTPMethod: "POST", HTTPPath: "/v1/apps/watches", Mutating: true, Composable: true, Retry: RetryIdempotentWrite},
 	{Name: ActionAppWatchList, Object: "app", Summary: "List deterministic external capability waits and readback status", CLIUsage: "doro app watch list", HTTPMethod: "GET", HTTPPath: "/v1/apps/watches", Mutating: false, Composable: true, Retry: RetryIdempotentRead, ResultLimit: 200},
 	{Name: ActionAppEvent, Object: "app", Summary: "Deliver an external MCP notification, review/check event, or reconnect signal for deterministic readback", CLIUsage: "doro app event (--json-stdin | --file <path>)", HTTPMethod: "POST", HTTPPath: "/v1/apps/events", Mutating: true, Composable: true, Retry: RetryIdempotentWrite},
+	{Name: ActionWorkflowPlan, Object: "workflow", Summary: "Validate and persist a multi-step (or single-step) workflow plan under Core DAG, depth, and budget guardrails", CLIUsage: "doro workflow plan (--json-stdin | --file <path>)", HTTPMethod: "POST", HTTPPath: "/v1/workflows", Mutating: true, Composable: true, Retry: RetryNonIdempotent},
+	{Name: ActionWorkflowGet, Object: "workflow", Summary: "Read a persisted workflow plan by ID", CLIUsage: "doro workflow get --id <wf-id>", HTTPMethod: "GET", HTTPPath: "/v1/workflows/{id}", Mutating: false, Composable: true, Retry: RetryIdempotentRead},
+	{Name: ActionWorkflowInspect, Object: "workflow", Summary: "Inspect full workflow trace, task attempts, main model invariance, and D158 boundary report", CLIUsage: "doro workflow inspect --id <wf-id>", HTTPMethod: "GET", HTTPPath: "/v1/workflows/{id}/inspect", Mutating: false, Composable: true, Retry: RetryIdempotentRead},
+	{Name: ActionWorkflowDispatch, Object: "workflow", Summary: "Dispatch a ready workflow step as a delegated task fork (with optional isolated workcopy)", CLIUsage: "doro workflow dispatch --id <wf-id> --step <step-id>", HTTPMethod: "POST", HTTPPath: "/v1/workflows/{id}/dispatch", Mutating: true, Composable: true, Retry: RetryNonIdempotent},
+	{Name: ActionWorkflowArtifactSubmit, Object: "workflow", Summary: "Submit a versioned step artifact/commit snapshot and automatically invalidate prior review approvals", CLIUsage: "doro workflow artifact submit --id <wf-id> --step <step-id>", HTTPMethod: "POST", HTTPPath: "/v1/workflows/{id}/artifacts", Mutating: true, Composable: true, Retry: RetryNonIdempotent},
+	{Name: ActionWorkflowAcceptanceUpdate, Object: "workflow", Summary: "Update step acceptance criteria and automatically invalidate prior approvals bound to older criteria", CLIUsage: "doro workflow acceptance update --id <wf-id> --step <step-id>", HTTPMethod: "POST", HTTPPath: "/v1/workflows/{id}/acceptance", Mutating: true, Composable: true, Retry: RetryIdempotentWrite},
+	{Name: ActionWorkflowReviewStart, Object: "workflow", Summary: "Fork a read-only independent review segment bound strictly to the current artifact version", CLIUsage: "doro workflow review start --id <wf-id> --step <step-id>", HTTPMethod: "POST", HTTPPath: "/v1/workflows/{id}/reviews", Mutating: true, Composable: true, Retry: RetryNonIdempotent},
+	{Name: ActionWorkflowReviewVerdict, Object: "workflow", Summary: "Submit an independent review verdict (approved/changes_requested) and seal the review fork segment", CLIUsage: "doro workflow review verdict --id <wf-id> --step <step-id> --review <rev-id>", HTTPMethod: "POST", HTTPPath: "/v1/workflows/{id}/reviews/verdict", Mutating: true, Composable: true, Retry: RetryIdempotentWrite},
+	{Name: ActionWorkflowRework, Object: "workflow", Summary: "Start a rework attempt on the same single ManagedTask card, invalidating prior approvals", CLIUsage: "doro workflow rework --id <wf-id> --step <step-id>", HTTPMethod: "POST", HTTPPath: "/v1/workflows/{id}/rework", Mutating: true, Composable: true, Retry: RetryNonIdempotent},
+	{Name: ActionWorkflowAccept, Object: "workflow", Summary: "Accept the current reviewed artifact version and merge bounded handoff + residual risks into main", CLIUsage: "doro workflow accept --id <wf-id> --step <step-id>", HTTPMethod: "POST", HTTPPath: "/v1/workflows/{id}/accept", Mutating: true, Composable: true, Retry: RetryIdempotentWrite},
+	{Name: ActionWorkflowDisconnect, Object: "workflow", Summary: "Record a mid-flight disconnect or unknown external write and seal old segment via core-checkpoint", CLIUsage: "doro workflow disconnect --id <wf-id> --step <step-id>", HTTPMethod: "POST", HTTPPath: "/v1/workflows/{id}/disconnect", Mutating: true, Composable: false, Retry: RetryIdempotentWrite},
+	{Name: ActionWorkflowVerify, Object: "workflow", Summary: "Verify actual local working copy and unknown external write state before takeover", CLIUsage: "doro workflow verify --id <wf-id> --step <step-id>", HTTPMethod: "POST", HTTPPath: "/v1/workflows/{id}/verify", Mutating: true, Composable: true, Retry: RetryIdempotentWrite},
+	{Name: ActionWorkflowTakeover, Object: "workflow", Summary: "Perform Dot-judged cross-harness forked takeover on the same ManagedTask card without changing main model", CLIUsage: "doro workflow takeover --id <wf-id> --step <step-id>", HTTPMethod: "POST", HTTPPath: "/v1/workflows/{id}/takeover", Mutating: true, Composable: false, Retry: RetryNonIdempotent},
+	{Name: ActionWorkflowMasterTakeover, Object: "workflow", Summary: "Master directly takes over an active workflow step fork segment with version fencing", CLIUsage: "doro workflow master takeover --id <wf-id> --step <step-id>", HTTPMethod: "POST", HTTPPath: "/v1/workflows/{id}/master/takeover", Mutating: true, Composable: false, Retry: RetryIdempotentWrite},
+	{Name: ActionWorkflowMasterPrompt, Object: "workflow", Summary: "Master injects a verbatim SpeakerMaster prompt into a taken-over workflow step fork segment", CLIUsage: "doro workflow master prompt --id <wf-id> --step <step-id>", HTTPMethod: "POST", HTTPPath: "/v1/workflows/{id}/master/prompt", Mutating: true, Composable: false, Retry: RetryNonIdempotent},
+	{Name: ActionWorkflowMasterRelease, Object: "workflow", Summary: "Master releases a taken-over workflow step fork segment back to Dot, syncing updated requirements", CLIUsage: "doro workflow master release --id <wf-id> --step <step-id>", HTTPMethod: "POST", HTTPPath: "/v1/workflows/{id}/master/release", Mutating: true, Composable: false, Retry: RetryIdempotentWrite},
+	{Name: ActionWorkflowCancel, Object: "workflow", Summary: "Cancel a parent workflow, stopping all subsequent child dispatches while optionally preserving completed branches", CLIUsage: "doro workflow cancel --id <wf-id>", HTTPMethod: "POST", HTTPPath: "/v1/workflows/{id}/cancel", Mutating: true, Composable: false, Retry: RetryIdempotentWrite},
 }
 
 func BuiltinActionSpecs() []ActionSpec {
@@ -362,6 +396,10 @@ func DefaultSegmentScope(role SegmentRole, workspace, taskID string) SegmentScop
 				ActionDreamTrigger,
 				ActionReflexList, ActionReflexRuns, ActionReflexTestRun, ActionReflexCandidateList, ActionReflexCandidateAdd,
 				ActionAppList, ActionAppProbe, ActionAppInvoke, ActionAppRefresh, ActionAppWatchList,
+				ActionWorkflowPlan, ActionWorkflowGet, ActionWorkflowInspect, ActionWorkflowDispatch,
+				ActionWorkflowArtifactSubmit, ActionWorkflowAcceptanceUpdate, ActionWorkflowReviewStart,
+				ActionWorkflowReviewVerdict, ActionWorkflowRework, ActionWorkflowAccept,
+				ActionWorkflowDisconnect, ActionWorkflowVerify, ActionWorkflowTakeover, ActionWorkflowCancel,
 			},
 		}
 	case SegmentRoleBranch:
@@ -383,6 +421,10 @@ func DefaultSegmentScope(role SegmentRole, workspace, taskID string) SegmentScop
 				ActionSegmentSeal, ActionSegmentMerge, ActionSegmentRotate,
 				ActionReflexCandidateAdd,
 				ActionAppList, ActionAppProbe, ActionAppInvoke, ActionAppRefresh, ActionAppWatchList,
+				ActionWorkflowPlan, ActionWorkflowGet, ActionWorkflowInspect, ActionWorkflowDispatch,
+				ActionWorkflowArtifactSubmit, ActionWorkflowAcceptanceUpdate, ActionWorkflowReviewStart,
+				ActionWorkflowReviewVerdict, ActionWorkflowRework, ActionWorkflowAccept,
+				ActionWorkflowVerify, ActionWorkflowTakeover, ActionWorkflowCancel,
 			},
 		}
 	case SegmentRoleTask:
@@ -398,6 +440,7 @@ func DefaultSegmentScope(role SegmentRole, workspace, taskID string) SegmentScop
 				ActionSegmentRead, ActionSegmentSeal,
 				ActionReflexCandidateAdd,
 				ActionAppList,
+				ActionWorkflowGet, ActionWorkflowInspect, ActionWorkflowArtifactSubmit, ActionWorkflowReviewVerdict,
 			},
 		}
 	case SegmentRoleDream:
