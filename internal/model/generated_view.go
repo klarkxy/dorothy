@@ -759,6 +759,11 @@ type SnapshotBindingSpec struct {
 	ResultStepID      string     `json:"result_step_id"`
 	AllowedFields     []string   `json:"allowed_fields,omitempty"`
 	Refreshable       bool       `json:"refreshable"`
+	StatusFilter      string     `json:"status_filter,omitempty"`
+	WindowDays        int        `json:"window_days,omitempty"`
+	TimeField         string     `json:"time_field,omitempty"`
+	GroupBy           string     `json:"group_by,omitempty"`
+	UnknownLabel      string     `json:"unknown_label,omitempty"`
 }
 
 // GeneratedViewResultSnapshot is an immutable factual snapshot associated with

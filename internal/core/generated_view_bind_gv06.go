@@ -378,6 +378,11 @@ func (e *Engine) RequestViewBinding(
 		AvailableFields: slices.Clone(recipe.AllowedFields),
 		Rows:            projected.Rows,
 		Metrics:         projected.Metrics,
+		StatusFilter:    recipe.StatusFilter,
+		WindowDays:      recipe.WindowDays,
+		TimeField:       recipe.TimeField,
+		GroupBy:         recipe.GroupBy,
+		UnknownLabel:    recipe.UnknownLabel,
 	}
 
 	ticketID := fmt.Sprintf("gvbind-%04d", mgr.ticketSeq.Add(1))

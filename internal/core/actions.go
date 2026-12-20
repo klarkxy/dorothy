@@ -1694,6 +1694,12 @@ func (e *Engine) executeAuthorizedAction(
 		model.ActionViewPinCleanup:
 		return e.executeGeneratedViewPinAction(ctx, caller, req, targetID, targetWS)
 
+	case model.ActionViewReflexPropose,
+		model.ActionViewReflexEnable,
+		model.ActionViewReflexReject,
+		model.ActionViewReflexDiscover:
+		return e.executeGeneratedViewReflexAction(ctx, caller, req, targetID, targetWS)
+
 	default:
 		return model.ActionInvokeResponse{}, &ActionExecError{Status: http.StatusBadRequest, Code: "unknown_action", Message: string(req.Action)}
 	}
