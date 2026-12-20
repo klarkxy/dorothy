@@ -143,6 +143,13 @@ const (
 	ActionWorkflowMasterPrompt     ActionName = "workflow.master.prompt"
 	ActionWorkflowMasterRelease    ActionName = "workflow.master.release"
 	ActionWorkflowCancel           ActionName = "workflow.cancel"
+	ActionViewPin                  ActionName = "view.pin"
+	ActionViewUnpin                ActionName = "view.unpin"
+	ActionViewPinList              ActionName = "view.pin.list"
+	ActionViewPinRename            ActionName = "view.pin.rename"
+	ActionViewPinReorder           ActionName = "view.pin.reorder"
+	ActionViewPinReopen            ActionName = "view.pin.reopen"
+	ActionViewPinCleanup           ActionName = "view.pin.cleanup"
 )
 
 type RetryClass string
@@ -279,6 +286,13 @@ var builtinActions = []ActionSpec{
 	{Name: ActionWorkflowMasterPrompt, Object: "workflow", Summary: "Master injects a verbatim SpeakerMaster prompt into a taken-over workflow step fork segment", CLIUsage: "doro workflow master prompt --id <wf-id> --step <step-id>", HTTPMethod: "POST", HTTPPath: "/v1/workflows/{id}/master/prompt", Mutating: true, Composable: false, Retry: RetryNonIdempotent},
 	{Name: ActionWorkflowMasterRelease, Object: "workflow", Summary: "Master releases a taken-over workflow step fork segment back to Dot, syncing updated requirements", CLIUsage: "doro workflow master release --id <wf-id> --step <step-id>", HTTPMethod: "POST", HTTPPath: "/v1/workflows/{id}/master/release", Mutating: true, Composable: false, Retry: RetryIdempotentWrite},
 	{Name: ActionWorkflowCancel, Object: "workflow", Summary: "Cancel a parent workflow, stopping all subsequent child dispatches while optionally preserving completed branches", CLIUsage: "doro workflow cancel --id <wf-id>", HTTPMethod: "POST", HTTPPath: "/v1/workflows/{id}/cancel", Mutating: true, Composable: false, Retry: RetryIdempotentWrite},
+	{Name: ActionViewPin, Object: "view_pin", Summary: "Pin a confirmed Generated View entry in a workspace without creating any schedule or reflex rule", CLIUsage: "doro view pin --workspace <ws> --def <def-id> [--label <name>]", HTTPMethod: "POST", HTTPPath: "/v1/views/pins", Mutating: true, Composable: false, Retry: RetryIdempotentWrite},
+	{Name: ActionViewUnpin, Object: "view_pin", Summary: "Remove a pinned Generated View shortcut without deleting historical messages or reflex rules", CLIUsage: "doro view unpin --workspace <ws> --pin <pin-id> [--expected-version <v>]", HTTPMethod: "POST", HTTPPath: "/v1/views/pins/{id}/unpin", Mutating: true, Composable: false, Retry: RetryIdempotentWrite},
+	{Name: ActionViewPinList, Object: "view_pin", Summary: "Inspect locally visible pinned Generated View entries in a workspace with zero query execution", CLIUsage: "doro view pin list --workspace <ws>", HTTPMethod: "GET", HTTPPath: "/v1/views/pins", Mutating: false, Composable: true, Retry: RetryIdempotentRead, ResultLimit: 200},
+	{Name: ActionViewPinRename, Object: "view_pin", Summary: "Rename a pinned Generated View entry with optimistic version check", CLIUsage: "doro view pin rename --workspace <ws> --pin <pin-id> --label <name> --expected-version <v>", HTTPMethod: "POST", HTTPPath: "/v1/views/pins/{id}/rename", Mutating: true, Composable: false, Retry: RetryIdempotentWrite},
+	{Name: ActionViewPinReorder, Object: "view_pin", Summary: "Reorder pinned Generated View entries within one workspace", CLIUsage: "doro view pin reorder --workspace <ws> (--json-stdin | --file <path>)", HTTPMethod: "POST", HTTPPath: "/v1/views/pins/reorder", Mutating: true, Composable: false, Retry: RetryIdempotentWrite},
+	{Name: ActionViewPinReopen, Object: "view_pin", Summary: "Reopen a pinned Generated View from its saved immutable snapshot with zero queries or model turns", CLIUsage: "doro view pin reopen --workspace <ws> --pin <pin-id>", HTTPMethod: "GET", HTTPPath: "/v1/views/pins/{id}/reopen", Mutating: false, Composable: true, Retry: RetryIdempotentRead},
+	{Name: ActionViewPinCleanup, Object: "view_pin", Summary: "Clean unreferenced orphan Generated View revisions and snapshots while protecting history and pinned refs", CLIUsage: "doro view pin cleanup [--workspace <ws>]", HTTPMethod: "POST", HTTPPath: "/v1/views/pins/cleanup", Mutating: true, Composable: false, Retry: RetryIdempotentWrite},
 }
 
 func BuiltinActionSpecs() []ActionSpec {
@@ -400,6 +414,7 @@ func DefaultSegmentScope(role SegmentRole, workspace, taskID string) SegmentScop
 				ActionWorkflowArtifactSubmit, ActionWorkflowAcceptanceUpdate, ActionWorkflowReviewStart,
 				ActionWorkflowReviewVerdict, ActionWorkflowRework, ActionWorkflowAccept,
 				ActionWorkflowDisconnect, ActionWorkflowVerify, ActionWorkflowTakeover, ActionWorkflowCancel,
+				ActionViewPinList, ActionViewPinReopen,
 			},
 		}
 	case SegmentRoleBranch:
@@ -425,6 +440,7 @@ func DefaultSegmentScope(role SegmentRole, workspace, taskID string) SegmentScop
 				ActionWorkflowArtifactSubmit, ActionWorkflowAcceptanceUpdate, ActionWorkflowReviewStart,
 				ActionWorkflowReviewVerdict, ActionWorkflowRework, ActionWorkflowAccept,
 				ActionWorkflowVerify, ActionWorkflowTakeover, ActionWorkflowCancel,
+				ActionViewPinList, ActionViewPinReopen,
 			},
 		}
 	case SegmentRoleTask:
