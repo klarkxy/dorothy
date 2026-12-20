@@ -4,8 +4,7 @@
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <title>桃乐丝 Dorothy — 07 系统 App · 底座、模型与设置</title>
-  <script src="https://cdn.tailwindcss.com?plugins=forms,container-queries"></script>
-  <script id="tailwind-config" src="../../tailwind.config.js"></script>
+  <link rel="stylesheet" href="../workbench.css">
   <link href="https://fonts.googleapis.com/css2?family=Crimson+Pro:wght@600&display=swap" rel="stylesheet">
   <link href="https://fonts.googleapis.com/css2?family=Noto+Sans+SC:wght@400;500;600&display=swap" rel="stylesheet">
   <link href="https://fonts.googleapis.com/css2?family=Source+Code+Pro&display=swap" rel="stylesheet">
@@ -387,6 +386,9 @@
             <button type="button" aria-label="固定到常用" title="固定到常用" class="inline-flex items-center justify-center w-7 h-7 rounded text-light-on-surface-muted hover:bg-light-surface-alt">
               <span class="material-symbols-outlined text-[16px]">push_pin</span>
             </button>
+            <button type="button" aria-label="关闭当前视图" title="关闭当前视图（含未保存草稿时先确认）" class="inline-flex items-center justify-center w-7 h-7 rounded text-light-on-surface-muted hover:bg-light-surface-alt hover:text-light-on-surface focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-light-primary">
+              <span class="material-symbols-outlined text-[16px]" aria-hidden="true">tab_close</span>
+            </button>
 
             <div class="w-px h-4 bg-light-line mx-xs"></div>
 
@@ -485,34 +487,34 @@
                 <!-- Model 1 -->
                 <div class="px-md py-sm flex items-center justify-between gap-md bg-light-surface">
                   <div class="flex items-center gap-sm min-w-0">
-                    <code data-design-text-token="mono-sm" class="font-mono text-mono-sm text-light-on-surface">deepseek-v4.1-flash</code>
+                    <code id="model-deepseek-v4-1-flash" data-design-text-token="mono-sm" class="font-mono text-mono-sm text-light-on-surface">deepseek-v4.1-flash</code>
                     <span data-design-text-token="label-sm" class="font-label text-label-sm px-xs py-0.5 rounded bg-light-success-soft text-light-success">主线默认</span>
                   </div>
                   <div class="flex items-center gap-lg shrink-0">
                     <div class="flex items-center gap-xs">
-                      <span data-design-text-token="label-sm" class="font-label text-label-sm text-light-on-surface-muted">允许使用</span>
-                      <span role="switch" aria-checked="true" class="w-9 h-5 rounded-full bg-light-primary p-0.5 flex items-center justify-end shrink-0"><span class="w-4 h-4 rounded-full bg-light-on-primary"></span></span>
+                      <label id="lbl-deepseek-v4-1-flash-use" for="sw-deepseek-v4-1-flash-use" data-design-text-token="label-sm" class="font-label text-label-sm text-light-on-surface-muted cursor-pointer">允许使用</label>
+                      <button id="sw-deepseek-v4-1-flash-use" type="button" role="switch" aria-checked="true" aria-labelledby="model-deepseek-v4-1-flash lbl-deepseek-v4-1-flash-use" class="w-9 h-5 rounded-full bg-light-primary p-0.5 flex items-center justify-end shrink-0 cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-light-primary focus-visible:ring-offset-1 focus-visible:ring-offset-light-surface"><span class="w-4 h-4 rounded-full bg-light-on-primary" aria-hidden="true"></span></button>
                     </div>
                     <div class="flex items-center gap-xs">
-                      <span data-design-text-token="label-sm" class="font-label text-label-sm text-light-on-surface-muted">允许自主调用</span>
-                      <span role="switch" aria-checked="true" class="w-9 h-5 rounded-full bg-light-primary p-0.5 flex items-center justify-end shrink-0"><span class="w-4 h-4 rounded-full bg-light-on-primary"></span></span>
+                      <label id="lbl-deepseek-v4-1-flash-auto" for="sw-deepseek-v4-1-flash-auto" data-design-text-token="label-sm" class="font-label text-label-sm text-light-on-surface-muted cursor-pointer">允许自主调用</label>
+                      <button id="sw-deepseek-v4-1-flash-auto" type="button" role="switch" aria-checked="true" aria-labelledby="model-deepseek-v4-1-flash lbl-deepseek-v4-1-flash-auto" class="w-9 h-5 rounded-full bg-light-primary p-0.5 flex items-center justify-end shrink-0 cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-light-primary focus-visible:ring-offset-1 focus-visible:ring-offset-light-surface"><span class="w-4 h-4 rounded-full bg-light-on-primary" aria-hidden="true"></span></button>
                     </div>
                   </div>
                 </div>
                 <!-- Model 2 -->
                 <div class="px-md py-sm flex items-center justify-between gap-md bg-light-surface">
                   <div class="flex items-center gap-sm min-w-0">
-                    <code data-design-text-token="mono-sm" class="font-mono text-mono-sm text-light-on-surface">deepseek-reasoner</code>
+                    <code id="model-deepseek-reasoner" data-design-text-token="mono-sm" class="font-mono text-mono-sm text-light-on-surface">deepseek-reasoner</code>
                     <span data-design-text-token="label-sm" class="font-label text-label-sm px-xs py-0.5 rounded bg-light-surface-alt text-light-on-surface-subtle">仅手动选择</span>
                   </div>
                   <div class="flex items-center gap-lg shrink-0">
                     <div class="flex items-center gap-xs">
-                      <span data-design-text-token="label-sm" class="font-label text-label-sm text-light-on-surface-muted">允许使用</span>
-                      <span role="switch" aria-checked="true" class="w-9 h-5 rounded-full bg-light-primary p-0.5 flex items-center justify-end shrink-0"><span class="w-4 h-4 rounded-full bg-light-on-primary"></span></span>
+                      <label id="lbl-deepseek-reasoner-use" for="sw-deepseek-reasoner-use" data-design-text-token="label-sm" class="font-label text-label-sm text-light-on-surface-muted cursor-pointer">允许使用</label>
+                      <button id="sw-deepseek-reasoner-use" type="button" role="switch" aria-checked="true" aria-labelledby="model-deepseek-reasoner lbl-deepseek-reasoner-use" class="w-9 h-5 rounded-full bg-light-primary p-0.5 flex items-center justify-end shrink-0 cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-light-primary focus-visible:ring-offset-1 focus-visible:ring-offset-light-surface"><span class="w-4 h-4 rounded-full bg-light-on-primary" aria-hidden="true"></span></button>
                     </div>
                     <div class="flex items-center gap-xs">
-                      <span data-design-text-token="label-sm" class="font-label text-label-sm text-light-on-surface-muted">允许自主调用</span>
-                      <span role="switch" aria-checked="false" class="w-9 h-5 rounded-full bg-[#D4C4CB] p-0.5 flex items-center justify-start shrink-0"><span class="w-4 h-4 rounded-full bg-light-surface"></span></span>
+                      <label id="lbl-deepseek-reasoner-auto" for="sw-deepseek-reasoner-auto" data-design-text-token="label-sm" class="font-label text-label-sm text-light-on-surface-muted cursor-pointer">允许自主调用</label>
+                      <button id="sw-deepseek-reasoner-auto" type="button" role="switch" aria-checked="false" aria-labelledby="model-deepseek-reasoner lbl-deepseek-reasoner-auto" class="w-9 h-5 rounded-full bg-[#D4C4CB] p-0.5 flex items-center justify-start shrink-0 cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-light-primary focus-visible:ring-offset-1 focus-visible:ring-offset-light-surface"><span class="w-4 h-4 rounded-full bg-light-surface" aria-hidden="true"></span></button>
                     </div>
                   </div>
                 </div>
@@ -532,35 +534,35 @@
                 <!-- Model 1 -->
                 <div class="px-md py-sm flex items-center justify-between gap-md bg-light-surface">
                   <div class="flex items-center gap-sm min-w-0">
-                    <code data-design-text-token="mono-sm" class="font-mono text-mono-sm text-light-on-surface">claude-sonnet-4</code>
+                    <code id="model-claude-sonnet-4" data-design-text-token="mono-sm" class="font-mono text-mono-sm text-light-on-surface">claude-sonnet-4</code>
                     <span data-design-text-token="label-sm" class="font-label text-label-sm px-xs py-0.5 rounded bg-light-soft-accent text-light-on-soft-accent">fork-01 运行中</span>
                   </div>
                   <div class="flex items-center gap-lg shrink-0">
                     <div class="flex items-center gap-xs">
-                      <span data-design-text-token="label-sm" class="font-label text-label-sm text-light-on-surface-muted">允许使用</span>
-                      <span role="switch" aria-checked="true" class="w-9 h-5 rounded-full bg-light-primary p-0.5 flex items-center justify-end shrink-0"><span class="w-4 h-4 rounded-full bg-light-on-primary"></span></span>
+                      <label id="lbl-claude-sonnet-4-use" for="sw-claude-sonnet-4-use" data-design-text-token="label-sm" class="font-label text-label-sm text-light-on-surface-muted cursor-pointer">允许使用</label>
+                      <button id="sw-claude-sonnet-4-use" type="button" role="switch" aria-checked="true" aria-labelledby="model-claude-sonnet-4 lbl-claude-sonnet-4-use" class="w-9 h-5 rounded-full bg-light-primary p-0.5 flex items-center justify-end shrink-0 cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-light-primary focus-visible:ring-offset-1 focus-visible:ring-offset-light-surface"><span class="w-4 h-4 rounded-full bg-light-on-primary" aria-hidden="true"></span></button>
                     </div>
                     <div class="flex items-center gap-xs">
-                      <span data-design-text-token="label-sm" class="font-label text-label-sm text-light-on-surface-muted">允许自主调用</span>
-                      <span role="switch" aria-checked="true" class="w-9 h-5 rounded-full bg-light-primary p-0.5 flex items-center justify-end shrink-0"><span class="w-4 h-4 rounded-full bg-light-on-primary"></span></span>
+                      <label id="lbl-claude-sonnet-4-auto" for="sw-claude-sonnet-4-auto" data-design-text-token="label-sm" class="font-label text-label-sm text-light-on-surface-muted cursor-pointer">允许自主调用</label>
+                      <button id="sw-claude-sonnet-4-auto" type="button" role="switch" aria-checked="true" aria-labelledby="model-claude-sonnet-4 lbl-claude-sonnet-4-auto" class="w-9 h-5 rounded-full bg-light-primary p-0.5 flex items-center justify-end shrink-0 cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-light-primary focus-visible:ring-offset-1 focus-visible:ring-offset-light-surface"><span class="w-4 h-4 rounded-full bg-light-on-primary" aria-hidden="true"></span></button>
                     </div>
                   </div>
                 </div>
                 <!-- Model 2: Highlighted with Rose Left Accent Bar matching left chat! -->
                 <div class="px-md py-sm flex items-center justify-between gap-sm bg-light-soft-accent/40 border-l-[3px] border-l-light-primary">
                   <div class="flex items-center gap-xs min-w-0 whitespace-nowrap">
-                    <code data-design-text-token="mono-sm" class="font-mono text-mono-sm text-light-on-surface">claude-opus-4</code>
+                    <code id="model-claude-opus-4" data-design-text-token="mono-sm" class="font-mono text-mono-sm text-light-on-surface">claude-opus-4</code>
                     <span data-design-text-token="label-sm" class="font-label text-label-sm px-xs py-0.5 rounded bg-light-soft-accent text-light-on-soft-accent">刚刚更新 · 实时生效</span>
                     <span data-design-text-token="label-sm" class="font-label text-label-sm text-light-on-surface-subtle">仅手动选择</span>
                   </div>
                   <div class="flex items-center gap-md shrink-0">
                     <div class="flex items-center gap-xs">
-                      <span data-design-text-token="label-sm" class="font-label text-label-sm text-light-on-surface-muted whitespace-nowrap">允许使用</span>
-                      <span role="switch" aria-checked="true" class="w-9 h-5 rounded-full bg-light-primary p-0.5 flex items-center justify-end shrink-0"><span class="w-4 h-4 rounded-full bg-light-on-primary"></span></span>
+                      <label id="lbl-claude-opus-4-use" for="sw-claude-opus-4-use" data-design-text-token="label-sm" class="font-label text-label-sm text-light-on-surface-muted whitespace-nowrap cursor-pointer">允许使用</label>
+                      <button id="sw-claude-opus-4-use" type="button" role="switch" aria-checked="true" aria-labelledby="model-claude-opus-4 lbl-claude-opus-4-use" class="w-9 h-5 rounded-full bg-light-primary p-0.5 flex items-center justify-end shrink-0 cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-light-primary focus-visible:ring-offset-1 focus-visible:ring-offset-light-surface"><span class="w-4 h-4 rounded-full bg-light-on-primary" aria-hidden="true"></span></button>
                     </div>
                     <div class="flex items-center gap-xs">
-                      <span data-design-text-token="label-sm" class="font-label text-label-sm text-light-on-surface-muted whitespace-nowrap">允许自主调用</span>
-                      <span role="switch" aria-checked="false" class="w-9 h-5 rounded-full bg-[#D4C4CB] p-0.5 flex items-center justify-start shrink-0"><span class="w-4 h-4 rounded-full bg-light-surface"></span></span>
+                      <label id="lbl-claude-opus-4-auto" for="sw-claude-opus-4-auto" data-design-text-token="label-sm" class="font-label text-label-sm text-light-on-surface-muted whitespace-nowrap cursor-pointer">允许自主调用</label>
+                      <button id="sw-claude-opus-4-auto" type="button" role="switch" aria-checked="false" aria-labelledby="model-claude-opus-4 lbl-claude-opus-4-auto" class="w-9 h-5 rounded-full bg-[#D4C4CB] p-0.5 flex items-center justify-start shrink-0 cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-light-primary focus-visible:ring-offset-1 focus-visible:ring-offset-light-surface"><span class="w-4 h-4 rounded-full bg-light-surface" aria-hidden="true"></span></button>
                     </div>
                   </div>
                 </div>

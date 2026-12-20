@@ -4,8 +4,7 @@
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <title>桃乐丝 Dorothy — 06 · 系统 App · 反射规则与主动提醒</title>
-  <script src="https://cdn.tailwindcss.com?plugins=forms,container-queries"></script>
-  <script id="tailwind-config" src="../../tailwind.config.js"></script>
+  <link rel="stylesheet" href="../workbench.css">
   <link href="https://fonts.googleapis.com/css2?family=Crimson+Pro:wght@600&display=swap" rel="stylesheet">
   <link href="https://fonts.googleapis.com/css2?family=Noto+Sans+SC:wght@400;500;600&display=swap" rel="stylesheet">
   <link href="https://fonts.googleapis.com/css2?family=Source+Code+Pro&display=swap" rel="stylesheet">
@@ -388,6 +387,9 @@
             <button type="button" aria-label="固定到常用" title="固定到常用" class="inline-flex items-center justify-center w-7 h-7 rounded text-light-primary bg-light-soft-accent">
               <span class="material-symbols-outlined text-[16px]">push_pin</span>
             </button>
+            <button type="button" aria-label="关闭当前视图" title="关闭当前视图（含未保存草稿时先确认）" class="inline-flex items-center justify-center w-7 h-7 rounded text-light-on-surface-muted hover:bg-light-surface-alt hover:text-light-on-surface focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-light-primary">
+              <span class="material-symbols-outlined text-[16px]" aria-hidden="true">tab_close</span>
+            </button>
 
             <div class="w-px h-4 bg-light-line mx-xs"></div>
 
@@ -444,8 +446,8 @@
                     <span data-design-text-token="label-sm" class="font-label text-label-sm px-xs py-0.5 rounded bg-light-surface-alt text-light-on-surface-muted shrink-0">Asia/Shanghai</span>
                   </div>
                   <!-- Rose ON Toggle -->
-                  <button type="button" role="switch" aria-checked="true" aria-label="启用 r1" class="w-9 h-5 rounded-full bg-light-primary p-0.5 flex items-center justify-end shrink-0">
-                    <span class="w-4 h-4 rounded-full bg-light-on-primary"></span>
+                  <button type="button" role="switch" aria-checked="true" aria-label="启用 r1：每日 08:00 失败任务汇总" class="w-9 h-5 rounded-full bg-light-primary p-0.5 flex items-center justify-end shrink-0 cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-light-primary focus-visible:ring-offset-1 focus-visible:ring-offset-light-surface">
+                    <span class="w-4 h-4 rounded-full bg-light-on-primary" aria-hidden="true"></span>
                   </button>
                 </div>
                 <p data-design-text-token="body-sm" class="font-body text-body-sm text-light-on-surface-muted">授权：doro task list · 本地通知</p>
@@ -467,8 +469,8 @@
                     <span data-design-text-token="label-sm" class="font-label text-label-sm px-xs py-0.5 rounded bg-light-soft-accent text-light-on-soft-accent shrink-0">只读回读</span>
                     <span data-design-text-token="label-sm" class="font-label text-label-sm px-xs py-0.5 rounded bg-light-surface-alt text-light-on-surface-muted shrink-0">按新提交去重</span>
                   </div>
-                  <button type="button" role="switch" aria-checked="true" aria-label="启用 r2" class="w-9 h-5 rounded-full bg-light-primary p-0.5 flex items-center justify-end shrink-0">
-                    <span class="w-4 h-4 rounded-full bg-light-on-primary"></span>
+                  <button type="button" role="switch" aria-checked="true" aria-label="启用 r2：GitHub PR #61 审查与 CI 跟踪" class="w-9 h-5 rounded-full bg-light-primary p-0.5 flex items-center justify-end shrink-0 cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-light-primary focus-visible:ring-offset-1 focus-visible:ring-offset-light-surface">
+                    <span class="w-4 h-4 rounded-full bg-light-on-primary" aria-hidden="true"></span>
                   </button>
                 </div>
                 <p data-design-text-token="body-sm" class="font-body text-body-sm text-light-on-surface-muted">授权：GitHub 只读查询 · 本地通知（无合并权）</p>
@@ -490,8 +492,8 @@
                     <span data-design-text-token="label-sm" class="font-label text-label-sm px-xs py-0.5 rounded bg-light-surface-alt text-light-on-surface-subtle shrink-0">已由主人暂停</span>
                   </div>
                   <!-- Muted OFF Toggle -->
-                  <button type="button" role="switch" aria-checked="false" aria-label="启用 r3" class="w-9 h-5 rounded-full bg-[#D4C4CB] p-0.5 flex items-center justify-start shrink-0">
-                    <span class="w-4 h-4 rounded-full bg-light-surface"></span>
+                  <button type="button" role="switch" aria-checked="false" aria-label="启用 r3：工作日早 08:00 吃早饭提醒" class="w-9 h-5 rounded-full bg-[#D4C4CB] p-0.5 flex items-center justify-start shrink-0 cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-light-primary focus-visible:ring-offset-1 focus-visible:ring-offset-light-surface">
+                    <span class="w-4 h-4 rounded-full bg-light-surface" aria-hidden="true"></span>
                   </button>
                 </div>
                 <div class="flex items-center justify-between gap-sm">
