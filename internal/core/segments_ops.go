@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"dorothy/internal/model"
+	"dorothy/internal/storage"
 )
 
 // SendSegmentMessage appends a message to a target segment with strict control-version
@@ -156,8 +157,7 @@ func (e *Engine) SendSegmentMessage(
 
 			if e.segDocs != nil {
 				if path, docErr := e.segDocs.EnsureSegmentFile(node); docErr == nil && path != "" {
-					node.MarkdownPath = path
-					if saved, sErr := e.store.SaveSegmentNode(node); sErr == nil {
+					if saved, sErr := e.store.SetSegmentMarkdownPathAtomic(node.SegmentID, path); sErr == nil {
 						node = saved
 					}
 				}
@@ -275,17 +275,19 @@ func (e *Engine) SteerSegment(
 
 	isMaster := caller.Kind == model.CallerOwnerClient || (!e.standalone && caller.Kind == model.CallerLocalCLI)
 
+	// Workspace check for ALL callers (including restricted AppView / ReflexRule).
+	if !e.callerAllowsWorkspace(caller, targetNode.WorkspaceID) {
+		return model.SegmentSteerResponse{}, &ActionExecError{
+			Status:  http.StatusForbidden,
+			Code:    "workspace_out_of_scope",
+			Message: fmt.Sprintf("target segment %q workspace %q is outside caller scope", targetNode.SegmentID, targetNode.WorkspaceID),
+		}
+	}
+
 	// Scope & lineage check for segment attempt callers.
 	sourceSegID := strings.TrimSpace(req.SourceSegmentID)
 	if caller.Kind == model.CallerSegmentAttempt {
 		sourceSegID = caller.SegmentID
-		if !e.callerAllowsWorkspace(caller, targetNode.WorkspaceID) {
-			return model.SegmentSteerResponse{}, &ActionExecError{
-				Status:  http.StatusForbidden,
-				Code:    "workspace_out_of_scope",
-				Message: fmt.Sprintf("target segment %q workspace %q is outside caller scope", targetNode.SegmentID, targetNode.WorkspaceID),
-			}
-		}
 		if !e.callerCanSteerTarget(caller, targetNode, targetBr) {
 			return model.SegmentSteerResponse{}, &ActionExecError{
 				Status:  http.StatusForbidden,
@@ -543,22 +545,6 @@ func (e *Engine) ReleaseSegment(caller model.CallerIdentity, req model.SegmentCo
 		restoredCtrl = "dot"
 	}
 
-	// P2-08 (V2-58): Handing a segment back to autonomous Dot control requires
-	// CallPurposeAutonomousTakeover without inheriting any one-shot manual grant.
-	if strings.EqualFold(restoredCtrl, "dot") {
-		cfg := e.getConfig()
-		relHarness := firstNonEmptyHarness(initialNode.ActualHarness, initialNode.Harness, cfg.Harness.Kind)
-		relModel := firstNonEmptyString(initialNode.ActualModel, initialNode.Model, cfg.Harness.Model)
-		relDec := e.EvaluateModelInvocation(string(relHarness), relModel, model.CallPurposeAutonomousTakeover, nil, initialNode.SegmentID, initialNode.TaskID, nil)
-		if !relDec.Allowed {
-			return model.SegmentControlResponse{}, &ActionExecError{
-				Status:  http.StatusForbidden,
-				Code:    relDec.Code,
-				Message: relDec.Reason,
-			}
-		}
-	}
-
 	br, node, task, err := e.store.ReleaseSegmentAtomic(initialNode.SegmentID, *req.ExpectedVersion, restoredCtrl, taskNote, caller.SourceLabel())
 	if err != nil {
 		return model.SegmentControlResponse{}, translateStorageError(err)
@@ -622,7 +608,8 @@ func (e *Engine) PauseSegment(caller model.CallerIdentity, req model.SegmentCont
 	slot.ctrlMu.Lock()
 	defer slot.ctrlMu.Unlock()
 
-	br, node, err := e.store.SetSegmentStatusAtomic(preNode.SegmentID, req.ExpectedVersion, model.SegmentStatusPaused, req.Reason)
+	isMaster := caller.Kind == model.CallerOwnerClient || (!e.standalone && caller.Kind == model.CallerLocalCLI)
+	br, node, err := e.store.SetSegmentStatusAtomic(preNode.SegmentID, req.ExpectedVersion, model.SegmentStatusPaused, req.Reason, isMaster)
 	if err != nil {
 		return model.SegmentControlResponse{}, translateStorageError(err)
 	}
@@ -658,7 +645,8 @@ func (e *Engine) ResumeSegment(caller model.CallerIdentity, req model.SegmentCon
 	slot.ctrlMu.Lock()
 	defer slot.ctrlMu.Unlock()
 
-	br, node, err := e.store.SetSegmentStatusAtomic(preNode.SegmentID, req.ExpectedVersion, model.SegmentStatusActive, "")
+	isMaster := caller.Kind == model.CallerOwnerClient || (!e.standalone && caller.Kind == model.CallerLocalCLI)
+	br, node, err := e.store.SetSegmentStatusAtomic(preNode.SegmentID, req.ExpectedVersion, model.SegmentStatusActive, "", isMaster)
 	if err != nil {
 		return model.SegmentControlResponse{}, translateStorageError(err)
 	}
@@ -695,7 +683,12 @@ func (e *Engine) CancelSegment(caller model.CallerIdentity, req model.SegmentCon
 	slot.ctrlMu.Lock()
 	defer slot.ctrlMu.Unlock()
 
-	br, node, err := e.store.SetSegmentStatusAtomic(preNode.SegmentID, req.ExpectedVersion, model.SegmentStatusCancelled, req.Reason)
+	slot.stateMu.RLock()
+	inFlightConstructing := slot.inFlight && slot.turnPhase == model.TurnPhaseConstructing
+	slot.stateMu.RUnlock()
+
+	isMaster := caller.Kind == model.CallerOwnerClient || (!e.standalone && caller.Kind == model.CallerLocalCLI)
+	br, node, err := e.store.SetSegmentStatusAtomic(preNode.SegmentID, req.ExpectedVersion, model.SegmentStatusCancelled, req.Reason, isMaster)
 	if err != nil {
 		return model.SegmentControlResponse{}, translateStorageError(err)
 	}
@@ -704,7 +697,11 @@ func (e *Engine) CancelSegment(caller model.CallerIdentity, req model.SegmentCon
 	if e.auth != nil {
 		e.auth.SealSegment(node.SegmentID)
 	}
-	_ = e.store.ReleaseWorktreeLeasesForSegment(node.SegmentID, "segment_cancelled")
+	if inFlightConstructing {
+		_ = e.store.TransitionWorktreeLeasesNeedsVerificationForSegment(node.SegmentID, "segment_cancelled_during_construction")
+	} else {
+		_ = e.store.ReleaseWorktreeLeasesForSegment(node.SegmentID, "segment_cancelled")
+	}
 	nodeCopy := node
 	e.broadcast(model.Event{
 		Kind:        model.EventSegmentChanged,
@@ -740,8 +737,34 @@ func (e *Engine) SealSegment(caller model.CallerIdentity, req model.SegmentSealR
 	slot.ctrlMu.Lock()
 	defer slot.ctrlMu.Unlock()
 
+	// Re-read authoritative state under slot.ctrlMu to prevent TOCTOU races with
+	// concurrent takeover, steer, cancel, or repeated seal requests.
+	preNode, preBr, err = e.store.ResolveSegmentOrRef(preNode.SegmentID)
+	if err != nil {
+		return model.SegmentNode{}, translateStorageError(err)
+	}
+	if mutErr := e.callerCanMutateSegment(caller, preNode, preBr); mutErr != nil {
+		return model.SegmentNode{}, mutErr
+	}
+	if preNode.IsTerminal() {
+		return model.SegmentNode{}, translateStorageError(storage.ErrSegmentSealed)
+	}
+
 	isMaster := caller.Kind == model.CallerOwnerClient || (!e.standalone && caller.Kind == model.CallerLocalCLI)
 	force := req.Force && isMaster
+
+	slot.stateMu.RLock()
+	inFlight := slot.inFlight
+	inFlightConstructing := slot.inFlight && slot.turnPhase == model.TurnPhaseConstructing
+	slot.stateMu.RUnlock()
+	if inFlight && !force {
+		return model.SegmentNode{}, &ActionExecError{
+			Status:  http.StatusConflict,
+			Code:    "turn_in_flight",
+			Message: fmt.Sprintf("segment %q currently has an in-flight turn; wait for turn completion or use force seal", preNode.SegmentID),
+		}
+	}
+
 	summary := strings.TrimSpace(req.Summary)
 	if summary == "" {
 		summary = fmt.Sprintf("Segment %s sealed at %s.", preNode.SegmentID, e.now().UTC().Format(time.RFC3339))
@@ -749,15 +772,6 @@ func (e *Engine) SealSegment(caller model.CallerIdentity, req model.SegmentSealR
 	handoffSource := strings.TrimSpace(req.HandoffSource)
 	if handoffSource != "model-cached" && handoffSource != "core-checkpoint" {
 		handoffSource = "core-checkpoint"
-	}
-	if handoffSource == "model-cached" {
-		cfg := e.getConfig()
-		segHarness := firstNonEmptyHarness(preNode.ActualHarness, preNode.Harness, cfg.Harness.Kind)
-		segModel := firstNonEmptyString(preNode.ActualModel, preNode.Model)
-		if !e.CanUseModelForHandoff(string(segHarness), segModel) {
-			handoffSource = "core-checkpoint"
-			summary = BuildCoreCheckpointSummary(model.SegmentState{}, &preNode, "model_revoked_or_unavailable")
-		}
 	}
 
 	handoff := model.SegmentHandoff{
@@ -769,17 +783,60 @@ func (e *Engine) SealSegment(caller model.CallerIdentity, req model.SegmentSealR
 		CreatedAt:   e.now().UTC(),
 	}
 
-	sealedNode, br, err := e.store.SealSegmentAtomic(preNode.SegmentID, req.ExpectedVersion, handoff, force)
+	// Pre-verify takeover exclusion, expected version, and PendingSteers fence before writing Markdown.
+	takenOver, takenBy := segmentTakenOverState(preBr, preNode)
+	if takenOver && !isMaster {
+		return model.SegmentNode{}, &ActionExecError{
+			Status:  http.StatusConflict,
+			Code:    "takeover_active",
+			Message: fmt.Sprintf("segment %q is currently taken over by %s", preNode.SegmentID, takenBy),
+		}
+	}
+	if !force && preNode.PendingSteers > 0 {
+		return model.SegmentNode{}, &ActionExecError{
+			Status:  http.StatusConflict,
+			Code:    "pending_steers_unconsumed",
+			Message: fmt.Sprintf("segment %q still has %d pending steer(s) to consume before sealing", preNode.SegmentID, preNode.PendingSteers),
+		}
+	}
+	curVer := segmentControlVersion(preBr, preNode)
+	if req.ExpectedVersion != nil && *req.ExpectedVersion != curVer {
+		return model.SegmentNode{}, translateStorageError(&storage.VersionConflictError{
+			Object:          "segment_control",
+			TargetID:        preNode.SegmentID,
+			ExpectedVersion: *req.ExpectedVersion,
+			CurrentVersion:  curVer,
+			Current:         preNode,
+		})
+	}
+
+	// Write handoff & sealed status to Markdown document FIRST so bbolt never commits
+	// sealed state if disk write fails (keeping RebuildSegmentIndexFromDocs consistent).
+	var docPath string
+	if e.segDocs != nil {
+		docNode := preNode
+		docNode.Status = model.SegmentStatusSealed
+		docNode.SealedAt = handoff.CreatedAt
+		docNode.Handoff = &handoff
+		docNode.ControlVersion = curVer + 1
+		p, wErr := e.segDocs.WriteSegmentHandoffAndSeal(docNode, handoff)
+		if wErr != nil {
+			return model.SegmentNode{}, &ActionExecError{
+				Status:  http.StatusInternalServerError,
+				Code:    "storage_error",
+				Message: fmt.Sprintf("write segment handoff markdown: %v", wErr),
+			}
+		}
+		docPath = p
+	}
+
+	sealedNode, br, err := e.store.SealSegmentAtomic(preNode.SegmentID, req.ExpectedVersion, handoff, force, isMaster)
 	if err != nil {
 		return model.SegmentNode{}, translateStorageError(err)
 	}
-
-	if e.segDocs != nil {
-		if path, wErr := e.segDocs.WriteSegmentHandoffAndSeal(sealedNode, handoff); wErr == nil && path != "" {
-			sealedNode.MarkdownPath = path
-			if saved, sErr := e.store.SaveSegmentNode(sealedNode); sErr == nil {
-				sealedNode = saved
-			}
+	if docPath != "" {
+		if saved, sErr := e.store.SetSegmentMarkdownPathAtomic(sealedNode.SegmentID, docPath); sErr == nil {
+			sealedNode = saved
 		}
 	}
 
@@ -787,8 +844,13 @@ func (e *Engine) SealSegment(caller model.CallerIdentity, req model.SegmentSealR
 	if e.auth != nil {
 		e.auth.SealSegment(sealedNode.SegmentID)
 	}
+	_, _ = e.cancelSegmentSlotTurn(sealedNode.SegmentID)
 	_ = e.closeSegmentSlot(sealedNode.SegmentID)
-	_ = e.store.ReleaseWorktreeLeasesForSegment(sealedNode.SegmentID, "segment_sealed")
+	if inFlightConstructing {
+		_ = e.store.TransitionWorktreeLeasesNeedsVerificationForSegment(sealedNode.SegmentID, "segment_force_sealed_during_construction")
+	} else {
+		_ = e.store.ReleaseWorktreeLeasesForSegment(sealedNode.SegmentID, "segment_sealed")
+	}
 
 	nodeCopy := sealedNode
 	e.broadcast(model.Event{
@@ -949,6 +1011,9 @@ func (e *Engine) callerCanMutateSegment(caller model.CallerIdentity, node model.
 				Message: "segment callers cannot mutate read-only dream segments",
 			}
 		}
+		if node.SegmentID == caller.SegmentID {
+			return nil
+		}
 		if caller.Scope.IsProjectRestricted() && !caller.Scope.AllowsProject(node.WorkspaceID) {
 			return &ActionExecError{
 				Status:  http.StatusForbidden,
@@ -958,7 +1023,14 @@ func (e *Engine) callerCanMutateSegment(caller model.CallerIdentity, node model.
 		}
 		switch caller.Scope.Role {
 		case model.SegmentRoleMain:
-			return nil
+			if e.isCallerActiveForegroundHead(caller.SegmentID) || e.isActiveForkAncestor(caller.SegmentID, node.SegmentID) {
+				return nil
+			}
+			return &ActionExecError{
+				Status:  http.StatusForbidden,
+				Code:    "segment_out_of_scope",
+				Message: fmt.Sprintf("demoted background main segment %q cannot mutate post-demotion segment %q", caller.SegmentID, node.SegmentID),
+			}
 		case model.SegmentRoleBranch:
 			if node.Role == model.SegmentRoleMain {
 				return &ActionExecError{
@@ -967,12 +1039,19 @@ func (e *Engine) callerCanMutateSegment(caller model.CallerIdentity, node model.
 					Message: "project branch segment cannot mutate main segment directly",
 				}
 			}
-			return nil
+			if e.isCallerActiveForegroundHead(caller.SegmentID) || e.isActiveForkAncestor(caller.SegmentID, node.SegmentID) {
+				return nil
+			}
+			return &ActionExecError{
+				Status:  http.StatusForbidden,
+				Code:    "segment_out_of_scope",
+				Message: fmt.Sprintf("demoted background branch segment %q cannot mutate post-demotion segment %q", caller.SegmentID, node.SegmentID),
+			}
 		case model.SegmentRoleTask:
 			if node.SegmentID == caller.SegmentID {
 				return nil
 			}
-			if caller.Scope.AllowFork && e.isSegmentAncestor(caller.SegmentID, node.SegmentID) {
+			if caller.Scope.AllowFork && e.isActiveForkAncestor(caller.SegmentID, node.SegmentID) {
 				return nil
 			}
 			return &ActionExecError{
@@ -1030,6 +1109,9 @@ func (e *Engine) callerCanReadSegment(caller model.CallerIdentity, seg model.Seg
 			}
 			return true
 		case model.SegmentRoleBranch:
+			if seg.SegmentID == caller.SegmentID {
+				return true
+			}
 			if caller.Scope.IsProjectRestricted() && !caller.Scope.AllowsProject(seg.WorkspaceID) {
 				return false
 			}
@@ -1058,6 +1140,44 @@ func (e *Engine) callerCanReadSegment(caller model.CallerIdentity, seg model.Seg
 	}
 }
 
+func (e *Engine) isCallerActiveForegroundHead(segmentID string) bool {
+	if strings.TrimSpace(segmentID) == "" || e.store == nil {
+		return false
+	}
+	callerNode, ok, err := e.store.GetSegmentNode(segmentID)
+	if err != nil || !ok || callerNode.Background {
+		return false
+	}
+	callerBr, hasBr, bErr := e.store.GetBranch(callerNode.Ref)
+	if bErr != nil || !hasBr {
+		return false
+	}
+	return callerBr.HeadSegmentID == segmentID
+}
+
+func (e *Engine) isActiveForkAncestor(possibleAncestorID, descendantID string) bool {
+	if possibleAncestorID == "" || descendantID == "" || e.store == nil {
+		return false
+	}
+	visited := make(map[string]bool)
+	cur := descendantID
+	for cur != "" && !visited[cur] {
+		visited[cur] = true
+		node, ok, err := e.store.GetSegmentNode(cur)
+		if err != nil || !ok {
+			return false
+		}
+		if node.ForkTrigger != model.ForkTriggerActive {
+			return false
+		}
+		if node.ParentSegmentID == possibleAncestorID {
+			return true
+		}
+		cur = node.ParentSegmentID
+	}
+	return false
+}
+
 func (e *Engine) callerCanSteerTarget(caller model.CallerIdentity, target model.SegmentNode, targetBr model.BranchRefState) bool {
 	if caller.Kind != model.CallerSegmentAttempt {
 		return true
@@ -1065,24 +1185,32 @@ func (e *Engine) callerCanSteerTarget(caller model.CallerIdentity, target model.
 	if caller.SegmentID == "" || caller.SegmentID == target.SegmentID {
 		return false
 	}
-	// Cannot steer main's active foreground head from a child segment.
-	if targetBr.Ref == "main" && targetBr.HeadSegmentID == target.SegmentID && !target.Background {
+	targetIsActiveHead := targetBr.HeadSegmentID == target.SegmentID && !target.Background
+	// Cannot steer main's active foreground head from any segment attempt.
+	if targetBr.Ref == "main" && targetIsActiveHead {
 		return false
 	}
-	// Allowed if caller's segment is an ancestor of target (active fork lineage).
-	if e.isSegmentAncestor(caller.SegmentID, target.SegmentID) {
+	callerIsActiveHead := e.isCallerActiveForegroundHead(caller.SegmentID)
+	// Any other active foreground branch head can only be steered by an active parent head in active-fork lineage.
+	if targetIsActiveHead {
+		return callerIsActiveHead && e.isActiveForkAncestor(caller.SegmentID, target.SegmentID)
+	}
+	// Allowed if caller's segment is an active-fork ancestor of target.
+	if e.isActiveForkAncestor(caller.SegmentID, target.SegmentID) {
 		return true
 	}
-	// Allowed if target is a passive-demoted background segment of caller's own branch (D164).
-	if callerNode, ok, err := e.store.GetSegmentNode(caller.SegmentID); err == nil && ok {
-		if callerBr, hasBr, bErr := e.store.GetBranch(callerNode.Ref); bErr == nil && hasBr {
-			if slices.Contains(callerBr.BackgroundSegments, target.SegmentID) {
-				return true
+	// Allowed if caller is the ACTIVE foreground head of its branch and target is a
+	// passive-demoted background segment (or task segment when caller is active main head) (D164).
+	if callerIsActiveHead {
+		if callerNode, ok, err := e.store.GetSegmentNode(caller.SegmentID); err == nil && ok {
+			if callerBr, hasBr, bErr := e.store.GetBranch(callerNode.Ref); bErr == nil && hasBr {
+				if slices.Contains(callerBr.BackgroundSegments, target.SegmentID) {
+					return true
+				}
+				if callerNode.Role == model.SegmentRoleMain && (target.Background || target.Role == model.SegmentRoleTask) {
+					return true
+				}
 			}
-		}
-		// Main foreground head can steer any background/task segment derived from main lineage.
-		if callerNode.Role == model.SegmentRoleMain && (target.Background || target.Role == model.SegmentRoleTask) {
-			return true
 		}
 	}
 	return false

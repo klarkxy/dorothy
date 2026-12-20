@@ -391,20 +391,24 @@ func (a *AuthRegistry) AuthorizeAction(
 		return nil
 
 	case model.CallerLocalCLI:
-		// In standalone mode, global config/policy writes, master message withdrawals, and
-		// segment takeover/release require the out-of-band DORO_OWNER_TOKEN.
-		if a.standalone && (spec.Name == model.ActionConfigSet ||
-			spec.Name == model.ActionConfigReset ||
-			spec.Name == model.ActionConfigRollback ||
-			spec.Name == model.ActionHarnessPolicySet ||
-			spec.Name == model.ActionModelPolicySet ||
-			spec.Name == model.ActionMessageWithdraw ||
-			spec.Name == model.ActionSegmentTakeover ||
-			spec.Name == model.ActionSegmentRelease) {
-			return &AuthError{
-				Status:  http.StatusForbidden,
-				Code:    "owner_capability_required",
-				Message: fmt.Sprintf("%s in standalone mode requires DORO_OWNER_TOKEN", spec.Name),
+		// In standalone mode, global config/policy writes, master message withdrawals, segment
+		// takeover/release, persistent reflex rule/grant mutations, and capability registry
+		// mutations require the out-of-band DORO_OWNER_TOKEN.
+		if a.standalone {
+			switch spec.Name {
+			case model.ActionConfigSet, model.ActionConfigReset, model.ActionConfigRollback,
+				model.ActionHarnessPolicySet, model.ActionModelPolicySet,
+				model.ActionMessageWithdraw,
+				model.ActionSegmentTakeover, model.ActionSegmentRelease,
+				model.ActionReflexSave, model.ActionReflexEnable, model.ActionReflexUpdate,
+				model.ActionReflexPause, model.ActionReflexResume, model.ActionReflexRollback,
+				model.ActionReflexRevoke, model.ActionReflexGrantManage,
+				model.ActionAppRegister, model.ActionAppRemove, model.ActionAppRevoke:
+				return &AuthError{
+					Status:  http.StatusForbidden,
+					Code:    "owner_capability_required",
+					Message: fmt.Sprintf("%s in standalone mode requires DORO_OWNER_TOKEN", spec.Name),
+				}
 			}
 		}
 		if spec.Name == model.ActionDreamCandidate {

@@ -214,6 +214,7 @@ type BranchAdvanceRequest struct {
 // by (client_id, request_id) so reconnect retries execute strictly once (V2-47).
 type RequestLedgerRecord struct {
 	Key          string          `json:"key"`
+	Principal    string          `json:"principal,omitempty"`
 	ClientID     string          `json:"client_id"`
 	RequestID    string          `json:"request_id"`
 	Action       string          `json:"action"`

@@ -543,8 +543,10 @@ func (s *Store) ReleaseWorktreeLease(workspaceID, segmentID, reason string) (mod
 
 // --- Branch Refs (D159, D163, P2-06/P2-07 seam) ---
 
-// EnsureDefaultBranch guarantees the unique "main" branch ref exists in bbolt.
+// EnsureDefaultBranch guarantees the unique "main" branch ref exists in bbolt
+// and reconciles its HeadSegmentID if persisted SegmentState rotated ahead of it (Gemini #1).
 func (s *Store) EnsureDefaultBranch(headSegmentID string) (model.BranchRefState, error) {
+	headSeg := strings.TrimSpace(headSegmentID)
 	var out model.BranchRefState
 	err := s.db.Update(func(tx *bbolt.Tx) error {
 		bb := tx.Bucket(bucketBranches)
@@ -553,8 +555,13 @@ func (s *Store) EnsureDefaultBranch(headSegmentID string) (model.BranchRefState,
 			return err
 		}
 		if ok {
-			if existing.HeadSegmentID == "" && strings.TrimSpace(headSegmentID) != "" {
-				existing.HeadSegmentID = strings.TrimSpace(headSegmentID)
+			if headSeg != "" && existing.HeadSegmentID != headSeg {
+				existing.HeadSegmentID = headSeg
+				if existing.RefVersion <= 0 {
+					existing.RefVersion = 1
+				} else {
+					existing.RefVersion++
+				}
 				existing.UpdatedAt = time.Now().UTC()
 				if err := putJSON(bb, []byte("main"), existing); err != nil {
 					return err
@@ -565,7 +572,7 @@ func (s *Store) EnsureDefaultBranch(headSegmentID string) (model.BranchRefState,
 		}
 		out = model.BranchRefState{
 			Ref:           "main",
-			HeadSegmentID: strings.TrimSpace(headSegmentID),
+			HeadSegmentID: headSeg,
 			RefVersion:    1,
 			Controller:    "dot",
 			UpdatedAt:     time.Now().UTC(),
@@ -868,12 +875,29 @@ func (s *Store) UpdateTaskWithVersion(id string, expectedVersion *int, updatedBy
 
 // RequestLedgerKey builds the deterministic composite storage key for (client_id, request_id).
 func RequestLedgerKey(clientID, requestID string) string {
-	return strings.TrimSpace(clientID) + "|" + strings.TrimSpace(requestID)
+	return ScopedRequestLedgerKey("", clientID, requestID)
+}
+
+// ScopedRequestLedgerKey builds a principal-isolated composite key so restricted
+// segment/view/reflex callers can never replay or squat on another principal's keys.
+func ScopedRequestLedgerKey(principal, clientID, requestID string) string {
+	p := strings.TrimSpace(principal)
+	c := strings.TrimSpace(clientID)
+	r := strings.TrimSpace(requestID)
+	if p == "" {
+		return c + "|" + r
+	}
+	return p + "|" + c + "|" + r
 }
 
 // GetRequestLedger retrieves a persisted idempotent request result by (clientID, requestID).
 func (s *Store) GetRequestLedger(clientID, requestID string) (model.RequestLedgerRecord, bool, error) {
-	key := RequestLedgerKey(clientID, requestID)
+	return s.GetRequestLedgerForPrincipal("", clientID, requestID)
+}
+
+// GetRequestLedgerForPrincipal retrieves a persisted idempotent request result scoped to principal.
+func (s *Store) GetRequestLedgerForPrincipal(principal, clientID, requestID string) (model.RequestLedgerRecord, bool, error) {
+	key := ScopedRequestLedgerKey(principal, clientID, requestID)
 	var out model.RequestLedgerRecord
 	var found bool
 	err := s.db.View(func(tx *bbolt.Tx) error {
@@ -889,14 +913,15 @@ func (s *Store) GetRequestLedger(clientID, requestID string) (model.RequestLedge
 }
 
 // SaveRequestLedger atomically persists an idempotent request result, rejecting reuse
-// of the same (client_id, request_id) with a different ParamsHash (delivery.md §3, V2-47).
+// of the same (principal, client_id, request_id) with a different ParamsHash (delivery.md §3, V2-47).
 func (s *Store) SaveRequestLedger(rec model.RequestLedgerRecord) (model.RequestLedgerRecord, error) {
+	rec.Principal = strings.TrimSpace(rec.Principal)
 	rec.ClientID = strings.TrimSpace(rec.ClientID)
 	rec.RequestID = strings.TrimSpace(rec.RequestID)
 	if rec.ClientID == "" || rec.RequestID == "" {
 		return model.RequestLedgerRecord{}, errors.New("storage: client_id and request_id are required")
 	}
-	rec.Key = RequestLedgerKey(rec.ClientID, rec.RequestID)
+	rec.Key = ScopedRequestLedgerKey(rec.Principal, rec.ClientID, rec.RequestID)
 	if rec.CreatedAt.IsZero() {
 		rec.CreatedAt = time.Now().UTC()
 	}
