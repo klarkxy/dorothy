@@ -1,7 +1,6 @@
 package storage
 
 import (
-	"encoding/json"
 	"fmt"
 	"slices"
 	"sort"
@@ -528,6 +527,9 @@ func (s *Store) AdvanceMainSegmentForRotationAtomic(
 			if newNode.Model != "" {
 				node.Model = newNode.Model
 			}
+			if strings.TrimSpace(newNode.WorkspaceDir) != "" {
+				node.WorkspaceDir = strings.TrimSpace(newNode.WorkspaceDir)
+			}
 			node.UpdatedAt = now
 		}
 
@@ -558,69 +560,6 @@ func (s *Store) AdvanceMainSegmentForRotationAtomic(
 		return nil
 	})
 	return sealedPrev, createdNew, br, change, err
-}
-
-// TransitionWorktreeLeasesNeedsVerificationForSegment marks any active worktree write lease
-// held by segmentID (and its bound ManagedTask) as needs_verification when an in-flight
-// construction turn is forcibly interrupted during cancel or force-seal.
-func (s *Store) TransitionWorktreeLeasesNeedsVerificationForSegment(segmentID, reason string) error {
-	segID := strings.TrimSpace(segmentID)
-	if segID == "" {
-		return nil
-	}
-	reason = strings.TrimSpace(reason)
-	if reason == "" {
-		reason = "segment_interrupted_during_construction"
-	}
-	return s.db.Update(func(tx *bbolt.Tx) error {
-		bw := tx.Bucket(bucketWorkspaces)
-		bt := tx.Bucket(bucketTasks)
-		if bw == nil {
-			return nil
-		}
-		now := time.Now().UTC()
-		var toUpdate []model.Workspace
-		if err := bw.ForEach(func(_, v []byte) error {
-			var ws model.Workspace
-			if uErr := json.Unmarshal(v, &ws); uErr != nil {
-				return uErr
-			}
-			if ws.WriteLease != nil &&
-				ws.WriteLease.Status == model.WorktreeLeaseActive &&
-				ws.WriteLease.SegmentID == segID {
-				ws.WriteLease.Status = model.WorktreeLeaseNeedsVerification
-				ws.WriteLease.Reason = reason
-				ws.WriteLease.UpdatedAt = now
-				ws.Version++
-				ws.UpdatedAt = now
-				toUpdate = append(toUpdate, ws)
-			}
-			return nil
-		}); err != nil {
-			return err
-		}
-		for _, ws := range toUpdate {
-			if err := putJSON(bw, []byte(ws.ID), ws); err != nil {
-				return err
-			}
-			if bt != nil && ws.WriteLease != nil && strings.TrimSpace(ws.WriteLease.TaskID) != "" {
-				taskID := strings.TrimSpace(ws.WriteLease.TaskID)
-				if t, ok, tErr := getJSON[model.ManagedTask](bt, []byte(taskID)); tErr == nil && ok {
-					t.NeedsVerification = true
-					t.VerificationReason = reason
-					if t.Status != "completed" && t.Status != "cancelled" {
-						t.Status = "needs_verification"
-					}
-					t.Version++
-					t.UpdatedAt = now
-					if err := putJSON(bt, []byte(t.ID), t); err != nil {
-						return err
-					}
-				}
-			}
-		}
-		return nil
-	})
 }
 
 // RollbackFailedForkAtomic cancels an orphaned forked child segment and restores (or deletes)

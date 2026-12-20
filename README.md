@@ -1,10 +1,16 @@
 # Dorothy
 
+![Dorothy 的吉祥物粉肥鱼，拎着行李箱来到门口](docs/mascot/dot-arrival.jpg)
+
+[粉肥鱼 · 吉祥物](docs/mascot/README.md)
+
 Dorothy（命令行 `doro`）是一个运行在桌面端的 personal agent：一个有主见的管家，只服务一位主人。
 
 - 你面对的只有 Dorothy 和一条连续的对话，没有会话列表。
 - 她用你本机已登录的 ACP agent（Claude Code、Codex、Gemini CLI 等）作为大脑，能力不做阉割。
 - 她记得过去（历史）、掌握现在（正在运行的定时与任务）、维护未来（约定与认知），会主动提醒和自己醒来。
+
+[Personal Agent 的哲学](philosophy/README.md) · [第一篇　生命与 Loop](philosophy/01-life-and-loop.md) · [第二篇　会话与Segments](philosophy/02-sessions-and-segments.md)
 
 ## 状态
 

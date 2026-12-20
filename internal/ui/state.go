@@ -1,6 +1,7 @@
 package ui
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -21,16 +22,26 @@ import (
 type attachmentKind string
 
 const (
-	attachFile   attachmentKind = "file"
-	attachImage  attachmentKind = "image"
-	attachFolder attachmentKind = "folder"
+	attachFile     attachmentKind = "file"
+	attachImage    attachmentKind = "image"
+	attachFolder   attachmentKind = "folder"
+	attachExternal attachmentKind = "external"
 )
 
-// ComposerAttachment is a local file, image, or directory path queued in the
-// composer so the ACP agent can inspect it directly with its own tools.
+// ComposerAttachment is either a local file/image/folder path or an explicitly
+// attached external App material snippet carrying untrusted provenance metadata (V2-25).
 type ComposerAttachment struct {
-	Path string
-	Kind attachmentKind
+	ID           string
+	Path         string
+	Kind         attachmentKind
+	Title        string
+	Preview      string
+	Content      string
+	SourceOrigin string
+	ViewID       string
+	AppID        string
+	ObjectRef    string
+	AttachedAt   time.Time
 }
 
 const defaultModelID = "default"
@@ -146,6 +157,13 @@ type State struct {
 	// Window controls for frameless header
 	windowControls *WindowControls
 
+	// Side App WebView container & navigation shell (P2-14)
+	sidebar                  *SidebarManager
+	chatFollowEnd            bool
+	chatScrollSavedRow       int
+	restoreChatScrollPending bool
+	restoreComposerFocus     bool
+
 	// mygo widget state
 	chatList       ui.ListState
 	md             markdown.Options
@@ -171,6 +189,9 @@ func NewState(bridge CoreBridge) *State {
 		addressInput:       model.DefaultAddress,
 		personaInput:       persona.DefaultPersona,
 		reminderWhenInput:  "+30m",
+		sidebar:            NewSidebarManager(UnavailableWebViewBackend{}),
+		chatFollowEnd:      true,
+		chatScrollSavedRow: -1,
 		deepView:           newDeepViewStore(),
 		md: markdown.Options{
 			WrapCode: true,
@@ -198,6 +219,72 @@ func NewStateFromSnapshot(snap model.StateSnapshot, view OverlayKind) *State {
 	return st
 }
 
+// Sidebar returns the side App container & WebView navigation manager.
+func (s *State) Sidebar() *SidebarManager {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.sidebar == nil {
+		s.sidebar = NewSidebarManager(UnavailableWebViewBackend{})
+	}
+	return s.sidebar
+}
+
+// SetWebViewBackend binds the host WebView backend used for side App containers.
+func (s *State) SetWebViewBackend(backend WebViewBackend) {
+	s.Sidebar().SetBackend(backend)
+}
+
+// OpenSideApp opens (or switches to) a side App using a sanitized projection of
+// the current Core state without exposing global IPC credentials.
+func (s *State) OpenSideApp(appID string) (*SideAppSnapshot, error) {
+	s.mu.Lock()
+	proj := s.sanitizedViewProjectionLocked()
+	dark := strings.EqualFold(strings.TrimSpace(s.config.Theme), "dark")
+	sb := s.sidebar
+	if sb == nil {
+		sb = NewSidebarManager(UnavailableWebViewBackend{})
+		s.sidebar = sb
+	}
+	s.mu.Unlock()
+	return sb.OpenApp(appID, proj, dark)
+}
+
+// RefreshSideApp refreshes an open side App view without waking the Agent.
+func (s *State) RefreshSideApp(appID string) (*SideAppSnapshot, error) {
+	s.mu.Lock()
+	proj := s.sanitizedViewProjectionLocked()
+	dark := strings.EqualFold(strings.TrimSpace(s.config.Theme), "dark")
+	sb := s.sidebar
+	s.mu.Unlock()
+	if sb == nil {
+		return nil, ErrViewNotFound
+	}
+	return sb.RefreshApp(appID, proj, dark)
+}
+
+// BackToChatFromSide returns from the narrow-screen side App view to the main
+// conversation while preserving draft, attachments, scroll position, and focus.
+func (s *State) BackToChatFromSide() {
+	s.mu.Lock()
+	s.restoreChatScrollPending = true
+	s.restoreComposerFocus = true
+	sb := s.sidebar
+	s.mu.Unlock()
+	if sb != nil {
+		sb.BackToChat()
+	}
+}
+
+// Shutdown releases all host-managed side WebView instances and revokes channels.
+func (s *State) Shutdown() {
+	s.mu.Lock()
+	sb := s.sidebar
+	s.mu.Unlock()
+	if sb != nil {
+		sb.CloseAll()
+	}
+}
+
 // SetWindowControls wires the host window actions for the frameless header bar.
 func (s *State) SetWindowControls(ctrl *WindowControls) {
 	s.mu.Lock()
@@ -222,6 +309,9 @@ func (s *State) applySnapshotLocked(snap model.StateSnapshot) {
 		s.lastEventSeq = snap.LastEventSeq
 	}
 	s.coreOffline = false
+	if strings.HasPrefix(s.errorBanner, "core_offline:") && snap.Status.LastError == "" {
+		s.errorBanner = ""
+	}
 	s.status = snap.Status
 	s.agents = cloneDiscoveredAgents(snap.Agents)
 	s.messages = append([]model.HistoryMessage(nil), snap.Messages...)
@@ -546,6 +636,9 @@ func (s *State) ApplyEvent(ev model.Event) bool {
 		if ev.Status != nil {
 			s.status = *ev.Status
 			s.coreOffline = false
+			if strings.HasPrefix(s.errorBanner, "core_offline:") && s.status.LastError == "" {
+				s.errorBanner = ""
+			}
 			if !s.status.Busy && s.StreamingText == "" {
 				s.ActiveToolTitle = ""
 				s.streamingActive = false
@@ -798,6 +891,12 @@ func (s *State) CoreOffline() bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return s.coreOffline
+}
+
+func (s *State) ErrorBanner() string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.errorBanner
 }
 
 func (s *State) Messages() []model.HistoryMessage {
@@ -1078,7 +1177,9 @@ func (s *State) addAttachmentsLocked(paths []string, forcedKind attachmentKind) 
 	}
 	existing := make(map[string]bool, len(s.attachments))
 	for _, att := range s.attachments {
-		existing[strings.ToLower(att.Path)] = true
+		if att.Kind != attachExternal && att.Path != "" {
+			existing[strings.ToLower(att.Path)] = true
+		}
 	}
 	for _, raw := range paths {
 		p := strings.TrimSpace(raw)
@@ -1102,6 +1203,126 @@ func (s *State) addAttachmentsLocked(paths []string, forcedKind attachmentKind) 
 	}
 }
 
+// AddExternalAttachment stages an external App material snippet in the composer
+// draft with provenance metadata. Staging NEVER sends a message or wakes the Agent (V2-25).
+func (s *State) AddExternalAttachment(att ComposerAttachment) (ComposerAttachment, error) {
+	origin, ok := NormalizeOrigin(att.SourceOrigin)
+	if !ok || strings.HasPrefix(origin, "dorothy-app://") {
+		return ComposerAttachment{}, fmt.Errorf("%w: invalid external attachment origin %q", ErrViewOriginMismatch, att.SourceOrigin)
+	}
+	content := strings.TrimSpace(att.Content)
+	preview := strings.TrimSpace(att.Preview)
+	if content == "" && preview == "" {
+		return ComposerAttachment{}, errors.New("external attachment requires non-empty content or preview")
+	}
+	if len(content) > DefaultBridgeMaxRequestBytes {
+		return ComposerAttachment{}, fmt.Errorf("external attachment content (%d bytes) exceeds %d byte limit", len(content), DefaultBridgeMaxRequestBytes)
+	}
+	if content == "" {
+		content = preview
+	}
+	if preview == "" {
+		preview = truncateRunes(content, 160)
+	}
+	title := strings.TrimSpace(att.Title)
+	if title == "" {
+		title = strings.TrimSpace(att.ObjectRef)
+	}
+	if title == "" {
+		title = strings.TrimSpace(att.AppID)
+	}
+	if title == "" {
+		title = origin
+	}
+	id := strings.TrimSpace(att.ID)
+	if id == "" {
+		id = fmt.Sprintf("ext-%s-%d", generateChannelToken()[:12], time.Now().UnixNano())
+	}
+	now := att.AttachedAt
+	if now.IsZero() {
+		now = time.Now().UTC()
+	}
+	clean := ComposerAttachment{
+		ID:           id,
+		Kind:         attachExternal,
+		Title:        truncateRunes(title, 96),
+		Preview:      truncateRunes(preview, 240),
+		Content:      content,
+		SourceOrigin: origin,
+		ViewID:       strings.TrimSpace(att.ViewID),
+		AppID:        strings.TrimSpace(att.AppID),
+		ObjectRef:    strings.TrimSpace(att.ObjectRef),
+		AttachedAt:   now,
+	}
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for i := range s.attachments {
+		if s.attachments[i].Kind == attachExternal && s.attachments[i].ID == clean.ID {
+			if s.attachments[i].ViewID != clean.ViewID || s.attachments[i].SourceOrigin != clean.SourceOrigin {
+				return ComposerAttachment{}, fmt.Errorf("%w: external attachment id %q belongs to another view", ErrViewActionForbidden, clean.ID)
+			}
+			s.attachments[i] = clean
+			return clean, nil
+		}
+	}
+	s.attachments = append(s.attachments, clean)
+	return clean, nil
+}
+
+// RemoveAttachmentByID removes a staged attachment (external or local) from the
+// composer draft without sending a message or waking the Agent (V2-25).
+func (s *State) RemoveAttachmentByID(id string) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.removeAttachmentByIDLocked(id)
+}
+
+func (s *State) removeAttachmentByIDLocked(id string) bool {
+	target := strings.TrimSpace(id)
+	if target == "" || len(s.attachments) == 0 {
+		return false
+	}
+	removed := false
+	out := s.attachments[:0]
+	for _, att := range s.attachments {
+		if (att.ID != "" && att.ID == target) || (att.Path != "" && att.Path == target) {
+			removed = true
+			continue
+		}
+		out = append(out, att)
+	}
+	s.attachments = out
+	return removed
+}
+
+// Attachments returns a snapshot copy of currently staged composer attachments.
+func (s *State) Attachments() []ComposerAttachment {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	out := make([]ComposerAttachment, len(s.attachments))
+	copy(out, s.attachments)
+	return out
+}
+
+// SubmitComposerDraft submits the current composer draft (and any staged attachments
+// or side-view quotes) through the single master CmdSendMessage path (V2-25).
+func (s *State) SubmitComposerDraft(text string) (model.Command, bool, error) {
+	s.mu.Lock()
+	cmd, ok := s.takeMessageLocked(text)
+	bridge := s.bridge
+	s.mu.Unlock()
+	if !ok {
+		return model.Command{}, false, nil
+	}
+	if bridge != nil {
+		if err := bridge.Send(cmd); err != nil {
+			return cmd, false, err
+		}
+	}
+	return cmd, true, nil
+}
+
 func (s *State) removeAttachmentLocked(path string) {
 	if len(s.attachments) == 0 {
 		return
@@ -1120,26 +1341,62 @@ func (s *State) composeOutgoingMessageLocked(text string) string {
 	if len(s.attachments) == 0 {
 		return trimmed
 	}
+	var localAtts []ComposerAttachment
+	var extAtts []ComposerAttachment
+	for _, att := range s.attachments {
+		if att.Kind == attachExternal {
+			extAtts = append(extAtts, att)
+		} else {
+			localAtts = append(localAtts, att)
+		}
+	}
+
 	var b strings.Builder
 	if trimmed != "" {
 		b.WriteString(trimmed)
-		b.WriteString("\n\n[已附路径，请用工具自行读取]\n")
-	} else {
-		b.WriteString("请查看以下路径：\n")
 	}
-	for _, att := range s.attachments {
-		label := "文件"
-		switch att.Kind {
-		case attachImage:
-			label = "图片"
-		case attachFolder:
-			label = "文件夹"
+	if len(localAtts) > 0 {
+		if b.Len() > 0 {
+			b.WriteString("\n\n[已附路径，请用工具自行读取]\n")
+		} else {
+			b.WriteString("请查看以下路径：\n")
 		}
-		b.WriteString("- ")
-		b.WriteString(label)
-		b.WriteString(": ")
-		b.WriteString(att.Path)
-		b.WriteByte('\n')
+		for _, att := range localAtts {
+			label := "文件"
+			switch att.Kind {
+			case attachImage:
+				label = "图片"
+			case attachFolder:
+				label = "文件夹"
+			}
+			b.WriteString("- ")
+			b.WriteString(label)
+			b.WriteString(": ")
+			b.WriteString(att.Path)
+			b.WriteByte('\n')
+		}
+	}
+	if len(extAtts) > 0 {
+		if b.Len() > 0 {
+			b.WriteString("\n\n")
+		}
+		b.WriteString("[已附外部页面材料 · 保留外部来源]\n")
+		for _, att := range extAtts {
+			src := "external-app:" + att.SourceOrigin
+			if att.AppID != "" {
+				src += "/" + att.AppID
+			}
+			if att.ObjectRef != "" {
+				src += "#" + att.ObjectRef
+			}
+			header := fmt.Sprintf("标题: %s\n来源: %s", att.Title, att.SourceOrigin)
+			if att.ObjectRef != "" {
+				header += fmt.Sprintf("\n对象: %s", att.ObjectRef)
+			}
+			body := header + "\n\n" + att.Content
+			b.WriteString(persona.WrapExternalContent(src, body))
+			b.WriteByte('\n')
+		}
 	}
 	return strings.TrimRight(b.String(), "\n")
 }
@@ -1507,6 +1764,15 @@ func parseReminderSchedule(raw string, now time.Time) (*time.Time, string, error
 	}
 	if fields := strings.Fields(text); len(fields) == 5 {
 		return nil, strings.Join(fields, " "), nil
+	} else if len(fields) == 2 {
+		switch strings.ToLower(fields[0]) {
+		case "daily", "weekdays", "every":
+			return nil, strings.ToLower(fields[0]) + " " + fields[1], nil
+		case "每天":
+			return nil, "daily " + fields[1], nil
+		case "工作日":
+			return nil, "weekdays " + fields[1], nil
+		}
 	}
 
 	loc := now.Location()

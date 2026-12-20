@@ -3,7 +3,10 @@
 // every internal package can import it without cycles or external dependency weight.
 package model
 
-import "time"
+import (
+	"strings"
+	"time"
+)
 
 // Speaker identifies who produced a message in the continuous history log.
 type Speaker string
@@ -24,6 +27,7 @@ const (
 	MessageKindChat     MessageKind = ""
 	MessageKindSegment  MessageKind = "segment"
 	MessageKindReminder MessageKind = "reminder"
+	MessageKindReflex   MessageKind = "reflex"
 	MessageKindError    MessageKind = "error"
 )
 
@@ -59,6 +63,7 @@ type HistoryMessage struct {
 	ThoughtSeconds     int         `json:"thought_seconds,omitempty"`
 	Tools              []ToolStep  `json:"tools,omitempty"`
 	ReminderID         string      `json:"reminder_id,omitempty"`
+	TriggerID          string      `json:"trigger_id,omitempty"`
 	RotationReason     string      `json:"rotation_reason,omitempty"`
 	ReplyToMsgID       string      `json:"reply_to_msg_id,omitempty"`
 	AnchorMasterMsgID  string      `json:"anchor_master_msg_id,omitempty"`
@@ -161,16 +166,92 @@ func (s ReminderStatus) NaturalZH() string {
 	}
 }
 
-// Reminder represents a one-shot or recurring scheduled reminder owned by Dorothy Core (D20, D37).
+// ReminderMissedPolicy controls how Core recovers recurring or one-shot
+// reminders whose scheduled slots elapsed while Core was stopped (V2-35).
+type ReminderMissedPolicy string
+
+const (
+	// ReminderMissedCoalesce records a single trigger for the latest missed slot
+	// (annotating MissedCount) and advances to the next future slot.
+	ReminderMissedCoalesce ReminderMissedPolicy = "coalesce"
+	// ReminderMissedSkip records missed slots as skipped without emitting
+	// notifications or history messages and advances to the next future slot.
+	ReminderMissedSkip ReminderMissedPolicy = "skip"
+	// ReminderMissedCatchUp records each missed slot in chronological order
+	// (up to a bounded cap) before advancing to the next future slot.
+	ReminderMissedCatchUp ReminderMissedPolicy = "catch_up"
+)
+
+// NormalizeReminderMissedPolicy validates and normalizes a missed-window policy.
+// Empty values default to ReminderMissedCoalesce.
+func NormalizeReminderMissedPolicy(p ReminderMissedPolicy) (ReminderMissedPolicy, bool) {
+	switch ReminderMissedPolicy(strings.ToLower(strings.TrimSpace(string(p)))) {
+	case "", ReminderMissedCoalesce:
+		return ReminderMissedCoalesce, true
+	case ReminderMissedSkip:
+		return ReminderMissedSkip, true
+	case ReminderMissedCatchUp:
+		return ReminderMissedCatchUp, true
+	default:
+		return "", false
+	}
+}
+
+// Reminder represents a one-shot or recurring scheduled reminder owned by Dorothy Core (D20, D37, P2-05).
 type Reminder struct {
-	ID          string         `json:"id"`
-	Text        string         `json:"text"`
-	FireAt      time.Time      `json:"fire_at,omitempty"`
-	CronExpr    string         `json:"cron_expr,omitempty"`
-	Status      ReminderStatus `json:"status"`
-	CreatedAt   time.Time      `json:"created_at"`
-	LastFiredAt time.Time      `json:"last_fired_at,omitempty"`
-	UpdatedAt   time.Time      `json:"updated_at"`
+	ID             string               `json:"id"`
+	Text           string               `json:"text"`
+	FireAt         time.Time            `json:"fire_at,omitempty"`
+	CronExpr       string               `json:"cron_expr,omitempty"`
+	Timezone       string               `json:"timezone,omitempty"`
+	MissedPolicy   ReminderMissedPolicy `json:"missed_policy,omitempty"`
+	NeedsInference bool                 `json:"needs_inference,omitempty"`
+	Status         ReminderStatus       `json:"status"`
+	CreatedAt      time.Time            `json:"created_at"`
+	LastFiredAt    time.Time            `json:"last_fired_at,omitempty"`
+	UpdatedAt      time.Time            `json:"updated_at"`
+}
+
+// ReminderTriggerStatus tracks the durable execution lifecycle of one
+// (reminder_id, scheduled_at) firing occurrence (P2-05, V2-35).
+type ReminderTriggerStatus string
+
+const (
+	ReminderTriggerRecorded   ReminderTriggerStatus = "recorded"
+	ReminderTriggerConfirmed  ReminderTriggerStatus = "confirmed"
+	ReminderTriggerSkipped    ReminderTriggerStatus = "skipped"
+	ReminderTriggerUnverified ReminderTriggerStatus = "unverified"
+)
+
+// ReminderDeliveryState tracks whether any client was reachable when a reminder
+// fired so Core never falsely claims the master read it (V2-46).
+type ReminderDeliveryState string
+
+const (
+	ReminderDeliveryPendingView ReminderDeliveryState = "pending_view"
+	ReminderDeliveryDelivered   ReminderDeliveryState = "delivered"
+	ReminderDeliveryViewed      ReminderDeliveryState = "viewed"
+)
+
+// ReminderTrigger is the durable idempotency ledger record keyed by
+// (ReminderID, ScheduledAt) for one scheduled firing of a Reminder.
+type ReminderTrigger struct {
+	ID               string                `json:"id"`
+	ReminderID       string                `json:"reminder_id"`
+	ReminderText     string                `json:"reminder_text"`
+	ScheduledAt      time.Time             `json:"scheduled_at"`
+	FiredAt          time.Time             `json:"fired_at"`
+	Status           ReminderTriggerStatus `json:"status"`
+	Delivery         ReminderDeliveryState `json:"delivery"`
+	ReachableClients int                   `json:"reachable_clients"`
+	HistoryMsgID     string                `json:"history_msg_id,omitempty"`
+	FollowUpQueueID  string                `json:"follow_up_queue_id,omitempty"`
+	WriteIntentKey   string                `json:"write_intent_key,omitempty"`
+	MissedCount      int                   `json:"missed_count,omitempty"`
+	PolicyApplied    ReminderMissedPolicy  `json:"policy_applied,omitempty"`
+	Detail           string                `json:"detail,omitempty"`
+	CreatedAt        time.Time             `json:"created_at"`
+	UpdatedAt        time.Time             `json:"updated_at"`
 }
 
 // QueueItemKind identifies the event category in the persistent main queue (D20).
