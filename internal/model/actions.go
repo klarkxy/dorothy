@@ -143,6 +143,8 @@ const (
 	ActionWorkflowMasterPrompt     ActionName = "workflow.master.prompt"
 	ActionWorkflowMasterRelease    ActionName = "workflow.master.release"
 	ActionWorkflowCancel           ActionName = "workflow.cancel"
+	ActionViewBind                 ActionName = "view.bind"
+	ActionViewRefresh              ActionName = "view.refresh"
 )
 
 type RetryClass string
@@ -279,6 +281,8 @@ var builtinActions = []ActionSpec{
 	{Name: ActionWorkflowMasterPrompt, Object: "workflow", Summary: "Master injects a verbatim SpeakerMaster prompt into a taken-over workflow step fork segment", CLIUsage: "doro workflow master prompt --id <wf-id> --step <step-id>", HTTPMethod: "POST", HTTPPath: "/v1/workflows/{id}/master/prompt", Mutating: true, Composable: false, Retry: RetryNonIdempotent},
 	{Name: ActionWorkflowMasterRelease, Object: "workflow", Summary: "Master releases a taken-over workflow step fork segment back to Dot, syncing updated requirements", CLIUsage: "doro workflow master release --id <wf-id> --step <step-id>", HTTPMethod: "POST", HTTPPath: "/v1/workflows/{id}/master/release", Mutating: true, Composable: false, Retry: RetryIdempotentWrite},
 	{Name: ActionWorkflowCancel, Object: "workflow", Summary: "Cancel a parent workflow, stopping all subsequent child dispatches while optionally preserving completed branches", CLIUsage: "doro workflow cancel --id <wf-id>", HTTPMethod: "POST", HTTPPath: "/v1/workflows/{id}/cancel", Mutating: true, Composable: false, Retry: RetryIdempotentWrite},
+	{Name: ActionViewBind, Object: "view", Summary: "Bind a current-turn DeepUI block to an already-verified read-only task execution result (single-use)", CLIUsage: "doro view bind --execution <run-id> --step <step-id> --block <block-id> --fields <f1,f2,...>", HTTPMethod: "POST", HTTPPath: "/v1/views/bind", Mutating: false, Composable: false, Retry: RetryNonIdempotent},
+	{Name: ActionViewRefresh, Object: "view", Summary: "Refresh a verified bound GeneratedView on demand via ephemeral read-only temporary reflex (0 model turns)", CLIUsage: "doro view refresh --id <def-id> [--request-id <req-id>]", HTTPMethod: "POST", HTTPPath: "/v1/views/{id}/refresh", Mutating: false, Composable: false, Retry: RetryIdempotentRead},
 }
 
 func BuiltinActionSpecs() []ActionSpec {
@@ -400,6 +404,7 @@ func DefaultSegmentScope(role SegmentRole, workspace, taskID string) SegmentScop
 				ActionWorkflowArtifactSubmit, ActionWorkflowAcceptanceUpdate, ActionWorkflowReviewStart,
 				ActionWorkflowReviewVerdict, ActionWorkflowRework, ActionWorkflowAccept,
 				ActionWorkflowDisconnect, ActionWorkflowVerify, ActionWorkflowTakeover, ActionWorkflowCancel,
+				ActionViewBind, ActionViewRefresh,
 			},
 		}
 	case SegmentRoleBranch:
@@ -425,6 +430,7 @@ func DefaultSegmentScope(role SegmentRole, workspace, taskID string) SegmentScop
 				ActionWorkflowArtifactSubmit, ActionWorkflowAcceptanceUpdate, ActionWorkflowReviewStart,
 				ActionWorkflowReviewVerdict, ActionWorkflowRework, ActionWorkflowAccept,
 				ActionWorkflowVerify, ActionWorkflowTakeover, ActionWorkflowCancel,
+				ActionViewBind, ActionViewRefresh,
 			},
 		}
 	case SegmentRoleTask:

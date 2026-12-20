@@ -1245,6 +1245,7 @@ func (e *Engine) ExecuteTemporaryReflex(ctx context.Context, caller model.Caller
 			Result:      result,
 		})
 	}
+	e.recordGV06ReflexExecution(caller, req, result)
 
 	return result, nil
 }

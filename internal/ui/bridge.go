@@ -44,6 +44,13 @@ type ProtectedSecretBridge interface {
 	SetProtectedSecret(key, value string) (model.ConfigView, error)
 }
 
+// GeneratedViewRefreshBridge is an optional extension of CoreBridge satisfied by
+// *core.Engine so trusted host chrome (never untrusted WebView or model content)
+// can trigger model-free temporary-reflex refreshes for bound GeneratedViews (GV-06).
+type GeneratedViewRefreshBridge interface {
+	RefreshGeneratedViewBridge(ctx context.Context, caller model.CallerIdentity, req model.GeneratedViewRefreshRequest) (model.GeneratedViewRefreshResponse, error)
+}
+
 // Tab identifies the active view or modal overlay sheet in Dorothy.
 // TabChat represents the uncluttered vertical conversation canvas with no sheet open.
 type Tab string
