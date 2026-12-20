@@ -169,6 +169,7 @@ type State struct {
 	kanban                   *KanbanApp
 	systemApps               *SystemAppHost
 	deepViewSide             *DeepViewSideAppHost
+	deepViewPin              *DeepViewPinHost
 	lastConfigChange         *model.ConfigChangeMeta
 	reflexRules              []model.ReflexRule
 	mcpApps                  *MCPAppHost
@@ -242,6 +243,7 @@ func NewState(bridge CoreBridge) *State {
 		st.kanban = kb
 	}
 	st.deepViewSide = NewDeepViewSideAppHost(st, sb)
+	st.deepViewPin = NewDeepViewPinHost(st, sb, st.deepViewSide, bridge)
 	if bridge != nil {
 		st.Hydrate(bridge.Snapshot())
 	}
@@ -999,6 +1001,22 @@ func (s *State) DeepViewSide() *DeepViewSideAppHost {
 		s.deepViewSide = NewDeepViewSideAppHost(s, s.sidebar)
 	}
 	return s.deepViewSide
+}
+
+// DeepViewPin returns the GV-05 durable pinned GeneratedView host coordinator.
+func (s *State) DeepViewPin() *DeepViewPinHost {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.sidebar == nil {
+		s.sidebar = NewSidebarManager(UnavailableWebViewBackend{})
+	}
+	if s.deepViewSide == nil {
+		s.deepViewSide = NewDeepViewSideAppHost(s, s.sidebar)
+	}
+	if s.deepViewPin == nil {
+		s.deepViewPin = NewDeepViewPinHost(s, s.sidebar, s.deepViewSide, s.bridge)
+	}
+	return s.deepViewPin
 }
 
 func (s *State) resolvedDarkLocked() bool {
