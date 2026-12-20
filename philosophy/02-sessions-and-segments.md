@@ -147,7 +147,7 @@ while True:
 
 实际上，现在的各种 Agent 已经在使用不同的方式处理这些问题。
 
-[Claude Code](https://code.claude.com/docs/en/how-claude-code-works) 可以在上下文接近上限时自动整理此前的内容，也可以通过 `/compact` 主动进行整理。[Codex](https://developers.openai.com/blog/mastering-codex-remote-for-engineering) 同样拥有上下文压缩机制。[Gemini CLI](https://geminicli.com/docs/cli/tutorials/session-management/) 可以保存、浏览和恢复此前的会话，而 [ChatGPT 的项目](https://help.openai.com/en/articles/10169521-projects-in-chatgpt)则允许其中的对话参考同一项目里的其他对话。
+Claude Code 可以在上下文接近上限时自动整理此前的内容，也可以通过 `/compact` 主动进行整理。Codex 同样拥有上下文压缩机制。Gemini CLI 可以保存、浏览和恢复此前的会话，而 ChatGPT 的项目则允许其中的对话参考同一项目里的其他对话。
 
 随着这些产品越来越成熟，最初那个非常简单的 `messages` 数组，已经逐渐分化成了几个具有完全不同性质的东西。
 
@@ -183,7 +183,7 @@ while True:
 
 模型能够容纳多少信息，与它能够多么有效地利用这些信息，是两件不同的事情。
 
-几年前有一篇论文，叫作[《Lost in the Middle》](https://aclanthology.org/2024.tacl-1.9/)。研究者发现，在他们所测试的一些长上下文任务中，仅仅改变关键信息在上下文中所处的位置，就有可能显著改变模型最终的表现。
+几年前有一篇论文，叫作《Lost in the Middle》。研究者发现，在他们所测试的一些长上下文任务中，仅仅改变关键信息在上下文中所处的位置，就有可能显著改变模型最终的表现。
 
 当然，具体的模型机制以及长上下文的有效性，已经足够单独写一篇文章了。
 
@@ -313,9 +313,9 @@ while True:
 
 如果我继续要求你描述我是如何处理食材的，你又可以将其中的一部分继续拆分下去。
 
-在认知心理学中，有一个与此相关的研究方向，叫作[事件分割（Event Segmentation）](https://pmc.ncbi.nlm.nih.gov/articles/PMC2852534/)。
+在认知心理学中，有一个与此相关的研究方向，叫作事件分割（Event Segmentation）。
 
-研究者做过一些非常有意思的[实验](https://pubmed.ncbi.nlm.nih.gov/11293458/)，让参与者观看人们进行日常活动的视频，并且在他们认为一件事情结束、另一件事情开始的时候按下按钮。人们可以在不同的尺度上，将连续发生的活动划分为具有意义的事件，这些事件之间还可以形成层次关系。
+研究者做过一些非常有意思的实验，让参与者观看人们进行日常活动的视频，并且在他们认为一件事情结束、另一件事情开始的时候按下按钮。人们可以在不同的尺度上，将连续发生的活动划分为具有意义的事件，这些事件之间还可以形成层次关系。
 
 我非常喜欢这个实验。
 
