@@ -580,24 +580,27 @@ type KanbanApp struct {
 	workspace string
 	nowFn     func() time.Time
 
-	mu                sync.RWMutex
-	cards             map[string]KanbanCard
-	cardOrder         []string
-	branches          map[string]model.BranchRefState
-	segments          map[string]model.SegmentNode
-	selectedTaskID    string
-	activeViewID      string
-	darkTheme         bool
-	hasSyncedOnce     bool
-	lastSyncedEpoch   uint64
-	skipBootstrapSync bool
-	steerEpoch        uint64
-	frozenRefs        map[string]*KanbanTaskRef
-	releasedRefs      map[string]bool
-	pendingCancels    map[string]bool
-	steeringInterrupt map[string]bool
-	metrics           KanbanMetrics
-	auditLog          []KanbanAuditEntry
+	mu                     sync.RWMutex
+	cards                  map[string]KanbanCard
+	cardOrder              []string
+	branches               map[string]model.BranchRefState
+	segments               map[string]model.SegmentNode
+	selectedTaskID         string
+	activeViewID           string
+	darkTheme              bool
+	hasSyncedOnce          bool
+	lastSyncedEpoch        uint64
+	lastSyncAttemptEpoch   uint64
+	lastSyncErr            string
+	checkedMissingSegments map[string]bool
+	skipBootstrapSync      bool
+	steerEpoch             uint64
+	frozenRefs             map[string]*KanbanTaskRef
+	releasedRefs           map[string]bool
+	pendingCancels         map[string]bool
+	steeringInterrupt      map[string]bool
+	metrics                KanbanMetrics
+	auditLog               []KanbanAuditEntry
 }
 
 // BuiltinKanbanDescriptor returns the authoritative system SideAppDescriptor for
@@ -662,22 +665,23 @@ func NewKanbanApp(opts KanbanAppOptions) (*KanbanApp, error) {
 	registerKanbanCatalog(opts.Sidebar, desc)
 
 	app := &KanbanApp{
-		appID:             appID,
-		title:             title,
-		origin:            desc.Origin,
-		sidebar:           opts.Sidebar,
-		state:             opts.State,
-		gateway:           opts.Gateway,
-		owner:             owner,
-		workspace:         strings.TrimSpace(opts.Workspace),
-		nowFn:             nowFn,
-		cards:             make(map[string]KanbanCard),
-		branches:          make(map[string]model.BranchRefState),
-		segments:          make(map[string]model.SegmentNode),
-		frozenRefs:        make(map[string]*KanbanTaskRef),
-		releasedRefs:      make(map[string]bool),
-		pendingCancels:    make(map[string]bool),
-		steeringInterrupt: make(map[string]bool),
+		appID:                  appID,
+		title:                  title,
+		origin:                 desc.Origin,
+		sidebar:                opts.Sidebar,
+		state:                  opts.State,
+		gateway:                opts.Gateway,
+		owner:                  owner,
+		workspace:              strings.TrimSpace(opts.Workspace),
+		nowFn:                  nowFn,
+		cards:                  make(map[string]KanbanCard),
+		branches:               make(map[string]model.BranchRefState),
+		segments:               make(map[string]model.SegmentNode),
+		checkedMissingSegments: make(map[string]bool),
+		frozenRefs:             make(map[string]*KanbanTaskRef),
+		releasedRefs:           make(map[string]bool),
+		pendingCancels:         make(map[string]bool),
+		steeringInterrupt:      make(map[string]bool),
 	}
 
 	opts.Sidebar.AddLifecycleListener(func(event, viewID, changedAppID string, _ uint64) {
@@ -768,8 +772,17 @@ func (k *KanbanApp) invokeCoreAction(ctx context.Context, req model.ActionInvoke
 	return resp, nil
 }
 
-// extractExternalRefresher unwraps adaptedKanbanGateway when checking whether a
-// gateway supports direct external workflow status refresh (KanbanExternalRefresher).
+// LastSyncError returns the most recent Core sync error observed during
+// renderFromBootstrap / SyncFromCore (empty once a subsequent sync succeeds).
+func (k *KanbanApp) LastSyncError() string {
+	k.mu.RLock()
+	defer k.mu.RUnlock()
+	return k.lastSyncErr
+}
+
+// extractExternalRefresher unwraps adaptedKanbanGateway and dynamically adapts
+// embedded Core hosts exposing RefreshExternalTask(ctx, caller, taskID) (model.ManagedTask, *ActionExecError)
+// without importing internal/core (preserving D32).
 func extractExternalRefresher(gw KanbanCoreGateway) (KanbanExternalRefresher, bool) {
 	if gw == nil {
 		return nil, false
@@ -777,12 +790,73 @@ func extractExternalRefresher(gw KanbanCoreGateway) (KanbanExternalRefresher, bo
 	if r, ok := gw.(KanbanExternalRefresher); ok {
 		return r, true
 	}
+	target := any(gw)
 	if ag, ok := gw.(*adaptedKanbanGateway); ok && ag.inner != nil {
 		if r, okInner := ag.inner.(KanbanExternalRefresher); okInner {
 			return r, true
 		}
+		target = ag.inner
+	}
+	if adapted, ok := adaptReflectExternalRefresher(target); ok {
+		return adapted, true
 	}
 	return nil, false
+}
+
+type reflectExternalRefresher struct {
+	method reflect.Value
+}
+
+func (r reflectExternalRefresher) RefreshExternalTask(ctx context.Context, caller model.CallerIdentity, taskID string) (model.ManagedTask, error) {
+	out := r.method.Call([]reflect.Value{
+		reflect.ValueOf(ctx),
+		reflect.ValueOf(caller),
+		reflect.ValueOf(taskID),
+	})
+	var task model.ManagedTask
+	if len(out) >= 1 && out[0].IsValid() {
+		if t, ok := out[0].Interface().(model.ManagedTask); ok {
+			task = t
+		}
+	}
+	if len(out) >= 2 && out[1].IsValid() && !out[1].IsNil() {
+		if err, ok := out[1].Interface().(error); ok {
+			return task, translateKanbanActionError(err)
+		}
+	}
+	return task, nil
+}
+
+var (
+	reflectCtxType    = reflect.TypeOf((*context.Context)(nil)).Elem()
+	reflectCallerType = reflect.TypeOf(model.CallerIdentity{})
+	reflectStringType = reflect.TypeOf("")
+	reflectTaskType   = reflect.TypeOf(model.ManagedTask{})
+	reflectErrorType  = reflect.TypeOf((*error)(nil)).Elem()
+)
+
+func adaptReflectExternalRefresher(target any) (KanbanExternalRefresher, bool) {
+	if target == nil {
+		return nil, false
+	}
+	m := reflect.ValueOf(target).MethodByName("RefreshExternalTask")
+	if !m.IsValid() {
+		return nil, false
+	}
+	mt := m.Type()
+	if mt.NumIn() != 3 || mt.NumOut() != 2 {
+		return nil, false
+	}
+	if !mt.In(0).Implements(reflectCtxType) && mt.In(0) != reflectCtxType {
+		return nil, false
+	}
+	if mt.In(1) != reflectCallerType || mt.In(2) != reflectStringType {
+		return nil, false
+	}
+	if mt.Out(0) != reflectTaskType || !mt.Out(1).Implements(reflectErrorType) {
+		return nil, false
+	}
+	return reflectExternalRefresher{method: m}, true
 }
 
 // detectKanbanGateway derives a KanbanCoreGateway from a desktop CoreBridge
@@ -816,21 +890,40 @@ func (k *KanbanApp) renderFromBootstrap(boot *SystemViewBootstrap, dark bool) st
 	// When opened or refreshed directly from the desktop sidebar drawer (bypassing
 	// KanbanApp.Open/Refresh), sync real Core tasks, branches, and segments once per
 	// epoch so non-head background segments never degrade to controller=dot v1.
+	// Segments already checked and confirmed absent (or epochs where sync already failed)
+	// are NOT re-queried on every render so rendering never loops 2s blocking calls.
 	if k.getGateway() != nil {
 		k.mu.Lock()
 		skip := k.skipBootstrapSync
 		k.skipBootstrapSync = false
-		needSync := !skip && (!k.hasSyncedOnce || (navEpoch > 0 && navEpoch != k.lastSyncedEpoch) || k.hasUnresolvedActiveSegmentLocked())
+		epochChanged := navEpoch > 0 && navEpoch != k.lastSyncedEpoch && navEpoch != k.lastSyncAttemptEpoch
+		if epochChanged {
+			clear(k.checkedMissingSegments)
+		}
+		needSync := !skip && (!k.hasSyncedOnce || epochChanged || k.hasUnresolvedActiveSegmentLocked())
+		if navEpoch > 0 && navEpoch == k.lastSyncAttemptEpoch && k.lastSyncErr != "" {
+			needSync = false
+		}
 		k.mu.Unlock()
 		if needSync {
 			syncCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-			_, _ = k.syncFactsFromCore(syncCtx, false)
+			_, syncErr := k.syncFactsFromCore(syncCtx, false)
 			cancel()
+			k.mu.Lock()
 			if navEpoch > 0 {
-				k.mu.Lock()
-				k.lastSyncedEpoch = navEpoch
-				k.mu.Unlock()
+				k.lastSyncAttemptEpoch = navEpoch
 			}
+			if syncErr != nil {
+				k.lastSyncErr = syncErr.Error()
+				k.hasSyncedOnce = true // prevent repeated 2s blocking sync loop on transient error until refresh
+				k.recordAuditLocked(KanbanEventStateSync, "bootstrap_sync_failed", "", "kanban", false, syncErr.Error())
+			} else {
+				k.lastSyncErr = ""
+				if navEpoch > 0 {
+					k.lastSyncedEpoch = navEpoch
+				}
+			}
+			k.mu.Unlock()
 		}
 	}
 	return RenderKanbanDocument(k.Cards(), k.SelectedTaskID(), draft, viewID, navEpoch, origin, dark)
@@ -838,8 +931,9 @@ func (k *KanbanApp) renderFromBootstrap(boot *SystemViewBootstrap, dark bool) st
 
 func (k *KanbanApp) hasUnresolvedActiveSegmentLocked() bool {
 	for _, card := range k.cards {
-		if card.Kind != model.TaskKindExternalWorkflow && strings.TrimSpace(card.ActiveSegmentID) != "" {
-			if _, ok := k.segments[card.ActiveSegmentID]; !ok {
+		segID := strings.TrimSpace(card.ActiveSegmentID)
+		if card.Kind != model.TaskKindExternalWorkflow && segID != "" {
+			if _, ok := k.segments[segID]; !ok && !k.checkedMissingSegments[segID] {
 				return true
 			}
 		}
@@ -908,6 +1002,9 @@ func (k *KanbanApp) handleSidebarLifecycle(event, viewID, appID string) {
 			k.selectedTaskID = ""
 		}
 		k.hasSyncedOnce = false
+		k.lastSyncAttemptEpoch = 0
+		k.lastSyncErr = ""
+		clear(k.checkedMissingSegments)
 		for _, ref := range k.frozenRefs {
 			if ref.ViewID == viewID {
 				ref.Invalidated = true
@@ -1221,11 +1318,13 @@ func (k *KanbanApp) syncFactsFromCore(ctx context.Context, pushDOM bool) ([]Kanb
 		}
 	}
 
+	segListSucceeded := false
 	if segResp, err := k.invokeCoreAction(ctx, model.ActionInvokeRequest{
 		Action:    model.ActionSegmentList,
 		Workspace: k.workspace,
 	}); err == nil {
 		if segList, dErr := decodeActionData[model.SegmentListResponse](segResp.Data); dErr == nil {
+			segListSucceeded = true
 			for _, br := range segList.Branches {
 				branchesMap[br.Ref] = br
 			}
@@ -1245,6 +1344,7 @@ func (k *KanbanApp) syncFactsFromCore(ctx context.Context, pushDOM bool) ([]Kanb
 	}
 	for _, seg := range segmentsMap {
 		k.mergeSegmentFromSyncLocked(seg, steerRaced)
+		delete(k.checkedMissingSegments, seg.SegmentID)
 	}
 
 	seen := make(map[string]bool, len(allTasks))
@@ -1254,6 +1354,16 @@ func (k *KanbanApp) syncFactsFromCore(ctx context.Context, pushDOM bool) ([]Kanb
 		}
 		seen[t.ID] = true
 		k.reconcileTaskLocked(t, nil)
+		if segListSucceeded && t.Kind != model.TaskKindExternalWorkflow {
+			if segID := strings.TrimSpace(t.SegmentID); segID != "" {
+				if _, ok := k.segments[segID]; !ok {
+					if k.checkedMissingSegments == nil {
+						k.checkedMissingSegments = make(map[string]bool)
+					}
+					k.checkedMissingSegments[segID] = true
+				}
+			}
+		}
 	}
 	if k.workspace != "" {
 		for id, card := range k.cards {
@@ -1272,6 +1382,7 @@ func (k *KanbanApp) syncFactsFromCore(ctx context.Context, pushDOM bool) ([]Kanb
 	// Preserve stable order sorted by CreatedAt then TaskID (no duplicate cards).
 	k.rebuildOrderLocked()
 	k.hasSyncedOnce = true
+	k.lastSyncErr = ""
 	out := k.cardsSliceLocked()
 	selID := k.selectedTaskID
 	k.mu.Unlock()
@@ -1801,8 +1912,32 @@ func (k *KanbanApp) ApplyEvent(ev model.Event) (bool, string) {
 	case model.EventMessageAdded:
 		if ev.Message != nil && strings.TrimSpace(ev.Message.SegmentID) != "" && ev.Message.Speaker == model.SpeakerDot {
 			segID := strings.TrimSpace(ev.Message.SegmentID)
+			pendingRemaining := 0
+			if seg, okSeg := k.segments[segID]; okSeg {
+				if seg.PendingSteers > 1 {
+					seg.PendingSteers--
+					pendingRemaining = seg.PendingSteers
+				} else {
+					seg.PendingSteers = 0
+				}
+				k.segments[segID] = seg
+			}
 			for id, card := range k.cards {
-				if card.ActiveSegmentID == segID && (k.steeringInterrupt[id] || card.SteeringInterrupt || card.DisplayPhase == KanbanPhaseSteeringInterrupt) {
+				if card.ActiveSegmentID != segID {
+					continue
+				}
+				effPending := pendingRemaining
+				if effPending == 0 && card.PendingSteers > 1 {
+					effPending = card.PendingSteers - 1
+				}
+				card.PendingSteers = effPending
+				if effPending > 0 {
+					// A second steer is still queued on this segment; keep steeringInterrupt active.
+					k.cards[id] = card
+					applied = true
+					continue
+				}
+				if k.steeringInterrupt[id] || card.SteeringInterrupt || card.DisplayPhase == KanbanPhaseSteeringInterrupt {
 					delete(k.steeringInterrupt, id)
 					card.SteeringInterrupt = false
 					card.DisplayPhase = computeDisplayPhase(model.ManagedTask{
