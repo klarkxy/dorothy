@@ -150,9 +150,10 @@ func (e *Engine) SendSegmentMessage(
 				return model.SegmentMessageResponse{}, translateStorageError(pErr)
 			}
 			// P3-02 (D146, D163): Atomically transfer S1's active foreground turn lease
-			// into the background ledger (draining if bg slots are full) so newly forked S2
-			// immediately acquires the reserved foreground slot without interrupting S1.
-			e.Concurrency().DemoteForegroundToBackground(demoted.SegmentID)
+			// into the background ledger (draining if bg slots are full), demote any
+			// S1-pinned queued foreground waiters, and rebind FollowBranchHead master waiters
+			// to newHead so S2 immediately acquires the reserved foreground slot.
+			e.Concurrency().DemoteForegroundToBackgroundWithNewHead(demoted.SegmentID, newHead.SegmentID)
 			preempted = true
 			demotedID = demoted.SegmentID
 			newFGID = newHead.SegmentID
