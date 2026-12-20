@@ -422,6 +422,9 @@ func (myGoDeepViewRPC) Dispatch(ctx context.Context, rawJSON string) (string, er
 	if st == nil {
 		return "", ErrViewChannelRevoked
 	}
+	if len(rawJSON) > maxDeepViewMessageBytes {
+		return "", ErrDeepViewMessageTooLarge
+	}
 	var probe struct {
 		ViewID string `json:"view_id"`
 	}
