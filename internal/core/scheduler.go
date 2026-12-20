@@ -36,6 +36,10 @@ func (e *Engine) runSchedulerTick(ctx context.Context) {
 	}
 	now := e.now()
 	e.checkDueReminders(ctx, now)
+	e.checkDueReflexRules(ctx, now)
+	if e.caps != nil {
+		e.caps.ProcessDueWaitPolls(ctx, now)
+	}
 	if !e.standalone {
 		e.reapIdleAgent(now)
 		e.checkPeriodicDream(now)
@@ -202,6 +206,40 @@ func (e *Engine) finalizeReminderTriggerLocked(ctx context.Context, tr model.Rem
 	trSnapshot := tr
 	trSnapshot.HistoryMsgID = historyMsgID
 
+	// Deterministic fixed reminders default to NeedsInference=false and NEVER
+	// enqueue QueueReminderFired or wake ACP (V2-33, V2-34). Only reminders that
+	// explicitly opt into semantic follow-up atomically deduplicate & register
+	// an async follow-up item BEFORE external notifier convergence so an external
+	// delivery failure never drops the local follow-up.
+	followUpQueueID := strings.TrimSpace(tr.FollowUpQueueID)
+	if curRem.NeedsInference && !e.standalone {
+		qItem, newlyEnqueued, qErr := e.store.EnqueueReminderFollowUpIdempotent(
+			tr.ReminderID,
+			tr.ID,
+			reminderFiredPayload{
+				ReminderID:  tr.ReminderID,
+				TriggerID:   tr.ID,
+				ScheduledAt: tr.ScheduledAt.UTC(),
+				Text:        tr.ReminderText,
+			},
+			e.currentSegmentID(),
+			e.driverEpoch.Load(),
+		)
+		if qErr != nil {
+			if errors.Is(qErr, storage.ErrReminderTriggerSkipped) {
+				return
+			}
+			// Leave trigger unconfirmed so a transient queue error never silently drops follow-up.
+			e.emitError(fmt.Sprintf("enqueue reminder follow-up %s: %v", tr.ID, qErr))
+			return
+		}
+		followUpQueueID = qItem.ID
+		trSnapshot.FollowUpQueueID = followUpQueueID
+		if newlyEnqueued {
+			e.signalTurn()
+		}
+	}
+
 	markUnverified := func(intentKey, detail string, emitNotif bool) {
 		unverified, uErr := e.store.MarkReminderTriggerUnverified(
 			tr.ID,
@@ -235,8 +273,9 @@ func (e *Engine) finalizeReminderTriggerLocked(ctx context.Context, tr model.Rem
 	}
 
 	// Optional external side-effect path guarded by the 4-state WriteIntent ledger
-	// so unverified external side-effects are explicitly recorded and never blindly
-	// replayed after a crash or disconnect (V2-35).
+	// scoped per trigger occurrence (tr.ID) so one unverified occurrence prevents
+	// replay of that occurrence across crashes without permanently locking out
+	// future occurrences of a recurring reminder (V2-35).
 	intentOpID := "reminder:" + tr.ID
 	intentKey := storage.WriteIntentKey("", "", intentOpID)
 	writeIntentKey := strings.TrimSpace(tr.WriteIntentKey)
@@ -258,13 +297,13 @@ func (e *Engine) finalizeReminderTriggerLocked(ctx context.Context, tr model.Rem
 	} else if e.reminderExternalNotifier != nil {
 		rec, bErr := e.store.BeginWriteIntent(model.WriteIntentRecord{
 			OpID:     intentOpID,
-			TargetID: tr.ReminderID,
+			TargetID: tr.ID,
 			Action:   "reminder.external_notify",
 		})
 		if bErr != nil {
 			if errors.Is(bErr, storage.ErrUnverifiedIntentExists) {
 				blockingKey := ""
-				if prior, ok, _ := e.store.HasUnverifiedIntentForTarget("reminder.external_notify", tr.ReminderID); ok {
+				if prior, ok, _ := e.store.HasUnverifiedIntentForTarget("reminder.external_notify", tr.ID); ok {
 					blockingKey = prior.Key
 				}
 				markUnverified(
@@ -296,38 +335,6 @@ func (e *Engine) finalizeReminderTriggerLocked(ctx context.Context, tr model.Rem
 			return
 		}
 		_ = e.store.ConfirmWriteIntent(rec.Key, evidence)
-	}
-
-	// Deterministic fixed reminders default to NeedsInference=false and NEVER
-	// enqueue QueueReminderFired or wake ACP (V2-33, V2-34). Only reminders that
-	// explicitly opt into semantic follow-up atomically deduplicate & register
-	// an async follow-up item.
-	followUpQueueID := strings.TrimSpace(tr.FollowUpQueueID)
-	if curRem.NeedsInference && !e.standalone {
-		qItem, newlyEnqueued, qErr := e.store.EnqueueReminderFollowUpIdempotent(
-			tr.ReminderID,
-			tr.ID,
-			reminderFiredPayload{
-				ReminderID:  tr.ReminderID,
-				TriggerID:   tr.ID,
-				ScheduledAt: tr.ScheduledAt.UTC(),
-				Text:        tr.ReminderText,
-			},
-			e.currentSegmentID(),
-			e.driverEpoch.Load(),
-		)
-		if qErr != nil {
-			if errors.Is(qErr, storage.ErrReminderTriggerSkipped) {
-				return
-			}
-			// Leave trigger unconfirmed so a transient queue error never silently drops follow-up.
-			e.emitError(fmt.Sprintf("enqueue reminder follow-up %s: %v", tr.ID, qErr))
-			return
-		}
-		followUpQueueID = qItem.ID
-		if newlyEnqueued {
-			e.signalTurn()
-		}
 	}
 
 	// Commit confirmed state FIRST (guarded against concurrent pause/delete skip),

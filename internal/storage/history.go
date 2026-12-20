@@ -54,12 +54,14 @@ func (m historyMeta) isEmpty() bool {
 		m.ReplyToMsgID == ""
 }
 
-// HistoryLog manages daily append-only Markdown conversation files under historyDir.
+// HistoryLog manages daily append-only Markdown conversation files under historyDir
+// as well as D162 per-segment Markdown archives under historyDir/segments/.
 type HistoryLog struct {
 	dir       string
 	mu        sync.RWMutex
 	seqByDate map[string]int
 	nowFunc   func() time.Time
+	segDocs   *SegmentDocStore
 }
 
 type dayFile struct {
@@ -83,6 +85,10 @@ func NewHistoryLogWithNow(historyDir string, nowFn func() time.Time) (*HistoryLo
 	if err := os.MkdirAll(cleanDir, 0o755); err != nil {
 		return nil, fmt.Errorf("storage: create history dir %q: %w", cleanDir, err)
 	}
+	segDocs, err := NewSegmentDocStore(filepath.Join(cleanDir, "segments"))
+	if err != nil {
+		return nil, err
+	}
 	if nowFn == nil {
 		nowFn = time.Now
 	}
@@ -91,6 +97,7 @@ func NewHistoryLogWithNow(historyDir string, nowFn func() time.Time) (*HistoryLo
 		dir:       cleanDir,
 		seqByDate: make(map[string]int),
 		nowFunc:   nowFn,
+		segDocs:   segDocs,
 	}
 
 	today := h.nowFunc().Format("2006-01-02")
@@ -100,6 +107,14 @@ func NewHistoryLogWithNow(historyDir string, nowFn func() time.Time) (*HistoryLo
 	}
 	h.seqByDate[today] = maxSeq
 	return h, nil
+}
+
+// Segments returns the D162 per-segment Markdown store rooted under history/segments/.
+func (h *HistoryLog) Segments() *SegmentDocStore {
+	if h == nil {
+		return nil
+	}
+	return h.segDocs
 }
 
 // SetNowFunc updates the clock used by HistoryLog for future appends.
@@ -260,11 +275,14 @@ func (h *HistoryLog) FindByTriggerID(triggerID string) (model.HistoryMessage, bo
 	return model.HistoryMessage{}, false, nil
 }
 
-// GetByID locates the daily Markdown file for msgID (YYYY-MM-DD#NNN) and
-// returns the exact parsed HistoryMessage if present.
+// GetByID locates the daily Markdown file for msgID (YYYY-MM-DD#NNN) or per-segment
+// Markdown file (<segment-id>#NNN) and returns the exact parsed HistoryMessage if present.
 func (h *HistoryLog) GetByID(msgID string) (model.HistoryMessage, bool, error) {
 	dateStr, _, ok := parseMsgID(msgID)
 	if !ok {
+		if h.segDocs != nil {
+			return h.segDocs.GetMessageByID(msgID)
+		}
 		return model.HistoryMessage{}, false, nil
 	}
 

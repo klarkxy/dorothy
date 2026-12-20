@@ -90,7 +90,17 @@ func handleTask(ctx context.Context, args []string, global ClientConfig, stdout,
 
 	switch sub {
 	case "list":
-		pf, help, err := parseFlags(rest, nil, nil, &global)
+		pf, help, err := parseFlags(
+			rest,
+			nil,
+			map[string]bool{
+				"status":    true,
+				"cursor":    true,
+				"page":      true,
+				"page-size": true,
+			},
+			&global,
+		)
 		if err != nil {
 			return usageErr(stderr, err)
 		}
@@ -101,7 +111,35 @@ func handleTask(ctx context.Context, args []string, global ClientConfig, stdout,
 		if len(pf.positionals) > 0 {
 			return usageErr(stderr, fmt.Errorf("unexpected arguments for task list: %v", pf.positionals))
 		}
-		return callAndPrint(ctx, global, http.MethodGet, "/v1/tasks", nil, stdout, stderr)
+		q := url.Values{}
+		if ws := strings.TrimSpace(global.Workspace); ws != "" {
+			q.Set("workspace", ws)
+		}
+		if st := strings.TrimSpace(pf.strVal("status")); st != "" {
+			q.Set("status", st)
+		}
+		if cur := strings.TrimSpace(pf.strVal("cursor")); cur != "" {
+			q.Set("cursor", cur)
+		}
+		if pf.has("page") {
+			n, err := parsePositiveInt(pf.strVal("page"), "page")
+			if err != nil {
+				return usageErr(stderr, err)
+			}
+			q.Set("page", strconv.Itoa(n))
+		}
+		if pf.has("page-size") {
+			n, err := parsePositiveInt(pf.strVal("page-size"), "page-size")
+			if err != nil {
+				return usageErr(stderr, err)
+			}
+			q.Set("page_size", strconv.Itoa(n))
+		}
+		path := "/v1/tasks"
+		if enc := q.Encode(); enc != "" {
+			path += "?" + enc
+		}
+		return callAndPrint(ctx, global, http.MethodGet, path, nil, stdout, stderr)
 
 	case "create":
 		pf, help, err := parseFlags(rest, nil, map[string]bool{

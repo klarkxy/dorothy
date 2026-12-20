@@ -90,6 +90,9 @@ func (s *State) Render(c *ui.Context) {
 
 	winW, _ := c.Size()
 	wideMode := winW >= wideSplitBreakpoint
+	if s.sidebar != nil {
+		s.sidebar.SetWideLayoutMode(wideMode)
+	}
 	hasSidePanel := sbSnap.ActivePanel != nil
 
 	ui.Themed(c, buildDorothyTheme(dark, fontSize, fontStack)).Fill().Background(colors.Canvas).Children(func() {

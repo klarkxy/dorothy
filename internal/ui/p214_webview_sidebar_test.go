@@ -1219,6 +1219,200 @@ func TestP214_Verifier2Regressions(t *testing.T) {
 	})
 }
 
+func TestP214_GeminiAppReviewRegressions(t *testing.T) {
+	snap := sampleSnapshot()
+	proj := BuildSanitizedViewSnapshot(snap.Config, snap.Status, snap.Reminders, snap.Tasks, false, time.Now())
+
+	t.Run("async_mount_stays_mounting_until_finish_load_and_allows_initial_about_blank_preflight", func(t *testing.T) {
+		fakeWV := NewFakeWebViewBackend()
+		fakeWV.SetAsyncFinishLoad(true)
+		sb := NewSidebarManager(fakeWV)
+		defer sb.CloseAll()
+
+		opened, err := sb.OpenApp(SampleAppSettingsID, proj, false)
+		if err != nil {
+			t.Fatalf("OpenApp async: %v", err)
+		}
+		if opened.Status != ViewStatusMounting {
+			t.Fatalf("expected ViewStatusMounting before OnDidFinishLoad, got %s", opened.Status)
+		}
+		inst := fakeWV.Instances()[0]
+		// Initial about:blank preflight and didNavigate while mounting must succeed without revoking!
+		if !inst.CheckWillNavigate("about:blank") {
+			t.Fatal("initial about:blank preflight should be allowed during ViewStatusMounting for local HTML view")
+		}
+		inst.SimulateNavigation("about:blank")
+		bMid, _ := sb.BindingFor(SampleAppSettingsID)
+		if bMid.Revoked {
+			t.Fatal("initial about:blank during ViewStatusMounting must NOT revoke fresh binding")
+		}
+		// Once OnDidFinishLoad arrives, status flips to Ready and subsequent about:blank IS blocked/revoked.
+		inst.TriggerFinishLoad()
+		if got := sb.Snapshot().ActivePanel.Status; got != ViewStatusReady {
+			t.Fatalf("expected ViewStatusReady after OnDidFinishLoad, got %s", got)
+		}
+		if inst.CheckWillNavigate("about:blank") {
+			t.Fatal("post-ready about:blank navigation must be blocked")
+		}
+		inst.SimulateNavigation("about:blank")
+		bAfter, _ := sb.BindingFor(SampleAppSettingsID)
+		if !bAfter.Revoked {
+			t.Fatal("post-ready opaque navigation must revoke binding")
+		}
+	})
+
+	t.Run("in_place_ViewActionRefresh_returns_rotated_token_and_syncs_board_tasks", func(t *testing.T) {
+		fakeWV := NewFakeWebViewBackend()
+		sb := NewSidebarManager(fakeWV)
+		defer sb.CloseAll()
+
+		if _, err := sb.OpenApp(SampleAppBoardID, proj, false); err != nil {
+			t.Fatalf("OpenApp board: %v", err)
+		}
+		b1, _ := sb.BindingFor(SampleAppBoardID)
+		updatedProj := proj
+		updatedProj.Tasks = append(append([]ViewTaskProjection(nil), proj.Tasks...), ViewTaskProjection{
+			ID:     "task:in-place-77",
+			Title:  "原地刷新新增任务",
+			Status: "queued",
+		})
+		res, err := sb.InvokeViewAction(ViewActionRequest{
+			ViewID:       b1.ViewID,
+			NavEpoch:     b1.NavEpoch,
+			Origin:       b1.Origin,
+			ChannelToken: b1.ChannelToken,
+			Action:       ViewActionRefresh,
+		}, updatedProj)
+		if err != nil || !res.Allowed || res.NavEpoch != b1.NavEpoch+1 || res.ChannelToken == "" || res.ChannelToken == b1.ChannelToken {
+			t.Fatalf("ViewActionRefresh must return rotated ChannelToken and incremented NavEpoch: res=%+v err=%v", res, err)
+		}
+		// Old token/epoch is still deterministically revoked (V2-07).
+		if _, err := sb.InvokeViewAction(ViewActionRequest{
+			ViewID:       b1.ViewID,
+			NavEpoch:     b1.NavEpoch,
+			Origin:       b1.Origin,
+			ChannelToken: b1.ChannelToken,
+			Action:       ViewActionReadSnapshot,
+		}, updatedProj); !errors.Is(err, ErrViewChannelRevoked) {
+			t.Fatalf("stale pre-refresh token must remain revoked, got %v", err)
+		}
+		// Subsequent request using rotated token from ViewActionResult succeeds and sees newly synced task grant!
+		selRes, err := sb.InvokeViewAction(ViewActionRequest{
+			ViewID:       res.ViewID,
+			NavEpoch:     res.NavEpoch,
+			Origin:       b1.Origin,
+			ChannelToken: res.ChannelToken,
+			Action:       ViewActionSelectObject,
+			ObjectID:     "task:in-place-77",
+			Payload:      map[string]string{"preview": "原地刷新新增任务"},
+		}, updatedProj)
+		if err != nil || !selRes.Allowed {
+			t.Fatalf("post-ViewActionRefresh call with returned token & new task failed: res=%+v err=%v", selRes, err)
+		}
+	})
+
+	t.Run("read_only_detail_renders_title_summary_in_HTML_and_updates_when_reopened_with_new_summary", func(t *testing.T) {
+		fakeWV := NewFakeWebViewBackend()
+		sb := NewSidebarManager(fakeWV)
+		defer sb.CloseAll()
+
+		d1, err := sb.OpenReadOnlyDetail("card-html-1", "任务汇总卡", "第一版摘要 <script>alert(1)</script>", proj, false)
+		if err != nil {
+			t.Fatalf("OpenReadOnlyDetail 1: %v", err)
+		}
+		inst := fakeWV.Instances()[0]
+		if !strings.Contains(inst.HTML(), "任务汇总卡") || !strings.Contains(inst.HTML(), "第一版摘要 &lt;script&gt;") || strings.Contains(inst.HTML(), "<script>alert") {
+			t.Fatalf("read-only detail HTML missing escaped title/summary: %s", inst.HTML())
+		}
+		d2, err := sb.OpenReadOnlyDetail("card-html-1", "任务汇总卡 v2", "第二版更新摘要", proj, false)
+		if err != nil {
+			t.Fatalf("OpenReadOnlyDetail 2: %v", err)
+		}
+		if d2.Title != "任务汇总卡 v2" || d2.DetailSummary != "第二版更新摘要" || d2.NavEpoch <= d1.NavEpoch || !strings.Contains(inst.HTML(), "第二版更新摘要") {
+			t.Fatalf("updated read-only detail did not refresh live panel/HTML: d2=%+v html=%s", d2, inst.HTML())
+		}
+	})
+
+	t.Run("OpenExternalApp_rejects_conflicting_override_without_mutating_catalog", func(t *testing.T) {
+		fakeWV := NewFakeWebViewBackend()
+		sb := NewSidebarManager(fakeWV)
+		defer sb.CloseAll()
+
+		orig := SideAppDescriptor{
+			AppID:  "ext-shared-id",
+			Title:  "文档 A",
+			Origin: "https://a.example.invalid",
+			AllowedActions: map[ViewAction]bool{
+				ViewActionAttachDraft: true,
+			},
+			GrantedObjects: map[string]bool{"doc:a": true},
+		}
+		if _, err := sb.OpenExternalApp(orig, proj, false); err != nil {
+			t.Fatalf("OpenExternalApp orig: %v", err)
+		}
+		// Conflicting origin on already-open appID must fail and leave catalog untouched.
+		if _, err := sb.OpenExternalApp(SideAppDescriptor{
+			AppID:  "ext-shared-id",
+			Title:  "文档 B",
+			Origin: "https://b.example.invalid",
+		}, proj, false); !errors.Is(err, ErrViewOriginMismatch) {
+			t.Fatalf("expected ErrViewOriginMismatch on conflicting origin override, got %v", err)
+		}
+		// Conflicting grants on same origin must also fail without mutating catalog.
+		if _, err := sb.OpenExternalApp(SideAppDescriptor{
+			AppID:          "ext-shared-id",
+			Title:          "文档 A",
+			Origin:         "https://a.example.invalid",
+			GrantedObjects: map[string]bool{"doc:a": true, "doc:extra": true},
+		}, proj, false); !errors.Is(err, ErrViewActionForbidden) {
+			t.Fatalf("expected ErrViewActionForbidden on conflicting grants override, got %v", err)
+		}
+		// Verify catalog still retains original origin & grants.
+		for _, c := range sb.Catalog() {
+			if c.AppID == "ext-shared-id" {
+				if c.Origin != "https://a.example.invalid" || c.GrantedObjects["doc:extra"] {
+					t.Fatalf("catalog was mutated despite rejected override: %+v", c)
+				}
+			}
+		}
+		// Identical descriptor re-open is idempotent.
+		if _, err := sb.OpenExternalApp(orig, proj, false); err != nil {
+			t.Fatalf("idempotent OpenExternalApp failed: %v", err)
+		}
+	})
+
+	t.Run("narrow_screen_drawer_returns_to_open_detail_panel", func(t *testing.T) {
+		st := NewState(newFakeBridge(snap))
+		st.SetWebViewBackend(NewFakeWebViewBackend())
+		defer st.Shutdown()
+
+		if _, err := st.Sidebar().OpenReadOnlyDetail("card-nav-1", "日报详情卡", "只读正文", proj, false); err != nil {
+			t.Fatalf("OpenReadOnlyDetail: %v", err)
+		}
+		tt := ui.NewTester(st.Render, defaultWidth, defaultHeight)
+		tt.Frame()
+		if err := tt.Click("返回对话"); err != nil {
+			t.Fatalf("click 返回对话: %v", err)
+		}
+		tt.Frame()
+		// Open top "侧边 App" drawer and return to the open detail:* panel!
+		if err := tt.Click("侧边 App"); err != nil {
+			t.Fatalf("click 侧边 App drawer: %v", err)
+		}
+		tt.Frame()
+		if !tt.HasText("回到已打开面板 · 日报详情卡") {
+			t.Fatalf("expected drawer return entry for open detail:* panel, texts=%v", tt.Texts())
+		}
+		if err := tt.Click("回到已打开面板 · 日报详情卡"); err != nil {
+			t.Fatalf("click return to detail panel: %v", err)
+		}
+		tt.Frame()
+		if !st.Sidebar().Snapshot().NarrowShowingSide || !tt.HasText("只读正文") {
+			t.Fatalf("expected narrow side pane restored for detail card, texts=%v", tt.Texts())
+		}
+	})
+}
+
 func absInt(v int) int {
 	if v < 0 {
 		return -v

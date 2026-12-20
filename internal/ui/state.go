@@ -309,6 +309,9 @@ func (s *State) applySnapshotLocked(snap model.StateSnapshot) {
 		s.lastEventSeq = snap.LastEventSeq
 	}
 	s.coreOffline = false
+	if strings.HasPrefix(s.errorBanner, "core_offline:") && snap.Status.LastError == "" {
+		s.errorBanner = ""
+	}
 	s.status = snap.Status
 	s.agents = cloneDiscoveredAgents(snap.Agents)
 	s.messages = append([]model.HistoryMessage(nil), snap.Messages...)
@@ -633,6 +636,9 @@ func (s *State) ApplyEvent(ev model.Event) bool {
 		if ev.Status != nil {
 			s.status = *ev.Status
 			s.coreOffline = false
+			if strings.HasPrefix(s.errorBanner, "core_offline:") && s.status.LastError == "" {
+				s.errorBanner = ""
+			}
 			if !s.status.Busy && s.StreamingText == "" {
 				s.ActiveToolTitle = ""
 				s.streamingActive = false
@@ -885,6 +891,12 @@ func (s *State) CoreOffline() bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return s.coreOffline
+}
+
+func (s *State) ErrorBanner() string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.errorBanner
 }
 
 func (s *State) Messages() []model.HistoryMessage {

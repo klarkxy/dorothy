@@ -1,6 +1,6 @@
 # 反射机制与成长
 
-[阶段 2 总览](README.md) · [生命循环](runtime.md) · [记忆与做梦](context.md) · [操作与授权](operations.md) · [验收](validation.md)
+[阶段 2 总览](README.md) · [Life Loop](runtime.md) · [记忆与做梦](context.md) · [操作与授权](operations.md) · [验收](validation.md)
 
 **Action（动作）定义 Dorothy 能做什么，Reflex（反射）定义何时、按什么逻辑组合这些动作。** Core 只维护一套动作定义和一套反射执行机制。触发来源包括主人请求、Agent 提交、定时到期或已确认的业务事件。执行确定的步骤无需再次推理，遇到需要理解或取舍的部分再交给 Dot。
 

@@ -142,9 +142,11 @@ func (e *Engine) deliverTurn(ctx context.Context, triggerKind, msgID, text strin
 		return errStaleBeforeDispatch
 	}
 
-	// Branch 2: Rotate into a fresh ACP segment with 3-tense wakeup.
+	// Branch 2: Rotate into a fresh ACP segment with 3-tense wakeup (or bind ACP session
+	// directly onto the pre-seeded initial root segment on the very first turn).
 	if shouldRotate {
 		prevSegID := strings.TrimSpace(seg.SegmentID)
+		isInitialBoot := prevSegID != "" && strings.TrimSpace(seg.ACPSessionID) == "" && seg.TurnCount == 0 && !seg.NeedsRotation
 		handoff := seg.HandoffSummary
 		if e.acpClient != nil && e.acpClient.Alive() && seg.ACPSessionID != "" && seg.TurnCount > 0 {
 			if fresh, hErr := e.generateHandoffLocked(ctx, seg.ACPSessionID); hErr == nil && strings.TrimSpace(fresh) != "" {
@@ -154,7 +156,7 @@ func (e *Engine) deliverTurn(ctx context.Context, triggerKind, msgID, text strin
 
 		// Revoke active attempt credentials on prevSegID before closing the old process,
 		// deferring irreversible SealSegment until newSegID is durably committed.
-		if prevSegID != "" && e.auth != nil {
+		if !isInitialBoot && prevSegID != "" && e.auth != nil {
 			e.auth.RevokeAttempt(prevSegID, "")
 		}
 		_ = e.closeACPClientLocked()
@@ -163,10 +165,17 @@ func (e *Engine) deliverTurn(ctx context.Context, triggerKind, msgID, text strin
 			return errStaleBeforeDispatch
 		}
 
-		newSegID, idErr := e.store.NextSegmentID()
-		if idErr != nil {
-			e.emitError(fmt.Sprintf("allocate segment id: %v", idErr))
-			return idErr
+		var newSegID string
+		if isInitialBoot {
+			newSegID = prevSegID
+			prevSegID = ""
+		} else {
+			var idErr error
+			newSegID, idErr = e.store.NextSegmentID()
+			if idErr != nil {
+				e.emitError(fmt.Sprintf("allocate segment id: %v", idErr))
+				return idErr
+			}
 		}
 
 		client, startErr := e.startACPClientLocked(ctx, cfg, newSegID, turnEpoch)
@@ -230,6 +239,48 @@ func (e *Engine) deliverTurn(ctx context.Context, triggerKind, msgID, text strin
 		}
 		if prevSegID != "" && prevSegID != newSegID && e.auth != nil {
 			e.auth.SealSegment(prevSegID)
+		}
+		if newNode, sealedPrev, gErr := e.store.SyncMainRotationToSegmentGraph(
+			prevSegID,
+			newSegID,
+			newSessionID,
+			cfg.Harness.Kind,
+			cfg.Harness.Model,
+			cfg.WorkspaceDir,
+			handoff,
+			now.UTC(),
+		); gErr == nil {
+			if e.segDocs != nil {
+				if sealedPrev != nil && sealedPrev.Handoff != nil {
+					if pPath, wErr := e.segDocs.WriteSegmentHandoffAndSeal(*sealedPrev, *sealedPrev.Handoff); wErr == nil && pPath != "" {
+						_, _ = e.store.SetSegmentMarkdownPathAtomic(sealedPrev.SegmentID, pPath)
+					}
+				}
+				if nPath, docErr := e.segDocs.EnsureSegmentFile(newNode); docErr == nil && nPath != "" {
+					_, _ = e.store.SetSegmentMarkdownPathAtomic(newNode.SegmentID, nPath)
+				}
+			}
+			if br, okBr, bErr := e.store.GetBranch("main"); bErr == nil && okBr {
+				change := model.BranchHeadChange{
+					BranchRef:    br.Ref,
+					OldSegmentID: prevSegID,
+					NewSegmentID: newSegID,
+					RefVersion:   br.RefVersion,
+					WorkspaceID:  br.WorkspaceID,
+					Reason:       reason,
+				}
+				e.broadcast(model.Event{
+					Kind:         model.EventBranchHeadChanged,
+					Timestamp:    e.now().UTC(),
+					BranchRef:    change.BranchRef,
+					SegmentID:    change.NewSegmentID,
+					RefVersion:   change.RefVersion,
+					WorkspaceID:  change.WorkspaceID,
+					BranchChange: &change,
+				})
+			}
+		} else {
+			e.emitError(fmt.Sprintf("sync main rotation to segment graph (%s): %v", newSegID, gErr))
 		}
 		isFreshSegment = true
 
