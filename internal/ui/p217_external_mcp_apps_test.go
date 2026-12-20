@@ -1181,7 +1181,7 @@ func TestP217_V2_24_MinimalTSBridgeScopeNoBridgeDisplayAndDedup(t *testing.T) {
 			"github/approve-pr": true, // listed to prove AllowWrite=false STILL blocks mutating ops!
 		},
 		AllowWrite:     false,
-		AllowedObjects: map[string]bool{"pr#19": true},
+		AllowedObjects: map[string]bool{"pr#19": true, "doc:draft-1": true},
 	}); err != nil {
 		t.Fatalf("ConfigureViewGrant: %v", err)
 	}
@@ -1341,7 +1341,7 @@ func TestP217_V2_24_MinimalTSBridgeScopeNoBridgeDisplayAndDedup(t *testing.T) {
 			}, nil
 		}
 		if req.Object == "doc:draft-1" && req.Revision == "draft-15" && req.Selection == "para-2:12-48" {
-			return ContextQueryResponse{Status: "ok", Text: "第二段选中的正文"}, nil
+			return ContextQueryResponse{Status: "ok", Object: "doc:draft-1", Text: "第二段选中的正文"}, nil
 		}
 		return ContextQueryResponse{Status: "stale"}, nil
 	})
@@ -2132,4 +2132,3 @@ func TestP217_Verifier2Regressions(t *testing.T) {
 		t.Fatalf("Regression 5b failed: oversized ContextQuerySelection bypassed MaxResponseBytes: status=%q", bigStatus)
 	}
 }
-

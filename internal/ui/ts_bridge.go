@@ -1231,21 +1231,24 @@ func (h *TSBridgeHost) QueryViewContext(ctx context.Context, viewID string, req 
 
 	h.mu.Lock()
 	prov, hasProv := h.contextProviders[viewID]
-	grant, hasGrant := h.grants[viewID]
-	timeout := DefaultBridgeTimeout
-	maxRespBytes := DefaultBridgeMaxResponseBytes
-	if hasGrant && grant != nil {
-		timeout = grant.effectiveTimeout()
-		maxRespBytes = grant.effectiveMaxResponseBytes()
+	grantPtr, hasGrant := h.grants[viewID]
+	var grant TSBridgeGrant
+	if hasGrant && grantPtr != nil {
+		grant = grantPtr.clone()
 	}
 	h.mu.Unlock()
 
-	if !hasGrant || grant == nil || !grant.Enabled || grant.Revoked || !grant.AllowedMethods[BridgeMethodContextProvide] {
+	if !hasGrant || grantPtr == nil || !grant.Enabled || grant.Revoked || !grant.AllowedMethods[BridgeMethodContextProvide] {
 		return ContextQueryResponse{}, BridgeStatusUnavailable, ErrViewActionForbidden
 	}
 	if !hasProv || prov == nil || prov.disposed || prov.navEpoch != binding.NavEpoch || prov.origin != binding.Origin {
 		return ContextQueryResponse{}, BridgeStatusStaleTarget, ErrViewChannelRevoked
 	}
+	if reqObj := strings.TrimSpace(req.Object); len(grant.AllowedObjects) > 0 && reqObj != "" && !grant.AllowedObjects[reqObj] {
+		return ContextQueryResponse{}, BridgeStatusDenied, fmt.Errorf("%w: object %q not granted to view %s", ErrViewObjectForbidden, reqObj, viewID)
+	}
+	timeout := grant.effectiveTimeout()
+	maxRespBytes := grant.effectiveMaxResponseBytes()
 
 	if ctx == nil {
 		ctx = context.Background()
@@ -1296,6 +1299,12 @@ func (h *TSBridgeHost) QueryViewContext(ctx context.Context, viewID string, req 
 	}
 	switch strings.ToLower(strings.TrimSpace(res.Status)) {
 	case "ok":
+		if len(grant.AllowedObjects) > 0 {
+			resObj := strings.TrimSpace(res.Object)
+			if resObj == "" || !grant.AllowedObjects[resObj] {
+				return ContextQueryResponse{}, BridgeStatusDenied, fmt.Errorf("%w: object %q not granted to view %s", ErrViewObjectForbidden, resObj, viewID)
+			}
+		}
 		return res, BridgeStatusOK, nil
 	case "stale":
 		return res, BridgeStatusStaleTarget, nil
@@ -1304,6 +1313,24 @@ func (h *TSBridgeHost) QueryViewContext(ctx context.Context, viewID string, req 
 	default:
 		return res, BridgeStatusInvalidRequest, fmt.Errorf("unexpected context provider status %q", res.Status)
 	}
+}
+
+// AllowedObjectsForView returns a copy of the view's active TSBridgeGrant
+// AllowedObjects allowlist, or nil if no active grant restricts objects.
+func (h *TSBridgeHost) AllowedObjectsForView(viewID string) map[string]bool {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	g, ok := h.grants[viewID]
+	if !ok || g == nil || !g.Enabled || g.Revoked || len(g.AllowedObjects) == 0 {
+		return nil
+	}
+	out := make(map[string]bool, len(g.AllowedObjects))
+	for k, v := range g.AllowedObjects {
+		if v {
+			out[k] = true
+		}
+	}
+	return out
 }
 
 // HasActiveContextProvider reports whether viewID currently has an undisposed
