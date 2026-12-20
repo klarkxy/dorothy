@@ -7,6 +7,10 @@ import (
 	"strings"
 	"testing"
 
+	"fmt"
+	"sync/atomic"
+
+	"dorothy/internal/acpclient"
 	"dorothy/internal/core"
 	"dorothy/internal/model"
 )
@@ -16,8 +20,12 @@ func TestSegmentCLI_EndToEndAndV270RestrictedShell(t *testing.T) {
 	cfg := model.DefaultConfig(dir)
 	cfg.Dream.Enabled = false
 
+	var cliSessSeq atomic.Int32
 	eng, err := core.NewEngine(core.EngineOptions{
-		Config:         cfg,
+		Config: cfg,
+		NewACPClient: func() acpclient.SessionRunner {
+			return &cliFakeACPRunner{seq: &cliSessSeq}
+		},
 		DiscoverAgents: func([]model.CustomAgentConfig) []model.DiscoveredAgent { return nil },
 	})
 	if err != nil {
@@ -149,3 +157,29 @@ func TestSegmentCLI_EndToEndAndV270RestrictedShell(t *testing.T) {
 		t.Fatalf("expected segment_sealed after seal, code=%d stderr=%s", code, stderr)
 	}
 }
+
+type cliFakeACPRunner struct {
+	seq   *atomic.Int32
+	alive atomic.Bool
+}
+
+func (r *cliFakeACPRunner) Start(ctx context.Context, opts acpclient.StartOptions) error {
+	r.alive.Store(true)
+	return nil
+}
+func (r *cliFakeACPRunner) NewSession(ctx context.Context, cwd, modelID, effort string) (string, error) {
+	return fmt.Sprintf("cli-sess-%d", r.seq.Add(1)), nil
+}
+func (r *cliFakeACPRunner) RestoreSession(ctx context.Context, sessionID, cwd, modelID, effort string) (string, error) {
+	return "", acpclient.ErrRestoreUnsupported
+}
+func (r *cliFakeACPRunner) Prompt(ctx context.Context, sessionID, text string, onEvent func(model.TurnEvent)) (string, error) {
+	if onEvent != nil {
+		onEvent(model.TurnEvent{Type: model.TurnEventTextDelta, Text: "ok"})
+	}
+	return "end_turn", nil
+}
+func (r *cliFakeACPRunner) Cancel(ctx context.Context, sessionID string) error { return nil }
+func (r *cliFakeACPRunner) Capabilities() acpclient.Capabilities               { return acpclient.Capabilities{} }
+func (r *cliFakeACPRunner) Alive() bool                                        { return r.alive.Load() }
+func (r *cliFakeACPRunner) Close() error                                       { r.alive.Store(false); return nil }

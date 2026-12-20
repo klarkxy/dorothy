@@ -921,6 +921,17 @@ func (e *Engine) EnforcePolicyRevocation(harnessID string) {
 	e.emitStatusChanged()
 }
 
+
+func effectiveSegmentModelGrant(node model.SegmentNode) *model.SegmentModelGrant {
+	if node.ModelAuthGrant == nil || node.ModelAuthGrant.Revoked {
+		return nil
+	}
+	if node.ModelAuthGrant.OneShot && node.TurnCount > 0 {
+		return nil
+	}
+	return node.ModelAuthGrant
+}
+
 func segmentTurnPurpose(node model.SegmentNode) model.ModelCallPurpose {
 	switch node.Role {
 	case model.SegmentRoleMain:
@@ -930,7 +941,7 @@ func segmentTurnPurpose(node model.SegmentNode) model.ModelCallPurpose {
 	case model.SegmentRoleDream:
 		return model.CallPurposeDream
 	case model.SegmentRoleTask:
-		if node.ModelAuthGrant != nil && node.ModelAuthGrant.OneShot && !node.ModelAuthGrant.Revoked {
+		if node.TurnCount == 0 && node.ModelAuthGrant != nil && node.ModelAuthGrant.OneShot && !node.ModelAuthGrant.Revoked {
 			return model.CallPurposeExplicitOneShotFork
 		}
 		return model.CallPurposeAutonomousFork

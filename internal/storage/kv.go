@@ -113,6 +113,7 @@ var (
 	keySeqReflexRule      = []byte("seq:reflex_rule")
 	keySeqReflexRuleRun   = []byte("seq:reflex_rule_run")
 	keySeqReflexJudgment  = []byte("seq:reflex_judgment")
+	keyAgreementVer       = []byte("ver:agreement")
 
 	keySegmentCurrent = []byte("current")
 	keyDreamState     = []byte("state")
@@ -395,7 +396,13 @@ func (s *Store) AddAgreement(text, sourceMsgID, sourceQuote string) (model.Agree
 			UpdatedAt:   now,
 			Active:      true,
 		}
-		return putJSON(tx.Bucket(bucketAgreements), []byte(out.ID), out)
+		if err := putJSON(tx.Bucket(bucketAgreements), []byte(out.ID), out); err != nil {
+			return err
+		}
+		if _, err := nextCounter(tx, keyAgreementVer); err != nil {
+			return err
+		}
+		return nil
 	})
 	return out, err
 }
@@ -427,7 +434,7 @@ func (s *Store) ListAgreements(includeInactive bool) ([]model.Agreement, error) 
 	return out, nil
 }
 
-// UpdateAgreement updates the text of an existing Agreement.
+// UpdateAgreement updates the text of an existing Agreement and bumps AgreementVersion.
 func (s *Store) UpdateAgreement(id, text string) (model.Agreement, error) {
 	if strings.TrimSpace(text) == "" {
 		return model.Agreement{}, errors.New("storage: agreement text must not be empty")
@@ -447,13 +454,16 @@ func (s *Store) UpdateAgreement(id, text string) (model.Agreement, error) {
 		if err := putJSON(b, []byte(id), a); err != nil {
 			return err
 		}
+		if _, err := nextCounter(tx, keyAgreementVer); err != nil {
+			return err
+		}
 		out = a
 		return nil
 	})
 	return out, err
 }
 
-// RemoveAgreement soft-deletes an Agreement by setting Active=false.
+// RemoveAgreement soft-deletes an Agreement by setting Active=false and bumps AgreementVersion (V2-10).
 func (s *Store) RemoveAgreement(id string) (model.Agreement, error) {
 	var out model.Agreement
 	err := s.db.Update(func(tx *bbolt.Tx) error {
@@ -471,11 +481,27 @@ func (s *Store) RemoveAgreement(id string) (model.Agreement, error) {
 			if err := putJSON(b, []byte(id), a); err != nil {
 				return err
 			}
+			if _, err := nextCounter(tx, keyAgreementVer); err != nil {
+				return err
+			}
 		}
 		out = a
 		return nil
 	})
 	return out, err
+}
+
+// AgreementVersion returns the monotonic version counter incremented whenever an
+// agreement is added, updated, or revoked (V2-10, V2-66).
+func (s *Store) AgreementVersion() int64 {
+	var ver int64
+	_ = s.db.View(func(tx *bbolt.Tx) error {
+		if raw := tx.Bucket(bucketMeta).Get(keyAgreementVer); len(raw) == 8 {
+			ver = int64(binary.BigEndian.Uint64(raw))
+		}
+		return nil
+	})
+	return ver
 }
 
 // --- Cognitions CRUD + Versioning ---

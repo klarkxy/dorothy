@@ -131,29 +131,52 @@ type SteerEntry struct {
 
 // SegmentHandoff stores the sealed handoff block written at the footer of a segment (D160, D162).
 type SegmentHandoff struct {
-	SegmentID   string    `json:"segment_id"`
-	Source      string    `json:"source"` // "model-cached" or "core-checkpoint"
-	Summary     string    `json:"summary"`
-	Artifacts   []string  `json:"artifacts,omitempty"`
-	PendingRefs []string  `json:"pending_refs,omitempty"`
-	CreatedAt   time.Time `json:"created_at"`
+	SegmentID        string    `json:"segment_id"`
+	Source           string    `json:"source"` // "model-cached" or "core-checkpoint"
+	Summary          string    `json:"summary"`
+	Artifacts        []string  `json:"artifacts,omitempty"`
+	PendingRefs      []string  `json:"pending_refs,omitempty"`
+	AgreementVersion int64     `json:"agreement_version,omitempty"`
+	CreatedAt        time.Time `json:"created_at"`
+}
+
+// SegmentCheckpoint records zero-inference factual recovery state at every confirmed
+// turn boundary without saving secrets, private thoughts, or memory snapshots (D160, V2-64, V2-68).
+type SegmentCheckpoint struct {
+	BranchRef           string    `json:"branch_ref,omitempty"`
+	SegmentID           string    `json:"segment_id"`
+	ParentSegmentID     string    `json:"parent_segment_id,omitempty"`
+	ForkFromMsgID       string    `json:"fork_from_msg,omitempty"`
+	AnchorMasterMsgID   string    `json:"anchor_master_msg,omitempty"`
+	TaskID              string    `json:"task_id,omitempty"`
+	AttemptID           string    `json:"attempt_id,omitempty"`
+	LastConfirmedMsgID  string    `json:"last_confirmed_msg_id,omitempty"`
+	EstimatedTokens     int       `json:"estimated_tokens,omitempty"`
+	AgreementVersion    int64     `json:"agreement_version,omitempty"`
+	WorkspaceDir        string    `json:"workspace_dir,omitempty"`
+	CacheState          string    `json:"cache_state,omitempty"` // "warm", "cold", or "unknown"
+	LastRequestAt       time.Time `json:"last_request_at,omitempty"`
+	ToolSummaries       []string  `json:"tool_summaries,omitempty"`
+	PendingWriteIntents []string  `json:"pending_write_intents,omitempty"`
+	PendingMergeRefs    []string  `json:"pending_merge_refs,omitempty"`
+	UpdatedAt           time.Time `json:"updated_at"`
 }
 
 // SegmentNode is a first-class node in Dorothy's unified Segment DAG (D159–D165).
 // All four historical session types (main, project branch, task fork, dream) share
 // this single lifecycle and differ only by branch ref and monotonically-narrowed Scope.
 type SegmentNode struct {
-	SegmentID         string          `json:"segment_id"`
-	Ref               string          `json:"ref"`
-	FullRef           string          `json:"full_ref,omitempty"`
-	Role              SegmentRole     `json:"role"`
-	Status            SegmentStatus   `json:"status"`
-	ForkTrigger       ForkTriggerKind `json:"fork_trigger"`
-	ParentSegmentID   string          `json:"parent_segment_id,omitempty"`
-	ForkFromMsgID     string          `json:"fork_from_msg,omitempty"`
-	AnchorMasterMsgID string          `json:"anchor_master_msg,omitempty"`
-	MergedSegments    []string        `json:"merged_segments,omitempty"`
-	MergedInto        string          `json:"merged_into,omitempty"`
+	SegmentID               string             `json:"segment_id"`
+	Ref                     string             `json:"ref"`
+	FullRef                 string             `json:"full_ref,omitempty"`
+	Role                    SegmentRole        `json:"role"`
+	Status                  SegmentStatus      `json:"status"`
+	ForkTrigger             ForkTriggerKind    `json:"fork_trigger"`
+	ParentSegmentID         string             `json:"parent_segment_id,omitempty"`
+	ForkFromMsgID           string             `json:"fork_from_msg,omitempty"`
+	AnchorMasterMsgID       string             `json:"anchor_master_msg,omitempty"`
+	MergedSegments          []string           `json:"merged_segments,omitempty"`
+	MergedInto              string             `json:"merged_into,omitempty"`
 	Harness                 HarnessKind        `json:"harness,omitempty"`
 	Model                   string             `json:"model,omitempty"`
 	RequestedHarness        HarnessKind        `json:"requested_harness,omitempty"`
@@ -167,29 +190,31 @@ type SegmentNode struct {
 	WaitingReason           string             `json:"waiting_reason,omitempty"`
 	ModelAuthGrant          *SegmentModelGrant `json:"model_auth_grant,omitempty"`
 	ACPSessionID            string             `json:"acp_session_id,omitempty"`
-	WorkspaceID       string          `json:"workspace_id,omitempty"`
-	WorkspaceDir      string          `json:"workspace_dir,omitempty"`
-	TaskID            string          `json:"task_id,omitempty"`
-	Controller        string          `json:"controller"`
-	ControlVersion    int64           `json:"control_version"`
-	TakenOver         bool            `json:"taken_over,omitempty"`
-	TakenOverBy       string          `json:"taken_over_by,omitempty"`
-	Background        bool            `json:"background,omitempty"`
-	WriteLeaseHeld    bool            `json:"write_lease_held,omitempty"`
-	Scope             SegmentScope    `json:"scope"`
-	PendingSteers     int             `json:"pending_steers,omitempty"`
-	SteerQueue        []SteerEntry    `json:"steer_queue,omitempty"`
-	PendingEffects    []string        `json:"pending_effects,omitempty"`
-	LastMessageID     string          `json:"last_message_id,omitempty"`
-	TurnCount         int             `json:"turn_count"`
-	EstimatedTokens   int             `json:"estimated_tokens"`
-	Handoff           *SegmentHandoff `json:"handoff,omitempty"`
-	MarkdownPath      string          `json:"markdown_path,omitempty"`
-	PauseReason       string          `json:"pause_reason,omitempty"`
-	CancelReason      string          `json:"cancel_reason,omitempty"`
-	CreatedAt         time.Time       `json:"created_at"`
-	UpdatedAt         time.Time       `json:"updated_at"`
-	SealedAt          time.Time       `json:"sealed_at,omitempty"`
+	WorkspaceID             string             `json:"workspace_id,omitempty"`
+	WorkspaceDir            string             `json:"workspace_dir,omitempty"`
+	TaskID                  string             `json:"task_id,omitempty"`
+	Controller              string             `json:"controller"`
+	ControlVersion          int64              `json:"control_version"`
+	TakenOver               bool               `json:"taken_over,omitempty"`
+	TakenOverBy             string             `json:"taken_over_by,omitempty"`
+	Background              bool               `json:"background,omitempty"`
+	WriteLeaseHeld          bool               `json:"write_lease_held,omitempty"`
+	Scope                   SegmentScope       `json:"scope"`
+	PendingSteers           int                `json:"pending_steers,omitempty"`
+	SteerQueue              []SteerEntry       `json:"steer_queue,omitempty"`
+	PendingEffects          []string           `json:"pending_effects,omitempty"`
+	LastMessageID           string             `json:"last_message_id,omitempty"`
+	TurnCount               int                `json:"turn_count"`
+	EstimatedTokens         int                `json:"estimated_tokens"`
+	AgreementVersion        int64              `json:"agreement_version,omitempty"`
+	Checkpoint              *SegmentCheckpoint `json:"checkpoint,omitempty"`
+	Handoff                 *SegmentHandoff    `json:"handoff,omitempty"`
+	MarkdownPath            string             `json:"markdown_path,omitempty"`
+	PauseReason             string             `json:"pause_reason,omitempty"`
+	CancelReason            string             `json:"cancel_reason,omitempty"`
+	CreatedAt               time.Time          `json:"created_at"`
+	UpdatedAt               time.Time          `json:"updated_at"`
+	SealedAt                time.Time          `json:"sealed_at,omitempty"`
 }
 
 // EffectiveControlVersion returns ControlVersion if set, falling back to 1.
@@ -454,12 +479,15 @@ type SegmentMergeRequest struct {
 	TargetRef       string `json:"target_ref,omitempty"`
 	Summary         string `json:"summary,omitempty"`
 	ExpectedVersion *int64 `json:"expected_version,omitempty"`
+	ForceRotate     bool   `json:"force_rotate,omitempty"`
 }
 
-// SegmentMergeResponse reports the merged source, dynamically resolved target head, and merge message.
+// SegmentMergeResponse reports the merged source, dynamically resolved target head, merge track, and merge message.
 type SegmentMergeResponse struct {
-	Source       SegmentNode    `json:"source"`
-	Target       SegmentNode    `json:"target"`
-	Branch       BranchRefState `json:"branch"`
-	MergeMessage HistoryMessage `json:"merge_message"`
+	Mode                 string         `json:"mode,omitempty"` // "hot_merge" or "rotate_merge"
+	Source               SegmentNode    `json:"source"`
+	Target               SegmentNode    `json:"target"`
+	RotatedFromSegmentID string         `json:"rotated_from_segment_id,omitempty"`
+	Branch               BranchRefState `json:"branch"`
+	MergeMessage         HistoryMessage `json:"merge_message,omitempty"`
 }

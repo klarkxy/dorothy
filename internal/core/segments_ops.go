@@ -762,6 +762,11 @@ func (e *Engine) SealSegment(caller model.CallerIdentity, req model.SegmentSealR
 	if err != nil {
 		return model.SegmentNode{}, translateStorageError(err)
 	}
+	return e.sealSegmentLocked(caller, req, preNode, preBr)
+}
+
+// sealSegmentLocked executes atomic sealing while caller holds slot.ctrlMu.
+func (e *Engine) sealSegmentLocked(caller model.CallerIdentity, req model.SegmentSealRequest, preNode model.SegmentNode, preBr model.BranchRefState) (model.SegmentNode, *ActionExecError) {
 	if mutErr := e.callerCanMutateSegment(caller, preNode, preBr); mutErr != nil {
 		return model.SegmentNode{}, mutErr
 	}
@@ -772,6 +777,7 @@ func (e *Engine) SealSegment(caller model.CallerIdentity, req model.SegmentSealR
 	isMaster := caller.Kind == model.CallerOwnerClient || (!e.standalone && caller.Kind == model.CallerLocalCLI)
 	force := req.Force && isMaster
 
+	slot := e.getOrCreateSlot(preNode.SegmentID)
 	slot.stateMu.RLock()
 	inFlight := slot.inFlight
 	inFlightConstructing := slot.inFlight && slot.turnPhase == model.TurnPhaseConstructing
@@ -803,12 +809,13 @@ func (e *Engine) SealSegment(caller model.CallerIdentity, req model.SegmentSealR
 	}
 
 	handoff := model.SegmentHandoff{
-		SegmentID:   preNode.SegmentID,
-		Source:      handoffSource,
-		Summary:     summary,
-		Artifacts:   slices.Clone(req.Artifacts),
-		PendingRefs: slices.Clone(req.PendingRefs),
-		CreatedAt:   e.now().UTC(),
+		SegmentID:        preNode.SegmentID,
+		Source:           handoffSource,
+		Summary:          summary,
+		Artifacts:        slices.Clone(req.Artifacts),
+		PendingRefs:      slices.Clone(req.PendingRefs),
+		AgreementVersion: e.store.AgreementVersion(),
+		CreatedAt:        e.now().UTC(),
 	}
 
 	// Pre-verify takeover exclusion, expected version, and PendingSteers fence before writing Markdown.
@@ -876,6 +883,11 @@ func (e *Engine) SealSegment(caller model.CallerIdentity, req model.SegmentSealR
 	_ = e.closeSegmentSlot(sealedNode.SegmentID)
 	if inFlightConstructing {
 		_ = e.store.TransitionWorktreeLeasesNeedsVerificationForSegment(sealedNode.SegmentID, "segment_force_sealed_during_construction")
+		if sealedNode.TaskID != "" {
+			if t, ok, tErr := e.store.GetTask(sealedNode.TaskID); tErr == nil && ok {
+				e.syncTaskCache(t)
+			}
+		}
 	} else {
 		_ = e.store.ReleaseWorktreeLeasesForSegment(sealedNode.SegmentID, "segment_sealed")
 	}

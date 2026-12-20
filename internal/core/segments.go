@@ -27,13 +27,16 @@ type segmentSlot struct {
 	stateMu      sync.RWMutex
 	segmentID    string
 	acpClient    acpclient.SessionRunner
+	sharedClient bool // true when sharing a parent ACP process via native session/fork
 	acpSessionID string
 	attemptID    string
 	attemptToken string
 	turnPhase    model.TurnPhase
 	inFlight     bool
-	turnCancel   context.CancelFunc
-	activeTools  []string
+	turnCancel          context.CancelFunc
+	activeTools         []string
+	pendingWakeupPrompt string
+	nativeForked        bool
 }
 
 func (e *Engine) getOrCreateSlot(segmentID string) *segmentSlot {
@@ -123,25 +126,50 @@ func (e *Engine) closeSegmentSlot(segmentID string) error {
 	if ok {
 		delete(e.slots, segID)
 	}
+	var cancel context.CancelFunc
+	var client acpclient.SessionRunner
+	var shared bool
+	if ok && slot != nil {
+		slot.stateMu.Lock()
+		cancel = slot.turnCancel
+		client = slot.acpClient
+		shared = slot.sharedClient
+		slot.acpClient = nil
+		slot.sharedClient = false
+		slot.acpSessionID = ""
+		slot.inFlight = false
+		slot.turnPhase = model.TurnPhaseIdle
+		slot.turnCancel = nil
+		slot.pendingWakeupPrompt = ""
+		slot.nativeForked = false
+		slot.stateMu.Unlock()
+	}
+	stillReferenced := false
+	if client != nil {
+		for _, other := range e.slots {
+			if other == nil {
+				continue
+			}
+			other.stateMu.RLock()
+			if other.acpClient == client {
+				stillReferenced = true
+			}
+			other.stateMu.RUnlock()
+			if stillReferenced {
+				break
+			}
+		}
+	}
 	e.slotsMu.Unlock()
 	if !ok || slot == nil {
 		return nil
 	}
 
-	slot.stateMu.Lock()
-	cancel := slot.turnCancel
-	client := slot.acpClient
-	slot.acpClient = nil
-	slot.acpSessionID = ""
-	slot.inFlight = false
-	slot.turnPhase = model.TurnPhaseIdle
-	slot.turnCancel = nil
-	slot.stateMu.Unlock()
-
 	if cancel != nil {
 		cancel()
 	}
-	if client != nil {
+	// Never tear down a shared ACP subprocess while another active slot still references it.
+	if client != nil && !shared && !stillReferenced {
 		return client.Close()
 	}
 	return nil
@@ -156,6 +184,7 @@ func (e *Engine) closeAllSegmentSlots() error {
 	}
 	e.slotsMu.Unlock()
 
+	closed := make(map[acpclient.SessionRunner]bool)
 	var firstErr error
 	for _, sl := range slots {
 		if sl == nil {
@@ -165,6 +194,7 @@ func (e *Engine) closeAllSegmentSlots() error {
 		cancel := sl.turnCancel
 		client := sl.acpClient
 		sl.acpClient = nil
+		sl.sharedClient = false
 		sl.acpSessionID = ""
 		sl.inFlight = false
 		sl.turnPhase = model.TurnPhaseIdle
@@ -174,7 +204,8 @@ func (e *Engine) closeAllSegmentSlots() error {
 		if cancel != nil {
 			cancel()
 		}
-		if client != nil {
+		if client != nil && !closed[client] {
+			closed[client] = true
 			if err := client.Close(); err != nil && firstErr == nil {
 				firstErr = err
 			}
@@ -222,9 +253,17 @@ func (e *Engine) ExecuteSegmentTurn(ctx context.Context, segmentID, prompt strin
 		return model.HistoryMessage{}, fmt.Errorf("%w: segment %q is paused", storage.ErrControlConflict, node.SegmentID)
 	}
 
-	slot := e.getOrCreateSlot(node.SegmentID)
-	slot.mu.Lock()
-	defer slot.mu.Unlock()
+	holdsMainACPMu := br.Ref == "main" || node.Ref == "main"
+	if holdsMainACPMu {
+		e.acpMu.Lock()
+		defer e.acpMu.Unlock()
+	}
+
+	activeSlot := e.getOrCreateSlot(node.SegmentID)
+	activeSlot.mu.Lock()
+	defer func() {
+		activeSlot.mu.Unlock()
+	}()
 
 	// Re-verify live status after acquiring the per-segment turn lock.
 	node, br, err = e.store.ResolveSegmentOrRef(node.SegmentID)
@@ -260,7 +299,8 @@ func (e *Engine) ExecuteSegmentTurn(ctx context.Context, segmentID, prompt strin
 
 	// P2-08 (V2-58, V2-59): Re-check live model policy BEFORE starting or reusing ACP client.
 	turnPurpose := segmentTurnPurpose(node)
-	preDec := e.EvaluateModelInvocation(string(harnessCfg.Kind), harnessCfg.Model, turnPurpose, node.ModelAuthGrant, node.SegmentID, node.TaskID, nil)
+	activeGrant := effectiveSegmentModelGrant(node)
+	preDec := e.EvaluateModelInvocation(string(harnessCfg.Kind), harnessCfg.Model, turnPurpose, activeGrant, node.SegmentID, node.TaskID, nil)
 	if !preDec.Allowed {
 		_, _ = e.store.UpdateSegmentModelStateAtomic(node.SegmentID, storage.SegmentModelStatePatch{
 			SetRequested:            true,
@@ -277,94 +317,132 @@ func (e *Engine) ExecuteSegmentTurn(ctx context.Context, segmentID, prompt strin
 		return model.HistoryMessage{}, fmt.Errorf("%w: %s", ErrModelPolicyBlocked, preDec.Reason)
 	}
 
-	slot.stateMu.RLock()
-	client := slot.acpClient
-	sessID := slot.acpSessionID
-	slot.stateMu.RUnlock()
+	activeSlot.stateMu.RLock()
+	client := activeSlot.acpClient
+	sessID := activeSlot.acpSessionID
+	activeSlot.stateMu.RUnlock()
 
 	isFreshSlot := false
 	if client == nil || !client.Alive() || strings.TrimSpace(sessID) == "" {
 		isFreshSlot = true
-		ipc := e.IPCInfo()
-		var doroAddr, doroToken, doroBinDir string
-		if node.Role != model.SegmentRoleDream {
-			doroAddr = ipc.Addr
-			doroBinDir = e.doroBinDir
-			if e.auth != nil {
-				grant, gErr := e.auth.IssueSegmentAttempt(node.SegmentID, "", node.Scope)
-				if gErr != nil {
-					return model.HistoryMessage{}, gErr
-				}
-				doroToken = grant.Token
-				slot.stateMu.Lock()
-				slot.attemptID = grant.AttemptID
-				slot.attemptToken = grant.Token
-				slot.stateMu.Unlock()
+		if strings.TrimSpace(node.ACPSessionID) != "" {
+			// V2-64: Cold slot with persisted ACPSessionID -> attempt RestoreSession or checkpoint-rotate fallback.
+			restoredSlot, restoredNode, restoredBr, rErr := e.restoreOrFallbackForTurnLocked(ctx, activeSlot, node, br, holdsMainACPMu)
+			if rErr != nil {
+				return model.HistoryMessage{}, rErr
 			}
-		}
-
-		newClient := e.newACPClient()
-		if err := newClient.Start(ctx, acpclient.StartOptions{
-			CWD:            cwd,
-			Config:         harnessCfg,
-			CustomAgents:   cfg.CustomAgents,
-			DoroAddr:       doroAddr,
-			DoroToken:      doroToken,
-			DoroBinDir:     doroBinDir,
-			DoroRestricted: true,
-		}); err != nil {
-			_ = newClient.Close()
-			avail, availReason := ClassifyDriverError(err)
-			e.RecordHarnessAvailability(string(harnessCfg.Kind), avail, availReason)
-			if avail == model.AvailabilityQuotaExhausted {
-				_, _ = e.store.UpdateSegmentModelStateAtomic(node.SegmentID, storage.SegmentModelStatePatch{
-					ModelVerificationStatus: node.ModelVerificationStatus,
-					WaitingReason:           availReason,
-				})
-				return model.HistoryMessage{}, fmt.Errorf("%w: %v", ErrQuotaExhausted, err)
+			if restoredSlot != activeSlot {
+				restoredSlot.mu.Lock()
+				activeSlot.mu.Unlock()
+				activeSlot = restoredSlot
 			}
-			return model.HistoryMessage{}, fmt.Errorf("%w: %v", ErrDriverUnavailable, err)
-		}
-		newSessID, sErr := newClient.NewSession(ctx, cwd, harnessCfg.Model, harnessCfg.Effort)
-		if sErr != nil {
-			_ = newClient.Close()
-			avail, availReason := ClassifyDriverError(sErr)
-			e.RecordHarnessAvailability(string(harnessCfg.Kind), avail, availReason)
-			if errors.Is(sErr, acpclient.ErrModelApplyFailed) {
+			node = restoredNode
+			br = restoredBr
+			turnPurpose = segmentTurnPurpose(node)
+			activeGrant = effectiveSegmentModelGrant(node)
+			postRestoreDec := e.EvaluateModelInvocation(string(harnessCfg.Kind), harnessCfg.Model, turnPurpose, activeGrant, node.SegmentID, node.TaskID, nil)
+			if !postRestoreDec.Allowed {
 				_, _ = e.store.UpdateSegmentModelStateAtomic(node.SegmentID, storage.SegmentModelStatePatch{
 					SetRequested:            true,
 					RequestedHarness:        harnessCfg.Kind,
 					RequestedModel:          harnessCfg.Model,
 					RequestedEffort:         harnessCfg.Effort,
-					ModelVerificationStatus: model.VerifyStatusMismatch,
-					ModelVerificationReason: sErr.Error(),
-					WaitingReason:           sErr.Error(),
+					ModelVerificationStatus: model.VerifyStatusPolicyBlocked,
+					ModelVerificationReason: postRestoreDec.Reason,
+					WaitingReason:           postRestoreDec.Reason,
 				})
-				return model.HistoryMessage{}, fmt.Errorf("%w: %v", ErrModelVerificationFailed, sErr)
+				_ = e.closeSegmentSlot(node.SegmentID)
+				if postRestoreDec.Code == "model_autonomous_forbidden" {
+					return model.HistoryMessage{}, fmt.Errorf("%w: %s", ErrModelAutonomousForbidden, postRestoreDec.Reason)
+				}
+				return model.HistoryMessage{}, fmt.Errorf("%w: %s", ErrModelPolicyBlocked, postRestoreDec.Reason)
 			}
-			if avail == model.AvailabilityQuotaExhausted {
-				_, _ = e.store.UpdateSegmentModelStateAtomic(node.SegmentID, storage.SegmentModelStatePatch{
-					ModelVerificationStatus: node.ModelVerificationStatus,
-					WaitingReason:           availReason,
-				})
-				return model.HistoryMessage{}, fmt.Errorf("%w: %v", ErrQuotaExhausted, sErr)
+			activeSlot.stateMu.RLock()
+			client = activeSlot.acpClient
+			sessID = activeSlot.acpSessionID
+			activeSlot.stateMu.RUnlock()
+		} else {
+			ipc := e.IPCInfo()
+			var doroAddr, doroToken, doroBinDir string
+			if node.Role != model.SegmentRoleDream {
+				doroAddr = ipc.Addr
+				doroBinDir = e.doroBinDir
+				if e.auth != nil {
+					grant, gErr := e.auth.IssueSegmentAttempt(node.SegmentID, "", node.Scope)
+					if gErr != nil {
+						return model.HistoryMessage{}, gErr
+					}
+					doroToken = grant.Token
+					activeSlot.stateMu.Lock()
+					activeSlot.attemptID = grant.AttemptID
+					activeSlot.attemptToken = grant.Token
+					activeSlot.stateMu.Unlock()
+				}
 			}
-			return model.HistoryMessage{}, sErr
-		}
 
-		slot.stateMu.Lock()
-		slot.acpClient = newClient
-		slot.acpSessionID = newSessID
-		slot.stateMu.Unlock()
-		client = newClient
-		sessID = newSessID
+			newClient := e.newACPClient()
+			if err := newClient.Start(ctx, acpclient.StartOptions{
+				CWD:            cwd,
+				Config:         harnessCfg,
+				CustomAgents:   cfg.CustomAgents,
+				DoroAddr:       doroAddr,
+				DoroToken:      doroToken,
+				DoroBinDir:     doroBinDir,
+				DoroRestricted: true,
+			}); err != nil {
+				_ = newClient.Close()
+				avail, availReason := ClassifyDriverError(err)
+				e.RecordHarnessAvailability(string(harnessCfg.Kind), avail, availReason)
+				if avail == model.AvailabilityQuotaExhausted {
+					_, _ = e.store.UpdateSegmentModelStateAtomic(node.SegmentID, storage.SegmentModelStatePatch{
+						ModelVerificationStatus: node.ModelVerificationStatus,
+						WaitingReason:           availReason,
+					})
+					return model.HistoryMessage{}, fmt.Errorf("%w: %v", ErrQuotaExhausted, err)
+				}
+				return model.HistoryMessage{}, fmt.Errorf("%w: %v", ErrDriverUnavailable, err)
+			}
+			newSessID, sErr := newClient.NewSession(ctx, cwd, harnessCfg.Model, harnessCfg.Effort)
+			if sErr != nil {
+				_ = newClient.Close()
+				avail, availReason := ClassifyDriverError(sErr)
+				e.RecordHarnessAvailability(string(harnessCfg.Kind), avail, availReason)
+				if errors.Is(sErr, acpclient.ErrModelApplyFailed) {
+					_, _ = e.store.UpdateSegmentModelStateAtomic(node.SegmentID, storage.SegmentModelStatePatch{
+						SetRequested:            true,
+						RequestedHarness:        harnessCfg.Kind,
+						RequestedModel:          harnessCfg.Model,
+						RequestedEffort:         harnessCfg.Effort,
+						ModelVerificationStatus: model.VerifyStatusMismatch,
+						ModelVerificationReason: sErr.Error(),
+						WaitingReason:           sErr.Error(),
+					})
+					return model.HistoryMessage{}, fmt.Errorf("%w: %v", ErrModelVerificationFailed, sErr)
+				}
+				if avail == model.AvailabilityQuotaExhausted {
+					_, _ = e.store.UpdateSegmentModelStateAtomic(node.SegmentID, storage.SegmentModelStatePatch{
+						ModelVerificationStatus: node.ModelVerificationStatus,
+						WaitingReason:           availReason,
+					})
+					return model.HistoryMessage{}, fmt.Errorf("%w: %v", ErrQuotaExhausted, sErr)
+				}
+				return model.HistoryMessage{}, sErr
+			}
 
-		saved, sErr := e.store.SetSegmentACPSessionAtomic(node.SegmentID, newSessID)
-		if sErr != nil {
-			_ = e.closeSegmentSlot(node.SegmentID)
-			return model.HistoryMessage{}, sErr
+			activeSlot.stateMu.Lock()
+			activeSlot.acpClient = newClient
+			activeSlot.acpSessionID = newSessID
+			activeSlot.stateMu.Unlock()
+			client = newClient
+			sessID = newSessID
+
+			saved, sErr := e.store.SetSegmentACPSessionAtomic(node.SegmentID, newSessID)
+			if sErr != nil {
+				_ = e.closeSegmentSlot(node.SegmentID)
+				return model.HistoryMessage{}, sErr
+			}
+			node = saved
 		}
-		node = saved
 	}
 
 	// P2-08 (V2-43): Apply next-turn-only Effort updates on reused active segment slots.
@@ -389,7 +467,7 @@ func (e *Engine) ExecuteSegmentTurn(ctx context.Context, segmentID, prompt strin
 		actualModel,
 		hasMeta,
 		turnPurpose,
-		node.ModelAuthGrant,
+		activeGrant,
 		node.SegmentID,
 		node.TaskID,
 		nil,
@@ -421,33 +499,33 @@ func (e *Engine) ExecuteSegmentTurn(ctx context.Context, segmentID, prompt strin
 	}
 
 	turnCtx, turnCancel := context.WithCancel(ctx)
-	slot.stateMu.Lock()
-	slot.inFlight = true
-	slot.turnPhase = model.TurnPhaseStreamingDebounce
-	slot.turnCancel = turnCancel
-	slot.activeTools = nil
-	slot.stateMu.Unlock()
+	activeSlot.stateMu.Lock()
+	activeSlot.inFlight = true
+	activeSlot.turnPhase = model.TurnPhaseStreamingDebounce
+	activeSlot.turnCancel = turnCancel
+	activeSlot.activeTools = nil
+	activeSlot.stateMu.Unlock()
 
 	defer func() {
 		turnCancel()
-		slot.stateMu.Lock()
-		slot.inFlight = false
-		slot.turnPhase = model.TurnPhaseIdle
-		slot.turnCancel = nil
-		slot.activeTools = nil
-		slot.stateMu.Unlock()
+		activeSlot.stateMu.Lock()
+		activeSlot.inFlight = false
+		activeSlot.turnPhase = model.TurnPhaseIdle
+		activeSlot.turnCancel = nil
+		activeSlot.activeTools = nil
+		activeSlot.stateMu.Unlock()
 	}()
 
 	// Final TOCTOU barrier right before Prompt: verify slot liveness and live policy
 	// after registering turnCancel so concurrent EnforcePolicyRevocation cannot race
 	// past NewSession and dispatch a Prompt to a revoked model (V2-59).
-	slot.stateMu.RLock()
-	slotStillLive := slot.acpClient == client && client.Alive()
-	slot.stateMu.RUnlock()
+	activeSlot.stateMu.RLock()
+	slotStillLive := activeSlot.acpClient == client && client.Alive()
+	activeSlot.stateMu.RUnlock()
 	if !slotStillLive {
 		return model.HistoryMessage{}, fmt.Errorf("%w: segment slot closed before prompt", ErrModelPolicyBlocked)
 	}
-	if reDec := e.EvaluateModelInvocation(string(harnessCfg.Kind), effectiveActualModel, turnPurpose, node.ModelAuthGrant, node.SegmentID, node.TaskID, nil); !reDec.Allowed {
+	if reDec := e.EvaluateModelInvocation(string(harnessCfg.Kind), effectiveActualModel, turnPurpose, activeGrant, node.SegmentID, node.TaskID, nil); !reDec.Allowed {
 		_ = e.closeSegmentSlot(node.SegmentID)
 		if reDec.Code == "model_autonomous_forbidden" {
 			return model.HistoryMessage{}, fmt.Errorf("%w: %s", ErrModelAutonomousForbidden, reDec.Reason)
@@ -477,6 +555,52 @@ func (e *Engine) ExecuteSegmentTurn(ctx context.Context, segmentID, prompt strin
 		effectivePrompt = strings.Join(pendingSteerLines, "\n") + "\n\n" + prompt
 	}
 
+	// P2-09 (D160, D165): On the first turn of a non-dream forked (Paths B/C),
+	// checkpoint-rotated, or rotate_merge join segment, deliver the 3-tense wakeup
+	// prompt carrying the zero-inference Summary Spine.
+	consumedPendingWakeup := false
+	if node.TurnCount == 0 && node.Role != model.SegmentRoleDream {
+		activeSlot.stateMu.RLock()
+		pendingWakeup := activeSlot.pendingWakeupPrompt
+		nativeForked := activeSlot.nativeForked
+		activeSlot.stateMu.RUnlock()
+
+		if pendingWakeup != "" {
+			effectivePrompt = pendingWakeup + "\n\n" + effectivePrompt
+			consumedPendingWakeup = true
+		} else if !nativeForked && (node.ParentSegmentID != "" || len(node.MergedSegments) > 0) {
+			spineView, _ := e.BuildSummarySpineForSegment(node.SegmentID, br.Ref, persona.DefaultSpineMaxSegments, persona.DefaultSpineTokenBudget)
+			hasWakeupContext := len(spineView.Entries) > 0 ||
+				len(spineView.BackgroundInFlight) > 0 ||
+				strings.TrimSpace(node.AnchorMasterMsgID) != "" ||
+				node.ForkTrigger == model.ForkTriggerRotate ||
+				len(node.MergedSegments) > 0
+			if hasWakeupContext {
+				agreements, _ := e.store.ListAgreements(false)
+				cognitions, _ := e.store.TopCognitions(wakeupCognitionCap)
+				reminders, _ := e.store.ListReminders(false)
+				trig := string(node.ForkTrigger)
+				if trig == "" {
+					trig = "rotate"
+				}
+				effectivePrompt = persona.BuildWakeupPrompt(persona.WakeupInput{
+					Now:                e.now(),
+					Address:            cfg.Address,
+					SummarySpine:       spineView.Entries,
+					OmittedSegmentIDs:  spineView.OmittedSegmentIDs,
+					RevokedAgreements:  spineView.RevokedAgreements,
+					BackgroundInFlight: spineView.BackgroundInFlight,
+					AnchorMasterMsgID:  node.AnchorMasterMsgID,
+					Reminders:          reminders,
+					Agreements:         agreements,
+					Cognitions:         cognitions,
+					CurrentText:        effectivePrompt,
+					TriggerKind:        trig,
+				})
+			}
+		}
+	}
+
 	_, promptErr := client.Prompt(turnCtx, sessID, effectivePrompt, func(ev model.TurnEvent) {
 		evCopy := ev
 		nowUTC := e.now().UTC()
@@ -485,11 +609,11 @@ func (e *Engine) ExecuteSegmentTurn(ctx context.Context, segmentID, prompt strin
 			replyBuf.WriteString(ev.Text)
 			replyRunes += utf8.RuneCountInString(ev.Text)
 			if replyRunes >= turnDebounceRuneThreshold {
-				slot.stateMu.Lock()
-				if slot.turnPhase == model.TurnPhaseStreamingDebounce {
-					slot.turnPhase = model.TurnPhaseConstructing
+				activeSlot.stateMu.Lock()
+				if activeSlot.turnPhase == model.TurnPhaseStreamingDebounce {
+					activeSlot.turnPhase = model.TurnPhaseConstructing
 				}
-				slot.stateMu.Unlock()
+				activeSlot.stateMu.Unlock()
 			}
 			e.broadcast(model.Event{
 				Kind:        model.EventTurnDelta,
@@ -504,14 +628,14 @@ func (e *Engine) ExecuteSegmentTurn(ctx context.Context, segmentID, prompt strin
 			if label == "" {
 				label = strings.TrimSpace(ev.ToolKind)
 			}
-			slot.stateMu.Lock()
-			if slot.turnPhase == model.TurnPhaseStreamingDebounce {
-				slot.turnPhase = model.TurnPhaseConstructing
+			activeSlot.stateMu.Lock()
+			if activeSlot.turnPhase == model.TurnPhaseStreamingDebounce {
+				activeSlot.turnPhase = model.TurnPhaseConstructing
 			}
-			if label != "" && !slices.Contains(slot.activeTools, label) {
-				slot.activeTools = append(slot.activeTools, label)
+			if label != "" && !slices.Contains(activeSlot.activeTools, label) {
+				activeSlot.activeTools = append(activeSlot.activeTools, label)
 			}
-			slot.stateMu.Unlock()
+			activeSlot.stateMu.Unlock()
 			if label != "" && !slices.Contains(toolsRun, label) {
 				toolsRun = append(toolsRun, label)
 			}
@@ -541,15 +665,22 @@ func (e *Engine) ExecuteSegmentTurn(ctx context.Context, segmentID, prompt strin
 		}
 		return model.HistoryMessage{}, promptErr
 	}
+	if consumedPendingWakeup {
+		activeSlot.stateMu.Lock()
+		activeSlot.pendingWakeupPrompt = ""
+		activeSlot.stateMu.Unlock()
+	}
 	e.RecordHarnessAvailability(string(harnessCfg.Kind), model.AvailabilityAvailable, "")
 
 	// Consume one-shot manual model grant after its single turn completes (V2-58).
 	if node.ModelAuthGrant != nil && node.ModelAuthGrant.OneShot && !node.ModelAuthGrant.Revoked {
-		_, _ = e.store.UpdateSegmentModelStateAtomic(node.SegmentID, storage.SegmentModelStatePatch{
+		if updatedGrantNode, gErr := e.store.UpdateSegmentModelStateAtomic(node.SegmentID, storage.SegmentModelStatePatch{
 			ModelVerificationStatus: vStatus,
 			ModelVerificationReason: vReason,
 			RevokeModelAuthGrant:    true,
-		})
+		}); gErr == nil {
+			node = updatedGrantNode
+		}
 	}
 
 	replyText := strings.TrimSpace(replyBuf.String())
@@ -579,8 +710,21 @@ func (e *Engine) ExecuteSegmentTurn(ctx context.Context, segmentID, prompt strin
 		e.TagMessageWorkspace(msg.ID, latestNode.WorkspaceID)
 	}
 	tokens := persona.EstimateTokens(effectivePrompt) + persona.EstimateTokens(replyText)
-	if _, uErr := e.store.RecordSegmentMessageMetaAtomic(latestNode.SegmentID, msg.ID, true, tokens, ""); uErr != nil {
+	if updatedMeta, uErr := e.store.RecordSegmentMessageMetaAtomic(latestNode.SegmentID, msg.ID, true, tokens, ""); uErr != nil {
 		return msg, uErr
+	} else {
+		_, _ = e.store.UpdateSegmentCheckpointAtomic(latestNode.SegmentID, model.SegmentCheckpoint{
+			BranchRef:          br.Ref,
+			SegmentID:          latestNode.SegmentID,
+			LastConfirmedMsgID: msg.ID,
+			EstimatedTokens:    updatedMeta.EstimatedTokens,
+			AgreementVersion:   e.store.AgreementVersion(),
+			WorkspaceDir:       latestNode.WorkspaceDir,
+			CacheState:         "warm",
+			LastRequestAt:      e.now().UTC(),
+			ToolSummaries:      toolsRun,
+			UpdatedAt:          e.now().UTC(),
+		})
 	}
 	if len(injectedSteerIDs) > 0 {
 		if _, _, cErr := e.store.ConsumeSegmentSteerIDsAtomic(latestNode.SegmentID, injectedSteerIDs); cErr != nil {
@@ -802,6 +946,13 @@ func (e *Engine) executeSegmentAction(
 		if in.WorkspaceID == "" && targetWS != "" {
 			in.WorkspaceID = targetWS
 		}
+		if !e.standalone {
+			res, execErr := e.ForkSegmentLossless(ctx, caller, in)
+			if execErr != nil {
+				return model.ActionInvokeResponse{}, execErr
+			}
+			return model.ActionInvokeResponse{ID: req.ID, Action: req.Action, Source: source, Changed: true, Data: res.Fork}, nil
+		}
 		res, _, execErr := e.ForkSegmentWithGrant(ctx, caller, in)
 		if execErr != nil {
 			return model.ActionInvokeResponse{}, execErr
@@ -988,7 +1139,7 @@ func (e *Engine) executeSegmentAction(
 			v := *req.ExpectedVersion
 			in.ExpectedVersion = &v
 		}
-		res, execErr := e.SealSegment(caller, in)
+		res, execErr := e.SealSegmentWithHandoffRequest(ctx, caller, in, "action_seal", false)
 		if execErr != nil {
 			return model.ActionInvokeResponse{}, execErr
 		}
@@ -1014,7 +1165,7 @@ func (e *Engine) executeSegmentAction(
 			v := *req.ExpectedVersion
 			in.ExpectedVersion = &v
 		}
-		res, execErr := e.MergeSegment(caller, in)
+		res, execErr := e.MergeSegmentDynamic(ctx, caller, in)
 		if execErr != nil {
 			return model.ActionInvokeResponse{}, execErr
 		}
@@ -1355,7 +1506,8 @@ func (e *Engine) ForkSegmentWithGrant(
 			Message: fmt.Sprintf("cannot fork into workspace %q outside caller scope", wsID),
 		}
 	}
-	if !(isOwnUnboundTask && wsID == "") && effectiveParentScope.IsProjectRestricted() && !effectiveParentScope.AllowsProject(wsID) {
+	isUnboundMasterFork := isMaster && wsID == "" && strings.TrimSpace(parentNode.WorkspaceID) == "" && len(effectiveParentScope.AllowedProjects) == 0
+	if !((isOwnUnboundTask || isUnboundMasterFork) && wsID == "") && effectiveParentScope.IsProjectRestricted() && !effectiveParentScope.AllowsProject(wsID) {
 		return model.SegmentForkResponse{}, SegmentAttemptGrant{}, &ActionExecError{
 			Status:  http.StatusForbidden,
 			Code:    "workspace_out_of_scope",
@@ -1445,29 +1597,7 @@ func (e *Engine) ForkSegmentWithGrant(
 	// Even when main is running a manual-only model, Dot autonomous forks (same-model OR cross-model)
 	// MUST require allow_autonomous=true. One-shot master task grants bind strictly to one child segment
 	// and NEVER propagate to grandchildren, handbacks, or other tasks.
-	var forkPurpose model.ModelCallPurpose
-	var oneShotGrant *model.SegmentModelGrant
-	if isMaster {
-		if role == model.SegmentRoleBranch {
-			forkPurpose = model.CallPurposeBranchChat
-		} else if req.ExplicitMasterGrant {
-			forkPurpose = model.CallPurposeExplicitOneShotFork
-			oneShotGrant = &model.SegmentModelGrant{
-				TaskID:    strings.TrimSpace(req.TaskID),
-				Harness:   harness,
-				Model:     modelName,
-				OneShot:   true,
-				GrantedBy: caller.SourceLabel(),
-				GrantedAt: e.now().UTC(),
-			}
-		} else {
-			forkPurpose = model.CallPurposeAutonomousFork
-		}
-	} else {
-		// Non-master callers (Dot segment attempts, reflex rules) can NEVER claim ExplicitMasterGrant
-		// or inherit parent's one-shot manual grant.
-		forkPurpose = model.CallPurposeAutonomousFork
-	}
+	forkPurpose, oneShotGrant := e.resolveForkPolicy(caller, req, role, harness, modelName)
 
 	policyDec := e.EvaluateModelInvocation(string(harness), modelName, forkPurpose, oneShotGrant, "", strings.TrimSpace(req.TaskID), req.Constraints)
 	if !policyDec.Allowed {
@@ -1590,4 +1720,33 @@ func (e *Engine) ForkSegmentWithGrant(
 		AttemptID: grant.AttemptID,
 		Scope:     createdNode.Scope,
 	}, grant, nil
+}
+
+func (e *Engine) resolveForkPolicy(
+	caller model.CallerIdentity,
+	req model.SegmentForkRequest,
+	role model.SegmentRole,
+	harness model.HarnessKind,
+	modelName string,
+) (model.ModelCallPurpose, *model.SegmentModelGrant) {
+	isMaster := caller.Kind == model.CallerOwnerClient || (!e.standalone && caller.Kind == model.CallerLocalCLI)
+	if isMaster {
+		if role == model.SegmentRoleBranch {
+			return model.CallPurposeBranchChat, nil
+		}
+		if req.ExplicitMasterGrant {
+			return model.CallPurposeExplicitOneShotFork, &model.SegmentModelGrant{
+				TaskID:    strings.TrimSpace(req.TaskID),
+				Harness:   harness,
+				Model:     modelName,
+				OneShot:   true,
+				GrantedBy: caller.SourceLabel(),
+				GrantedAt: e.now().UTC(),
+			}
+		}
+		return model.CallPurposeAutonomousFork, nil
+	}
+	// Non-master callers (Dot segment attempts, reflex rules, standalone local CLI) can NEVER
+	// claim ExplicitMasterGrant or inherit parent's one-shot manual grant.
+	return model.CallPurposeAutonomousFork, nil
 }
