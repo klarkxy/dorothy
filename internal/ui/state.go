@@ -1,6 +1,7 @@
 package ui
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"os"
@@ -157,8 +158,9 @@ type State struct {
 	// Window controls for frameless header
 	windowControls *WindowControls
 
-	// Side App WebView container & navigation shell (P2-14)
+	// Side App WebView container & navigation shell (P2-14 / P2-16)
 	sidebar                  *SidebarManager
+	kanban                   *KanbanApp
 	mcpApps                  *MCPAppHost
 	lastSystemDark           bool
 	chatFollowEnd            bool
@@ -204,6 +206,15 @@ func NewState(bridge CoreBridge) *State {
 		},
 		nowFn: time.Now,
 	}
+	if kb, err := NewKanbanApp(KanbanAppOptions{
+		AppID:   KanbanAppID,
+		Sidebar: st.sidebar,
+		State:   st,
+		Gateway: detectKanbanGateway(bridge),
+		Now:     st.now,
+	}); err == nil {
+		st.kanban = kb
+	}
 	if bridge != nil {
 		st.Hydrate(bridge.Snapshot())
 	}
@@ -229,6 +240,30 @@ func (s *State) Sidebar() *SidebarManager {
 		s.sidebar = NewSidebarManager(UnavailableWebViewBackend{})
 	}
 	return s.sidebar
+}
+
+// Kanban returns the built-in P2-16 Kanban system WebView App bound to this State.
+func (s *State) Kanban() *KanbanApp {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.kanban
+}
+
+// SetKanbanGateway wires or replaces the Core action gateway used by the
+// built-in Kanban system WebView App (for in-process or custom Core hosts).
+func (s *State) SetKanbanGateway(gw KanbanCoreGateway) {
+	s.mu.Lock()
+	kb := s.kanban
+	s.mu.Unlock()
+	if kb != nil {
+		kb.SetGateway(gw)
+	}
+}
+
+func (s *State) setKanbanApp(kb *KanbanApp) {
+	s.mu.Lock()
+	s.kanban = kb
+	s.mu.Unlock()
 }
 
 // SetWebViewBackend binds the host WebView backend used for side App containers.
@@ -276,7 +311,11 @@ func (s *State) OpenSideApp(appID string) (*SideAppSnapshot, error) {
 		sb = NewSidebarManager(UnavailableWebViewBackend{})
 		s.sidebar = sb
 	}
+	kb := s.kanban
 	s.mu.Unlock()
+	if kb != nil && strings.TrimSpace(appID) == kb.AppID() {
+		return kb.Open(context.Background(), dark)
+	}
 	return sb.OpenApp(appID, proj, dark)
 }
 
@@ -286,7 +325,11 @@ func (s *State) RefreshSideApp(appID string) (*SideAppSnapshot, error) {
 	proj := s.sanitizedViewProjectionLocked()
 	dark := strings.EqualFold(strings.TrimSpace(s.config.Theme), "dark")
 	sb := s.sidebar
+	kb := s.kanban
 	s.mu.Unlock()
+	if kb != nil && strings.TrimSpace(appID) == kb.AppID() {
+		return kb.Refresh(context.Background(), dark)
+	}
 	if sb == nil {
 		return nil, ErrViewNotFound
 	}
@@ -328,15 +371,20 @@ func (s *State) SetWindowControls(ctrl *WindowControls) {
 func (s *State) Hydrate(snap model.StateSnapshot) {
 	var syncHost *MCPAppHost
 	var syncApp MCPAppHostAppearance
+	var syncKanban *KanbanApp
 	s.mu.Lock()
 	s.applySnapshotLocked(snap)
 	if s.mcpApps != nil {
 		syncHost = s.mcpApps
 		syncApp = s.currentAppearanceLocked(s.lastSystemDark)
 	}
+	syncKanban = s.kanban
 	s.mu.Unlock()
 	if syncHost != nil {
 		syncHost.SyncAppearance(syncApp)
+	}
+	if syncKanban != nil {
+		syncKanban.SyncFromSnapshot(snap)
 	}
 }
 
@@ -581,14 +629,22 @@ func (s *State) upsertStreamingToolLocked(turn model.TurnEvent, ts time.Time) {
 func (s *State) ApplyEvent(ev model.Event) bool {
 	var syncHost *MCPAppHost
 	var syncApp MCPAppHostAppearance
-	needsReload := s.applyEventLocked(ev, &syncHost, &syncApp)
+	var syncKanban *KanbanApp
+	needsReload := s.applyEventLocked(ev, &syncHost, &syncApp, &syncKanban)
 	if syncHost != nil {
 		syncHost.SyncAppearance(syncApp)
+	}
+	if syncKanban != nil {
+		if ev.Kind == model.EventSnapshot && ev.Snapshot != nil {
+			syncKanban.SyncFromSnapshot(*ev.Snapshot)
+		} else {
+			syncKanban.ApplyEvent(ev)
+		}
 	}
 	return needsReload
 }
 
-func (s *State) applyEventLocked(ev model.Event, syncHost **MCPAppHost, syncApp *MCPAppHostAppearance) bool {
+func (s *State) applyEventLocked(ev model.Event, syncHost **MCPAppHost, syncApp *MCPAppHostAppearance, syncKanban **KanbanApp) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
@@ -612,6 +668,7 @@ func (s *State) applyEventLocked(ev model.Event, syncHost **MCPAppHost, syncApp 
 				*syncHost = s.mcpApps
 				*syncApp = s.currentAppearanceLocked(s.lastSystemDark)
 			}
+			*syncKanban = s.kanban
 		} else {
 			return true
 		}
@@ -763,6 +820,7 @@ func (s *State) applyEventLocked(ev model.Event, syncHost **MCPAppHost, syncApp 
 			if bc.BranchRef == activeBranch {
 				s.segment.SegmentID = bc.NewSegmentID
 			}
+			*syncKanban = s.kanban
 		}
 
 	case model.EventWorkspaceChanged:
@@ -773,6 +831,12 @@ func (s *State) applyEventLocked(ev model.Event, syncHost **MCPAppHost, syncApp 
 	case model.EventTaskChanged:
 		if ev.Task != nil {
 			s.upsertTaskLocked(*ev.Task)
+			*syncKanban = s.kanban
+		}
+
+	case model.EventSegmentChanged, model.EventSegmentControlChanged, model.EventSegmentSteered:
+		if ev.Segment != nil {
+			*syncKanban = s.kanban
 		}
 
 	case model.EventNotificationPending:

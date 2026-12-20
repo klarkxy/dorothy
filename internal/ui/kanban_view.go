@@ -19,6 +19,14 @@ import (
 //     "打断转向中" (steering_interrupt), and "待核对" (needs_verification).
 //   - Never fabricates percentage progress bars when Core has no reliable progress.
 func RenderKanbanHTML(cards []KanbanCard, selectedTaskID string, filterDraft string, dark bool) string {
+	return RenderKanbanDocument(cards, selectedTaskID, filterDraft, "", 0, "", dark)
+}
+
+// RenderKanbanDocument renders the self-contained offline HTML view for Dorothy's
+// built-in P2-16 Kanban system WebView App with non-secret host binding metadata
+// (data-view-id, data-nav-epoch, data-origin) so native WebView button clicks can
+// dispatch through dorothyKanban.Dispatch without ever exposing ChannelToken or secrets.
+func RenderKanbanDocument(cards []KanbanCard, selectedTaskID string, filterDraft string, viewID string, navEpoch uint64, origin string, dark bool) string {
 	bg, fg, cardBg, muted, accent, border := "#FAF7F4", "#2B2127", "#FFFFFF", "#5D4E57", "#A83862", "rgba(43,33,39,0.14)"
 	warnBg, warnFg := "#FFF4E5", "#9A5B00"
 	dangerBg, dangerFg := "#FDECEC", "#B42318"
@@ -86,13 +94,16 @@ func RenderKanbanHTML(cards []KanbanCard, selectedTaskID string, filterDraft str
   button.act:hover { border-color: %s; color: %s; }
 </style>
 </head>
-<body>%s
+<body data-view-id="%s" data-nav-epoch="%d" data-origin="%s">%s
 <script>
 (function(){
   var textRequired = { steer_soft: true, steer_interrupt: true, master_message: true, report: true };
   window.__dorothyKanbanDispatch = function(payload) {
     if (window.dorothyKanbanHost && typeof window.dorothyKanbanHost.postCommand === 'function') {
-      window.dorothyKanbanHost.postCommand(payload);
+      return window.dorothyKanbanHost.postCommand(payload);
+    }
+    if (window.mygo && typeof window.mygo.call === 'function') {
+      return window.mygo.call('dorothyKanban.Dispatch', JSON.stringify(payload));
     }
   };
   document.addEventListener('click', function(ev) {
@@ -110,7 +121,11 @@ func RenderKanbanHTML(cards []KanbanCard, selectedTaskID string, filterDraft str
       }
       return;
     }
+    var ds = document.body ? document.body.dataset : {};
     var payload = {
+      view_id: ds.viewId || '',
+      nav_epoch: Number(ds.navEpoch || '0') || 0,
+      origin: ds.origin || '',
       action: action,
       task_id: taskId,
       expected_version: Number(btn.getAttribute('data-task-version') || '0') || undefined,
@@ -139,6 +154,9 @@ func RenderKanbanHTML(cards []KanbanCard, selectedTaskID string, filterDraft str
 		border,
 		border,
 		accent, accent,
+		html.EscapeString(viewID),
+		navEpoch,
+		html.EscapeString(origin),
 		body.String(),
 	)
 }
