@@ -401,7 +401,7 @@ var ReservedTopLevelCommands = []string{
 // capability management namespace (operations.md §2, V2-04).
 var ReservedAppVerbs = []string{
 	"list", "open", "close", "focus", "snapshot", "screenshot",
-	"register", "remove", "probe", "revoke", "refresh", "watch", "watches", "event", "health",
+	"register", "remove", "probe", "revoke", "refresh", "watch", "watches", "event", "health", "import-plugin",
 }
 
 // IsReservedCapabilityName reports whether name collides with any core command or reserved `doro app` verb.
