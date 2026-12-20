@@ -293,6 +293,10 @@ func (h *DeepViewSideAppHost) handleViewLifecycle(event, viewID, appID string, e
 			sess.channelToken = ""
 			h.metrics.RevokedCount++
 		}
+		delete(h.sessionsByID, viewID)
+		if (event == "close" || event == "closed") && IsDeepViewSideAppID(appID) {
+			delete(h.appToCardKey, appID)
+		}
 		h.mu.Unlock()
 	case "refresh", "navigate":
 		// RefreshApp renders HTML (registering the fresh session at the new NavEpoch)
@@ -305,9 +309,18 @@ func (h *DeepViewSideAppHost) handleViewLifecycle(event, viewID, appID string, e
 				sess.revoked = true
 				sess.channelToken = ""
 				h.metrics.RevokedCount++
+				delete(h.sessionsByID, viewID)
 			}
 		}
 		h.mu.Unlock()
+	}
+}
+
+func (h *DeepViewSideAppHost) pruneExpiredSessionsLocked(now time.Time) {
+	for vid, sess := range h.sessionsByID {
+		if sess == nil || sess.revoked || (!sess.expiresAt.IsZero() && now.After(sess.expiresAt)) {
+			delete(h.sessionsByID, vid)
+		}
 	}
 }
 
@@ -433,6 +446,7 @@ func (h *DeepViewSideAppHost) ExpandCard(cardKey string, dark bool) (*SideAppSna
 		if b, ok := h.sidebar.BindingForViewID(snap.ViewID); ok && !b.Revoked {
 			now := h.now()
 			h.mu.Lock()
+			h.pruneExpiredSessionsLocked(now)
 			ttl := h.ttl
 			if ttl <= 0 {
 				ttl = DefaultDeepViewChannelTTL
@@ -502,10 +516,12 @@ func (h *DeepViewSideAppHost) RenderHTMLForApp(appID string, boot *SystemViewBoo
 	h.state.mu.Lock()
 	var card *deepViewCardState
 	cardWS := ""
+	cardValid := false
 	if h.state.deepView != nil {
 		card = h.state.deepView.cards[cardKey]
 		if card != nil {
 			cardWS = card.workspaceID
+			cardValid = !card.degraded && card.doc != nil && card.doc.Root != nil
 		}
 	}
 	fontSize := model.ClampFontSize(h.state.config.FontSize)
@@ -533,9 +549,10 @@ func (h *DeepViewSideAppHost) RenderHTMLForApp(appID string, boot *SystemViewBoo
 		}
 		dvBoot.ChannelToken = boot.ChannelToken
 		dvBoot.ScrollY = boot.ScrollY
-		// Keep session registered if SidebarManager refreshed/recovered the panel.
-		if boot.ViewID != "" && boot.ChannelToken != "" {
+		// Only register an active session when the card is present and non-degraded.
+		if cardValid && !proj.Degraded && boot.ViewID != "" && boot.ChannelToken != "" {
 			h.mu.Lock()
+			h.pruneExpiredSessionsLocked(now)
 			h.sessionsByID[boot.ViewID] = &deepViewSideSession{
 				appID:              appID,
 				cardKey:            cardKey,
@@ -580,6 +597,7 @@ func (h *DeepViewSideAppHost) SyncCardToSideView(cardKey string, dark bool) bool
 	fontSize := model.ClampFontSize(h.state.config.FontSize)
 	fontFamily := chatFontLabel(h.state.config.FontFamily)
 	proj := ComputeDeepViewProjection(card, dark, fontSize, fontFamily)
+	grantedObjects := collectCardGrantedObjects(card, proj.GeneratedViewID)
 	h.state.mu.Unlock()
 
 	appID := DeepViewSideAppID(proj.GeneratedViewID)
@@ -587,7 +605,7 @@ func (h *DeepViewSideAppHost) SyncCardToSideView(cardKey string, dark bool) bool
 	if !ok || binding.Revoked {
 		return false
 	}
-	h.sidebar.UpdateDeepViewDescriptorMeta(appID, proj.Title, proj.PresentationRev, FormatDeepViewCLIFallback(proj))
+	h.sidebar.UpdateDeepViewDescriptorMeta(appID, proj.Title, proj.PresentationRev, FormatDeepViewCLIFallback(proj), grantedObjects)
 
 	projJSON, err := json.Marshal(proj)
 	if err != nil {
@@ -721,6 +739,7 @@ func (h *DeepViewSideAppHost) HandleMessage(ctx context.Context, rawJSON string)
 		sess.revoked = true
 		sess.channelToken = ""
 		h.metrics.RevokedCount++
+		delete(h.sessionsByID, msg.ViewID)
 		h.mu.Unlock()
 		h.recordAudit(msg.ViewID, binding.AppID, sess.generatedViewID, msg.Generation, normOrigin, kind, "", false, ErrDeepViewChannelExpired.Error())
 		return encode(DeepViewSideReply{OK: false, Kind: kind}, ErrDeepViewChannelExpired)
@@ -833,7 +852,7 @@ func (h *DeepViewSideAppHost) HandleMessage(ctx context.Context, rawJSON string)
 	} else if selectionUpdate != nil {
 		_, _ = h.sidebar.SetPanelSelection(appID, selectionUpdate.RowID, selectionUpdate.Summary, selectionUpdate.RowID)
 	}
-	h.sidebar.UpdateDeepViewDescriptorMeta(appID, updatedProj.Title, updatedProj.PresentationRev, FormatDeepViewCLIFallback(updatedProj))
+	h.sidebar.UpdateDeepViewDescriptorMeta(appID, updatedProj.Title, updatedProj.PresentationRev, FormatDeepViewCLIFallback(updatedProj), nil)
 
 	h.mu.Lock()
 	if curSess := h.sessionsByID[msg.ViewID]; curSess != nil {

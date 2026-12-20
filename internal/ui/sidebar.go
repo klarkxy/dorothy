@@ -886,11 +886,20 @@ func (m *SidebarManager) OpenDeepViewApp(desc SideAppDescriptor, proj ViewSnapsh
 }
 
 // UpdateDeepViewDescriptorMeta keeps an open DeepUI side panel's host-drawn
-// header title, presentation revision, and read-only fallback summary synced
-// without rotating NavEpoch or recreating the WebView.
-func (m *SidebarManager) UpdateDeepViewDescriptorMeta(appID, title string, presentationRev int64, summary string) {
+// header title, presentation revision, read-only fallback summary, and (when
+// provided) live GrantedObjects synced without rotating NavEpoch.
+func (m *SidebarManager) UpdateDeepViewDescriptorMeta(appID, title string, presentationRev int64, summary string, grantedObjects map[string]bool) {
 	if !IsDeepViewSideAppID(appID) {
 		return
+	}
+	var clonedGrants map[string]bool
+	if grantedObjects != nil {
+		clonedGrants = make(map[string]bool, len(grantedObjects))
+		for k, v := range grantedObjects {
+			if v {
+				clonedGrants[k] = true
+			}
+		}
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -904,6 +913,9 @@ func (m *SidebarManager) UpdateDeepViewDescriptorMeta(appID, title string, prese
 		if strings.TrimSpace(summary) != "" {
 			desc.DetailSummary = strings.TrimSpace(summary)
 		}
+		if clonedGrants != nil {
+			desc.GrantedObjects = clonedGrants
+		}
 		m.catalog[appID] = desc
 	}
 	if panel, ok := m.panels[appID]; ok && panel != nil {
@@ -915,6 +927,14 @@ func (m *SidebarManager) UpdateDeepViewDescriptorMeta(appID, title string, prese
 		}
 		if strings.TrimSpace(summary) != "" {
 			panel.Descriptor.DetailSummary = strings.TrimSpace(summary)
+		}
+		if clonedGrants != nil {
+			panel.Descriptor.GrantedObjects = clonedGrants
+			if !panel.Binding.Revoked {
+				panel.Binding.GrantedObjects = clonedGrants
+				bc := panel.Binding.Clone()
+				m.bindings[panel.Binding.ViewID] = &bc
+			}
 		}
 	}
 }
