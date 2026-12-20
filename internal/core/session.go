@@ -53,9 +53,14 @@ func (e *Engine) deliverTurn(ctx context.Context, triggerKind, msgID, text strin
 		return errQueueItemCancelled
 	}
 
-	// P3-02 (D146, D163, V3-02): Acquire the reserved foreground slot for master turns
-	// (or a background slot for semantic follow-up reminders — NEVER foreground!) before
-	// locking e.acpMu so single-slot harness backpressure and cancellation stay observable.
+	// P3-02 (D146, D163, V3-02):
+	//  - Foreground master turns acquire the reserved foreground slot (AllowQueue: true),
+	//    then lock e.acpMu so single-slot harness backpressure and cancellation stay observable.
+	//  - Non-master inference follow-ups (e.g. NeedsInference=true reminders) lock e.acpMu
+	//    FIRST and perform a non-blocking TurnSlotBackground acquisition (AllowQueue: false),
+	//    so they NEVER hold a background slot idle while blocked on e.acpMu AND NEVER hold
+	//    e.acpMu while waiting for a saturated background slot (requeueing cleanly until a
+	//    background slot frees up).
 	preCfg := e.getConfig()
 	preSegID := e.currentSegmentID()
 	if preSegID == "" && e.store != nil {
@@ -63,40 +68,67 @@ func (e *Engine) deliverTurn(ctx context.Context, triggerKind, msgID, text strin
 			preSegID = br.HeadSegmentID
 		}
 	}
-	slotClass := TurnSlotForeground
-	wakeupRole := model.WakeupRoleMaster
-	eventSource := "master"
-	prio := PriorityUrgent
-	if triggerKind != "master" {
-		slotClass = TurnSlotBackground
-		wakeupRole = model.WakeupRoleNonHuman
-		eventSource = firstNonEmptyString(triggerKind, "reminder")
-		prio = PriorityNormal
-	}
 	queueID := ""
 	if queueSeq != 0 {
 		queueID = fmt.Sprintf("queue:%d", queueSeq)
 	}
-	turnLease, leaseErr := e.Concurrency().AcquireTurnSlot(ctx, TurnAcquireRequest{
-		QueueID:     queueID,
-		RefID:       strings.TrimSpace(msgID),
-		SegmentID:   preSegID,
-		BranchRef:   "main",
-		Harness:     preCfg.Harness.Kind,
-		SlotClass:   slotClass,
-		WakeupRole:  wakeupRole,
-		EventSource: eventSource,
-		Priority:    prio,
-		AllowQueue:  true,
-		OnQueued: func(_ QueuedTurnInfo) {
-			e.emitStatusChanged()
-		},
-	})
-	if leaseErr != nil {
-		if errors.Is(leaseErr, ErrTurnQueueCancelled) {
+
+	var turnLease *TurnLease
+	if triggerKind == "master" {
+		lease, leaseErr := e.Concurrency().AcquireTurnSlot(ctx, TurnAcquireRequest{
+			QueueID:     queueID,
+			RefID:       strings.TrimSpace(msgID),
+			SegmentID:   preSegID,
+			BranchRef:   "main",
+			Harness:     preCfg.Harness.Kind,
+			SlotClass:   TurnSlotForeground,
+			WakeupRole:  model.WakeupRoleMaster,
+			EventSource: "master",
+			Priority:    PriorityUrgent,
+			AllowQueue:  true,
+			OnQueued: func(_ QueuedTurnInfo) {
+				e.emitStatusChanged()
+			},
+		})
+		if leaseErr != nil {
+			if errors.Is(leaseErr, ErrTurnQueueCancelled) {
+				return errQueueItemCancelled
+			}
+			return leaseErr
+		}
+		turnLease = lease
+		e.acpMu.Lock()
+		defer e.acpMu.Unlock()
+	} else {
+		e.acpMu.Lock()
+		defer e.acpMu.Unlock()
+
+		if queueSeq != 0 && e.isQueueItemCancelled(queueSeq) {
 			return errQueueItemCancelled
 		}
-		return leaseErr
+		lease, leaseErr := e.Concurrency().AcquireTurnSlot(ctx, TurnAcquireRequest{
+			QueueID:     queueID,
+			RefID:       strings.TrimSpace(msgID),
+			SegmentID:   preSegID,
+			BranchRef:   "main",
+			Harness:     preCfg.Harness.Kind,
+			SlotClass:   TurnSlotBackground,
+			WakeupRole:  model.WakeupRoleNonHuman,
+			EventSource: firstNonEmptyString(triggerKind, "reminder"),
+			Priority:    PriorityNormal,
+			AllowQueue:  false,
+		})
+		if leaseErr != nil {
+			var capErr *CapacityQueuedError
+			if errors.As(leaseErr, &capErr) {
+				return errBackgroundSlotDeferred
+			}
+			if errors.Is(leaseErr, ErrTurnQueueCancelled) {
+				return errQueueItemCancelled
+			}
+			return leaseErr
+		}
+		turnLease = lease
 	}
 	leaseReleaseReason := ReleaseReasonError
 	defer func() {
@@ -104,9 +136,6 @@ func (e *Engine) deliverTurn(ctx context.Context, triggerKind, msgID, text strin
 	}()
 	turnStartTime := e.now()
 	var fgFirstRespRecorded bool
-
-	e.acpMu.Lock()
-	defer e.acpMu.Unlock()
 
 	if queueSeq != 0 && e.isQueueItemCancelled(queueSeq) {
 		leaseReleaseReason = ReleaseReasonCancelled
