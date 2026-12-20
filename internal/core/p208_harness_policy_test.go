@@ -1598,13 +1598,14 @@ func TestP208_Verifier2Regressions(t *testing.T) {
 
 	// (2) Concurrent ActionConfigSet with identical ExpectedVersion -> strictly 1 succeeds, rest get 409!
 	curVer := eng.ConfigVersion()
+	candidateFontSizes := []int{12, 13, 15, 16, 17, 18} // All valid [12, 18] and distinct from default 14
 	const racers = 6
 	var wg sync.WaitGroup
 	var succeeded atomic.Int32
 	var conflicted atomic.Int32
 	for i := 0; i < racers; i++ {
 		wg.Add(1)
-		fs := 15 + i
+		fs := candidateFontSizes[i]
 		go func(fontSize int) {
 			defer wg.Done()
 			_, eErr := eng.ExecuteAction(context.Background(), owner, model.ActionInvokeRequest{
