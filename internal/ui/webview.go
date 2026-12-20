@@ -487,9 +487,10 @@ func (b *MyGoWebViewBackend) Create(opts WebViewCreateOptions) (WebViewInstance,
 	pageOpts := mygo.PageOptions{
 		// External pages ALWAYS run Untrusted at the mygo layer so they can never
 		// invoke window.mygo.window, bound Go methods, or Broadcast events.
-		// Built-in Dorothy system Apps run strictly scoped to their own
-		// dorothy-app:// origin so their offline forms can call the narrow
-		// dorothySystem.Dispatch RPC (which re-verifies CallerPage + ViewBinding).
+		// Built-in Dorothy system Apps (Settings, Memory, Schedule, and Board/Kanban)
+		// run strictly scoped to their own dorothy-app:// origin so their offline views
+		// can call the narrow dorothySystem.Dispatch / dorothyKanban.Dispatch RPCs
+		// (each re-verifying CallerPage + live ViewBinding).
 		Untrusted:  !isBuiltinSystem,
 		ZoomFactor: opts.ZoomFactor,
 	}
