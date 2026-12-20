@@ -253,7 +253,12 @@ type Doc struct {
 	// streaming it may itself be a placeholder.
 	Root *Node
 	// Lets maps each formula statement the view reads to its formula source.
-	Lets     map[string]string
+	Lets map[string]string
+	// DeclaredNames maps a lowered Node back to the statement variable name that
+	// declared it, when any. Kept outside Node so Node value equality is unchanged.
+	DeclaredNames map[*Node]string
+	// StatementCount is the number of parsed statements in the program.
+	StatementCount int
 	// Problems are what the lowering rejected, on the line that reads them.
 	Problems []Problem
 	// Dropped are lines the parser could not read as a statement. A dropped
