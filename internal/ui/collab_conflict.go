@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"html"
 	"strings"
 	"sync"
 	"time"
@@ -716,4 +717,293 @@ func splitDiffLines(s string) []string {
 	}
 	norm := strings.ReplaceAll(s, "\r\n", "\n")
 	return strings.Split(norm, "\n")
+}
+
+// --- Screen 03: External Sandbox Non-Overwrite Collab Presentation Helpers ---
+
+// CollabDiffLine is one structured line parsed from BuildUnifiedDiff for
+// rendering non-overwrite suggestion cards (Issue #90 Stage D, Screen 03).
+type CollabDiffLine struct {
+	Kind string `json:"kind"` // "removed" | "added" | "context"
+	Text string `json:"text"`
+}
+
+// ParseUnifiedDiffLines converts a BuildUnifiedDiff payload into structured
+// removed/added/context diff lines, omitting the "--- "/"+++ " file headers.
+func ParseUnifiedDiffLines(unifiedDiff string) []CollabDiffLine {
+	if strings.TrimSpace(unifiedDiff) == "" {
+		return nil
+	}
+	rawLines := splitDiffLines(unifiedDiff)
+	out := make([]CollabDiffLine, 0, len(rawLines))
+	for _, line := range rawLines {
+		if strings.HasPrefix(line, "--- ") || strings.HasPrefix(line, "+++ ") {
+			continue
+		}
+		switch {
+		case strings.HasPrefix(line, "-"):
+			out = append(out, CollabDiffLine{Kind: "removed", Text: strings.TrimPrefix(line, "-")})
+		case strings.HasPrefix(line, "+"):
+			out = append(out, CollabDiffLine{Kind: "added", Text: strings.TrimPrefix(line, "+")})
+		case strings.HasPrefix(line, " "):
+			out = append(out, CollabDiffLine{Kind: "context", Text: strings.TrimPrefix(line, " ")})
+		default:
+			out = append(out, CollabDiffLine{Kind: "context", Text: line})
+		}
+	}
+	return out
+}
+
+// CollabActionButton describes one non-destructive resolution button shown on
+// an external sandbox suggestion or conflict card (Screen 03).
+type CollabActionButton struct {
+	Action  CollabResolutionAction `json:"action"`
+	Label   string                 `json:"label"`
+	Primary bool                   `json:"primary"`
+}
+
+// CollabSuggestionCard is the structured Screen 03 presentation model for
+// read-only observation + version-checked non-overwrite suggestion cards.
+type CollabSuggestionCard struct {
+	TrustDomain         WorkbenchTrustDomain `json:"trust_domain"`
+	TrustBadge          string               `json:"trust_badge"`
+	SafetyBanner        string               `json:"safety_banner"`
+	ModeBadge           string               `json:"mode_badge"`
+	Title               string               `json:"title"`
+	Status              CollabWriteStatus    `json:"status"`
+	ConflictID          string               `json:"conflict_id,omitempty"`
+	ConflictReason      CollabConflictReason `json:"conflict_reason,omitempty"`
+	ObjectID            string               `json:"object_id,omitempty"`
+	ViewID              string               `json:"view_id,omitempty"`
+	AnchorID            string               `json:"anchor_id,omitempty"`
+	ExpectedRevision    string               `json:"expected_revision,omitempty"`
+	CurrentRevision     string               `json:"current_revision,omitempty"`
+	NewRevision         string               `json:"new_revision,omitempty"`
+	SavedRevision       string               `json:"saved_revision,omitempty"`
+	DraftPreserved      bool                 `json:"draft_preserved"`
+	ReadOnlyObservation bool                 `json:"read_only_observation"`
+	UserMessage         string               `json:"user_message"`
+	DiffLines           []CollabDiffLine     `json:"diff_lines,omitempty"`
+	Actions             []CollabActionButton `json:"actions,omitempty"`
+}
+
+const (
+	externalSandboxSafetyCopy = "外部沙箱页面 · 桃乐丝仅按需读取已锁定选区，写入前核对文档版本，绝不静默覆盖你的本地草稿。"
+	mcpAppSafetyCopy          = "MCP App 视图 · 经宿主校验的协作通道，写入前核对文档版本，绝不静默覆盖你的本地草稿。"
+	systemAppSafetyCopy       = "系统 App 视图 · 本地可信协作，写入前仍核对草稿版本，绝不静默覆盖你的未保存内容。"
+)
+
+func collabSafetyCopyForDomain(domain WorkbenchTrustDomain) string {
+	switch domain {
+	case TrustDomainSystem:
+		return systemAppSafetyCopy
+	case TrustDomainMCP:
+		return mcpAppSafetyCopy
+	default:
+		return externalSandboxSafetyCopy
+	}
+}
+
+// BuildCollabSuggestionCard builds a Screen 03-aligned suggestion/conflict card
+// from a CollabApplyResult, defaulting fail-closed to external sandbox read-only
+// observation and preserving the owner's local draft on every conflict.
+func BuildCollabSuggestionCard(res *CollabApplyResult, domain WorkbenchTrustDomain) CollabSuggestionCard {
+	if domain != TrustDomainSystem && domain != TrustDomainMCP {
+		domain = TrustDomainExternalSandbox
+	}
+	trustBadge := TrustDomainBadgeText(domain, "")
+	if domain == TrustDomainExternalSandbox {
+		trustBadge = TrustDomainBadgeText(TrustDomainExternalSandbox, "只读观察")
+	}
+	safetyCopy := collabSafetyCopyForDomain(domain)
+
+	if res == nil {
+		return CollabSuggestionCard{
+			TrustDomain:         domain,
+			TrustBadge:          trustBadge,
+			SafetyBanner:        safetyCopy,
+			ModeBadge:           "非覆盖模式",
+			Title:               "外部沙箱只读观察",
+			Status:              CollabStatusSuggestionOnly,
+			DraftPreserved:      true,
+			ReadOnlyObservation: true,
+			UserMessage:         "当前处于只读观察模式，未对本地草稿或文档执行任何写入。",
+		}
+	}
+
+	card := CollabSuggestionCard{
+		TrustDomain:      domain,
+		TrustBadge:       trustBadge,
+		SafetyBanner:     safetyCopy,
+		Status:           res.Status,
+		ConflictID:       res.ConflictID,
+		ConflictReason:   res.ConflictReason,
+		ObjectID:         res.ObjectID,
+		ViewID:           res.ViewID,
+		AnchorID:         res.AnchorID,
+		ExpectedRevision: res.ExpectedRevision,
+		CurrentRevision:  res.CurrentRevision,
+		NewRevision:      res.NewRevision,
+		SavedRevision:    res.SavedRevision,
+		DraftPreserved:   res.DraftPreserved,
+		UserMessage:      res.UserMessage,
+		DiffLines:        ParseUnifiedDiffLines(res.UnifiedDiff),
+	}
+
+	revTag := firstNonEmpty(res.CurrentRevision, res.ExpectedRevision)
+	switch res.Status {
+	case CollabStatusSuggestionOnly:
+		card.ModeBadge = "非覆盖模式"
+		card.ReadOnlyObservation = true
+		card.DraftPreserved = true
+		if revTag != "" {
+			card.Title = fmt.Sprintf("桃乐丝改写建议 · 版本 %s 核对通过", revTag)
+		} else {
+			card.Title = "桃乐丝改写建议 · 只读建议卡片"
+		}
+	case CollabStatusConflict:
+		card.ModeBadge = "版本冲突 · 已保留现稿"
+		card.DraftPreserved = true
+		if res.ExpectedRevision != "" && res.CurrentRevision != "" {
+			card.Title = fmt.Sprintf("检测到版本冲突（预期 %s / 当前 %s）· 已保留主人现稿", res.ExpectedRevision, res.CurrentRevision)
+		} else {
+			card.Title = "检测到冲突 · 已保留主人现稿并转为建议差异"
+		}
+	case CollabStatusTargetInvalid:
+		card.ModeBadge = "目标失效 · 未写入"
+		card.ReadOnlyObservation = true
+		card.DraftPreserved = true
+		card.Title = "目标视图已变更或未授权 · 已保留主人现稿"
+	case CollabStatusAppliedToDraft:
+		card.ModeBadge = "已应用草稿（尚未保存）"
+		card.Title = fmt.Sprintf("已应用到本地草稿（版本 %s · 尚未保存）", firstNonEmpty(res.NewRevision, revTag))
+	case CollabStatusSaved:
+		card.ModeBadge = "已保存（已核验回执）"
+		card.Title = fmt.Sprintf("变更已保存（版本 %s）", firstNonEmpty(res.SavedRevision, res.NewRevision))
+	default:
+		card.ModeBadge = "非覆盖模式"
+		card.ReadOnlyObservation = true
+		card.DraftPreserved = true
+		card.Title = "桃乐丝改写建议"
+	}
+
+	card.Actions = buildCollabActionButtons(res.ResolutionOptions)
+	return card
+}
+
+func buildCollabActionButtons(opts []CollabResolutionAction) []CollabActionButton {
+	if len(opts) == 0 {
+		return nil
+	}
+	out := make([]CollabActionButton, 0, len(opts))
+	for _, act := range opts {
+		switch act {
+		case ResolutionRebaseAndReapply:
+			out = append(out, CollabActionButton{Action: act, Label: "基于现稿重算并替换", Primary: true})
+		case ResolutionApplyAsSuggestion:
+			out = append(out, CollabActionButton{Action: act, Label: "仅保留建议 / 复制文本", Primary: false})
+		case ResolutionPreviewDiff:
+			out = append(out, CollabActionButton{Action: act, Label: "查看差异", Primary: false})
+		case ResolutionKeepLocalDraft:
+			out = append(out, CollabActionButton{Action: act, Label: "保留主人现稿", Primary: false})
+		}
+	}
+	return out
+}
+
+// RenderCollabSuggestionCardHTML renders a self-contained, XSS-safe HTML card
+// styled with Stage A dual-theme tokens matched to card.TrustDomain for Screen 03's
+// non-overwrite suggestion & version-conflict presentation.
+func RenderCollabSuggestionCardHTML(card CollabSuggestionCard, dark bool) string {
+	p := paletteFor(dark)
+	trustTok := trustDomainTokensForPalette(card.TrustDomain, p)
+	sbxTok := trustDomainTokensForPalette(TrustDomainExternalSandbox, p)
+	selTok := selectionAccentTokensForPalette(p)
+
+	modeBg, modeFg := colorToCSS(p.SuccessSoft), colorToCSS(p.Success)
+	if card.Status == CollabStatusConflict || card.Status == CollabStatusTargetInvalid {
+		modeBg, modeFg = colorToCSS(sbxTok.Background), colorToCSS(sbxTok.Foreground)
+	}
+	badgeBorder := trustTok.Border
+	if badgeBorder.A == 0 {
+		badgeBorder = trustTok.BannerBorder
+	}
+
+	var b strings.Builder
+	fmt.Fprintf(&b, `<section data-collab-card="true" data-trust-domain="%s" data-collab-status="%s" data-draft-preserved="%t" data-readonly-observation="%t" style="background:%s;border:1px solid %s;border-radius:12px;overflow:hidden;font-family:%s;color:%s">`,
+		html.EscapeString(string(card.TrustDomain)),
+		html.EscapeString(string(card.Status)),
+		card.DraftPreserved,
+		card.ReadOnlyObservation,
+		colorToCSS(p.Surface),
+		colorToCSS(p.Line),
+		fontUI,
+		colorToCSS(p.Text),
+	)
+
+	// Trust-domain-aligned safety strip (warm-amber for External Sandbox, rose for MCP, emerald for System).
+	fmt.Fprintf(&b, `<div data-collab-safety-strip="true" style="background:%s;border-bottom:1px solid %s;color:%s;padding:8px 14px;font-size:12px;display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap"><span>%s</span><span style="background:%s;border:1px solid %s;color:%s;padding:2px 8px;border-radius:9999px;font-size:11px;font-weight:500">%s</span></div>`,
+		colorToCSS(trustTok.BannerBg),
+		colorToCSS(trustTok.BannerBorder),
+		colorToCSS(trustTok.Foreground),
+		html.EscapeString(card.SafetyBanner),
+		colorToCSS(trustTok.Background),
+		colorToCSS(badgeBorder),
+		colorToCSS(trustTok.Foreground),
+		html.EscapeString(card.TrustBadge),
+	)
+
+	// Card body with 3px rose/sakura-plum locked-selection accent bar.
+	fmt.Fprintf(&b, `<div style="padding:14px 16px;border-left:3px solid %s">`, colorToCSS(selTok.BarColor))
+	fmt.Fprintf(&b, `<div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:8px"><strong>%s</strong><span style="background:%s;color:%s;padding:2px 9px;border-radius:9999px;font-size:11.5px;font-weight:500">%s</span></div>`,
+		html.EscapeString(card.Title),
+		modeBg, modeFg,
+		html.EscapeString(card.ModeBadge),
+	)
+
+	if strings.TrimSpace(card.UserMessage) != "" {
+		fmt.Fprintf(&b, `<p style="margin:0 0 10px 0;font-size:13px;color:%s">%s</p>`,
+			colorToCSS(p.Text2),
+			html.EscapeString(card.UserMessage),
+		)
+	}
+
+	if len(card.DiffLines) > 0 {
+		b.WriteString(`<div data-collab-diff="true" style="display:flex;flex-direction:column;gap:4px;font-size:12.5px;margin-bottom:10px">`)
+		for _, dl := range card.DiffLines {
+			switch dl.Kind {
+			case "removed":
+				fmt.Fprintf(&b, `<div data-diff-kind="removed" style="background:%s;color:%s;text-decoration:line-through;padding:4px 10px;border-radius:6px">%s</div>`,
+					colorToCSS(p.DangerSoft), colorToCSS(p.Danger), html.EscapeString(dl.Text))
+			case "added":
+				fmt.Fprintf(&b, `<div data-diff-kind="added" style="background:%s;color:%s;padding:4px 10px;border-radius:6px">%s</div>`,
+					colorToCSS(p.SuccessSoft), colorToCSS(p.Success), html.EscapeString(dl.Text))
+			default:
+				fmt.Fprintf(&b, `<div data-diff-kind="context" style="color:%s;padding:2px 10px">%s</div>`,
+					colorToCSS(p.Text2), html.EscapeString(dl.Text))
+			}
+		}
+		b.WriteString(`</div>`)
+	}
+
+	if len(card.Actions) > 0 {
+		b.WriteString(`<div data-collab-actions="true" style="display:flex;gap:8px;flex-wrap:wrap;padding-top:4px">`)
+		for _, act := range card.Actions {
+			btnStyle := fmt.Sprintf("background:%s;color:%s;border:1px solid %s;border-radius:8px;padding:6px 12px;font-size:12px;cursor:pointer",
+				colorToCSS(p.Surface), colorToCSS(p.Text), colorToCSS(p.LineStrong))
+			if act.Primary {
+				btnStyle = fmt.Sprintf("background:%s;color:%s;border:1px solid transparent;border-radius:8px;padding:6px 12px;font-size:12px;cursor:pointer",
+					colorToCSS(p.Accent), colorToCSS(p.OnAccent))
+			}
+			fmt.Fprintf(&b, `<button type="button" data-collab-resolution="%s" style="%s">%s</button>`,
+				html.EscapeString(string(act.Action)),
+				btnStyle,
+				html.EscapeString(act.Label),
+			)
+		}
+		b.WriteString(`</div>`)
+	}
+
+	b.WriteString(`</div></section>`)
+	return b.String()
 }
