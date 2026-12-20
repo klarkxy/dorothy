@@ -165,6 +165,22 @@ func (l *lowerer) lowerNode(e *expr, line int, self string) res {
 }
 
 func (l *lowerer) lowerComponent(call *expr, line int, self string) res {
+	if l.limitExceeded {
+		return res{}
+	}
+	l.treeDepth++
+	defer func() { l.treeDepth-- }()
+	if l.lim.MaxTreeDepth > 0 && l.treeDepth > l.lim.MaxTreeDepth {
+		l.limitExceeded = true
+		l.problem(line, "tree depth exceeds limit of %d", l.lim.MaxTreeDepth)
+		return res{}
+	}
+	l.nodeCount++
+	if l.lim.MaxNodeCount > 0 && l.nodeCount > l.lim.MaxNodeCount {
+		l.limitExceeded = true
+		l.problem(line, "node count exceeds limit of %d", l.lim.MaxNodeCount)
+		return res{}
+	}
 	sp, ok := components[call.name]
 	if !ok {
 		if _, item := items[call.name]; item {
@@ -183,6 +199,9 @@ func (l *lowerer) lowerComponent(call *expr, line int, self string) res {
 	scatter := sp.typ == TypeChart && l.chartKind(call) == "scatter"
 	pending := false
 	read := func(key string, arg *expr) {
+		if l.limitExceeded {
+			return
+		}
 		if !contains(sp.props, key) {
 			l.problem(line, "%s() has no property %q", call.name, key)
 			return
@@ -207,11 +226,19 @@ func (l *lowerer) lowerComponent(call *expr, line int, self string) res {
 	for i, key := range keys {
 		read(key, vals[i])
 	}
+	if l.limitExceeded {
+		return res{}
+	}
 	if pending {
 		return res{hole: true, expect: sp.typ}
 	}
-	if self != "" && node.ID == "" && l.isIDComponent(call) {
-		node.ID = self
+	if self != "" {
+		if l.declaredNames != nil {
+			l.declaredNames[node] = self
+		}
+		if node.ID == "" && l.isIDComponent(call) {
+			node.ID = self
+		}
 	}
 	return okRes(node)
 }

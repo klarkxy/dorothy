@@ -108,6 +108,11 @@ var (
 	bucketNotifications    = []byte("notifications")
 	bucketCapabilities     = []byte("capabilities")
 	bucketCapabilityWaits  = []byte("capability_waits")
+	bucketGeneratedViewDefs      = []byte("generated_view_defs")
+	bucketGeneratedViewSnaps     = []byte("generated_view_snaps")
+	bucketGeneratedViewBindings  = []byte("generated_view_bindings")
+	bucketGeneratedViewPointers  = []byte("generated_view_pointers")
+	bucketGeneratedViewStreamMap = []byte("generated_view_stream_map")
 
 	keySeqAgreement       = []byte("seq:agreement")
 	keySeqCognition       = []byte("seq:cognition")
@@ -124,6 +129,8 @@ var (
 	keySeqReflexRule      = []byte("seq:reflex_rule")
 	keySeqReflexRuleRun   = []byte("seq:reflex_rule_run")
 	keySeqReflexJudgment  = []byte("seq:reflex_judgment")
+	keySeqGeneratedViewDef  = []byte("seq:gv_def")
+	keySeqGeneratedViewSnap = []byte("seq:gv_snap")
 	keyAgreementVer       = []byte("ver:agreement")
 
 	keySegmentCurrent = []byte("current")
@@ -155,6 +162,11 @@ var allBuckets = [][]byte{
 	bucketNotifications,
 	bucketCapabilities,
 	bucketCapabilityWaits,
+	bucketGeneratedViewDefs,
+	bucketGeneratedViewSnaps,
+	bucketGeneratedViewBindings,
+	bucketGeneratedViewPointers,
+	bucketGeneratedViewStreamMap,
 }
 
 // Store wraps a single-file bbolt database for Dorothy's structured state,

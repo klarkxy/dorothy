@@ -26,13 +26,42 @@ const MaxSourceBytes = 256 << 10
 // partial, cut mid-token, or reads names not yet written still yields the
 // tree that resolves so far, with placeholders in the open slots.
 func Parse(src string) *Doc {
-	if len(src) > MaxSourceBytes {
-		return &Doc{Lets: map[string]string{}, Problems: []Problem{{1, fmt.Sprintf("source exceeds limit of %d bytes", MaxSourceBytes)}}}
+	return ParseWithLimits(src, DefaultLimits())
+}
+
+// ParseWithLimits turns deepui-lang source into a Doc while enforcing bounded
+// source size, statement count, tree depth, and node count limits (GV-01).
+func ParseWithLimits(src string, lim Limits) *Doc {
+	lim = lim.withDefaults()
+	if len(src) > lim.MaxSourceBytes {
+		return &Doc{Lets: map[string]string{}, DeclaredNames: map[*Node]string{}, Problems: []Problem{{1, fmt.Sprintf("source exceeds limit of %d bytes", lim.MaxSourceBytes)}}}
 	}
 	prog := parseProgram(src)
-	l := &lowerer{prog: prog, used: map[string]bool{}, referenced: map[string]bool{}, lets: map[string]string{}}
+	if len(prog.stmts) > lim.MaxStatements {
+		return &Doc{
+			Lets:           map[string]string{},
+			DeclaredNames:  map[*Node]string{},
+			StatementCount: len(prog.stmts),
+			Problems:       []Problem{{1, fmt.Sprintf("statement count %d exceeds limit of %d", len(prog.stmts), lim.MaxStatements)}},
+			Dropped:        uniqueProblems(prog.dropped),
+			Incomplete:     prog.incomplete,
+		}
+	}
+	l := &lowerer{
+		prog:          prog,
+		lim:           lim,
+		used:          map[string]bool{},
+		referenced:    map[string]bool{},
+		lets:          map[string]string{},
+		declaredNames: map[*Node]string{},
+	}
 	l.bindings = l.collectBindings()
-	doc := &Doc{Incomplete: prog.incomplete, Title: l.readTitle()}
+	doc := &Doc{
+		Incomplete:     prog.incomplete,
+		Title:          l.readTitle(),
+		StatementCount: len(prog.stmts),
+		DeclaredNames:  l.declaredNames,
+	}
 	if root := prog.stmts["root"]; root != nil && l.claim("root", root.line) {
 		mark := len(l.unresolved)
 		r := l.lowerNode(root.e, root.line, "root")
@@ -50,6 +79,9 @@ func Parse(src string) *Doc {
 	doc.Problems = uniqueProblems(l.problems)
 	doc.Dropped = uniqueProblems(prog.dropped)
 	doc.Unresolved = unique(l.unresolved)
+	if l.limitExceeded {
+		doc.Root = nil
+	}
 	return doc
 }
 
@@ -108,14 +140,19 @@ const (
 )
 
 type lowerer struct {
-	prog       *program
-	problems   []Problem
-	unresolved []string
-	used       map[string]bool // components already inlined
-	stack      []string        // statements being inlined, for cycle detection
-	referenced map[string]bool // formula statements an emitted formula reads
-	bindings   map[string]bool // input ids and math point names a formula may read
-	lets       map[string]string
+	prog          *program
+	lim           Limits
+	problems      []Problem
+	unresolved    []string
+	used          map[string]bool // components already inlined
+	stack         []string        // statements being inlined, for cycle detection
+	referenced    map[string]bool // formula statements an emitted formula reads
+	bindings      map[string]bool // input ids and math point names a formula may read
+	lets          map[string]string
+	declaredNames map[*Node]string
+	treeDepth     int
+	nodeCount     int
+	limitExceeded bool
 }
 
 func (l *lowerer) problem(line int, format string, args ...any) {
