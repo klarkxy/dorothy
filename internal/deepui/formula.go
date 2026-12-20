@@ -335,18 +335,47 @@ func formulaNames(source string) []string {
 // Eval works a formula out against env. A name resolves to an input value,
 // then to a `let` formula, then to the constants PI, pi and E.
 func Eval(formula string, env Env) (Value, error) {
+	v, _, err := EvalWithLimits(formula, env, DefaultMaxFormulaEvalSteps)
+	return v, err
+}
+
+// EvalWithLimits evaluates a formula against env while strictly bounding the
+// total evaluation steps (AST nodes + let expansions) and chained let depth.
+func EvalWithLimits(formula string, env Env, maxSteps int) (Value, int, error) {
+	if maxSteps <= 0 {
+		maxSteps = DefaultMaxFormulaEvalSteps
+	}
 	e, err := compileFormula(formula)
 	if err != nil {
-		return Value{}, err
+		return Value{}, 0, err
 	}
-	s := &scope{env: env, done: map[string]Value{}, busy: map[string]bool{}}
-	return s.run(e)
+	s := &scope{
+		env:      env,
+		done:     map[string]Value{},
+		busy:     map[string]bool{},
+		maxSteps: maxSteps,
+		maxDepth: DefaultMaxFormulaDepth,
+	}
+	v, err := s.run(e)
+	return v, s.steps, err
 }
 
 type scope struct {
-	env  Env
-	done map[string]Value
-	busy map[string]bool
+	env      Env
+	done     map[string]Value
+	busy     map[string]bool
+	steps    int
+	maxSteps int
+	letDepth int
+	maxDepth int
+}
+
+func (s *scope) step() error {
+	s.steps++
+	if s.maxSteps > 0 && s.steps > s.maxSteps {
+		return fmt.Errorf("formula evaluation exceeds limit of %d steps", s.maxSteps)
+	}
+	return nil
 }
 
 func (s *scope) lookup(name string) (Value, error) {
@@ -366,12 +395,17 @@ func (s *scope) lookup(name string) (Value, error) {
 	if s.busy[name] {
 		return Value{}, fmt.Errorf("%q refers to itself", name)
 	}
+	if s.maxDepth > 0 && s.letDepth >= s.maxDepth {
+		return Value{}, fmt.Errorf("formula let depth exceeds limit of %d", s.maxDepth)
+	}
 	e, err := compileFormula(source)
 	if err != nil {
 		return Value{}, fmt.Errorf("%s: %w", name, err)
 	}
 	s.busy[name] = true
+	s.letDepth++
 	v, err := s.run(e)
+	s.letDepth--
 	delete(s.busy, name)
 	if err == nil {
 		s.done[name] = v
@@ -380,6 +414,9 @@ func (s *scope) lookup(name string) (Value, error) {
 }
 
 func (s *scope) run(e *expr) (Value, error) {
+	if err := s.step(); err != nil {
+		return Value{}, err
+	}
 	switch e.kind {
 	case eNum:
 		return NumberValue(e.num), nil
