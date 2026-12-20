@@ -57,6 +57,7 @@ func Run(bridge CoreBridge, opts RunOptions) error {
 	st := NewState(bridge)
 	registerMyGoSystemAppRPC(st)
 	registerMyGoKanbanRPC(st)
+	registerMyGoDeepViewRPC(st)
 	var quitting atomic.Bool
 	var trayActive atomic.Bool
 
@@ -399,5 +400,45 @@ func registerMyGoKanbanRPC(st *State) {
 	kanbanRPCMu.Unlock()
 	kanbanRPCBindOnce.Do(func() {
 		mygo.BindAs("dorothyKanban", myGoKanbanRPC{})
+	})
+}
+
+var (
+	deepViewRPCBindOnce sync.Once
+	deepViewRPCMu       sync.RWMutex
+	deepViewRPCState    *State
+)
+
+type myGoDeepViewRPC struct{}
+
+// Dispatch is the narrowly scoped Go RPC bound via mygo.BindAs("dorothyDeepView", ...)
+// strictly for GV-03 expanded DeepUI side WebView views. It verifies that
+// mygo.CallerPage(ctx) matches the exact mounted deepui:* WebView before
+// forwarding to DeepViewSideAppHost.HandleMessage (GV-03-2).
+func (myGoDeepViewRPC) Dispatch(ctx context.Context, rawJSON string) (string, error) {
+	deepViewRPCMu.RLock()
+	st := deepViewRPCState
+	deepViewRPCMu.RUnlock()
+	if st == nil {
+		return "", ErrViewChannelRevoked
+	}
+	var probe struct {
+		ViewID string `json:"view_id"`
+	}
+	if err := json.Unmarshal([]byte(rawJSON), &probe); err != nil || probe.ViewID == "" {
+		return "", ErrViewChannelRevoked
+	}
+	if !st.Sidebar().VerifyNativeDeepViewPage(probe.ViewID, mygo.CallerPage(ctx)) {
+		return "", ErrDeepViewActionForbidden
+	}
+	return st.DeepViewSide().HandleMessage(ctx, rawJSON)
+}
+
+func registerMyGoDeepViewRPC(st *State) {
+	deepViewRPCMu.Lock()
+	deepViewRPCState = st
+	deepViewRPCMu.Unlock()
+	deepViewRPCBindOnce.Do(func() {
+		mygo.BindAs("dorothyDeepView", myGoDeepViewRPC{})
 	})
 }

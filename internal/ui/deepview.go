@@ -22,48 +22,59 @@ import (
 // filter/sort/selection state, turn-migration guards, and parsed document
 // caches across frames for every rendered Deep View card.
 type deepViewStore struct {
-	cards            map[string]*deepViewCardState
-	images           map[string]*ui.Bitmap
-	migratedTurns    map[string]bool
-	migratedStreams  map[string]model.GeneratedViewStreamMigration
-	abortedTurns     map[string]bool
-	maxCards         int
-	accessSeq        uint64
-	nowFn            func() time.Time
-	workspaceDir     string
-	onCopy           func(string) // optional hook used by tests alongside c.WriteClipboard
-	onOpenSideDetail func(cardKey, title, summary string)
+	cards             map[string]*deepViewCardState
+	images            map[string]*ui.Bitmap
+	migratedTurns     map[string]bool
+	migratedStreams   map[string]model.GeneratedViewStreamMigration
+	abortedTurns      map[string]bool
+	maxCards          int
+	accessSeq         uint64
+	nowFn             func() time.Time
+	workspaceDir      string
+	onCopy            func(string) // optional hook used by tests alongside c.WriteClipboard
+	onOpenSideDetail  func(cardKey, title, summary string)
+	onLocateSidePanel func(appID string)
+	activeSidePanel   *SideAppSnapshot
+	wideLayoutMode    bool
 }
 
 type deepViewCardState struct {
-	cardKey       string
-	src           string
-	doc           *deepui.Doc
-	lastValidDoc  *deepui.Doc
-	lastValidSrc  string
-	controls      map[string]cardControlInfo
-	values        map[string]deepui.Value
-	edited        map[string]bool
-	invalidated   map[string]InvalidatedControlInput
-	dirty         bool
-	workspaceID   string
-	segmentID     string
-	turnID        string
-	blockIndex    int
-	schemaVersion int
-	sourceKey     *model.GeneratedViewSourceKey
-	streamKey     *model.GeneratedViewStreamKey
-	migratedFrom  *model.GeneratedViewStreamKey
-	streaming     bool
-	turnClosing   bool
-	aborted       bool
-	degraded      bool
-	degradeReason string
-	lastStreaming bool
-	lastFenceOpen bool
-	lastSchemaVer int
-	lastAborted   bool
-	lastAccessSeq uint64
+	cardKey           string
+	src               string
+	doc               *deepui.Doc
+	lastValidDoc      *deepui.Doc
+	lastValidSrc      string
+	controls          map[string]cardControlInfo
+	values            map[string]deepui.Value
+	edited            map[string]bool
+	invalidated       map[string]InvalidatedControlInput
+	dirty             bool
+	workspaceID       string
+	segmentID         string
+	turnID            string
+	blockIndex        int
+	schemaVersion     int
+	sourceKey         *model.GeneratedViewSourceKey
+	streamKey         *model.GeneratedViewStreamKey
+	migratedFrom      *model.GeneratedViewStreamKey
+	generatedViewID   string
+	snapshotID        string
+	presentationRev   int64
+	resultSnapshot    *model.GeneratedViewResultSnapshot
+	observedAt        time.Time
+	rowObjectRefs     map[int]model.GeneratedViewObjectRef
+	fieldMappings     []model.FieldMapping
+	localStateVersion uint64
+	streaming         bool
+	turnClosing       bool
+	aborted           bool
+	degraded          bool
+	degradeReason     string
+	lastStreaming     bool
+	lastFenceOpen     bool
+	lastSchemaVer     int
+	lastAborted       bool
+	lastAccessSeq     uint64
 
 	sliders          map[string]*float64
 	toggles          map[string]*bool
@@ -264,6 +275,15 @@ func renderDeepCardHeader(c *ui.Context, store *deepViewStore, st *deepViewCardS
 				renderDeepBadgeParts(c, "生成中", "accent", colors)
 			} else if st.aborted {
 				renderDeepBadgeParts(c, "已中断", "warn", colors)
+			} else if expStatus := BuildDeepViewExpansionStatus(st, store.activeSidePanel, store.wideLayoutMode); expStatus.Expanded {
+				renderDeepBadgeParts(c, expStatus.StatusLabel, "accent", colors)
+				if uiButton(c, cardKey+"-locate-side", expStatus.LocateLabel, nil, btnGhost, colors, false).Clicked() {
+					if store.onLocateSidePanel != nil {
+						store.onLocateSidePanel(expStatus.ActiveAppID)
+					} else if hasSideDetail {
+						store.onOpenSideDetail(cardKey, title, "")
+					}
+				}
 			}
 			if hasSideDetail {
 				tooltip := "在侧边查看详情"
@@ -361,7 +381,7 @@ func renderDeepCardFallback(c *ui.Context, cardKey, src string, streaming bool, 
 }
 
 func renderDeepCardFallbackWithReason(c *ui.Context, cardKey, src string, streaming, aborted bool, reason string, colors palette) {
-	ui.Column(c.Key(cardKey + "-fallback")).
+	ui.Column(c.Key(cardKey+"-fallback")).
 		FillWidth().
 		Background(colors.Surface).
 		Border(1, colors.Line).
@@ -424,7 +444,7 @@ func renderDeepNode(c *ui.Context, store *deepViewStore, st *deepViewCardState, 
 				childNode := child
 				childKey := fmt.Sprintf("%s/r%d", pathKey, i)
 				childRel := fmt.Sprintf("%s/r%d", relPath, i)
-				ui.Column(c.Key(childKey+"-slot")).Grow(1).MinWidth(0).Children(func() {
+				ui.Column(c.Key(childKey + "-slot")).Grow(1).MinWidth(0).Children(func() {
 					renderDeepNode(c, store, st, doc, childNode, env, childKey, childRel, actionsDisabled, colors, onProposeDraft)
 				})
 			}
@@ -525,7 +545,11 @@ func renderDeepTabs(c *ui.Context, store *deepViewStore, st *deepViewCardState, 
 		if strings.TrimSpace(node.Label) != "" {
 			ui.Text(c, node.Label).FontSize(12).FontWeight(500).TextColor(colors.Text2)
 		}
+		prevTab := *selPtr
 		uiSegmentedControl(c, pathKey+"-seg", selPtr, labels, nil, colors)
+		if *selPtr != prevTab {
+			st.localStateVersion++
+		}
 		idx := *selPtr
 		if idx >= 0 && idx < len(node.Children) {
 			renderDeepNode(c, store, st, doc, node.Children[idx], env, fmt.Sprintf("%s/t%d", pathKey, idx), fmt.Sprintf("%s/t%d", relPath, idx), actionsDisabled, colors, onProposeDraft)
@@ -1013,7 +1037,7 @@ func renderDeepSteps(c *ui.Context, st *deepViewCardState, doc *deepui.Doc, node
 			if st.stepsExpanded[stateKey] {
 				toggleLbl = "收起步骤"
 			}
-			btn := ui.ButtonBase(c.Key(pathKey + "-toggle")).
+			btn := ui.ButtonBase(c.Key(pathKey+"-toggle")).
 				Height(24).
 				PaddingX(8).
 				Margin(6, 0, 0, 26).
@@ -1031,6 +1055,7 @@ func renderDeepSteps(c *ui.Context, st *deepViewCardState, doc *deepui.Doc, node
 			})
 			if btn.Clicked() {
 				st.stepsExpanded[stateKey] = !st.stepsExpanded[stateKey]
+				st.localStateVersion++
 			}
 		}
 	})
@@ -1147,84 +1172,13 @@ func renderDeepTable(c *ui.Context, st *deepViewCardState, doc *deepui.Doc, node
 	st.ensureMaps()
 	tableKey := stableNodeStateKey(doc, node, relPath)
 
-	// Build resolved row representations and track numeric alignment + bar maxima.
-	type resolvedCell struct {
-		val     deepui.Value
-		text    string
-		badge   *deepui.Node
-		num     float64
-		hasNum  bool
-		unknown bool
-		spark   []float64
-	}
-
-	resolved := make([][]resolvedCell, len(node.Rows))
-	colAllNum := make([]bool, len(cols))
-	colHasVal := make([]bool, len(cols))
-	colBarMax := make([]float64, len(cols))
-	for ci := range cols {
-		colAllNum[ci] = true
-	}
-
-	for ri, row := range node.Rows {
-		resolved[ri] = make([]resolvedCell, len(cols))
-		for ci := range cols {
-			if ci >= len(row) {
-				resolved[ri][ci] = resolvedCell{unknown: true, text: "未知"}
-				continue
-			}
-			cell := row[ci]
-			if cell.Badge != nil {
-				bt := resolveString(cell.Badge.Text, env)
-				resolved[ri][ci] = resolvedCell{
-					badge:   cell.Badge,
-					text:    bt,
-					unknown: strings.TrimSpace(bt) == "",
-				}
-				colAllNum[ci] = false
-				continue
-			}
-			v, err := cell.Value.Resolve(env)
-			rc := resolvedCell{val: v}
-			if err != nil || v.Kind == deepui.ValNull {
-				rc.unknown = true
-				rc.text = "未知"
-				resolved[ri][ci] = rc
-				continue
-			}
-			if v.Kind == deepui.ValNumber {
-				if math.IsNaN(v.Num) || math.IsInf(v.Num, 0) {
-					rc.unknown = true
-					rc.text = "未知"
-					resolved[ri][ci] = rc
-					continue
-				}
-				rc.num = v.Num
-				rc.hasNum = true
-				colHasVal[ci] = true
-				if math.Abs(v.Num) > colBarMax[ci] {
-					colBarMax[ci] = math.Abs(v.Num)
-				}
-			} else if v.Kind == deepui.ValList {
-				for _, el := range v.List {
-					if el.Kind == deepui.ValNumber {
-						rc.spark = append(rc.spark, el.Num)
-					}
-				}
-				colAllNum[ci] = false
-			} else if v.Kind == deepui.ValString {
-				s := strings.TrimSpace(v.Str)
-				if s != "" {
-					colHasVal[ci] = true
-					if !(strings.HasPrefix(s, "¥") || strings.HasPrefix(s, "$") || strings.HasPrefix(s, "€") || strings.HasPrefix(s, "£")) {
-						colAllNum[ci] = false
-					}
-				}
-			}
-			rc.text = formatTableCell(v, cols[ci])
-			resolved[ri][ci] = rc
-		}
-	}
+	// Run the shared Go-side table computation so native card and expanded side
+	// WebView display identical values, order, unknown markers, and row selection.
+	eval := computeDeepTableView(st, node, env, tableKey)
+	resolved := eval.resolved
+	colAllNum := eval.colAllNum
+	colHasVal := eval.colHasVal
+	colBarMax := eval.colBarMax
 
 	// Determine right-aligned columns and proportional grid tracks.
 	colNumeric := make([]bool, len(cols))
@@ -1256,88 +1210,11 @@ func renderDeepTable(c *ui.Context, st *deepViewCardState, doc *deepui.Doc, node
 		tracks[ci] = ui.Fr(weight)
 	}
 
-	// Client-local column filter (zero model calls, zero queries).
-	filterColKey := strings.TrimSpace(st.tableFilterCol[tableKey])
 	rawFilterVal := st.tableFilterVal[tableKey]
-	filterVal := strings.TrimSpace(rawFilterVal)
-	filterColIdx := -1
-	if filterColKey != "" {
-		for ci, col := range cols {
-			if strings.EqualFold(col.Key, filterColKey) || strings.EqualFold(col.Label, filterColKey) {
-				filterColIdx = ci
-				break
-			}
-		}
-	}
-
-	matchesCell := func(rc resolvedCell, needle string) bool {
-		if needle == "" {
-			return true
-		}
-		lowerNeedle := strings.ToLower(needle)
-		if rc.unknown {
-			return lowerNeedle == "unknown" || needle == "未知"
-		}
-		return strings.Contains(strings.ToLower(strings.TrimSpace(rc.text)), lowerNeedle)
-	}
-
-	rowOrder := make([]int, 0, len(node.Rows))
-	for ri := range node.Rows {
-		if filterVal != "" {
-			if filterColIdx >= 0 {
-				if !matchesCell(resolved[ri][filterColIdx], filterVal) {
-					continue
-				}
-			} else {
-				matched := false
-				for ci := range cols {
-					if matchesCell(resolved[ri][ci], filterVal) {
-						matched = true
-						break
-					}
-				}
-				if !matched {
-					continue
-				}
-			}
-		}
-		rowOrder = append(rowOrder, ri)
-	}
-
-	// Optional client-local sorting (unknown cells always sort deterministically after known values).
-	sortCol, hasSort := st.sortCol[tableKey]
-	if !hasSort {
-		sortCol = -1
-	}
-	sortAsc := st.sortAsc[tableKey]
-	if node.Sortable && sortCol >= 0 && sortCol < len(cols) {
-		sort.SliceStable(rowOrder, func(a, b int) bool {
-			ca := resolved[rowOrder[a]][sortCol]
-			cb := resolved[rowOrder[b]][sortCol]
-			if ca.unknown != cb.unknown {
-				return !ca.unknown
-			}
-			if ca.unknown && cb.unknown {
-				return false
-			}
-			var less bool
-			if ca.hasNum && cb.hasNum {
-				if ca.num == cb.num {
-					return false
-				}
-				less = ca.num < cb.num
-			} else {
-				if ca.text == cb.text {
-					return false
-				}
-				less = ca.text < cb.text
-			}
-			if sortAsc {
-				return less
-			}
-			return !less
-		})
-	}
+	filterVal := eval.filterVal
+	rowOrder := eval.rowOrder
+	sortCol := eval.sortCol
+	sortAsc := eval.sortAsc
 
 	hlSet := map[int]bool{}
 	for _, rIdx := range node.HighlightRows {
@@ -1374,7 +1251,7 @@ func renderDeepTable(c *ui.Context, st *deepViewCardState, doc *deepui.Doc, node
 				Gap(6).
 				Margin(0, 0, 6, 0).
 				Children(func() {
-					filterBox := ui.Row(c.Key(pathKey + "-filter-box")).
+					filterBox := ui.Row(c.Key(pathKey+"-filter-box")).
 						Grow(1).
 						MinWidth(0).
 						Height(26).
@@ -1393,12 +1270,14 @@ func renderDeepTable(c *ui.Context, st *deepViewCardState, doc *deepui.Doc, node
 					})
 					if *filterInputPtr != rawFilterVal {
 						st.tableFilterVal[tableKey] = *filterInputPtr
+						st.localStateVersion++
 					}
 					if filterVal != "" {
 						if uiButton(c, pathKey+"-filter-clear", "清除筛选", nil, btnGhost, colors, false).Clicked() {
 							st.tableFilterVal[tableKey] = ""
 							st.tableFilterCol[tableKey] = ""
 							*filterInputPtr = ""
+							st.localStateVersion++
 						}
 					}
 				})
@@ -1446,6 +1325,7 @@ func renderDeepTable(c *ui.Context, st *deepViewCardState, doc *deepui.Doc, node
 								st.sortCol[tableKey] = colIdx
 								st.sortAsc[tableKey] = true
 							}
+							st.localStateVersion++
 						}
 					} else {
 						ui.Row(c).FillWidth().Justify(align).AlignItems(ui.Center).Children(func() {
@@ -1552,40 +1432,9 @@ func renderDeepTable(c *ui.Context, st *deepViewCardState, doc *deepui.Doc, node
 					delete(st.selectedRowRefs, tableKey)
 				} else {
 					st.selectedRows[tableKey] = rowOrigIdx
-					cellsMap := make(map[string]string, len(cols))
-					parts := make([]string, 0, len(cols))
-					for ci, col := range cols {
-						key := strings.TrimSpace(col.Key)
-						if key == "" {
-							key = fmt.Sprintf("c%d", ci)
-						}
-						lbl := strings.TrimSpace(col.Label)
-						if lbl == "" {
-							lbl = key
-						}
-						txt := resolved[rowOrigIdx][ci].text
-						cellsMap[key] = txt
-						parts = append(parts, fmt.Sprintf("%s=%s", lbl, txt))
-					}
-					rowID := fmt.Sprintf("row-%d", rowOrigIdx)
-					if len(cols) > 0 && !resolved[rowOrigIdx][0].unknown && strings.TrimSpace(resolved[rowOrigIdx][0].text) != "" {
-						rowID = strings.TrimSpace(resolved[rowOrigIdx][0].text)
-					}
-					var srcCopy *model.GeneratedViewSourceKey
-					if st.sourceKey != nil {
-						cp := *st.sourceKey
-						srcCopy = &cp
-					}
-					st.selectedRowRefs[tableKey] = DeepViewRowRef{
-						CardKey:   st.cardKey,
-						SourceKey: srcCopy,
-						TableID:   tableKey,
-						RowIndex:  rowOrigIdx,
-						RowID:     rowID,
-						Summary:   strings.Join(parts, " · "),
-						Cells:     cellsMap,
-					}
+					st.selectedRowRefs[tableKey] = buildRowRefFromComputed(st, tableKey, cols, rowOrigIdx, resolved[rowOrigIdx])
 				}
+				st.localStateVersion++
 			}
 		}
 
@@ -1622,6 +1471,7 @@ func renderDeepTable(c *ui.Context, st *deepViewCardState, doc *deepui.Doc, node
 						if uiButton(c, pathKey+"-clear-row", "取消选择", nil, btnGhost, colors, false).Clicked() {
 							delete(st.selectedRows, tableKey)
 							delete(st.selectedRowRefs, tableKey)
+							st.localStateVersion++
 						}
 					})
 				})
@@ -1784,7 +1634,7 @@ func renderDeepNumber(c *ui.Context, st *deepViewCardState, node *deepui.Node, e
 					incLbl = node.Label + " 增加"
 				}
 
-				decBtn := ui.ButtonBase(c.Key(pathKey + "-dec")).
+				decBtn := ui.ButtonBase(c.Key(pathKey+"-dec")).
 					Size(22, 22).
 					Radius(5).
 					Center().
@@ -1802,7 +1652,7 @@ func renderDeepNumber(c *ui.Context, st *deepViewCardState, node *deepui.Node, e
 					st.recordUserEdit(node.ID, deepui.NumberValue(clampNum(cur-stepVal)))
 				}
 
-				incBtn := ui.ButtonBase(c.Key(pathKey + "-inc")).
+				incBtn := ui.ButtonBase(c.Key(pathKey+"-inc")).
 					Size(22, 22).
 					Radius(5).
 					Center().
@@ -1990,7 +1840,7 @@ func renderDeepInput(c *ui.Context, st *deepViewCardState, node *deepui.Node, en
 		}
 		border := colors.LineStrong
 		if node.Multiline {
-			box := ui.Column(c.Key(pathKey + "-ta-box")).
+			box := ui.Column(c.Key(pathKey+"-ta-box")).
 				FillWidth().
 				Padding(8, 10).
 				Radius(9).
