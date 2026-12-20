@@ -1,0 +1,304 @@
+package ui
+
+import (
+	"fmt"
+	"html"
+	"strings"
+
+	"dorothy/internal/model"
+)
+
+// RenderKanbanHTML renders the self-contained offline HTML view for Dorothy's
+// built-in P2-16 Kanban system WebView App (Issue #18, tasks.md §2, apps.md §1).
+//
+// Security & architectural invariants:
+//   - Strictly consumes sanitized KanbanCard projections (zero IPC addresses, tokens, or secrets).
+//   - Every card is anchored by stable data-task-id and data-task-version attributes,
+//     never by segment ID or title.
+//   - Explicitly separates "正在请求取消" (cancelling), "已取消" (cancelled),
+//     "打断转向中" (steering_interrupt), and "待核对" (needs_verification).
+//   - Never fabricates percentage progress bars when Core has no reliable progress.
+func RenderKanbanHTML(cards []KanbanCard, selectedTaskID string, filterDraft string, dark bool) string {
+	bg, fg, cardBg, muted, accent, border := "#FAF7F4", "#2B2127", "#FFFFFF", "#5D4E57", "#A83862", "rgba(43,33,39,0.14)"
+	warnBg, warnFg := "#FFF4E5", "#9A5B00"
+	dangerBg, dangerFg := "#FDECEC", "#B42318"
+	if dark {
+		bg, fg, cardBg, muted, accent, border = "#161317", "#F1E9ED", "#1F1A20", "#C2B3BC", "#E58AAA", "rgba(241,233,237,0.16)"
+		warnBg, warnFg = "#332613", "#F5B84B"
+		dangerBg, dangerFg = "#351A1D", "#F97066"
+	}
+
+	var activeCards, controlCards, verifyCards, doneCards []KanbanCard
+	for _, c := range cards {
+		switch c.DisplayPhase {
+		case KanbanPhaseCancelling, KanbanPhaseSteeringInterrupt:
+			controlCards = append(controlCards, c)
+		case KanbanPhaseNeedsVerification, KanbanPhaseWaitingJudge, KanbanPhaseBlocked:
+			verifyCards = append(verifyCards, c)
+		case KanbanPhaseCompleted, KanbanPhaseCancelled:
+			doneCards = append(doneCards, c)
+		default:
+			activeCards = append(activeCards, c)
+		}
+	}
+
+	var body strings.Builder
+	body.WriteString(`<header class="kb-head"><h1>任务看板（系统 App）</h1>`)
+	fmt.Fprintf(&body, `<p class="muted">单一任务真相源投影 · 共 %d 项任务 · 卡片按稳定 TaskID 锚定</p>`, len(cards))
+	if strings.TrimSpace(filterDraft) != "" {
+		fmt.Fprintf(&body, `<div class="draft-note" data-local-draft="true">本地筛选草稿：%s</div>`, html.EscapeString(filterDraft))
+	}
+	body.WriteString(`</header>`)
+
+	if len(cards) == 0 {
+		body.WriteString(`<div class="card empty">当前暂无受管任务。所有任务事实由 Core 持久化维护，关闭或重开看板不丢失任务。</div>`)
+	} else {
+		renderKanbanSection(&body, "进行中与排队", "active", activeCards, selectedTaskID)
+		renderKanbanSection(&body, "控制流转中（取消请求 / 打断转向）", "control", controlCards, selectedTaskID)
+		renderKanbanSection(&body, "待核对 / 待判断 / 阻塞", "verify", verifyCards, selectedTaskID)
+		renderKanbanSection(&body, "已结案（已完成 / 已取消）", "terminal", doneCards, selectedTaskID)
+	}
+
+	return fmt.Sprintf(`<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'">
+<title>Dorothy 任务看板</title>
+<style>
+  body { margin: 0; padding: 14px; background: %s; color: %s; font: 13.5px/1.55 system-ui, -apple-system, sans-serif; }
+  h1 { font-size: 16px; margin: 0 0 4px 0; }
+  h2 { font-size: 12.5px; color: %s; margin: 14px 0 8px 0; text-transform: uppercase; letter-spacing: 0.03em; }
+  .muted { color: %s; font-size: 12px; margin: 0 0 8px 0; }
+  .draft-note { font-size: 12px; padding: 6px 10px; border-radius: 8px; border: 1px dashed %s; margin-bottom: 10px; }
+  .card { background: %s; border: 1px solid %s; border-radius: 10px; padding: 11px 12px; margin-bottom: 9px; }
+  .card.selected { border-color: %s; box-shadow: 0 0 0 2px %s; }
+  .row { display: flex; justify-content: space-between; align-items: center; gap: 8px; flex-wrap: wrap; }
+  .badge { display: inline-block; padding: 1px 8px; border-radius: 99px; font-size: 11px; font-weight: 600; background: %s; color: #fff; }
+  .badge.warn { background: %s; color: %s; }
+  .badge.danger { background: %s; color: %s; }
+  .meta { font-size: 11.5px; color: %s; margin-top: 5px; }
+  .reason { font-size: 12px; margin-top: 6px; padding: 6px 8px; border-radius: 7px; background: %s; color: %s; }
+  .actions { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 8px; }
+  button.act { font: inherit; font-size: 11.5px; padding: 3px 9px; border-radius: 6px; border: 1px solid %s; background: transparent; color: inherit; cursor: pointer; }
+  button.act:hover { border-color: %s; color: %s; }
+</style>
+</head>
+<body>%s
+<script>
+(function(){
+  window.__dorothyKanbanDispatch = function(payload) {
+    if (window.dorothyKanbanHost && typeof window.dorothyKanbanHost.postCommand === 'function') {
+      window.dorothyKanbanHost.postCommand(payload);
+    }
+  };
+  document.addEventListener('click', function(ev) {
+    var btn = ev.target && ev.target.closest ? ev.target.closest('button[data-kanban-action]') : null;
+    if (!btn) return;
+    window.__dorothyKanbanDispatch({
+      action: btn.getAttribute('data-kanban-action') || '',
+      task_id: btn.getAttribute('data-task-id') || '',
+      expected_version: Number(btn.getAttribute('data-task-version') || '0') || undefined,
+      expected_control_version: Number(btn.getAttribute('data-control-version') || '0') || undefined
+    });
+  });
+})();
+</script>
+</body>
+</html>`,
+		bg, fg,
+		muted,
+		muted,
+		border,
+		cardBg, border,
+		accent, accent,
+		accent,
+		warnBg, warnFg,
+		dangerBg, dangerFg,
+		muted,
+		warnBg, warnFg,
+		border,
+		accent, accent,
+		body.String(),
+	)
+}
+
+func renderKanbanSection(b *strings.Builder, heading, sectionKey string, cards []KanbanCard, selectedTaskID string) {
+	if len(cards) == 0 {
+		return
+	}
+	fmt.Fprintf(b, `<section data-section="%s"><h2>%s（%d）</h2>`, html.EscapeString(sectionKey), html.EscapeString(heading), len(cards))
+	for _, c := range cards {
+		selClass := ""
+		if c.TaskID == selectedTaskID {
+			selClass = " selected"
+		}
+		badgeClass := "badge"
+		switch c.DisplayPhase {
+		case KanbanPhaseCancelling, KanbanPhaseSteeringInterrupt, KanbanPhaseNeedsVerification, KanbanPhaseWaitingJudge:
+			badgeClass = "badge warn"
+		case KanbanPhaseBlocked, KanbanPhaseCancelled:
+			badgeClass = "badge danger"
+		}
+
+		fmt.Fprintf(b, `<article class="card%s" data-task-id="%s" data-task-version="%d" data-phase="%s" data-controller="%s" data-control-version="%d">`,
+			selClass,
+			html.EscapeString(c.TaskID),
+			c.Version,
+			html.EscapeString(string(c.DisplayPhase)),
+			html.EscapeString(c.Controller),
+			c.ControlVersion,
+		)
+		fmt.Fprintf(b, `<div class="row"><strong>%s</strong><span class="%s">%s</span></div>`,
+			html.EscapeString(c.Title),
+			badgeClass,
+			html.EscapeString(c.StatusLabelZH),
+		)
+
+		var metaParts []string
+		metaParts = append(metaParts, "ID: "+c.TaskID)
+		metaParts = append(metaParts, fmt.Sprintf("v%d", c.Version))
+		if c.Kind == model.TaskKindExternalWorkflow && c.ExternalDisplayRef != "" {
+			extInfo := "外部 " + c.ExternalDisplayRef
+			if c.ExternalRef != nil && c.ExternalRef.Offline {
+				extInfo += "（离线 · 保留最后核对事实）"
+			}
+			metaParts = append(metaParts, extInfo)
+		} else {
+			if c.Controller != "" {
+				ctrlInfo := "控制者: " + c.Controller
+				if c.TakenOver {
+					ctrlInfo += " [已接管]"
+				}
+				metaParts = append(metaParts, fmt.Sprintf("%s (ctrl v%d)", ctrlInfo, c.ControlVersion))
+			}
+			if c.ActiveSegmentID != "" {
+				metaParts = append(metaParts, "段: "+c.ActiveSegmentID)
+			}
+		}
+		if c.Harness != "" || c.Model != "" {
+			metaParts = append(metaParts, fmt.Sprintf("底座: %s/%s", c.Harness, c.Model))
+		}
+		if c.AttemptCount > 0 || c.ActiveAttemptID != "" {
+			metaParts = append(metaParts, fmt.Sprintf("尝试 #%d (%s, 重试 %d 次)", maxIntKanban(c.AttemptCount, len(c.Attempts)), c.ActiveAttemptID, c.CumulativeRetries))
+		}
+		if c.WorktreePath != "" {
+			metaParts = append(metaParts, "副本: "+c.WorktreePath)
+		}
+		fmt.Fprintf(b, `<div class="meta">%s</div>`, html.EscapeString(strings.Join(metaParts, " · ")))
+
+		if c.Evidence != "" || c.ProgressNote != "" || c.HandoffRef != "" {
+			var evParts []string
+			if c.ProgressNote != "" {
+				evParts = append(evParts, "进展: "+c.ProgressNote)
+			}
+			if c.Evidence != "" {
+				evParts = append(evParts, "证据: "+c.Evidence)
+			}
+			if c.HandoffRef != "" {
+				evParts = append(evParts, "交接: "+c.HandoffRef)
+			}
+			fmt.Fprintf(b, `<div class="meta">%s</div>`, html.EscapeString(strings.Join(evParts, " · ")))
+		}
+
+		if c.ConfirmPending {
+			b.WriteString(`<div class="reason">正在等待取消确认，未收到明确结果前不显示已取消。</div>`)
+		} else if c.SteeringInterrupt {
+			b.WriteString(`<div class="reason">打断转向中（仅中止当前在途轮次，原任务段保持活跃未封存）。</div>`)
+		} else if c.NeedsVerification || c.VerificationReason != "" || c.WaitingReason != "" || c.FailureReason != "" {
+			reason := firstNonEmptyKanban(c.VerificationReason, c.WaitingReason, c.FailureReason)
+			fmt.Fprintf(b, `<div class="reason">原因：%s</div>`, html.EscapeString(reason))
+		}
+
+		staleTotal := len(c.StaleReceipts) + len(c.LocalStaleReceipts)
+		if staleTotal > 0 {
+			fmt.Fprintf(b, `<div class="meta">已拒绝过期回执：%d 条（只读审计）</div>`, staleTotal)
+		}
+
+		allActions := append(append([]string{"select"}, c.AvailableActions...), c.SegmentActions...)
+		if len(allActions) > 0 {
+			b.WriteString(`<div class="actions">`)
+			for _, act := range allActions {
+				fmt.Fprintf(b, `<button type="button" class="act" data-kanban-action="%s" data-task-id="%s" data-task-version="%d" data-control-version="%d">%s</button>`,
+					html.EscapeString(act),
+					html.EscapeString(c.TaskID),
+					c.Version,
+					c.ControlVersion,
+					html.EscapeString(kanbanActionLabelZH(act)),
+				)
+			}
+			b.WriteString(`</div>`)
+		}
+		b.WriteString(`</article>`)
+	}
+	b.WriteString(`</section>`)
+}
+
+// KanbanCardSummary builds a concise, secret-free single-line text representation
+// of a KanbanCard for degraded native fallback or accessibility display (V2-44).
+func KanbanCardSummary(c KanbanCard) string {
+	var parts []string
+	parts = append(parts, fmt.Sprintf("[%s] %s (%s, v%d)", c.TaskID, c.Title, c.StatusLabelZH, c.Version))
+	if c.ExternalDisplayRef != "" {
+		parts = append(parts, "外部="+c.ExternalDisplayRef)
+	}
+	if c.Controller != "" {
+		parts = append(parts, fmt.Sprintf("控制者=%s(v%d)", c.Controller, c.ControlVersion))
+	}
+	if c.ActiveSegmentID != "" {
+		parts = append(parts, "段="+c.ActiveSegmentID)
+	}
+	if c.AttemptCount > 0 {
+		parts = append(parts, fmt.Sprintf("尝试=%d", c.AttemptCount))
+	}
+	return strings.Join(parts, " · ")
+}
+
+func kanbanActionLabelZH(action string) string {
+	switch action {
+	case "select":
+		return "选中卡片"
+	case "inspect":
+		return "查看详情"
+	case "cancel":
+		return "取消任务"
+	case "verify":
+		return "核对结果"
+	case "refresh":
+		return "刷新状态"
+	case "retry":
+		return "原组合重试"
+	case "takeover":
+		return "跨底座接手"
+	case "report":
+		return "汇报进展"
+	case "complete":
+		return "确认完成"
+	case "view_segment":
+		return "查看分叉段"
+	case "takeover_segment":
+		return "接管分叉段"
+	case "release_segment":
+		return "交还控制权"
+	case "master_message":
+		return "直接留言"
+	case "steer_soft":
+		return "软插话引导"
+	case "steer_interrupt":
+		return "打断转向"
+	case "pause_segment":
+		return "暂停分叉段"
+	case "resume_segment":
+		return "恢复分叉段"
+	default:
+		return action
+	}
+}
+
+func maxIntKanban(a, b int) int {
+	if a >= b {
+		return a
+	}
+	return b
+}
