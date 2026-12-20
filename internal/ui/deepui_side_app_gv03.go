@@ -281,17 +281,31 @@ func (h *DeepViewSideAppHost) nowLocked() time.Time {
 	return time.Now()
 }
 
-func (h *DeepViewSideAppHost) handleViewLifecycle(event, viewID, appID string, _ uint64) {
+func (h *DeepViewSideAppHost) handleViewLifecycle(event, viewID, appID string, epoch uint64) {
 	if strings.TrimSpace(viewID) == "" && !IsDeepViewSideAppID(appID) {
 		return
 	}
 	switch event {
-	case "close", "closed", "crash", "render_process_gone", "origin_changed", "refresh", "navigate":
+	case "close", "closed", "crash", "render_process_gone", "origin_changed":
 		h.mu.Lock()
 		if sess, ok := h.sessionsByID[viewID]; ok && sess != nil && !sess.revoked {
 			sess.revoked = true
 			sess.channelToken = ""
 			h.metrics.RevokedCount++
+		}
+		h.mu.Unlock()
+	case "refresh", "navigate":
+		// RefreshApp renders HTML (registering the fresh session at the new NavEpoch)
+		// BEFORE emitting the lifecycle "refresh" event for the same ViewID. Only
+		// revoke sessions from strictly older generations so the newly registered
+		// post-refresh session remains live for edits while stale tokens fail closed.
+		h.mu.Lock()
+		if sess, ok := h.sessionsByID[viewID]; ok && sess != nil && !sess.revoked {
+			if epoch == 0 || sess.generation < epoch {
+				sess.revoked = true
+				sess.channelToken = ""
+				h.metrics.RevokedCount++
+			}
 		}
 		h.mu.Unlock()
 	}
