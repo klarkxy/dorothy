@@ -3,6 +3,7 @@ package ui
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"image"
@@ -54,6 +55,7 @@ func Run(bridge CoreBridge, opts RunOptions) error {
 	}
 
 	st := NewState(bridge)
+	registerMyGoSystemAppRPC(st)
 	registerMyGoKanbanRPC(st)
 	var quitting atomic.Bool
 	var trayActive atomic.Bool
@@ -236,6 +238,47 @@ func Run(bridge CoreBridge, opts RunOptions) error {
 	})
 
 	return app.Run()
+}
+
+var (
+	myGoSystemRPCOnce sync.Once
+	myGoSystemRPCMu   sync.RWMutex
+	myGoSystemRPCHost *State
+)
+
+type myGoSystemAppRPC struct{}
+
+// Dispatch is the single narrowly scoped Go RPC bound via mygo.BindAs("dorothySystem", ...)
+// for built-in system WebView App pages. It verifies that mygo.CallerPage(ctx) matches
+// the exact mounted built-in system WebView for the claimed view_id before forwarding
+// to SystemAppHost.HandleWebViewMessage (D86, V2-44).
+func (myGoSystemAppRPC) Dispatch(ctx context.Context, rawJSON string) (string, error) {
+	myGoSystemRPCMu.RLock()
+	st := myGoSystemRPCHost
+	myGoSystemRPCMu.RUnlock()
+	if st == nil {
+		return "", ErrViewChannelRevoked
+	}
+	var probe struct {
+		ViewID string `json:"view_id"`
+	}
+	if err := json.Unmarshal([]byte(rawJSON), &probe); err != nil || probe.ViewID == "" {
+		return "", ErrViewChannelRevoked
+	}
+	callerPage := mygo.CallerPage(ctx)
+	if !st.Sidebar().VerifyNativePageForView(probe.ViewID, callerPage) {
+		return "", ErrSystemAppOnly
+	}
+	return st.SystemApps().HandleWebViewMessage(ctx, rawJSON)
+}
+
+func registerMyGoSystemAppRPC(st *State) {
+	myGoSystemRPCMu.Lock()
+	myGoSystemRPCHost = st
+	myGoSystemRPCMu.Unlock()
+	myGoSystemRPCOnce.Do(func() {
+		mygo.BindAs("dorothySystem", myGoSystemAppRPC{})
+	})
 }
 
 func showReminderNotification(appTitle string, rem *model.Reminder, win *mygo.Window) {

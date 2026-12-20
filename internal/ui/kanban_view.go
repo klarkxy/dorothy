@@ -94,7 +94,7 @@ func RenderKanbanDocument(cards []KanbanCard, selectedTaskID string, filterDraft
   button.act:hover { border-color: %s; color: %s; }
 </style>
 </head>
-<body data-view-id="%s" data-nav-epoch="%d" data-origin="%s">%s
+<body data-offline="true" data-view-id="%s" data-nav-epoch="%d" data-origin="%s">%s
 <script>
 (function(){
   var textRequired = { steer_soft: true, steer_interrupt: true, master_message: true, report: true };

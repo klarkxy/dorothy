@@ -596,11 +596,11 @@ func detectKanbanGateway(bridge CoreBridge) KanbanCoreGateway {
 	if bridge == nil {
 		return nil
 	}
-	if gw, ok := bridge.(KanbanCoreGateway); ok {
-		return gw
-	}
 	if rb, ok := bridge.(*RemoteBridge); ok {
 		return NewRemoteKanbanGateway(rb)
+	}
+	if gw, ok := bridge.(KanbanCoreGateway); ok {
+		return gw
 	}
 	return nil
 }
