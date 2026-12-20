@@ -545,6 +545,25 @@ func (e *Engine) ReleaseSegment(caller model.CallerIdentity, req model.SegmentCo
 		restoredCtrl = "dot"
 	}
 
+	// P2-08 (V2-58): Handing a segment back to autonomous Dot control requires
+	// CallPurposeAutonomousTakeover without inheriting any one-shot manual grant.
+	if strings.EqualFold(restoredCtrl, "dot") {
+		if latestNode, _, rErr := e.store.ResolveSegmentOrRef(initialNode.SegmentID); rErr == nil {
+			initialNode = latestNode
+		}
+		cfg := e.getConfig()
+		relHarness := firstNonEmptyHarness(initialNode.ActualHarness, initialNode.Harness, cfg.Harness.Kind)
+		relModel := firstNonEmptyString(initialNode.ActualModel, initialNode.Model, cfg.Harness.Model)
+		relDec := e.EvaluateModelInvocation(string(relHarness), relModel, model.CallPurposeAutonomousTakeover, nil, initialNode.SegmentID, initialNode.TaskID, nil)
+		if !relDec.Allowed {
+			return model.SegmentControlResponse{}, &ActionExecError{
+				Status:  http.StatusForbidden,
+				Code:    relDec.Code,
+				Message: relDec.Reason,
+			}
+		}
+	}
+
 	br, node, task, err := e.store.ReleaseSegmentAtomic(initialNode.SegmentID, *req.ExpectedVersion, restoredCtrl, taskNote, caller.SourceLabel())
 	if err != nil {
 		return model.SegmentControlResponse{}, translateStorageError(err)
@@ -772,6 +791,15 @@ func (e *Engine) SealSegment(caller model.CallerIdentity, req model.SegmentSealR
 	handoffSource := strings.TrimSpace(req.HandoffSource)
 	if handoffSource != "model-cached" && handoffSource != "core-checkpoint" {
 		handoffSource = "core-checkpoint"
+	}
+	if handoffSource == "model-cached" {
+		cfg := e.getConfig()
+		segHarness := firstNonEmptyHarness(preNode.ActualHarness, preNode.Harness, cfg.Harness.Kind)
+		segModel := firstNonEmptyString(preNode.ActualModel, preNode.Model)
+		if !e.CanUseModelForHandoff(string(segHarness), segModel) {
+			handoffSource = "core-checkpoint"
+			summary = BuildCoreCheckpointSummary(model.SegmentState{}, &preNode, "model_revoked_or_unavailable")
+		}
 	}
 
 	handoff := model.SegmentHandoff{
