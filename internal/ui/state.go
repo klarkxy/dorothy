@@ -156,6 +156,10 @@ type State struct {
 	reminderFormError      string
 	magpieURLInput         string
 	settingsSaved          string
+	connectURLDraft        string
+	steeringForkID         string
+	steeringForkTitle      string
+	summaryCards           []SummaryCardTarget
 
 	// Window controls for frameless header
 	windowControls *WindowControls
