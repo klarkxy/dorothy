@@ -37,6 +37,7 @@ func (e *Engine) runSchedulerTick(ctx context.Context) {
 	now := e.now()
 	e.checkDueReminders(ctx, now)
 	e.checkDueReflexRules(ctx, now)
+	e.checkDueWaitTickets(ctx, now)
 	if e.caps != nil {
 		e.caps.ProcessDueWaitPolls(ctx, now)
 	}
@@ -373,8 +374,11 @@ func (e *Engine) finalizeReminderTriggerLocked(ctx context.Context, tr model.Rem
 }
 
 // reapIdleAgent closes the ACP subprocess after IdleReapMinutes of inactivity
-// while keeping SegmentState.ACPSessionID intact for D39 restoration (D19).
+// while keeping SegmentState.ACPSessionID intact for D39 restoration (D19),
+// and enforces P3-02 independent idle process residency limits across segment slots (D146).
 func (e *Engine) reapIdleAgent(now time.Time) {
+	e.ReapIdleSegmentSlots(now)
+
 	cfg := e.getConfig()
 	if cfg.IdleReapMinutes <= 0 || e.isBusy() {
 		return
@@ -412,7 +416,7 @@ func (e *Engine) reapIdleAgent(now time.Time) {
 
 func (e *Engine) checkPeriodicDream(now time.Time) {
 	cfg := e.getConfig()
-	if !cfg.Dream.Enabled || e.isBusy() {
+	if !cfg.Dream.Enabled || e.isBusy() || e.Concurrency().ShouldDeferDream() {
 		return
 	}
 	if e.dreamQueued.Load() {

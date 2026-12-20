@@ -6,6 +6,8 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"time"
 
 	"dorothy/internal/model"
@@ -219,7 +221,32 @@ func (e *Engine) turnWorkerLoop(ctx context.Context) {
 			if ctx.Err() != nil {
 				return
 			}
-			item, ok, err := e.store.ClaimNextInferenceStrictFIFO(isInferenceQueueItem)
+			mainSegID := ""
+			if e.store != nil {
+				if br, bOk, bErr := e.store.GetBranch("main"); bErr == nil && bOk && strings.TrimSpace(br.HeadSegmentID) != "" {
+					mainSegID = strings.TrimSpace(br.HeadSegmentID)
+				}
+			}
+			if mainSegID == "" {
+				mainSegID = e.currentSegmentID()
+			}
+			canRunBg := e.Concurrency().CanAdmitBackgroundForSegment(mainSegID, e.getConfig().Harness.Kind)
+			deferDream := e.Concurrency().ShouldDeferDream()
+			item, ok, err := e.store.ClaimNextInferenceStrictFIFO(func(it model.QueueItem) bool {
+				if !isInferenceQueueItem(it) {
+					return false
+				}
+				// Never let background-only inference follow-ups or deferred dreams
+				// head-of-line block master foreground messages or busy-loop when
+				// the target main segment or background slots are busy (D146, V3-02).
+				if it.Kind == model.QueueReminderFired && !canRunBg {
+					return false
+				}
+				if it.Kind == model.QueueDreamTick && deferDream {
+					return false
+				}
+				return true
+			})
 			if err != nil {
 				e.emitError(fmt.Sprintf("claim inference queue item: %v", err))
 				break
@@ -229,6 +256,46 @@ func (e *Engine) turnWorkerLoop(ctx context.Context) {
 			}
 
 			seq, seqErr := storage.ParseQueueSeq(item.ID)
+			if item.Kind == model.QueueMasterMessage {
+				// Run master turns so a D163 passive preemption demoting S1 -> background
+				// wakes turnWorkerLoop immediately to dispatch S2 on the reserved foreground slot,
+				// while normal non-preempted turns remain strictly FIFO (waiting on doneCh).
+				demotedCh := make(chan struct{})
+				doneCh := make(chan struct{})
+				var demoteOnce sync.Once
+				var waitDriver atomic.Bool
+				itemCtx := withTurnDemotedNotify(ctx, func() {
+					demoteOnce.Do(func() { close(demotedCh) })
+				})
+				e.wg.Add(1)
+				go func(it model.QueueItem, qSeq uint64, qSeqErr error) {
+					defer e.wg.Done()
+					defer close(doneCh)
+					procErr := e.processQueueItem(itemCtx, it)
+					if isWaitingDriverError(procErr) {
+						waitDriver.Store(true)
+						_, _ = e.store.ParkPendingMatching(isInferenceQueueItem, procErr.Error())
+					}
+					e.finalizeQueueItem(ctx, qSeq, qSeqErr, procErr)
+					if procErr == nil {
+						_, _ = e.store.ResumeWaitingQueueItems()
+					}
+				}(item, seq, seqErr)
+
+				select {
+				case <-doneCh:
+					if waitDriver.Load() {
+						break
+					}
+				case <-demotedCh:
+					// Demoted S1 continues to finish in its background goroutine; immediately
+					// loop to claim and run S2's foreground message on the reserved slot.
+				case <-ctx.Done():
+					return
+				}
+				continue
+			}
+
 			procErr := e.processQueueItem(ctx, item)
 			if isWaitingDriverError(procErr) {
 				// Park any remaining pending inference items BEFORE finalizing/parking
@@ -240,6 +307,13 @@ func (e *Engine) turnWorkerLoop(ctx context.Context) {
 
 			if isWaitingDriverError(procErr) {
 				break
+			}
+			if errors.Is(procErr, errBackgroundSlotDeferred) {
+				// Avoid tight re-claim loop if background/segment became busy right at dispatch;
+				// ConcurrencyManager.onSlotFreed wakes turnWorkerLoop on release.
+				if !e.Concurrency().CanAdmitBackgroundForSegment(mainSegID, e.getConfig().Harness.Kind) {
+					break
+				}
 			}
 			if procErr == nil {
 				// A previously parked item succeeded: resume any remaining parked
@@ -268,6 +342,10 @@ func (e *Engine) finalizeQueueItem(ctx context.Context, seq uint64, seqErr error
 			// requeue for the new driver without polluting QueueCancelled.
 			_ = e.store.RequeueItem(seq)
 			e.signalTurn()
+		case errors.Is(procErr, errBackgroundSlotDeferred):
+			// Background slot became saturated before dispatch: requeue cleanly without
+			// spinning; ConcurrencyManager.onSlotFreed signals turnWorkerLoop on release.
+			_ = e.store.RequeueItem(seq)
 		case errors.Is(procErr, ErrStaleTurnEpoch):
 			// Harness switched mid-turn after prompt dispatch: do not mark
 			// QueueCancelled (which is reserved for user withdrawal) so the

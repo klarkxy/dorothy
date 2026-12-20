@@ -16,8 +16,8 @@ import (
 )
 
 const (
-	handoffTimeout      = 45 * time.Second
-	cancelCallTimeout   = 5 * time.Second
+	handoffTimeout            = 45 * time.Second
+	cancelCallTimeout         = 5 * time.Second
 	maxSummaryLength          = 160
 	wakeupCognitionCap        = 30
 	turnDebounceRuneThreshold = 256
@@ -53,15 +53,118 @@ func (e *Engine) deliverTurn(ctx context.Context, triggerKind, msgID, text strin
 		return errQueueItemCancelled
 	}
 
-	e.acpMu.Lock()
-	defer e.acpMu.Unlock()
+	// P3-02 (D146, D163, V3-02):
+	//  - Foreground master turns acquire the reserved foreground slot (AllowQueue: true),
+	//    then lock e.acpMu so single-slot harness backpressure and cancellation stay observable.
+	//  - Non-master inference follow-ups (e.g. NeedsInference=true reminders) lock e.acpMu
+	//    FIRST and perform a non-blocking TurnSlotBackground acquisition (AllowQueue: false),
+	//    so they NEVER hold a background slot idle while blocked on e.acpMu AND NEVER hold
+	//    e.acpMu while waiting for a saturated background slot (requeueing cleanly until a
+	//    background slot frees up).
+	preCfg := e.getConfig()
+	preSegID := ""
+	if e.store != nil {
+		if br, ok, bErr := e.store.GetBranch("main"); bErr == nil && ok && strings.TrimSpace(br.HeadSegmentID) != "" {
+			preSegID = strings.TrimSpace(br.HeadSegmentID)
+		}
+	}
+	if preSegID == "" {
+		preSegID = e.currentSegmentID()
+	}
+	queueID := ""
+	if queueSeq != 0 {
+		queueID = fmt.Sprintf("queue:%d", queueSeq)
+	}
+
+	var turnLease *TurnLease
+	acpLocked := false
+	unlockACP := func() {
+		if acpLocked {
+			acpLocked = false
+			e.acpMu.Unlock()
+		}
+	}
+	if triggerKind == "master" {
+		lease, leaseErr := e.Concurrency().AcquireTurnSlot(ctx, TurnAcquireRequest{
+			QueueID:          queueID,
+			RefID:            strings.TrimSpace(msgID),
+			SegmentID:        preSegID,
+			BranchRef:        "main",
+			Harness:          preCfg.Harness.Kind,
+			SlotClass:        TurnSlotForeground,
+			WakeupRole:       model.WakeupRoleMaster,
+			EventSource:      "master",
+			Priority:         PriorityUrgent,
+			AllowQueue:       true,
+			FollowBranchHead: true,
+			OnQueued: func(_ QueuedTurnInfo) {
+				e.emitStatusChanged()
+			},
+		})
+		if leaseErr != nil {
+			if errors.Is(leaseErr, ErrTurnQueueCancelled) {
+				return errQueueItemCancelled
+			}
+			return leaseErr
+		}
+		turnLease = lease
+		if onDemoted := turnDemotedNotifyFromContext(ctx); onDemoted != nil {
+			turnLease.SetOnDemoted(onDemoted)
+		}
+		e.acpMu.Lock()
+		acpLocked = true
+	} else {
+		e.acpMu.Lock()
+		acpLocked = true
+
+		if queueSeq != 0 && e.isQueueItemCancelled(queueSeq) {
+			unlockACP()
+			return errQueueItemCancelled
+		}
+		lease, leaseErr := e.Concurrency().AcquireTurnSlot(ctx, TurnAcquireRequest{
+			QueueID:     queueID,
+			RefID:       strings.TrimSpace(msgID),
+			SegmentID:   preSegID,
+			BranchRef:   "main",
+			Harness:     preCfg.Harness.Kind,
+			SlotClass:   TurnSlotBackground,
+			WakeupRole:  model.WakeupRoleNonHuman,
+			EventSource: firstNonEmptyString(triggerKind, "reminder"),
+			Priority:    PriorityNormal,
+			AllowQueue:  false,
+		})
+		if leaseErr != nil {
+			unlockACP()
+			var capErr *CapacityQueuedError
+			if errors.As(leaseErr, &capErr) {
+				return errBackgroundSlotDeferred
+			}
+			if errors.Is(leaseErr, ErrTurnQueueCancelled) {
+				return errQueueItemCancelled
+			}
+			return leaseErr
+		}
+		turnLease = lease
+	}
+	leaseReleaseReason := ReleaseReasonError
+	defer func() {
+		wasDemoted := turnLease.DemotedFromForeground()
+		turnLease.Release(leaseReleaseReason)
+		if wasDemoted {
+			e.EnforceIdleResidentLimit()
+		}
+	}()
+	defer unlockACP()
+	turnStartTime := e.now()
+	var fgFirstRespRecorded bool
 
 	if queueSeq != 0 && e.isQueueItemCancelled(queueSeq) {
+		leaseReleaseReason = ReleaseReasonCancelled
 		return errQueueItemCancelled
 	}
 
-	e.setBusyState(true)
-	defer e.setBusyState(false)
+	turnToken := e.beginMainTurnBusy()
+	defer e.endMainTurnBusy(turnToken)
 
 	turnEpoch := e.driverEpoch.Load()
 	cfg := e.getConfig()
@@ -69,6 +172,9 @@ func (e *Engine) deliverTurn(ctx context.Context, triggerKind, msgID, text strin
 	if err != nil {
 		e.emitError(fmt.Sprintf("load segment state: %v", err))
 		return err
+	}
+	if seg.SegmentID != "" {
+		turnLease.SetSegmentID(seg.SegmentID)
 	}
 
 	now := e.now()
@@ -165,6 +271,13 @@ func (e *Engine) deliverTurn(ctx context.Context, triggerKind, msgID, text strin
 	if shouldRotate {
 		prevSegID := strings.TrimSpace(seg.SegmentID)
 		adoptingEmptyHead := prevSegID != "" && strings.TrimSpace(seg.ACPSessionID) == "" && seg.TurnCount == 0 && !seg.NeedsRotation
+		if !adoptingEmptyHead && prevSegID != "" && strings.TrimSpace(seg.ACPSessionID) == "" && e.store != nil {
+			if prevNode, okNode, nErr := e.store.GetSegmentNode(prevSegID); nErr == nil && okNode &&
+				!prevNode.IsTerminal() && prevNode.TurnCount == 0 && strings.TrimSpace(prevNode.ACPSessionID) == "" &&
+				prevNode.ForkTrigger == model.ForkTriggerPassivePreempt {
+				adoptingEmptyHead = true
+			}
+		}
 		handoff := seg.HandoffSummary
 		handoffSource := "core-checkpoint"
 		if e.acpClient != nil && e.acpClient.Alive() && seg.ACPSessionID != "" && seg.TurnCount > 0 {
@@ -309,6 +422,9 @@ func (e *Engine) deliverTurn(ctx context.Context, triggerKind, msgID, text strin
 		}
 		if prevSegID != "" && prevSegID != newSegID && e.auth != nil {
 			e.auth.SealSegment(prevSegID)
+		}
+		if newSegID != "" {
+			turnLease.SetSegmentID(newSegID)
 		}
 		// Sync Segment DAG + per-segment Markdown archives & broadcast branch head advance (D160, D162).
 		var prevHandoff *model.SegmentHandoff
@@ -496,6 +612,7 @@ func (e *Engine) deliverTurn(ctx context.Context, triggerKind, msgID, text strin
 	}
 
 	if queueSeq != 0 && e.isQueueItemCancelled(queueSeq) {
+		leaseReleaseReason = ReleaseReasonCancelled
 		return errQueueItemCancelled
 	}
 	if e.driverEpoch.Load() != turnEpoch {
@@ -530,14 +647,28 @@ func (e *Engine) deliverTurn(ctx context.Context, triggerKind, msgID, text strin
 		}
 	}
 
+	mySegID := strings.TrimSpace(seg.SegmentID)
+	mySessID := strings.TrimSpace(seg.ACPSessionID)
+	var segSlot *segmentSlot
+	slotLocked := false
+	if mySegID != "" {
+		segSlot = e.getOrCreateSlot(mySegID)
+		segSlot.mu.Lock()
+		slotLocked = true
+	}
+
 	turnCtx, turnCancel := context.WithCancel(ctx)
-	e.setActiveTurn(seg.ACPSessionID, msgID, turnEpoch, turnCancel)
-	e.setTurnPhase(model.TurnPhaseStreamingDebounce)
-	defer func() {
+	e.setActiveTurnIfOwned(turnToken, mySessID, msgID, turnEpoch, client, turnCancel)
+	e.setTurnPhaseIfOwned(turnToken, mySegID, model.TurnPhaseStreamingDebounce)
+	finishSlot := func() {
 		turnCancel()
-		e.setTurnPhase(model.TurnPhaseIdle)
-		e.clearActiveTurn()
-	}()
+		e.finishMainTurnSlot(turnToken, mySegID, client, turnLease)
+		if slotLocked && segSlot != nil {
+			slotLocked = false
+			segSlot.mu.Unlock()
+		}
+	}
+	defer finishSlot()
 
 	// Final TOCTOU barrier right before Prompt: if policy was revoked or driverEpoch
 	// bumped while NewSession/setup held acpMu (before turnCancel was registered),
@@ -614,7 +745,12 @@ func (e *Engine) deliverTurn(ctx context.Context, triggerKind, msgID, text strin
 		}
 	}
 
-	stopReason, promptErr := client.Prompt(turnCtx, seg.ACPSessionID, promptText, func(ev model.TurnEvent) {
+	// Release e.acpMu right before the blocking ACP Prompt while holding per-segment
+	// segSlot.mu so a D163 passive preemption moving S1 to background NEVER blocks a new
+	// foreground UI turn on S2 behind e.acpMu.
+	unlockACP()
+
+	stopReason, promptErr := client.Prompt(turnCtx, mySessID, promptText, func(ev model.TurnEvent) {
 		if e.driverEpoch.Load() != turnEpoch {
 			return
 		}
@@ -622,14 +758,19 @@ func (e *Engine) deliverTurn(ctx context.Context, triggerKind, msgID, text strin
 		nowUTC := e.now().UTC()
 		switch ev.Type {
 		case model.TurnEventTextDelta:
+			if !fgFirstRespRecorded && turnLease != nil && turnLease.Class() == TurnSlotForeground {
+				fgFirstRespRecorded = true
+				e.Concurrency().RecordForegroundFirstResponse(e.now().Sub(turnStartTime))
+			}
 			replyBuf.WriteString(ev.Text)
 			replyRunes += utf8.RuneCountInString(ev.Text)
 			if replyRunes >= turnDebounceRuneThreshold {
-				e.transitionTurnPhase(model.TurnPhaseStreamingDebounce, model.TurnPhaseConstructing)
+				e.transitionTurnPhaseIfOwned(turnToken, mySegID, model.TurnPhaseStreamingDebounce, model.TurnPhaseConstructing)
 			}
 			e.broadcast(model.Event{
 				Kind:      model.EventTurnDelta,
 				Timestamp: nowUTC,
+				SegmentID: mySegID,
 				Turn:      &evCopy,
 			})
 		case model.TurnEventThoughtDelta:
@@ -641,11 +782,12 @@ func (e *Engine) deliverTurn(ctx context.Context, triggerKind, msgID, text strin
 			e.broadcast(model.Event{
 				Kind:      model.EventTurnDelta,
 				Timestamp: nowUTC,
+				SegmentID: mySegID,
 				Turn:      &evCopy,
 			})
 		case model.TurnEventToolStart, model.TurnEventToolUpdate:
 			if ev.Type == model.TurnEventToolStart {
-				e.transitionTurnPhase(model.TurnPhaseStreamingDebounce, model.TurnPhaseConstructing)
+				e.transitionTurnPhaseIfOwned(turnToken, mySegID, model.TurnPhaseStreamingDebounce, model.TurnPhaseConstructing)
 			}
 			label := ev.ToolTitle
 			if label == "" {
@@ -656,10 +798,11 @@ func (e *Engine) deliverTurn(ctx context.Context, triggerKind, msgID, text strin
 			e.broadcast(model.Event{
 				Kind:      model.EventTurnTool,
 				Timestamp: nowUTC,
+				SegmentID: mySegID,
 				Turn:      &evCopy,
 			})
 		case model.TurnEventPermissionAutoAllowed:
-			e.transitionTurnPhase(model.TurnPhaseStreamingDebounce, model.TurnPhaseConstructing)
+			e.transitionTurnPhaseIfOwned(turnToken, mySegID, model.TurnPhaseStreamingDebounce, model.TurnPhaseConstructing)
 			label := ev.ToolTitle
 			if label == "" {
 				label = ev.ToolKind
@@ -668,12 +811,14 @@ func (e *Engine) deliverTurn(ctx context.Context, triggerKind, msgID, text strin
 			e.broadcast(model.Event{
 				Kind:      model.EventTurnTool,
 				Timestamp: nowUTC,
+				SegmentID: mySegID,
 				Turn:      &evCopy,
 			})
 		case model.TurnEventPlan:
 			e.broadcast(model.Event{
 				Kind:      model.EventTurnPlan,
 				Timestamp: nowUTC,
+				SegmentID: mySegID,
 				Turn:      &evCopy,
 			})
 		case model.TurnEventError:
@@ -685,7 +830,7 @@ func (e *Engine) deliverTurn(ctx context.Context, triggerKind, msgID, text strin
 		if intentKey != "" && e.store != nil {
 			_ = e.store.CancelWriteIntent(intentKey, "stale_driver_epoch")
 		}
-		_ = e.closeACPClientLocked()
+		_ = e.closeMainACPClientIfMatches(client)
 		return ErrStaleTurnEpoch
 	}
 
@@ -693,10 +838,16 @@ func (e *Engine) deliverTurn(ctx context.Context, triggerKind, msgID, text strin
 		if intentKey != "" && e.store != nil {
 			_ = e.store.CancelWriteIntent(intentKey, "withdrawn_by_master")
 		}
+		leaseReleaseReason = ReleaseReasonCancelled
 		return errQueueItemCancelled
 	}
 
 	if promptErr != nil {
+		if errors.Is(promptErr, context.Canceled) {
+			leaseReleaseReason = ReleaseReasonCancelled
+		} else if !client.Alive() {
+			leaseReleaseReason = ReleaseReasonProcessExit
+		}
 		if errors.Is(promptErr, context.Canceled) && ctx.Err() == nil {
 			if intentKey != "" && e.store != nil {
 				_ = e.store.CancelWriteIntent(intentKey, "cancelled_by_master")
@@ -708,6 +859,7 @@ func (e *Engine) deliverTurn(ctx context.Context, triggerKind, msgID, text strin
 			e.broadcast(model.Event{
 				Kind:      model.EventTurnDone,
 				Timestamp: e.now().UTC(),
+				SegmentID: mySegID,
 				Turn:      &doneEv,
 			})
 		} else if !errors.Is(promptErr, context.Canceled) && ctx.Err() == nil {
@@ -718,6 +870,9 @@ func (e *Engine) deliverTurn(ctx context.Context, triggerKind, msgID, text strin
 					cfg.Harness.Kind, avail, availReason, e.OtherAvailableHarnesses(string(cfg.Harness.Kind)))
 				_, _ = e.updateSegmentState(func(st *model.SegmentState) {
 					if st.DriverEpoch > turnEpoch {
+						return
+					}
+					if mySegID != "" && st.SegmentID != "" && st.SegmentID != mySegID {
 						return
 					}
 					st.WaitingReason = waitMsg
@@ -736,11 +891,12 @@ func (e *Engine) deliverTurn(ctx context.Context, triggerKind, msgID, text strin
 					Speaker:   model.SpeakerSystem,
 					Kind:      model.MessageKindError,
 					Text:      promptErr.Error(),
-					SegmentID: seg.SegmentID,
+					SegmentID: mySegID,
 				}); appendErr == nil {
 					e.broadcast(model.Event{
 						Kind:      model.EventMessageAdded,
 						Timestamp: e.now().UTC(),
+						SegmentID: mySegID,
 						Message:   &errMsg,
 					})
 				}
@@ -755,13 +911,14 @@ func (e *Engine) deliverTurn(ctx context.Context, triggerKind, msgID, text strin
 		if intentKey != "" && e.store != nil {
 			_ = e.store.CancelWriteIntent(intentKey, "stale_driver_epoch")
 		}
-		_ = e.closeACPClientLocked()
+		_ = e.closeMainACPClientIfMatches(client)
 		return ErrStaleTurnEpoch
 	}
 	if queueSeq != 0 && e.isQueueItemCancelled(queueSeq) {
 		if intentKey != "" && e.store != nil {
 			_ = e.store.CancelWriteIntent(intentKey, "withdrawn_by_master")
 		}
+		leaseReleaseReason = ReleaseReasonCancelled
 		return errQueueItemCancelled
 	}
 
@@ -773,6 +930,7 @@ func (e *Engine) deliverTurn(ctx context.Context, triggerKind, msgID, text strin
 	e.broadcast(model.Event{
 		Kind:      model.EventTurnDone,
 		Timestamp: doneTime,
+		SegmentID: mySegID,
 		Turn:      &doneEv,
 	})
 
@@ -782,7 +940,7 @@ func (e *Engine) deliverTurn(ctx context.Context, triggerKind, msgID, text strin
 	thoughtSeconds := computeThoughtSeconds(thoughtText, thoughtStart, thoughtEnd)
 	steps := finalizeToolSteps(toolOrder, toolSteps, doneTime)
 
-	e.setTurnPhase(model.TurnPhaseConfirming)
+	e.setTurnPhaseIfOwned(turnToken, mySegID, model.TurnPhaseConfirming)
 	var dotMsg model.HistoryMessage
 	if replyText != "" {
 		replyTo := ""
@@ -792,7 +950,7 @@ func (e *Engine) deliverTurn(ctx context.Context, triggerKind, msgID, text strin
 		dotMsg, err = e.history.AppendMessage(model.HistoryMessage{
 			Speaker:        model.SpeakerDot,
 			Text:           replyText,
-			SegmentID:      seg.SegmentID,
+			SegmentID:      mySegID,
 			ResultSummary:  resultSummary,
 			Thought:        thoughtText,
 			ThoughtSeconds: thoughtSeconds,
@@ -803,11 +961,6 @@ func (e *Engine) deliverTurn(ctx context.Context, triggerKind, msgID, text strin
 			e.emitError(fmt.Sprintf("append dot reply: %v", err))
 			return err
 		}
-		e.broadcast(model.Event{
-			Kind:      model.EventMessageAdded,
-			Timestamp: doneTime,
-			Message:   &dotMsg,
-		})
 	}
 
 	// Clear pending dream agreement notes once delivered in a fresh wakeup turn.
@@ -815,10 +968,9 @@ func (e *Engine) deliverTurn(ctx context.Context, triggerKind, msgID, text strin
 		e.clearPendingAgreementNotes(consumedPendingNotes)
 	}
 
-	// afterTurn update: read-modify-write under segMu so concurrent NeedsRotation
-	// flags from UI memory edits or dream updates are preserved. Reuse doneTime
-	// captured before broadcasting EventMessageAdded so idle reaper timestamps
-	// are deterministic even if subscribers advance a fake clock upon receipt.
+	// afterTurn update: fence writes by mySegID so a demoted background S1 completing
+	// after main switched to S2 NEVER mutates S2's SegmentState or S2's checkpoint, and
+	// instead persists completion metadata & checkpoint onto S1 itself (D146, D163).
 	turnTokens := persona.EstimateTokens(promptText) + persona.EstimateTokens(replyText)
 	lastMsgID := dotMsg.ID
 	if lastMsgID == "" {
@@ -828,39 +980,75 @@ func (e *Engine) deliverTurn(ctx context.Context, triggerKind, msgID, text strin
 		_ = e.store.ConfirmWriteIntent(intentKey, lastMsgID)
 	}
 
-	updatedSeg, err := e.updateSegmentState(func(st *model.SegmentState) {
-		if st.DriverEpoch > turnEpoch {
-			return
-		}
-		st.TurnCount++
-		st.EstimatedTokens += turnTokens
-		st.LastReplyAt = doneTime
-		st.TurnPhase = model.TurnPhaseIdle
-		if lastMsgID != "" {
-			st.LastHistoryMsgID = lastMsgID
-			st.LastConfirmedMsgID = lastMsgID
-		}
-		if cfg.Rotation.MaxTokens > 0 && st.EstimatedTokens >= cfg.Rotation.MaxTokens {
-			st.NeedsRotation = true
-			if st.RotationReason == "" {
-				st.RotationReason = "max_tokens"
+	demotedToBG := turnLease != nil && turnLease.DemotedFromForeground()
+	staleEpoch := false
+	var updatedSeg model.SegmentState
+	if !demotedToBG {
+		updatedSeg, err = e.updateSegmentState(func(st *model.SegmentState) {
+			if st.DriverEpoch > turnEpoch {
+				staleEpoch = true
+				return
 			}
-		}
-		if cfg.Rotation.MaxTurns > 0 && st.TurnCount >= cfg.Rotation.MaxTurns {
-			st.NeedsRotation = true
-			if st.RotationReason == "" {
-				st.RotationReason = "max_turns"
+			if mySegID != "" && st.SegmentID != "" && st.SegmentID != mySegID {
+				demotedToBG = true
+				return
 			}
+			st.TurnCount++
+			st.EstimatedTokens += turnTokens
+			st.LastReplyAt = doneTime
+			st.TurnPhase = model.TurnPhaseIdle
+			if lastMsgID != "" {
+				st.LastHistoryMsgID = lastMsgID
+				st.LastConfirmedMsgID = lastMsgID
+			}
+			if cfg.Rotation.MaxTokens > 0 && st.EstimatedTokens >= cfg.Rotation.MaxTokens {
+				st.NeedsRotation = true
+				if st.RotationReason == "" {
+					st.RotationReason = "max_tokens"
+				}
+			}
+			if cfg.Rotation.MaxTurns > 0 && st.TurnCount >= cfg.Rotation.MaxTurns {
+				st.NeedsRotation = true
+				if st.RotationReason == "" {
+					st.RotationReason = "max_turns"
+				}
+			}
+		})
+		if err != nil {
+			e.emitError(fmt.Sprintf("update segment state after turn: %v", err))
+			return err
 		}
-	})
-	if err != nil {
-		e.emitError(fmt.Sprintf("update segment state after turn: %v", err))
-		return err
 	}
-	if e.store != nil && updatedSeg.SegmentID != "" {
-		_, _ = e.store.UpdateSegmentCheckpointAtomic(updatedSeg.SegmentID, model.SegmentCheckpoint{
+	if demotedToBG {
+		if e.store != nil && mySegID != "" {
+			var segBranch string
+			if sNode, okNode, nErr := e.store.GetSegmentNode(mySegID); nErr == nil && okNode {
+				segBranch = sNode.Ref
+				if replyText != "" && e.segDocs != nil && !sNode.IsTerminal() {
+					_, _ = e.segDocs.AppendSegmentMessage(sNode, dotMsg)
+				}
+			}
+			estTokens := turnTokens
+			if updatedNode, rErr := e.store.RecordSegmentMessageMetaAtomic(mySegID, lastMsgID, true, turnTokens, ""); rErr == nil && updatedNode.EstimatedTokens > 0 {
+				estTokens = updatedNode.EstimatedTokens
+			}
+			_, _ = e.store.UpdateSegmentCheckpointAtomic(mySegID, model.SegmentCheckpoint{
+				BranchRef:          firstNonEmptyString(segBranch, "main"),
+				SegmentID:          mySegID,
+				LastConfirmedMsgID: lastMsgID,
+				EstimatedTokens:    estTokens,
+				AgreementVersion:   e.store.AgreementVersion(),
+				WorkspaceDir:       cfg.WorkspaceDir,
+				CacheState:         "warm",
+				LastRequestAt:      doneTime,
+				ToolSummaries:      toolsRun,
+				UpdatedAt:          doneTime,
+			})
+		}
+	} else if !staleEpoch && e.store != nil && mySegID != "" {
+		_, _ = e.store.UpdateSegmentCheckpointAtomic(mySegID, model.SegmentCheckpoint{
 			BranchRef:          "main",
-			SegmentID:          updatedSeg.SegmentID,
+			SegmentID:          mySegID,
 			LastConfirmedMsgID: lastMsgID,
 			EstimatedTokens:    updatedSeg.EstimatedTokens,
 			AgreementVersion:   e.store.AgreementVersion(),
@@ -872,6 +1060,24 @@ func (e *Engine) deliverTurn(ctx context.Context, triggerKind, msgID, text strin
 		})
 	}
 
+	if !fgFirstRespRecorded && turnLease != nil && turnLease.Class() == TurnSlotForeground {
+		e.Concurrency().RecordForegroundFirstResponse(e.now().Sub(turnStartTime))
+	}
+	leaseReleaseReason = ReleaseReasonSuccess
+	// Release per-segment lock, busy state, and concurrency lease BEFORE broadcasting
+	// EventMessageAdded so callers waking on EventMessageAdded (e.g. immediate TriggerDream
+	// or Snapshot checks) observe settled post-turn state and zero active-turn race window.
+	finishSlot()
+	e.endMainTurnBusy(turnToken)
+	turnLease.Release(leaseReleaseReason)
+	if replyText != "" {
+		e.broadcast(model.Event{
+			Kind:      model.EventMessageAdded,
+			Timestamp: doneTime,
+			SegmentID: mySegID,
+			Message:   &dotMsg,
+		})
+	}
 	e.setLastError("")
 	e.emitStatusChanged()
 	return nil
@@ -907,6 +1113,11 @@ func (e *Engine) RotateNow(ctx context.Context, reason string, force bool) (mode
 	seg, err := e.store.GetSegmentState()
 	if err != nil {
 		return model.SegmentState{}, err
+	}
+	if seg.SegmentID != "" {
+		rotSlot := e.getOrCreateSlot(seg.SegmentID)
+		rotSlot.mu.Lock()
+		defer rotSlot.mu.Unlock()
 	}
 
 	cfg := e.getConfig()
@@ -1065,7 +1276,28 @@ func (e *Engine) closeACPClientLocked() error {
 	return client.Close()
 }
 
+// closeMainACPClientIfMatches closes client safely without holding e.acpMu across Prompt:
+// if client is still Engine's current main e.acpClient, it closes via closeACPClientLocked;
+// if client was already detached into a demoted background segmentSlot, it closes only client
+// so a newly forked foreground main turn's e.acpClient is untouched.
+func (e *Engine) closeMainACPClientIfMatches(client acpclient.SessionRunner) error {
+	if client == nil {
+		return nil
+	}
+	e.acpMu.Lock()
+	if e.acpClient == client {
+		err := e.closeACPClientLocked()
+		e.acpMu.Unlock()
+		return err
+	}
+	e.acpMu.Unlock()
+	return client.Close()
+}
+
 func (e *Engine) cancelCurrentTurn() {
+	if e.concurrency != nil {
+		e.concurrency.CancelQueuedForeground()
+	}
 	e.turnMu.RLock()
 	cancelFn := e.turnCancel
 	client := e.activeClient
@@ -1103,6 +1335,158 @@ func (e *Engine) cancelTurnForOlderEpoch(minEpoch uint64) {
 		cCtx, cancel := context.WithTimeout(context.Background(), cancelCallTimeout)
 		_ = client.Cancel(cCtx, sid)
 		cancel()
+	}
+}
+
+func (e *Engine) beginMainTurnBusy() uint64 {
+	tok := e.turnTokenSeq.Add(1)
+	e.turnMu.Lock()
+	e.busy = true
+	e.activeTurnToken = tok
+	e.turnMu.Unlock()
+	e.emitStatusChanged()
+	return tok
+}
+
+func (e *Engine) endMainTurnBusy(token uint64) {
+	e.turnMu.Lock()
+	if e.activeTurnToken != token {
+		e.turnMu.Unlock()
+		return
+	}
+	e.busy = false
+	e.turnPhase = model.TurnPhaseIdle
+	e.activeSessionID = ""
+	e.activeMsgID = ""
+	e.activeTurnEpoch = 0
+	e.activeTurnToken = 0
+	e.turnCancel = nil
+	e.turnMu.Unlock()
+	e.emitStatusChanged()
+}
+
+func (e *Engine) setActiveTurnIfOwned(token uint64, sessionID, msgID string, epoch uint64, client acpclient.SessionRunner, cancel context.CancelFunc) {
+	e.turnMu.Lock()
+	if e.activeTurnToken == token {
+		e.activeClient = client
+		e.activeSessionID = sessionID
+		e.activeMsgID = msgID
+		e.activeTurnEpoch = epoch
+		e.turnCancel = cancel
+	}
+	e.turnMu.Unlock()
+}
+
+func (e *Engine) setTurnPhaseIfOwned(token uint64, segID string, phase model.TurnPhase) {
+	e.turnMu.Lock()
+	owned := e.activeTurnToken == token
+	var changed bool
+	if owned {
+		changed = e.turnPhase != phase
+		e.turnPhase = phase
+	}
+	e.turnMu.Unlock()
+	if owned {
+		if changed {
+			if e.store != nil {
+				_, _ = e.updateSegmentState(func(st *model.SegmentState) {
+					if segID != "" && st.SegmentID != "" && st.SegmentID != segID {
+						return
+					}
+					st.TurnPhase = phase
+				})
+			}
+			e.emitStatusChanged()
+		}
+		return
+	}
+	if segID != "" {
+		e.slotsMu.RLock()
+		slot := e.slots[segID]
+		e.slotsMu.RUnlock()
+		if slot != nil {
+			slot.stateMu.Lock()
+			if slot.inFlight {
+				slot.turnPhase = phase
+			}
+			slot.stateMu.Unlock()
+		}
+	}
+}
+
+func (e *Engine) transitionTurnPhaseIfOwned(token uint64, segID string, from, to model.TurnPhase) bool {
+	e.turnMu.Lock()
+	owned := e.activeTurnToken == token
+	if owned {
+		if e.turnPhase != from {
+			e.turnMu.Unlock()
+			return false
+		}
+		e.turnPhase = to
+		e.turnMu.Unlock()
+		if e.store != nil {
+			_, _ = e.updateSegmentState(func(st *model.SegmentState) {
+				if segID != "" && st.SegmentID != "" && st.SegmentID != segID {
+					return
+				}
+				st.TurnPhase = to
+			})
+		}
+		e.emitStatusChanged()
+		return true
+	}
+	e.turnMu.Unlock()
+	if segID != "" {
+		e.slotsMu.RLock()
+		slot := e.slots[segID]
+		e.slotsMu.RUnlock()
+		if slot != nil {
+			slot.stateMu.Lock()
+			if slot.inFlight && slot.turnPhase == from {
+				slot.turnPhase = to
+				slot.stateMu.Unlock()
+				return true
+			}
+			slot.stateMu.Unlock()
+		}
+	}
+	return false
+}
+
+func (e *Engine) finishMainTurnSlot(token uint64, segID string, client acpclient.SessionRunner, lease *TurnLease) {
+	e.turnMu.Lock()
+	owned := e.activeTurnToken == token
+	if owned {
+		e.turnPhase = model.TurnPhaseIdle
+		e.activeSessionID = ""
+		e.activeMsgID = ""
+		e.activeTurnEpoch = 0
+		e.turnCancel = nil
+	}
+	e.turnMu.Unlock()
+	if owned && e.store != nil {
+		_, _ = e.updateSegmentState(func(st *model.SegmentState) {
+			if segID != "" && st.SegmentID != "" && st.SegmentID != segID {
+				return
+			}
+			st.TurnPhase = model.TurnPhaseIdle
+		})
+	}
+	if segID != "" {
+		e.slotsMu.RLock()
+		slot := e.slots[segID]
+		e.slotsMu.RUnlock()
+		if slot != nil {
+			slot.stateMu.Lock()
+			if (client != nil && slot.acpClient == client) || (lease != nil && slot.activeLease == lease) {
+				slot.inFlight = false
+				slot.turnPhase = model.TurnPhaseIdle
+				slot.turnCancel = nil
+				slot.activeLease = nil
+				slot.lastActiveAt = e.now().UTC()
+			}
+			slot.stateMu.Unlock()
+		}
 	}
 }
 
