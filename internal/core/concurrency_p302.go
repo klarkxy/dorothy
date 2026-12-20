@@ -84,6 +84,7 @@ const (
 	ReleaseReasonError       LeaseReleaseReason = "error"
 	ReleaseReasonCancelled   LeaseReleaseReason = "cancelled"
 	ReleaseReasonProcessExit LeaseReleaseReason = "process_exit"
+	ReleaseReasonYielded     LeaseReleaseReason = "yielded"
 )
 
 // CapacityQueuedError is returned when AllowQueue is false and no slot is immediately available.
@@ -237,6 +238,7 @@ type ConcurrencyMetrics struct {
 	ReleasedByError           uint64    `json:"released_by_error"`
 	ReleasedByCancelled       uint64    `json:"released_by_cancelled"`
 	ReleasedByProcessExit     uint64    `json:"released_by_process_exit"`
+	ReleasedByYield           uint64    `json:"released_by_yield"`
 	QueuedCancelledBeforeRun  uint64    `json:"queued_cancelled_before_run"`
 	ForegroundDemotions       uint64    `json:"foreground_demotions"`
 	DreamDeferredCount        uint64    `json:"dream_deferred_count"`
@@ -1165,6 +1167,8 @@ func (cm *ConcurrencyManager) releaseLease(lease *TurnLease, reason LeaseRelease
 		cm.metrics.ReleasedByCancelled++
 	case ReleaseReasonProcessExit:
 		cm.metrics.ReleasedByProcessExit++
+	case ReleaseReasonYielded:
+		cm.metrics.ReleasedByYield++
 	}
 	cm.metrics.LastUpdatedAt = cm.now()
 	var cb func()
@@ -2087,6 +2091,9 @@ func (e *Engine) acquireLeaseForSegmentTurn(
 func classifyTurnReleaseReason(e *Engine, segmentID string, ctx context.Context, runErr error) LeaseReleaseReason {
 	if runErr == nil {
 		return ReleaseReasonSuccess
+	}
+	if errors.Is(runErr, ErrTurnYielded) {
+		return ReleaseReasonYielded
 	}
 	if errors.Is(runErr, context.Canceled) || errors.Is(runErr, ErrTurnQueueCancelled) || (ctx != nil && errors.Is(ctx.Err(), context.Canceled)) {
 		return ReleaseReasonCancelled
