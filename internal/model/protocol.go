@@ -268,16 +268,22 @@ type ReminderAddRequest struct {
 
 // BrowserActionRequest is the HTTP body for POST /v1/browser/action.
 type BrowserActionRequest struct {
-	Action   string `json:"action"`
-	URL      string `json:"url,omitempty"`
-	Target   string `json:"target,omitempty"`
-	Text     string `json:"text,omitempty"`
-	Key      string `json:"key,omitempty"`
-	Submit   bool   `json:"submit,omitempty"`
-	OutPath  string `json:"out_path,omitempty"`
-	FullPage bool   `json:"full_page,omitempty"`
-	Scale    string `json:"scale,omitempty"`
-	Script   string `json:"script,omitempty"`
+	Action           string `json:"action"`
+	URL              string `json:"url,omitempty"`
+	Target           string `json:"target,omitempty"`
+	Text             string `json:"text,omitempty"`
+	Key              string `json:"key,omitempty"`
+	Submit           bool   `json:"submit,omitempty"`
+	OutPath          string `json:"out_path,omitempty"`
+	FullPage         bool   `json:"full_page,omitempty"`
+	Scale            string `json:"scale,omitempty"`
+	Script           string `json:"script,omitempty"`
+	TabID            string `json:"tab_id,omitempty"`
+	ExpectedVersion  uint64 `json:"expected_version,omitempty"`
+	ExpectedOrigin   string `json:"expected_origin,omitempty"`
+	RequestID        string `json:"request_id,omitempty"`
+	ViewID           string `json:"view_id,omitempty"`
+	CallerController string `json:"caller_controller,omitempty"`
 }
 
 // BrowserActionResponse is returned by POST /v1/browser/action.
@@ -289,6 +295,14 @@ type BrowserActionResponse struct {
 	Content        string `json:"content,omitempty"`
 	ScreenshotPath string `json:"screenshot_path,omitempty"`
 	Wrapped        bool   `json:"wrapped,omitempty"`
+	TabID          string `json:"tab_id,omitempty"`
+	Origin         string `json:"origin,omitempty"`
+	Controller     string `json:"controller,omitempty"`
+	ControlVersion uint64 `json:"control_version,omitempty"`
+	NavEpoch       uint64 `json:"nav_epoch,omitempty"`
+	OutcomeUnknown bool   `json:"outcome_unknown,omitempty"`
+	NeedsReadback  bool   `json:"needs_readback,omitempty"`
+	ErrorCode      string `json:"error_code,omitempty"`
 }
 
 // StatusResponse is returned by GET /v1/status.

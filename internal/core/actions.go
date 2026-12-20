@@ -1295,10 +1295,31 @@ func (e *Engine) executeAuthorizedAction(
 		if e.browser == nil {
 			return model.ActionInvokeResponse{}, &ActionExecError{Status: http.StatusServiceUnavailable, Code: "browser_unavailable", Message: "browser controller is not configured"}
 		}
+		if caller.Kind != model.CallerOwnerClient {
+			if strings.EqualFold(strings.TrimSpace(in.CallerController), "master") {
+				return model.ActionInvokeResponse{}, &ActionExecError{
+					Status:  http.StatusForbidden,
+					Code:    "identity_spoof_rejected",
+					Message: fmt.Sprintf("caller %q cannot claim master browser control", caller.SourceLabel()),
+				}
+			}
+			in.CallerController = "dot"
+		}
 		resp, err := e.browser.Execute(ctx, in)
 		e.emitStatusChanged()
 		if err != nil {
-			return model.ActionInvokeResponse{}, &ActionExecError{Status: http.StatusBadRequest, Code: "browser_error", Message: err.Error()}
+			code := "browser_error"
+			status := http.StatusBadRequest
+			if resp.ErrorCode != "" {
+				code = resp.ErrorCode
+				switch code {
+				case "master_in_control", "view_unbound":
+					status = http.StatusForbidden
+				case "control_version_conflict", "tab_mismatch", "origin_mismatch", "outcome_unknown_needs_readback", "readback_required", "duplicate_request_id":
+					status = http.StatusConflict
+				}
+			}
+			return model.ActionInvokeResponse{}, &ActionExecError{Status: status, Code: code, Message: err.Error()}
 		}
 		return model.ActionInvokeResponse{ID: req.ID, Action: req.Action, Source: source, Changed: true, Data: resp}, nil
 
