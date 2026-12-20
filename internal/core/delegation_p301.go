@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 
@@ -51,6 +52,7 @@ type TaskDelegationRequest struct {
 // separately from TaskID, AttemptID, BranchRef, and SegmentID (P3-01 step 2).
 type DriverProcessSlotInfo struct {
 	SlotID              string                 `json:"slot_id"`
+	PID                 int                    `json:"pid,omitempty"` // 0 for in-memory mock ACP drivers; populated for real stdio subprocesses
 	SegmentID           string                 `json:"segment_id"`
 	AttemptID           string                 `json:"attempt_id,omitempty"`
 	ACPSessionID        string                 `json:"acp_session_id,omitempty"`
@@ -355,6 +357,7 @@ func (e *Engine) DelegateTaskFork(
 	// Resolve or create isolated workspace directory binding (only after caller scope authorization).
 	wsID := strings.TrimSpace(req.WorkspaceID)
 	wsDir := strings.TrimSpace(req.WorkspaceDir)
+	isUnrestricted := e.callerAllowsWorkspace(caller, "__unrestricted_probe__")
 	if wsID != "" && !e.callerAllowsWorkspace(caller, wsID) {
 		return TaskDelegationResult{}, &ActionExecError{
 			Status:  http.StatusForbidden,
@@ -362,11 +365,39 @@ func (e *Engine) DelegateTaskFork(
 			Message: fmt.Sprintf("target workspace %q is outside caller scope", wsID),
 		}
 	}
-	if wsDir != "" && wsID == "" && !e.callerAllowsWorkspace(caller, "__unrestricted_probe__") {
+	if wsDir != "" && wsID == "" && !isUnrestricted {
 		return TaskDelegationResult{}, &ActionExecError{
 			Status:  http.StatusForbidden,
 			Code:    "workspace_out_of_scope",
 			Message: "workspace-restricted caller cannot bind arbitrary workspace_dir",
+		}
+	}
+	if wsID != "" {
+		ws, found, wErr := e.store.GetWorkspace(wsID)
+		if wErr != nil {
+			return TaskDelegationResult{}, translateStorageError(wErr)
+		}
+		if !found && !isUnrestricted {
+			return TaskDelegationResult{}, &ActionExecError{
+				Status:  http.StatusForbidden,
+				Code:    "workspace_out_of_scope",
+				Message: fmt.Sprintf("workspace %q is not registered in caller scope", wsID),
+			}
+		}
+		if found && strings.TrimSpace(ws.RootPath) != "" {
+			if wsDir != "" {
+				verifiedDir, ok := isPathWithinWorkspaceRoot(ws.RootPath, wsDir)
+				if !ok {
+					return TaskDelegationResult{}, &ActionExecError{
+						Status:  http.StatusForbidden,
+						Code:    "workspace_out_of_scope",
+						Message: fmt.Sprintf("workspace_dir %q lies outside registered root %q for workspace %q", wsDir, ws.RootPath, wsID),
+					}
+				}
+				wsDir = verifiedDir
+			} else {
+				wsDir = ws.RootPath
+			}
 		}
 	}
 	if wsDir != "" {
@@ -389,10 +420,6 @@ func (e *Engine) DelegateTaskFork(
 			wsDir = ws.RootPath
 		} else if abs, absErr := filepath.Abs(wsDir); absErr == nil {
 			wsDir = filepath.Clean(abs)
-		}
-	} else if wsID != "" {
-		if ws, found, wErr := e.store.GetWorkspace(wsID); wErr == nil && found {
-			wsDir = ws.RootPath
 		}
 	}
 	if wsID == "" {
@@ -512,6 +539,11 @@ func (e *Engine) DelegateTaskFork(
 		return recordWaiting(waitCode, preDec.Reason)
 	}
 
+	// Ensure AuthRegistry's nextAttempt counter is ahead of all persisted att-* IDs so
+	// childGrant.AttemptID can be reused directly as the authoritative TaskAttempt.ID without
+	// colliding after Core restarts.
+	e.syncAuthAttemptSeqFromStore()
+
 	// Capture rollback snapshot before launching the isolated ACP child driver.
 	prevBr, prevBrExisted, _ := e.store.GetBranch(model.NormalizeBranchRef(branchRef))
 	prevTask := task
@@ -527,6 +559,9 @@ func (e *Engine) DelegateTaskFork(
 	childBr := forkRes.Fork.Branch
 	childGrant := forkRes.Grant
 
+	// Apply explicit requested effort on the forked ACP session when supported.
+	reqEffort := strings.TrimSpace(req.Effort)
+
 	// Post-launch Gate 3: Verify ACTUAL reported model & login environment fingerprint before
 	// registering the attempt or accepting any turn (catches silent fallback / combination changes).
 	slotInfo, _ := e.InspectDriverSlot(childNode.SegmentID)
@@ -540,6 +575,11 @@ func (e *Engine) DelegateTaskFork(
 		c := childSlot.acpClient
 		childSlot.stateMu.RUnlock()
 		if c != nil {
+			if reqEffort != "" {
+				if setter, ok := c.(acpclient.EffortSetter); ok {
+					_ = setter.SetEffort(ctx, forkRes.ACPSessionID, reqEffort)
+				}
+			}
 			if mp, ok := c.(acpclient.SessionMetadataProvider); ok {
 				hasMeta = true
 				meta := mp.SessionMetadata()
@@ -589,13 +629,15 @@ func (e *Engine) DelegateTaskFork(
 		childNode = savedNode
 	}
 
-	// Separately register the authoritative TaskAttempt bound to TaskID, SegmentID, BranchRef, Harness, Model, WorktreePath.
+	// Separately register the authoritative TaskAttempt bound to TaskID, SegmentID, BranchRef, Harness, Model, WorktreePath,
+	// reusing childGrant.AttemptID so TaskAttempt.ID, Task.ActiveAttemptID, Grant.AttemptID, and DriverSlot.AttemptID are strictly identical.
 	if loginFP == "" {
 		if pol, ok := e.GetHarnessPolicy(string(targetHarness)); ok {
 			loginFP = strings.TrimSpace(pol.LoginEnvFingerprint)
 		}
 	}
 	updatedTask, att, aErr := e.store.CreateTaskAttemptAtomic(task.ID, model.TaskAttempt{
+		ID:                  childGrant.AttemptID,
 		SegmentID:           childNode.SegmentID,
 		ParentSegmentID:     parentNode.SegmentID,
 		BranchRef:           childBr.Ref,
@@ -1001,6 +1043,9 @@ func (e *Engine) InspectTaskDelegation(
 		reg.AttemptID = activeAtt.ID
 		reg.AttemptEpoch = activeAtt.Epoch
 	}
+	if reg.DriverSlot.AttemptID == "" && reg.AttemptID != "" {
+		reg.DriverSlot.AttemptID = reg.AttemptID
+	}
 
 	task.AvailableActions = model.ComputeTaskAvailableActions(task)
 	return DelegationReconnectSnapshot{
@@ -1317,4 +1362,75 @@ func firstNonNilConstraints(a, b *model.ModelInvocationConstraints) *model.Model
 		return a
 	}
 	return b
+}
+
+// isPathWithinWorkspaceRoot validates that candidatePath resolves to rootPath itself or
+// a descendant strictly inside rootPath (resolving symlinks on existing ancestors so
+// intermediate symlink escapes are caught before os.MkdirAll).
+func isPathWithinWorkspaceRoot(rootPath, candidatePath string) (string, bool) {
+	canonRoot, err := storage.CanonicalWorkspacePath(rootPath)
+	if err != nil {
+		return "", false
+	}
+	absCand, err := filepath.Abs(filepath.Clean(strings.TrimSpace(candidatePath)))
+	if err != nil {
+		return "", false
+	}
+	resolvedCand := resolvePathWithExistingAncestorSymlinks(absCand)
+	rel, err := filepath.Rel(canonRoot, resolvedCand)
+	if err != nil {
+		return "", false
+	}
+	if rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) || filepath.IsAbs(rel) {
+		return "", false
+	}
+	return resolvedCand, true
+}
+
+func resolvePathWithExistingAncestorSymlinks(absPath string) string {
+	cur := filepath.Clean(absPath)
+	var tail []string
+	for {
+		if resolved, err := filepath.EvalSymlinks(cur); err == nil && resolved != "" {
+			if len(tail) == 0 {
+				return filepath.Clean(resolved)
+			}
+			slices.Reverse(tail)
+			parts := append([]string{filepath.Clean(resolved)}, tail...)
+			return filepath.Clean(filepath.Join(parts...))
+		}
+		parent := filepath.Dir(cur)
+		if parent == cur {
+			return filepath.Clean(absPath)
+		}
+		tail = append(tail, filepath.Base(cur))
+		cur = parent
+	}
+}
+
+func (e *Engine) syncAuthAttemptSeqFromStore() {
+	if e.auth == nil || e.store == nil {
+		return
+	}
+	attempts, err := e.store.ListTaskAttempts("")
+	if err != nil {
+		return
+	}
+	var maxSeq uint64
+	for _, a := range attempts {
+		if strings.HasPrefix(a.ID, "att-") {
+			if n, pErr := strconv.ParseUint(strings.TrimPrefix(a.ID, "att-"), 10, 64); pErr == nil && n > maxSeq {
+				maxSeq = n
+			}
+		}
+	}
+	for {
+		cur := e.auth.nextAttempt.Load()
+		if cur >= maxSeq {
+			break
+		}
+		if e.auth.nextAttempt.CompareAndSwap(cur, maxSeq) {
+			break
+		}
+	}
 }
