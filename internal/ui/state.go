@@ -227,19 +227,7 @@ func NewState(bridge CoreBridge) *State {
 	}
 	sb.SetSystemHTMLRenderer(func(appID string, proj ViewSnapshotProjection, boot *SystemViewBootstrap, dark bool) string {
 		if kb := st.Kanban(); kb != nil && appID == kb.AppID() {
-			viewID := ""
-			var navEpoch uint64
-			origin := kb.origin
-			draft := ""
-			if boot != nil {
-				viewID = boot.ViewID
-				navEpoch = boot.NavEpoch
-				if boot.Origin != "" {
-					origin = boot.Origin
-				}
-				draft = boot.LocalDraft
-			}
-			return RenderKanbanDocument(kb.Cards(), kb.SelectedTaskID(), draft, viewID, navEpoch, origin, dark)
+			return kb.renderFromBootstrap(boot, dark)
 		}
 		sysProj := st.BuildSystemAppProjection()
 		sysProj.Base = proj
@@ -885,20 +873,21 @@ func (s *State) ApplyEvent(ev model.Event) bool {
 	if sysApps != nil {
 		out := sysApps.HandleCoreEvent(ev)
 		if !out.EchoSkipped && len(out.ViewsRefreshed) > 0 && sb != nil {
-			views := out.ViewsRefreshed
+			// Always exclude SystemAppBoardID from SystemAppHost's RefreshOpenSystemViews
+			// so live ChannelToken from SystemViewBootstrap is never injected into Kanban JS
+			// and board updates stay single-source via KanbanApp.
+			kanbanID := SystemAppBoardID
 			if syncKanban != nil {
-				// KanbanApp already pushed an in-place/live update for its view above;
-				// skip duplicate full refresh for system-board on the same event.
-				filtered := make([]string, 0, len(views))
-				for _, id := range views {
-					if id != syncKanban.AppID() {
-						filtered = append(filtered, id)
-					}
-				}
-				views = filtered
+				kanbanID = syncKanban.AppID()
 			}
-			if len(views) > 0 {
-				sb.RefreshOpenSystemViews(views, proj, dark)
+			filtered := make([]string, 0, len(out.ViewsRefreshed))
+			for _, id := range out.ViewsRefreshed {
+				if id != SystemAppBoardID && id != kanbanID {
+					filtered = append(filtered, id)
+				}
+			}
+			if len(filtered) > 0 {
+				sb.RefreshOpenSystemViews(filtered, proj, dark)
 			}
 		}
 	}
