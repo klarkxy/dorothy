@@ -531,13 +531,15 @@ func TestP216_V213_InternalAndExternalA42B42CloseReopenCancelAndCompletionRace(t
 	// 4. Simulate completion racing ahead of cancel on B/42!
 	// Inside CancelExternalTask, deliver remote completion first, then return AlreadyCompleted.
 	extClient.onCancel = func(_ context.Context, ref model.ExternalTaskRef) (core.ExternalCancelResult, error) {
-		_, _ = eng.ReceiveExternalTaskEvent(ref.Connection, ref.RemoteID, core.ExternalTaskEvent{
+		if _, evErr := eng.ReceiveExternalTaskEvent(ref.Connection, ref.RemoteID, core.ExternalTaskEvent{
 			EventID:   "evt-b42-done",
 			RemoteSeq: 10,
 			Status:    "completed",
 			Summary:   "B/42 review approved before cancel arrived",
 			Evidence:  "remote_rev=10",
-		})
+		}); evErr != nil {
+			return core.ExternalCancelResult{}, fmt.Errorf("ReceiveExternalTaskEvent failed: %w", evErr)
+		}
 		return core.ExternalCancelResult{
 			AlreadyCompleted: true,
 			RemoteStatus:     "completed",
@@ -1147,11 +1149,13 @@ func TestP216_V223_LightweightKanbanRefQueryAndUniversalSelectionNoUnrelatedDump
 		Title:       "核查发布日志",
 	})
 	forkResp := p216ForkTaskSegment(t, eng, ws.ID, "task/v223-sel", selTask.ID, filepath.Join(dataDir, "wt-v223"), model.HarnessClaude, "claude-sonnet")
-	_, _ = eng.SendSegmentMessage(ctx, p216Owner(), model.SegmentMessageRequest{
+	if _, mErr := eng.SendSegmentMessage(ctx, p216Owner(), model.SegmentMessageRequest{
 		SegmentID: forkResp.Segment.SegmentID,
 		Speaker:   model.SpeakerMaster,
 		Text:      "SENSITIVE_FULL_TRANSCRIPT_BODY_SHOULD_NOT_BE_DUMPED_IN_REF_QUERY",
-	})
+	}); mErr != nil {
+		t.Fatalf("SendSegmentMessage: %v", mErr)
+	}
 	_ = p216CreateTask(t, eng, model.TaskCreateRequest{
 		ID:          "task-v223-other",
 		WorkspaceID: ws.ID,
@@ -1276,7 +1280,9 @@ func TestP216_V223_LightweightKanbanRefQueryAndUniversalSelectionNoUnrelatedDump
 	}); err != nil {
 		t.Fatalf("RecordLocalFocus writer: %v", err)
 	}
-	_ = writerPanel
+	if writerPanel == nil || writerPanel.ViewID == "" {
+		t.Fatal("expected valid mounted writer panel")
+	}
 	frozenWriter, err := ctxCoord.FreezeTargetForRequest(ctx, FreezeTargetRequest{
 		RequestID:        "req-v223-writer-q2",
 		MessageText:      "请帮我把这段选区缩写一下",
@@ -1951,3 +1957,277 @@ func TestP216_ViewCommandSecurityAndHTTP_RemoteBridgeEndToEnd(t *testing.T) {
 }
 
 func strPtrP216(s string) *string { return &s }
+
+type p216FailingCancelGateway struct {
+	inner      KanbanCoreGateway
+	failCancel error
+}
+
+func (g *p216FailingCancelGateway) InvokeAction(ctx context.Context, caller model.CallerIdentity, req model.ActionInvokeRequest) (model.ActionInvokeResponse, error) {
+	if req.Action == model.ActionTaskCancel && g.failCancel != nil {
+		return model.ActionInvokeResponse{}, g.failCancel
+	}
+	return g.inner.InvokeAction(ctx, caller, req)
+}
+
+// Regression suite covering all 8 PR #75 review items:
+//  1. RenderKanbanHTML <-> HandleViewCommand full action parity (view_segment, inspect, refresh, report, complete, retry, takeover)
+//  2. ApplyEvent workspace filtering (tasks/segments/branches from other workspaces never leak)
+//  3. ApplyEvent monotonic ControlVersion fencing (stale v1 segment event never regresses v2 takeover)
+//  4. executeManagedCancel error rollback restores AvailableActions
+//  5. RenderKanbanHTML text input + JS text wiring for steer_soft / steer_interrupt / master_message / report
+//  6. Open() preserves selectedTaskID when reusing an already-open panel
+//  7. "failed" tasks map to KanbanPhaseFailed ("已失败") with failure-recovery actions
+//  8. ResolveQueryRef & CancelTaskFromChat reject invalidated/closed/refreshed/unknown frozen refs with ErrKanbanRefExpired / ErrKanbanRefNotFound
+func TestP216_ReviewRegressions(t *testing.T) {
+	ctx := context.Background()
+	dataDir := t.TempDir()
+	clk := newP216Clock(time.Date(2026, 12, 20, 17, 0, 0, 0, time.UTC))
+	acp := &p216BlockingACPFactory{}
+	eng := startP216Engine(t, dataDir, clk, acp, time.Hour, func(cfg *model.AppConfig) {
+		yes := true
+		cfg.HarnessPolicies = map[string]model.HarnessPolicy{
+			string(model.HarnessClaude): {
+				HarnessID:              string(model.HarnessClaude),
+				Mode:                   model.PolicyModeAllowAll,
+				DefaultAllowAutonomous: true,
+				Models: map[string]model.ModelPermissionRule{
+					"claude-sonnet": {ModelID: "claude-sonnet", AllowUse: &yes, AllowAutonomous: &yes, PresentInCatalog: true},
+				},
+			},
+		}
+	})
+	defer eng.Close()
+
+	wsAlpha, _, err := eng.ResolveOrCreateWorkspace(model.WorkspaceResolveRequest{
+		WorkspaceID: "ws-reg-alpha",
+		RootPath:    filepath.Join(dataDir, "repo-alpha"),
+	})
+	if err != nil {
+		t.Fatalf("ResolveOrCreateWorkspace alpha: %v", err)
+	}
+	wsBeta, _, err := eng.ResolveOrCreateWorkspace(model.WorkspaceResolveRequest{
+		WorkspaceID: "ws-reg-beta",
+		RootPath:    filepath.Join(dataDir, "repo-beta"),
+	})
+	if err != nil {
+		t.Fatalf("ResolveOrCreateWorkspace beta: %v", err)
+	}
+
+	// Seed internal task + external task + legacy "failed" task in wsAlpha, plus an unrelated task in wsBeta.
+	intTask := p216CreateTask(t, eng, model.TaskCreateRequest{
+		ID:          "task-reg-int",
+		WorkspaceID: wsAlpha.ID,
+		BranchRef:   "task/reg-int",
+		Title:       "动作一致性验证任务",
+		Harness:     model.HarnessClaude,
+		Model:       "claude-sonnet",
+	})
+	fork := p216ForkTaskSegment(t, eng, wsAlpha.ID, "task/reg-int", intTask.ID, filepath.Join(dataDir, "wt-reg"), model.HarnessClaude, "claude-sonnet")
+	if _, _, aErr := eng.StartTaskAttempt(p216Owner(), intTask.ID, model.TaskAttempt{
+		SegmentID:    fork.Segment.SegmentID,
+		BranchRef:    fork.Branch.Ref,
+		Harness:      model.HarnessClaude,
+		Model:        "claude-sonnet",
+		WorktreePath: filepath.Join(dataDir, "wt-reg"),
+	}, nil); aErr != nil {
+		t.Fatalf("StartTaskAttempt: %v", aErr)
+	}
+
+	extTask := p216CreateTask(t, eng, model.TaskCreateRequest{
+		ID:          "task-reg-ext",
+		Kind:        model.TaskKindExternalWorkflow,
+		WorkspaceID: wsAlpha.ID,
+		Title:       "外部刷新验证任务",
+		ExternalRef: &model.ExternalTaskRef{
+			Connection:    "CI",
+			RemoteID:      "77",
+			SupportsQuery: true,
+			RemoteStatus:  "running",
+		},
+	})
+	eng.SetExternalTaskClient(&p216ExternalClient{
+		onQuery: func(_ context.Context, _ model.ExternalTaskRef) (core.ExternalTaskState, error) {
+			return core.ExternalTaskState{RemoteStatus: "running", RemoteSeq: 2, Evidence: "ci_checked_ok"}, nil
+		},
+	})
+
+	failedTask := eng.RegisterTask(model.ManagedTask{
+		ID:            "task-reg-failed",
+		Workspace:     wsAlpha.ID,
+		Title:         "旧版失败状态任务",
+		Status:        "failed",
+		FailureReason: "quota_exceeded",
+	})
+	otherWSTask := p216CreateTask(t, eng, model.TaskCreateRequest{
+		ID:          "task-reg-beta",
+		WorkspaceID: wsBeta.ID,
+		Title:       "其他工作空间任务",
+	})
+
+	flakyGW := &p216FailingCancelGateway{inner: &p216EngineGateway{eng: eng}}
+	st := NewState(eng)
+	fakeWV := NewFakeWebViewBackend()
+	st.SetWebViewBackend(fakeWV)
+	sb := st.Sidebar()
+	kb, err := NewKanbanApp(KanbanAppOptions{
+		Sidebar:     sb,
+		State:       st,
+		Gateway:     flakyGW,
+		OwnerCaller: p216Owner(),
+		Workspace:   wsAlpha.ID,
+		Now:         clk.Now,
+	})
+	if err != nil {
+		t.Fatalf("NewKanbanApp: %v", err)
+	}
+	if _, err := kb.Open(ctx, false); err != nil {
+		t.Fatalf("kb.Open: %v", err)
+	}
+
+	// Fix #7: "failed" task must project as KanbanPhaseFailed ("已失败") with failure-recovery actions, NOT in_progress.
+	fCard, ok := kb.Card(failedTask.ID)
+	if !ok || fCard.DisplayPhase != KanbanPhaseFailed || fCard.StatusLabelZH != "已失败" {
+		t.Fatalf("expected failed task to map to KanbanPhaseFailed ('已失败'), got %+v", fCard)
+	}
+	for _, badAct := range []string{"complete", "report"} {
+		for _, a := range fCard.AvailableActions {
+			if a == badAct {
+				t.Fatalf("failed task should not expose active action %q: %+v", badAct, fCard.AvailableActions)
+			}
+		}
+	}
+
+	// Fix #2: ApplyEvent must ignore tasks from other workspaces (wsBeta must NEVER leak into wsAlpha Kanban!).
+	if _, exists := kb.Card(otherWSTask.ID); exists {
+		t.Fatalf("other workspace task %s leaked during SyncFromCore", otherWSTask.ID)
+	}
+	leaked, reason := kb.ApplyEvent(model.Event{
+		Kind: model.EventTaskChanged,
+		Task: &otherWSTask,
+	})
+	if leaked || reason != "workspace_filtered" {
+		t.Fatalf("expected other workspace event filtered, got applied=%v reason=%q", leaked, reason)
+	}
+	if _, exists := kb.Card(otherWSTask.ID); exists {
+		t.Fatalf("other workspace task %s leaked into workspace-filtered Kanban via ApplyEvent", otherWSTask.ID)
+	}
+
+	// Fix #5: HTML must render text input for cards with steer/report/message actions and wire text in JS payload.
+	htmlDoc := kb.RenderHTML(false)
+	if !strings.Contains(htmlDoc, `data-kanban-input="task-reg-int"`) || !strings.Contains(htmlDoc, `payload.text = text`) {
+		t.Fatalf("expected Kanban HTML to render text input and wire text into dispatch payload")
+	}
+
+	// Fix #6: Open() on an already-open panel preserves SelectedTaskID() so FreezeSelectedTaskRef keeps working!
+	if _, err := kb.SelectCard(intTask.ID); err != nil {
+		t.Fatalf("SelectCard intTask: %v", err)
+	}
+	if _, err := st.OpenSideApp(SampleAppSettingsID); err != nil {
+		t.Fatalf("switch to settings: %v", err)
+	}
+	if _, err := kb.Open(ctx, false); err != nil {
+		t.Fatalf("re-activate open Kanban via Open(): %v", err)
+	}
+	if kb.SelectedTaskID() != intTask.ID {
+		t.Fatalf("Open() on already-open panel cleared SelectedTaskID: got %q want %q", kb.SelectedTaskID(), intTask.ID)
+	}
+	frozenBeforeRefresh, err := kb.FreezeSelectedTaskRef("req-reg-freeze-1")
+	if err != nil {
+		t.Fatalf("FreezeSelectedTaskRef after Open() re-activation failed: %v", err)
+	}
+
+	// Fix #8: Refreshing/closing Kanban invalidates frozen refs -> BOTH ResolveQueryRef & CancelTaskFromChat return ErrKanbanRefExpired!
+	if _, err := kb.Refresh(ctx, false); err != nil {
+		t.Fatalf("kb.Refresh: %v", err)
+	}
+	if _, qErr := kb.ResolveQueryRef(frozenBeforeRefresh.RequestID); !errors.Is(qErr, ErrKanbanRefExpired) {
+		t.Fatalf("expected ErrKanbanRefExpired from ResolveQueryRef after refresh, got %v", qErr)
+	}
+	if _, cErr := kb.CancelTaskFromChat(ctx, frozenBeforeRefresh, "should fail expired"); !errors.Is(cErr, ErrKanbanRefExpired) {
+		t.Fatalf("expected ErrKanbanRefExpired from CancelTaskFromChat after refresh, got %v", cErr)
+	}
+	// Unknown/forged frozen ref must also be rejected.
+	if _, cErr := kb.CancelTaskFromChat(ctx, &KanbanTaskRef{RequestID: "forged-req", TaskID: intTask.ID, ExpectedVersion: 1}, "forged"); !errors.Is(cErr, ErrKanbanRefNotFound) {
+		t.Fatalf("expected ErrKanbanRefNotFound for unknown frozen ref, got %v", cErr)
+	}
+
+	// Fix #4: Failed cancel rollback must restore AvailableActions (not stay stuck on ["verify"]).
+	beforeCancelCard, _ := kb.Card(intTask.ID)
+	flakyGW.failCancel = errors.New("transient ipc timeout")
+	if _, failErr := kb.CancelTaskFromKanban(ctx, intTask.ID, nil, "will fail"); failErr == nil {
+		t.Fatal("expected transient cancel error")
+	}
+	flakyGW.failCancel = nil
+	afterRollbackCard, _ := kb.Card(intTask.ID)
+	if afterRollbackCard.DisplayPhase != beforeCancelCard.DisplayPhase || len(afterRollbackCard.AvailableActions) != len(beforeCancelCard.AvailableActions) {
+		t.Fatalf("cancel error rollback failed to restore AvailableActions: before=%v after=%v", beforeCancelCard.AvailableActions, afterRollbackCard.AvailableActions)
+	}
+
+	// Fix #3: Stale segment event (lower ControlVersion v1) must NOT regress a v2 taken-over card!
+	takeRes, err := kb.TakeoverTaskSegment(ctx, intTask.ID, 1, "master:owner", "takeover v1->v2")
+	if err != nil {
+		t.Fatalf("TakeoverTaskSegment: %v", err)
+	}
+	if !takeRes.Branch.TakenOver || takeRes.Branch.ControlVersion < 2 {
+		t.Fatalf("expected TakenOver=true v>=2, got %+v", takeRes.Branch)
+	}
+	staleSeg := takeRes.Segment
+	staleSeg.TakenOver = false
+	staleSeg.Controller = "dot"
+	staleSeg.ControlVersion = 1 // strictly older!
+	segApplied, segReason := kb.ApplyEvent(model.Event{
+		Kind:    model.EventSegmentChanged,
+		Segment: &staleSeg,
+	})
+	if segApplied || !strings.Contains(segReason, "stale_segment_control_version") {
+		t.Fatalf("expected stale v1 segment event rejected, got applied=%v reason=%q", segApplied, segReason)
+	}
+	cardAfterStaleSeg, _ := kb.Card(intTask.ID)
+	if !cardAfterStaleSeg.TakenOver || cardAfterStaleSeg.ControlVersion != takeRes.Branch.ControlVersion {
+		t.Fatalf("stale v1 segment event regressed taken-over v%d card: %+v", takeRes.Branch.ControlVersion, cardAfterStaleSeg)
+	}
+
+	// Fix #1: Every rendered action name must be recognized and dispatched by HandleViewCommand (zero ErrViewActionForbidden)!
+	binding, ok := sb.BindingFor(KanbanAppID)
+	if !ok {
+		t.Fatal("expected live Kanban binding")
+	}
+	mkCmd := func(action, taskID, text, reason string) KanbanViewCommand {
+		return KanbanViewCommand{
+			ViewID:       binding.ViewID,
+			NavEpoch:     binding.NavEpoch,
+			Origin:       binding.Origin,
+			ChannelToken: binding.ChannelToken,
+			Action:       action,
+			TaskID:       taskID,
+			Text:         text,
+			Reason:       reason,
+		}
+	}
+	if _, err := kb.HandleViewCommand(ctx, mkCmd("view_segment", intTask.ID, "", "")); err != nil {
+		t.Fatalf("HandleViewCommand(view_segment) failed: %v", err)
+	}
+	if _, err := kb.HandleViewCommand(ctx, mkCmd("inspect", intTask.ID, "", "")); err != nil {
+		t.Fatalf("HandleViewCommand(inspect) failed: %v", err)
+	}
+	if _, err := kb.HandleViewCommand(ctx, mkCmd("refresh", extTask.ID, "", "")); err != nil {
+		t.Fatalf("HandleViewCommand(refresh external) failed: %v", err)
+	}
+	if _, err := kb.HandleViewCommand(ctx, mkCmd("report", intTask.ID, "进展更新：单测已补齐", "test_ok")); err != nil {
+		t.Fatalf("HandleViewCommand(report) failed: %v", err)
+	}
+	if _, err := kb.HandleViewCommand(ctx, mkCmd("retry", intTask.ID, "", "503 temporarily unavailable")); err != nil {
+		t.Fatalf("HandleViewCommand(retry) failed: %v", err)
+	}
+	if _, err := kb.HandleViewCommand(ctx, mkCmd("takeover", intTask.ID, "", "evaluate takeover")); err != nil {
+		t.Fatalf("HandleViewCommand(takeover) failed: %v", err)
+	}
+	if _, err := kb.HandleViewCommand(ctx, mkCmd("complete", intTask.ID, "", "")); err != nil {
+		t.Fatalf("HandleViewCommand(complete) failed: %v", err)
+	}
+	finalInt, _ := kb.Card(intTask.ID)
+	if finalInt.Status != "completed" {
+		t.Fatalf("expected task completed via HandleViewCommand(complete), got %+v", finalInt)
+	}
+}

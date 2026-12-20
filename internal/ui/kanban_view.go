@@ -33,7 +33,7 @@ func RenderKanbanHTML(cards []KanbanCard, selectedTaskID string, filterDraft str
 		switch c.DisplayPhase {
 		case KanbanPhaseCancelling, KanbanPhaseSteeringInterrupt:
 			controlCards = append(controlCards, c)
-		case KanbanPhaseNeedsVerification, KanbanPhaseWaitingJudge, KanbanPhaseBlocked:
+		case KanbanPhaseNeedsVerification, KanbanPhaseWaitingJudge, KanbanPhaseBlocked, KanbanPhaseFailed:
 			verifyCards = append(verifyCards, c)
 		case KanbanPhaseCompleted, KanbanPhaseCancelled:
 			doneCards = append(doneCards, c)
@@ -55,7 +55,7 @@ func RenderKanbanHTML(cards []KanbanCard, selectedTaskID string, filterDraft str
 	} else {
 		renderKanbanSection(&body, "进行中与排队", "active", activeCards, selectedTaskID)
 		renderKanbanSection(&body, "控制流转中（取消请求 / 打断转向）", "control", controlCards, selectedTaskID)
-		renderKanbanSection(&body, "待核对 / 待判断 / 阻塞", "verify", verifyCards, selectedTaskID)
+		renderKanbanSection(&body, "待核对 / 待判断 / 阻塞与失败", "verify", verifyCards, selectedTaskID)
 		renderKanbanSection(&body, "已结案（已完成 / 已取消）", "terminal", doneCards, selectedTaskID)
 	}
 
@@ -81,6 +81,7 @@ func RenderKanbanHTML(cards []KanbanCard, selectedTaskID string, filterDraft str
   .meta { font-size: 11.5px; color: %s; margin-top: 5px; }
   .reason { font-size: 12px; margin-top: 6px; padding: 6px 8px; border-radius: 7px; background: %s; color: %s; }
   .actions { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 8px; }
+  .kb-input { width: 100%%; box-sizing: border-box; margin-top: 7px; padding: 5px 8px; font: inherit; font-size: 12px; border-radius: 6px; border: 1px solid %s; background: transparent; color: inherit; }
   button.act { font: inherit; font-size: 11.5px; padding: 3px 9px; border-radius: 6px; border: 1px solid %s; background: transparent; color: inherit; cursor: pointer; }
   button.act:hover { border-color: %s; color: %s; }
 </style>
@@ -88,6 +89,7 @@ func RenderKanbanHTML(cards []KanbanCard, selectedTaskID string, filterDraft str
 <body>%s
 <script>
 (function(){
+  var textRequired = { steer_soft: true, steer_interrupt: true, master_message: true, report: true };
   window.__dorothyKanbanDispatch = function(payload) {
     if (window.dorothyKanbanHost && typeof window.dorothyKanbanHost.postCommand === 'function') {
       window.dorothyKanbanHost.postCommand(payload);
@@ -96,12 +98,28 @@ func RenderKanbanHTML(cards []KanbanCard, selectedTaskID string, filterDraft str
   document.addEventListener('click', function(ev) {
     var btn = ev.target && ev.target.closest ? ev.target.closest('button[data-kanban-action]') : null;
     if (!btn) return;
-    window.__dorothyKanbanDispatch({
-      action: btn.getAttribute('data-kanban-action') || '',
-      task_id: btn.getAttribute('data-task-id') || '',
+    var action = btn.getAttribute('data-kanban-action') || '';
+    var taskId = btn.getAttribute('data-task-id') || '';
+    var card = btn.closest ? btn.closest('article.card') : null;
+    var input = card ? card.querySelector('input[data-kanban-input]') : null;
+    var text = input ? (input.value || '').trim() : '';
+    if (textRequired[action] && !text) {
+      if (input) {
+        input.setAttribute('aria-invalid', 'true');
+        input.focus();
+      }
+      return;
+    }
+    var payload = {
+      action: action,
+      task_id: taskId,
       expected_version: Number(btn.getAttribute('data-task-version') || '0') || undefined,
       expected_control_version: Number(btn.getAttribute('data-control-version') || '0') || undefined
-    });
+    };
+    if (text) {
+      payload.text = text;
+    }
+    window.__dorothyKanbanDispatch(payload);
   });
 })();
 </script>
@@ -118,6 +136,7 @@ func RenderKanbanHTML(cards []KanbanCard, selectedTaskID string, filterDraft str
 		dangerBg, dangerFg,
 		muted,
 		warnBg, warnFg,
+		border,
 		border,
 		accent, accent,
 		body.String(),
@@ -138,7 +157,7 @@ func renderKanbanSection(b *strings.Builder, heading, sectionKey string, cards [
 		switch c.DisplayPhase {
 		case KanbanPhaseCancelling, KanbanPhaseSteeringInterrupt, KanbanPhaseNeedsVerification, KanbanPhaseWaitingJudge:
 			badgeClass = "badge warn"
-		case KanbanPhaseBlocked, KanbanPhaseCancelled:
+		case KanbanPhaseBlocked, KanbanPhaseFailed, KanbanPhaseCancelled:
 			badgeClass = "badge danger"
 		}
 
@@ -217,6 +236,9 @@ func renderKanbanSection(b *strings.Builder, heading, sectionKey string, cards [
 		}
 
 		allActions := append(append([]string{"select"}, c.AvailableActions...), c.SegmentActions...)
+		if cardNeedsTextInput(allActions) {
+			fmt.Fprintf(b, `<input type="text" class="kb-input" data-kanban-input="%s" placeholder="输入引导内容、直接留言或进展说明…">`, html.EscapeString(c.TaskID))
+		}
 		if len(allActions) > 0 {
 			b.WriteString(`<div class="actions">`)
 			for _, act := range allActions {
@@ -294,6 +316,16 @@ func kanbanActionLabelZH(action string) string {
 	default:
 		return action
 	}
+}
+
+func cardNeedsTextInput(actions []string) bool {
+	for _, act := range actions {
+		switch act {
+		case "steer_soft", "steer_interrupt", "master_message", "report":
+			return true
+		}
+	}
+	return false
 }
 
 func maxIntKanban(a, b int) int {
