@@ -2266,4 +2266,116 @@ func TestP302_ReviewRegressions_ReleaseReasonsReminderHOLRotateCancelAndSegmentB
 		}
 		l.Release(ReleaseReasonSuccess)
 	})
+
+	t.Run("DeliverTurnConstructingPreemptedBySendSegmentMessage", func(t *testing.T) {
+		spec := newP302BlockingDriverSpec()
+		eng := startP302TestEngine(t, spec, nil)
+		owner := model.CallerIdentity{Kind: model.CallerOwnerClient, ID: "master-ui"}
+
+		s1Node, _, err := eng.store.ResolveSegmentOrRef("main")
+		if err != nil {
+			t.Fatalf("resolve main: %v", err)
+		}
+		s1Block := make(chan struct{})
+		s1Entered := spec.setBehavior("DELIV_PREEMPT_S1", p302TurnBehavior{
+			blockCh:       s1Block,
+			emitToolStart: true,
+			replyText:     "deliv-s1-done",
+		})
+		spec.setBehavior("DELIV_PREEMPT_S2", p302TurnBehavior{replyText: "deliv-s2-instant"})
+
+		// Start foreground turn via CmdSendMessage -> deliverTurn (updates e.turnPhase, not slot.turnPhase).
+		if err := eng.Send(model.Command{Kind: model.CmdSendMessage, Text: "DELIV_PREEMPT_S1"}); err != nil {
+			t.Fatalf("CmdSendMessage S1: %v", err)
+		}
+		waitForSignal(t, s1Entered, "deliverTurn S1 entered prompt")
+		waitUntil(t, 3*time.Second, "engine TurnPhaseConstructing", func() bool {
+			return eng.TurnPhase() == model.TurnPhaseConstructing
+		})
+
+		// SendSegmentMessage calls getOrCreateSlot(S1) before getSegmentTurnPhase(S1);
+		// getSegmentTurnPhase MUST fall back to e.turnPhase and trigger D163 preemption S1 -> S2!
+		preResp, pErr := eng.SendSegmentMessage(context.Background(), owner, model.SegmentMessageRequest{
+			BranchRef: "main",
+			Text:      "master interrupt during deliverTurn construction",
+		})
+		if pErr != nil {
+			t.Fatalf("SendSegmentMessage interrupt: %v", pErr)
+		}
+		if !preResp.Preempted || preResp.DemotedSegmentID != s1Node.SegmentID || preResp.NewForegroundSegmentID == "" {
+			t.Fatalf("expected D163 passive preemption of deliverTurn S1->S2, got %+v", preResp)
+		}
+		s2ID := preResp.NewForegroundSegmentID
+
+		// Verify S1's deliverTurn lease was demoted to background and foreground slot is free for S2!
+		snapPre := eng.ConcurrencySnapshot()
+		if snapPre.ForegroundActive != 0 || snapPre.BackgroundActive != 1 {
+			t.Fatalf("expected S1 demoted to bg (fg=0, bg=1), got fg=%d bg=%d active=%+v",
+				snapPre.ForegroundActive, snapPre.BackgroundActive, snapPre.ActiveTurns)
+		}
+		if !snapPre.ActiveTurns[0].DemotedFromFG {
+			t.Fatalf("expected S1 active turn marked DemotedFromFG=true, got %+v", snapPre.ActiveTurns[0])
+		}
+
+		// Execute S2 immediately on reserved foreground slot while S1's deliverTurn stays blocked!
+		s2Msg, s2Err := eng.ExecuteSegmentTurn(context.Background(), s2ID, "DELIV_PREEMPT_S2")
+		if s2Err != nil || !strings.Contains(s2Msg.Text, "deliv-s2-instant") {
+			t.Fatalf("S2 immediate foreground turn failed: msg=%+v err=%v", s2Msg, s2Err)
+		}
+
+		close(s1Block)
+		waitUntil(t, 3*time.Second, "demoted S1 deliverTurn finished", func() bool {
+			return eng.ConcurrencySnapshot().TotalActiveTurns == 0
+		})
+		snapEnd := eng.ConcurrencySnapshot()
+		if snapEnd.Metrics.ReleasedByProcessExit != 0 || snapEnd.Metrics.ReleasedByError != 0 {
+			t.Fatalf("expected 0 error/process_exit releases, got err=%d exit=%d",
+				snapEnd.Metrics.ReleasedByError, snapEnd.Metrics.ReleasedByProcessExit)
+		}
+		assertZeroSlotLeaks(t, eng)
+	})
+
+	t.Run("DeliverTurnWithdrawnMidFlightCountsAsCancelledNotError", func(t *testing.T) {
+		spec := newP302BlockingDriverSpec()
+		eng := startP302TestEngine(t, spec, nil)
+
+		wdBlock := make(chan struct{})
+		wdEntered := spec.setBehavior("WITHDRAW_DELIV_TOK", p302TurnBehavior{blockCh: wdBlock, replyText: "never-commit"})
+		if err := eng.Send(model.Command{Kind: model.CmdSendMessage, Text: "WITHDRAW_DELIV_TOK"}); err != nil {
+			t.Fatalf("CmdSendMessage: %v", err)
+		}
+		waitForSignal(t, wdEntered, "deliverTurn entered")
+
+		// Locate the persisted master message ID and withdraw it while in-flight.
+		msgs, err := eng.history.Recent(10)
+		if err != nil || len(msgs) == 0 {
+			t.Fatalf("history.Recent: msgs=%v err=%v", msgs, err)
+		}
+		var msgID string
+		for i := len(msgs) - 1; i >= 0; i-- {
+			if msgs[i].Speaker == model.SpeakerMaster && strings.Contains(msgs[i].Text, "WITHDRAW_DELIV_TOK") {
+				msgID = msgs[i].ID
+				break
+			}
+		}
+		if msgID == "" {
+			t.Fatal("failed to locate master message ID")
+		}
+		// Mark cancelled in queue (without cancelling context first) and unblock prompt so
+		// deliverTurn hits the post-prompt `isQueueItemCancelled(queueSeq)` branch (line 799)!
+		if _, cErr := eng.store.CancelQueueItemByRef(msgID, "withdrawn_by_master"); cErr != nil {
+			t.Fatalf("CancelQueueItemByRef: %v", cErr)
+		}
+		close(wdBlock)
+		waitUntil(t, 3*time.Second, "withdrawn deliverTurn released lease", func() bool {
+			return eng.ConcurrencySnapshot().TotalActiveTurns == 0
+		})
+
+		snap := eng.ConcurrencySnapshot()
+		if snap.Metrics.ReleasedByCancelled != 1 || snap.Metrics.ReleasedByError != 0 || snap.Metrics.ReleasedByProcessExit != 0 {
+			t.Fatalf("withdrawn deliverTurn must record ReleasedByCancelled=1, err=0, exit=0; got cancel=%d err=%d exit=%d",
+				snap.Metrics.ReleasedByCancelled, snap.Metrics.ReleasedByError, snap.Metrics.ReleasedByProcessExit)
+		}
+		assertZeroSlotLeaks(t, eng)
+	})
 }

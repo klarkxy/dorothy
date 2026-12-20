@@ -595,6 +595,7 @@ func (e *Engine) deliverTurn(ctx context.Context, triggerKind, msgID, text strin
 	}
 
 	if queueSeq != 0 && e.isQueueItemCancelled(queueSeq) {
+		leaseReleaseReason = ReleaseReasonCancelled
 		return errQueueItemCancelled
 	}
 	if e.driverEpoch.Load() != turnEpoch {
@@ -796,6 +797,7 @@ func (e *Engine) deliverTurn(ctx context.Context, triggerKind, msgID, text strin
 		if intentKey != "" && e.store != nil {
 			_ = e.store.CancelWriteIntent(intentKey, "withdrawn_by_master")
 		}
+		leaseReleaseReason = ReleaseReasonCancelled
 		return errQueueItemCancelled
 	}
 
@@ -870,6 +872,7 @@ func (e *Engine) deliverTurn(ctx context.Context, triggerKind, msgID, text strin
 		if intentKey != "" && e.store != nil {
 			_ = e.store.CancelWriteIntent(intentKey, "withdrawn_by_master")
 		}
+		leaseReleaseReason = ReleaseReasonCancelled
 		return errQueueItemCancelled
 	}
 

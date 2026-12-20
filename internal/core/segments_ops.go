@@ -206,7 +206,9 @@ func (e *Engine) SendSegmentMessage(
 		case model.TurnPhaseStreamingDebounce:
 			// Pure text just started without tool side effects: debounce-cancel in-flight
 			// output on the same segment without triggering a passive fork storm (D163).
-			_, _ = e.cancelSegmentSlotTurn(node.SegmentID)
+			if cancelled, _ := e.cancelSegmentSlotTurn(node.SegmentID); !cancelled && e.currentSegmentID() == node.SegmentID {
+				e.cancelCurrentTurn()
+			}
 		}
 	}
 
