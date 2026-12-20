@@ -433,9 +433,21 @@ func TestGV08_1_EndToEndJourneyACPToModelFreeTwoDayReflexAndRevocation(t *testin
 		t.Fatalf("frozen target drifted: %+v", resolvedFrozen.Ref.ObjectRef)
 	}
 
-	// 6. Ad-hoc temporary reflex refresh (GV-06) with ZERO new model calls & ZERO persistent rules:
-	//    Add a new temporary failure, refresh -> new immutable snapshot (4 rows), older snapshot v1
-	//    and presentation revision 2 stay untouched, then resolve tempTask so Day 1/Day 2 keep 3 -> 2.
+	// 6. Disconnect ACP/model IN-PROCESS (AgentConnected=false + forbid any new ACP start)
+	//    and prove ad-hoc temporary reflex refresh (GV-06) genuinely succeeds while model-disconnected
+	//    with ZERO model starts/turns & ZERO persistent rules!
+	inProcModelFreeACP := &gv08ModelFreeACPFactory{t: t}
+	eng1.turnMu.Lock()
+	if eng1.activeClient != nil {
+		_ = eng1.activeClient.Close()
+		eng1.activeClient = nil
+	}
+	eng1.newACPClient = inProcModelFreeACP.New
+	eng1.turnMu.Unlock()
+	if eng1.Snapshot().Status.AgentConnected {
+		t.Fatalf("expected AgentConnected=false after disconnecting ACP in-process")
+	}
+
 	promptsBeforeRefresh := acpFactory.promptCount.Load()
 	tempTask := seedGV07TaskAt(t, eng1, model.ManagedTask{
 		ID: "t-adhoc-extra", Workspace: wsAlpha, Title: "临时新增失败", Status: "failed",
@@ -450,13 +462,13 @@ func TestGV08_1_EndToEndJourneyACPToModelFreeTwoDayReflexAndRevocation(t *testin
 		ClientID:                owner.ID,
 	})
 	if rfErr != nil {
-		t.Fatalf("RefreshGeneratedView: %v", rfErr)
+		t.Fatalf("RefreshGeneratedView while model disconnected: %v", rfErr)
 	}
 	if refreshResp.Status != model.RefreshStatusVerified || refreshResp.ModelTurns != 0 || refreshResp.PersistentRulesCreated != 0 {
-		t.Fatalf("unexpected ad-hoc refresh response: %+v", refreshResp)
+		t.Fatalf("unexpected model-disconnected ad-hoc refresh response: %+v", refreshResp)
 	}
-	if acpFactory.promptCount.Load() != promptsBeforeRefresh {
-		t.Fatalf("ad-hoc refresh unexpectedly called ACP model: before=%d after=%d", promptsBeforeRefresh, acpFactory.promptCount.Load())
+	if acpFactory.promptCount.Load() != promptsBeforeRefresh || inProcModelFreeACP.starts.Load() != 0 {
+		t.Fatalf("ad-hoc refresh unexpectedly called ACP model: prompts=%d->%d newStarts=%d", promptsBeforeRefresh, acpFactory.promptCount.Load(), inProcModelFreeACP.starts.Load())
 	}
 	if len(refreshResp.Snapshot.ProjectedRows) != 4 || refreshResp.Snapshot.SnapshotID == bound.Snapshot.SnapshotID {
 		t.Fatalf("expected 4 rows & new immutable snapshot on ad-hoc refresh, got %d id=%s", len(refreshResp.Snapshot.ProjectedRows), refreshResp.Snapshot.SnapshotID)
