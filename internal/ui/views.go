@@ -165,8 +165,13 @@ func (s *State) Render(c *ui.Context) {
 		})
 	}
 	hasSidePanel := sbSnap.ActivePanel != nil
+	layoutMode := ResolveWorkbenchLayoutMode(winW, hasSidePanel, sbSnap.NarrowShowingSide, sbSnap.CatalogCollapsed)
 
-	ui.Themed(c, buildDorothyTheme(dark, fontSize, fontStack)).Fill().Background(colors.Canvas).Children(func() {
+	root := ui.Themed(c, buildDorothyTheme(dark, fontSize, fontStack)).Fill().Background(colors.Canvas)
+	if (root.Shortcut(ui.Cmd, ui.KeyK) || root.Shortcut(ui.Ctrl, ui.KeyK)) && s.sidebar != nil {
+		s.sidebar.TriggerCatalogSearchFocus()
+	}
+	root.Children(func() {
 		page := s.activeOverlay
 		if page == OverlayAgentPicker {
 			page = s.pickerOrigin
@@ -179,32 +184,14 @@ func (s *State) Render(c *ui.Context) {
 		case OverlaySettings:
 			s.renderSettingsPage(c, colors, enqueue)
 		default:
-			renderChatColumn := func() {
-				s.renderHeaderBar(c, colors, sbSnap, proj, dark, deferAction)
+			renderChatColumn := func(showWindowControls bool, inWorkbench bool) {
+				s.renderWorkbenchChatHeader(c, colors, sbSnap, proj, dark, showWindowControls, inWorkbench, deferAction)
+				s.renderOfflineResilienceBanner(c, colors, sbSnap, deferAction)
 				s.renderInlineBanners(c, colors, enqueue)
-				s.renderChatStream(c, colors, &s.md, enqueue)
+				s.renderChatStreamWithSync(c, colors, &s.md, sbSnap, wideMode, enqueue, deferAction)
 				s.renderComposer(c, colors, sbSnap, enqueue, deferAction)
 			}
-			switch {
-			case wideMode && hasSidePanel:
-				ui.Row(c.Key("split-shell")).Fill().Background(colors.Canvas).Children(func() {
-					chatCol := ui.Column(c.Key("chat-column")).FillHeight().Background(colors.Canvas)
-					if winW >= defaultWidth+360 {
-						chatCol.Width(defaultWidth).Shrink(0)
-					} else {
-						chatCol.Grow(1).MinWidth(360)
-					}
-					chatCol.Children(renderChatColumn)
-					ui.Box(c).Width(1).FillHeight().Background(colors.Line).Shrink(0)
-					ui.Column(c.Key("side-column")).Grow(1).MinWidth(320).FillHeight().Background(colors.Canvas).Children(func() {
-						s.renderSideAppContainer(c, colors, sbSnap, false, deferAction)
-					})
-				})
-			case !wideMode && hasSidePanel && sbSnap.NarrowShowingSide:
-				s.renderSideAppContainer(c, colors, sbSnap, true, deferAction)
-			default:
-				ui.Column(c).Fill().Background(colors.Canvas).Children(renderChatColumn)
-			}
+			s.renderWorkbenchShell(c, colors, sbSnap, proj, dark, winW, layoutMode, renderChatColumn, deferAction)
 		}
 		if sbSnap.DrawerOpen {
 			s.renderAppsDrawerPopover(c, colors, sbSnap, deferAction)
@@ -487,6 +474,19 @@ func (s *State) renderInlineBanners(c *ui.Context, colors palette, enqueue func(
 	}
 }
 
+func (s *State) renderChatStreamWithSync(c *ui.Context, colors palette, mdOpts *markdown.Options, sb SidebarSnapshot, wideMode bool, enqueue func(model.Command), deferAction func(func())) {
+	if len(s.summaryCards) > 0 {
+		ui.Column(c.Key("chat-stream-wrap")).FillWidth().Grow(1).MinHeight(0).Children(func() {
+			s.renderChatStream(c, colors, mdOpts, enqueue)
+			ui.Scroll(c.Key("chat-summary-cards")).FillWidth().MaxHeight(180).Padding(0, WorkbenchSpaceLG, WorkbenchSpaceSM, WorkbenchSpaceLG).Gap(WorkbenchSpaceSM).Shrink(0).Children(func() {
+				s.renderStreamSummaryCards(c, colors, sb, wideMode, deferAction)
+			})
+		})
+		return
+	}
+	s.renderChatStream(c, colors, mdOpts, enqueue)
+}
+
 func (s *State) renderChatStream(c *ui.Context, colors palette, mdOpts *markdown.Options, enqueue func(model.Command)) {
 	rows := s.buildDisplayRowsLocked()
 	if len(rows) == 0 {
@@ -743,9 +743,12 @@ func (s *State) renderComposer(c *ui.Context, colors palette, sb SidebarSnapshot
 	ui.Column(c).
 		FillWidth().
 		Padding(6, 12, 12, 12).
+		Gap(WorkbenchSpaceSM).
 		Background(colors.Canvas).
 		Shrink(0).
 		Children(func() {
+			s.renderBackgroundForkStrip(c, colors, sb, deferAction)
+
 			card := ui.Column(c.Key("composer-card")).
 				FillWidth().
 				Background(colors.Surface).
@@ -769,7 +772,10 @@ func (s *State) renderComposer(c *ui.Context, colors palette, sb SidebarSnapshot
 			}
 			card.Children(func() {
 				if sb.ActiveSelection != nil || sb.PendingDraftQuote != nil {
-					s.renderSideSelectionBar(c, colors, sb)
+					s.renderWorkbenchSelectionChip(c, colors, sb)
+				}
+				if strings.TrimSpace(s.steeringForkID) != "" {
+					s.renderSteeringTargetChip(c, colors)
 				}
 				if s.pendingDeepViewDraft != nil {
 					s.renderPendingDeepViewDraftBar(c, colors)
@@ -903,7 +909,13 @@ func (s *State) renderComposer(c *ui.Context, colors palette, sb SidebarSnapshot
 				if s.status.PendingQueue > 0 || len(s.attachments) > 2 {
 					ui.Row(c).FillWidth().Gap(12).Children(func() {
 						if s.status.PendingQueue > 0 {
-							ui.Text(c, fmt.Sprintf("排队中 · %d 项", s.status.PendingQueue)).FontSize(11.5).TextColor(colors.Accent)
+							queueLbl := fmt.Sprintf("排队中 · %d 项", s.status.PendingQueue)
+							queueCol := colors.Accent
+							if s.isModelUnavailableLocked() {
+								queueLbl = fmt.Sprintf("已安全落盘 · 待模型恢复后处理（保留原话 · %d 项）", s.status.PendingQueue)
+								queueCol = colors.Warning
+							}
+							ui.Text(c, queueLbl).FontSize(11.5).TextColor(queueCol)
 						}
 						if len(s.attachments) > 2 {
 							ui.Text(c, fmt.Sprintf("已附加 %d 个路径", len(s.attachments))).FontSize(11.5).TextColor(colors.Text2)
@@ -1063,6 +1075,9 @@ func (s *State) takeMessageLocked(text string) (model.Command, bool) {
 		return model.Command{}, false
 	}
 	composed := s.composeOutgoingMessageLocked(text)
+	if strings.TrimSpace(s.steeringForkID) != "" && composed != "" {
+		composed = fmt.Sprintf("[插话引导 · %s] %s", strings.TrimSpace(s.steeringForkID), composed)
+	}
 	if quote != nil {
 		if composed != "" {
 			composed = quote.FormatQuote() + "\n\n" + composed
@@ -1072,6 +1087,8 @@ func (s *State) takeMessageLocked(text string) (model.Command, bool) {
 	}
 	cmd := model.Command{Kind: model.CmdSendMessage, Text: composed}
 	s.chatInput = ""
+	s.steeringForkID = ""
+	s.steeringForkTitle = ""
 	s.pendingDeepViewDraft = nil
 	s.attachments = nil
 	s.dismissedWelcome = true
