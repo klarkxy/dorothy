@@ -41,7 +41,7 @@ func RenderSystemAppHTML(appID string, proj SystemAppProjection, dark bool) stri
 	var body strings.Builder
 	switch appID {
 	case SystemAppSettingsID:
-		renderSystemSettingsBody(&body, proj, dark)
+		renderSystemSettingsBody(&body, proj)
 	case SystemAppMemoryID:
 		renderSystemMemoryBody(&body, proj)
 	case SystemAppScheduleID:
@@ -118,11 +118,30 @@ func RenderSystemAppHTML(appID string, proj SystemAppProjection, dark bool) stri
       var key = dn.getAttribute("name") || ("idx:" + i);
       if ("value" in dn) draftValues[key] = dn.value;
     }
+    var activeTabIDs = [];
+    var selTabs = root.querySelectorAll('[role="tab"][aria-selected="true"]');
+    for (var t = 0; t < selTabs.length; t++) {
+      if (selTabs[t].id) activeTabIDs.push(selTabs[t].id);
+    }
     if (nextBoot) {
       boot = nextBoot;
       window.__dorothySystemView = boot;
     }
     root.innerHTML = nextBodyHTML;
+    for (var ti = 0; ti < activeTabIDs.length; ti++) {
+      var savedTab = document.getElementById(activeTabIDs[ti]);
+      if (savedTab && root.contains(savedTab)) {
+        var tabList = savedTab.closest('[role="tablist"]');
+        if (tabList) {
+          var siblings = tabList.querySelectorAll('[role="tab"]');
+          for (var si = 0; si < siblings.length; si++) {
+            var isCur = siblings[si] === savedTab;
+            siblings[si].setAttribute("aria-selected", isCur ? "true" : "false");
+            siblings[si].setAttribute("tabindex", isCur ? "0" : "-1");
+          }
+        }
+      }
+    }
     var newDraftNodes = root.querySelectorAll("[data-doro-draft]");
     for (var j = 0; j < newDraftNodes.length; j++) {
       var ndn = newDraftNodes[j];
@@ -370,7 +389,7 @@ func RenderSystemAppHTML(appID string, proj SystemAppProjection, dark bool) stri
 	)
 }
 
-func renderSystemSettingsBody(b *strings.Builder, proj SystemAppProjection, dark bool) {
+func renderSystemSettingsBody(b *strings.Builder, proj SystemAppProjection) {
 	ver := int64(1)
 	theme := proj.Base.Theme
 	fontSize := proj.Base.FontSize
@@ -425,9 +444,11 @@ func renderSystemSettingsBody(b *strings.Builder, proj SystemAppProjection, dark
 	}
 
 	offline := isSystemOfflineModelFree(proj)
-	syncBadge := `<span class="badge-trust-system">配置已同步 · 权限实时生效</span>`
-	if offline {
-		syncBadge = `<span class="badge-trust-system">Core 生命循环正常运行</span>`
+	syncBadge := `<span class="badge-trust-system" data-core-reachable="true">配置已同步 · 权限实时生效</span>`
+	if proj.Base.CoreOffline {
+		syncBadge = `<span class="badge-danger" data-core-reachable="false">Core 连接已断开 · 离线只读诊断</span>`
+	} else if offline {
+		syncBadge = `<span class="badge-trust-system" data-core-reachable="true">Core 生命循环正常运行</span>`
 	}
 
 	fmt.Fprintf(b, `<div class="page-header">
@@ -513,7 +534,6 @@ func renderSystemSettingsBody(b *strings.Builder, proj SystemAppProjection, dark
 	default:
 		sysBtnClass = "primary"
 	}
-	_ = dark
 	fmt.Fprintf(b, `<section class="card" data-section="appearance-preview">
   <div class="row">
     <div class="inline-group">
@@ -846,13 +866,18 @@ func renderSystemScheduleBody(b *strings.Builder, proj SystemAppProjection) {
 				tzBadge,
 				rule.Version, html.EscapeString(string(rule.Status)),
 			)
+			isTerminal := rule.Status == model.ReflexRuleRevoked || rule.Status == model.ReflexRuleSuperseded
+			switchOnAct := string(model.ActionReflexResume)
+			if rule.Status == model.ReflexRuleDraft {
+				switchOnAct = string(model.ActionReflexEnable)
+			}
 			renderAccessibleSwitchHTML(b, switchHTMLOptions{
 				ID:              "sw-reflex-" + sanitizeDOMID(rule.ID),
 				Checked:         isEnabled,
-				Disabled:        rule.Status == model.ReflexRuleRevoked,
+				Disabled:        isTerminal,
 				AriaLabel:       fmt.Sprintf("启用 %s：%s", rule.ID, rule.Name),
 				SwitchAction:    "reflex.toggle",
-				SwitchOnAction:  string(model.ActionReflexResume),
+				SwitchOnAction:  switchOnAct,
 				SwitchOffAction: string(model.ActionReflexPause),
 				TargetID:        rule.ID,
 			})
@@ -864,13 +889,33 @@ func renderSystemScheduleBody(b *strings.Builder, proj SystemAppProjection) {
 			if rule.BlockedReason != "" {
 				fmt.Fprintf(b, `<div class="warn" style="margin-top:8px">阻塞原因：%s</div>`, html.EscapeString(rule.BlockedReason))
 			}
-			fmt.Fprintf(b, `<div class="actions">
-    <button type="button" data-doro-action="reflex.test_run" data-doro-target="%s">试跑</button>
-    <button type="button" data-doro-action="reflex.pause" data-doro-target="%s">暂停</button>
-    <button type="button" data-doro-action="reflex.resume" data-doro-target="%s">恢复</button>
-    <button type="button" data-doro-action="reflex.revoke" data-doro-target="%s">撤销</button>
-  </div></article>`,
-				html.EscapeString(rule.ID), html.EscapeString(rule.ID), html.EscapeString(rule.ID), html.EscapeString(rule.ID))
+			b.WriteString(`<div class="actions">`)
+			if isTerminal {
+				fmt.Fprintf(b, `<button type="button" disabled aria-disabled="true" data-doro-action="reflex.test_run" data-doro-target="%s">试跑</button>
+    <button type="button" disabled aria-disabled="true" data-doro-action="reflex.pause" data-doro-target="%s">暂停</button>
+    <button type="button" disabled aria-disabled="true" data-doro-action="reflex.resume" data-doro-target="%s">恢复</button>
+    <button type="button" disabled aria-disabled="true" data-doro-action="reflex.revoke" data-doro-target="%s">撤销</button>
+    <span class="subtle" data-rule-terminal="true">规则已永久终止（%s），不可再执行操作</span>`,
+					html.EscapeString(rule.ID), html.EscapeString(rule.ID), html.EscapeString(rule.ID), html.EscapeString(rule.ID), html.EscapeString(string(rule.Status)))
+			} else {
+				pauseDisabled := ""
+				if rule.Status != model.ReflexRuleEnabled {
+					pauseDisabled = ` disabled aria-disabled="true"`
+				}
+				resumeDisabled := ""
+				if rule.Status != model.ReflexRulePaused {
+					resumeDisabled = ` disabled aria-disabled="true"`
+				}
+				fmt.Fprintf(b, `<button type="button" data-doro-action="reflex.test_run" data-doro-target="%s">试跑</button>
+    <button type="button"%s data-doro-action="reflex.pause" data-doro-target="%s">暂停</button>
+    <button type="button"%s data-doro-action="reflex.resume" data-doro-target="%s">恢复</button>
+    <button type="button" data-doro-action="reflex.revoke" data-doro-target="%s">撤销</button>`,
+					html.EscapeString(rule.ID),
+					pauseDisabled, html.EscapeString(rule.ID),
+					resumeDisabled, html.EscapeString(rule.ID),
+					html.EscapeString(rule.ID))
+			}
+			b.WriteString(`</div></article>`)
 		}
 	}
 	b.WriteString(`</div>`)
