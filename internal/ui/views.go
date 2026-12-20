@@ -66,6 +66,7 @@ func (s *State) Render(c *ui.Context) {
 			s.deepView = newDeepViewStore()
 		}
 		s.deepView.workspaceDir = s.config.WorkspaceDir
+		s.deepView.nowFn = s.now
 		s.deepView.onOpenSideDetail = func(cardKey, title, summary string) {
 			sb := s.sidebar
 			controls := s.windowControls
@@ -79,16 +80,65 @@ func (s *State) Render(c *ui.Context) {
 				_, _ = sb.OpenReadOnlyDetail(cardKey, title, summary, proj, dark)
 			})
 		}
-		s.md.Code = map[string]func(*ui.Context, *markdown.CodeBlockView){
-			"deepui": func(mc *ui.Context, b *markdown.CodeBlockView) {
-				cardKey := fmt.Sprintf("%s#dv-%d", s.deepViewMsgKey, b.Index)
-				renderDeepUICard(mc, s.deepView, cardKey, b.Code(), b.Open, colors, func(draft string) {
-					s.chatInput = draft
-				})
-			},
+		s.md.Code = nil
+		s.md.CodeBlock = func(mc *ui.Context, b *markdown.CodeBlockView) {
+			info := strings.TrimSpace(b.Info)
+			if info == "" {
+				info = strings.TrimSpace(b.Language)
+			}
+			schemaVer, isDeepUI := parseDeepUIFenceInfo(info)
+			if !isDeepUI {
+				markdown.DefaultCodeBlock(mc, b)
+				return
+			}
+			blockIdx := s.deepViewBlockOrdinal
+			s.deepViewBlockOrdinal++
+			blockID := fmt.Sprintf("dv-%d", blockIdx)
+			var scope DeepViewCardScope
+			if s.deepViewStreaming {
+				turnID := s.ensureActiveStreamTurnLocked()
+				ws := s.activeStreamWorkspace
+				if ws == "" {
+					ws = s.deepViewWorkspaceIDLocked()
+				}
+				seg := s.activeStreamSegment
+				if seg == "" {
+					seg = s.deepViewSegmentIDLocked("")
+				}
+				scope = DeepViewCardScope{
+					WorkspaceID:   ws,
+					SegmentID:     seg,
+					TurnID:        turnID,
+					BlockIndex:    blockIdx,
+					BlockID:       blockID,
+					SchemaVersion: schemaVer,
+					Streaming:     !s.activeStreamAborted,
+					FenceOpen:     b.Open,
+					Aborted:       s.activeStreamAborted,
+				}
+			} else {
+				scope = DeepViewCardScope{
+					WorkspaceID:   s.deepViewWorkspaceIDLocked(),
+					SegmentID:     s.deepViewSegmentIDLocked(s.deepViewMsgSegmentID),
+					MessageID:     s.deepViewMsgKey,
+					BlockIndex:    blockIdx,
+					BlockID:       blockID,
+					SchemaVersion: schemaVer,
+					Streaming:     false,
+					FenceOpen:     b.Open,
+				}
+			}
+			cardKey := scope.CanonicalCardKey()
+			if cardKey == "" {
+				cardKey = fmt.Sprintf("%s#%s", s.deepViewMsgKey, blockID)
+			}
+			renderDeepUICardWithContext(mc, s.deepView, cardKey, b.Code(), scope, colors, func(prop DeepViewDraftProposal) {
+				s.applyDeepViewDraftProposalLocked(prop)
+			})
 		}
 	} else {
 		s.md.Code = nil
+		s.md.CodeBlock = nil
 	}
 
 	winW, _ := c.Size()
@@ -607,7 +657,10 @@ func (s *State) renderHistoryMessage(c *ui.Context, msg model.HistoryMessage, se
 				s.renderThinkingBlock(c, msgKey, msg.Thought, msg.ThoughtSeconds, false, colors)
 			}
 			if strings.TrimSpace(msg.Text) != "" {
+				s.deepViewStreaming = false
 				s.deepViewMsgKey = msgKey
+				s.deepViewMsgSegmentID = msg.SegmentID
+				s.deepViewBlockOrdinal = 0
 				markdown.View(c, msg.Text, mdOpts)
 			}
 			if len(msg.Tools) > 0 || strings.TrimSpace(msg.ResultSummary) != "" {
@@ -649,7 +702,11 @@ func (s *State) renderStreamingReply(c *ui.Context, colors palette, mdOpts *mark
 		}
 
 		if s.StreamingText != "" {
+			s.ensureActiveStreamTurnLocked()
+			s.deepViewStreaming = true
 			s.deepViewMsgKey = streamDisclosureKey
+			s.deepViewMsgSegmentID = s.activeStreamSegment
+			s.deepViewBlockOrdinal = 0
 			markdown.Stream(c, s.StreamingText, mdOpts)
 		}
 	})
@@ -691,6 +748,9 @@ func (s *State) renderComposer(c *ui.Context, colors palette, sb SidebarSnapshot
 			card.Children(func() {
 				if sb.ActiveSelection != nil || sb.PendingDraftQuote != nil {
 					s.renderSideSelectionBar(c, colors, sb)
+				}
+				if s.pendingDeepViewDraft != nil {
+					s.renderPendingDeepViewDraftBar(c, colors)
 				}
 				if len(s.attachments) > 0 {
 					ui.Scroll(c.Key("composer-paths")).FillWidth().MaxHeight(64).Children(func() {
@@ -990,6 +1050,7 @@ func (s *State) takeMessageLocked(text string) (model.Command, bool) {
 	}
 	cmd := model.Command{Kind: model.CmdSendMessage, Text: composed}
 	s.chatInput = ""
+	s.pendingDeepViewDraft = nil
 	s.attachments = nil
 	s.dismissedWelcome = true
 	s.chatFollowEnd = true
