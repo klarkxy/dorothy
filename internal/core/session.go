@@ -156,7 +156,7 @@ func (e *Engine) deliverTurn(ctx context.Context, triggerKind, msgID, text strin
 		e.emitError(fmt.Sprintf("load segment state: %v", err))
 		return err
 	}
-	if turnLease.SegmentID() == "" && seg.SegmentID != "" {
+	if seg.SegmentID != "" {
 		turnLease.SetSegmentID(seg.SegmentID)
 	}
 
@@ -254,6 +254,13 @@ func (e *Engine) deliverTurn(ctx context.Context, triggerKind, msgID, text strin
 	if shouldRotate {
 		prevSegID := strings.TrimSpace(seg.SegmentID)
 		adoptingEmptyHead := prevSegID != "" && strings.TrimSpace(seg.ACPSessionID) == "" && seg.TurnCount == 0 && !seg.NeedsRotation
+		if !adoptingEmptyHead && prevSegID != "" && strings.TrimSpace(seg.ACPSessionID) == "" && e.store != nil {
+			if prevNode, okNode, nErr := e.store.GetSegmentNode(prevSegID); nErr == nil && okNode &&
+				!prevNode.IsTerminal() && prevNode.TurnCount == 0 && strings.TrimSpace(prevNode.ACPSessionID) == "" &&
+				prevNode.ForkTrigger == model.ForkTriggerPassivePreempt {
+				adoptingEmptyHead = true
+			}
+		}
 		handoff := seg.HandoffSummary
 		handoffSource := "core-checkpoint"
 		if e.acpClient != nil && e.acpClient.Alive() && seg.ACPSessionID != "" && seg.TurnCount > 0 {

@@ -171,6 +171,7 @@ type TurnAcquireRequest struct {
 	AllowQueue       bool
 	FollowBranchHead bool // when true (e.g. main deliverTurn), follows HEAD(main) across D163 demotion
 	OnQueued         func(QueuedTurnInfo)
+	onEntryQueued    func(*queuedTurnEntry)
 }
 
 // ActiveTurnInfo describes one currently active inference turn lease.
@@ -666,8 +667,12 @@ func (cm *ConcurrencyManager) AcquireTurnSlot(ctx context.Context, req TurnAcqui
 	cm.queued = append(cm.queued, entry)
 	qInfo := cm.describeQueuedLocked(entry, now)
 	onQueued := req.OnQueued
+	onEntry := req.onEntryQueued
 	cm.mu.Unlock()
 
+	if onEntry != nil {
+		onEntry(entry)
+	}
 	if onQueued != nil {
 		onQueued(qInfo)
 	}
@@ -715,7 +720,7 @@ func (cm *ConcurrencyManager) AcquireTurnSlot(ctx context.Context, req TurnAcqui
 		}
 		entry.cancelled = true
 		entry.cancelErr = ctx.Err()
-		cm.removeQueuedLocked(entry.queueID)
+		cm.removeQueuedEntryLocked(entry)
 		cm.metrics.QueuedCancelledBeforeRun++
 		cm.metrics.LastUpdatedAt = cm.now()
 		close(entry.ready)
@@ -823,12 +828,35 @@ func (cm *ConcurrencyManager) DemoteForegroundToBackgroundWithNewHead(oldSegment
 	if !demotedAny && !updatedQueued {
 		return false
 	}
-	if demotedAny {
-		cm.metrics.ForegroundDemotions++
-		cm.updatePeaksLocked(cm.now())
-	}
+	cm.metrics.ForegroundDemotions++
+	cm.updatePeaksLocked(cm.now())
 	cm.dispatchLocked()
-	return demotedAny
+	return true
+}
+
+func (cm *ConcurrencyManager) cancelQueuedEntry(target *queuedTurnEntry) bool {
+	if cm == nil || target == nil {
+		return false
+	}
+	cm.mu.Lock()
+	defer cm.mu.Unlock()
+
+	for i, entry := range cm.queued {
+		if entry == target {
+			if entry.granted != nil || entry.cancelled {
+				return false
+			}
+			entry.cancelled = true
+			entry.cancelErr = ErrTurnQueueCancelled
+			cm.queued = append(cm.queued[:i], cm.queued[i+1:]...)
+			cm.metrics.QueuedCancelledBeforeRun++
+			cm.metrics.LastUpdatedAt = cm.now()
+			close(entry.ready)
+			cm.dispatchLocked()
+			return true
+		}
+	}
+	return false
 }
 
 // CancelQueuedTurn removes a waiting item from the queue before it can ever start.
@@ -1378,9 +1406,9 @@ func (cm *ConcurrencyManager) dispatchLocked() {
 	}
 }
 
-func (cm *ConcurrencyManager) removeQueuedLocked(queueID string) {
+func (cm *ConcurrencyManager) removeQueuedEntryLocked(target *queuedTurnEntry) {
 	for i, e := range cm.queued {
-		if e != nil && e.queueID == queueID {
+		if e == target {
 			cm.queued = append(cm.queued[:i], cm.queued[i+1:]...)
 			return
 		}
@@ -1686,10 +1714,11 @@ type SubmittedSegmentTurn struct {
 	started   atomic.Bool
 	running   atomic.Bool
 
-	mu    sync.Mutex
-	lease *TurnLease
-	msg   model.HistoryMessage
-	err   error
+	mu          sync.Mutex
+	queuedEntry *queuedTurnEntry
+	lease       *TurnLease
+	msg         model.HistoryMessage
+	err         error
 }
 
 // QueueID returns the scheduler queue identifier usable with Engine.CancelQueuedTurn.
@@ -1713,10 +1742,18 @@ func (s *SubmittedSegmentTurn) Cancel() {
 	if s == nil {
 		return
 	}
-	if s.engine != nil && s.queueID != "" {
-		if s.engine.CancelQueuedTurn(s.queueID) {
-			// Cancelled cleanly while still queued: skip cancelFn() so AcquireTurnSlot
-			// wakes deterministically on entry.ready with ErrTurnQueueCancelled (no select race).
+	if s.engine != nil {
+		s.mu.Lock()
+		entry := s.queuedEntry
+		s.mu.Unlock()
+		if entry != nil {
+			if s.engine.Concurrency().cancelQueuedEntry(entry) {
+				// Cancelled cleanly by exact entry pointer while still queued:
+				// skip cancelFn() so AcquireTurnSlot wakes deterministically with ErrTurnQueueCancelled
+				// and duplicate caller-supplied QueueIDs never cancel an unrelated waiter.
+				return
+			}
+		} else if s.queueID != "" && s.engine.CancelQueuedTurn(s.queueID) {
 			return
 		}
 	}
@@ -1828,6 +1865,11 @@ func (e *Engine) SubmitSegmentTurn(ctx context.Context, req SegmentTurnSubmitReq
 			EventSource: eventSource,
 			Priority:    priority,
 			AllowQueue:  true,
+			onEntryQueued: func(e *queuedTurnEntry) {
+				handle.mu.Lock()
+				handle.queuedEntry = e
+				handle.mu.Unlock()
+			},
 			OnQueued: func(info QueuedTurnInfo) {
 				if req.OnQueued != nil {
 					req.OnQueued(info)
