@@ -35,6 +35,9 @@ type chatDisplayRow struct {
 func (s *State) Render(c *ui.Context) {
 	s.mu.Lock()
 
+	if c != nil && c.Theme() != nil {
+		s.lastSystemDark = c.Theme().Dark
+	}
 	dark := resolveDarkMode(s.config.Theme, c)
 	colors := paletteFor(dark)
 	fontSize := float32(model.ClampFontSize(s.config.FontSize))
@@ -91,7 +94,10 @@ func (s *State) Render(c *ui.Context) {
 	winW, _ := c.Size()
 	wideMode := winW >= wideSplitBreakpoint
 	if s.sidebar != nil {
-		s.sidebar.SetWideLayoutMode(wideMode)
+		sb := s.sidebar
+		deferAction(func() {
+			sb.SetWideLayoutMode(wideMode)
+		})
 	}
 	hasSidePanel := sbSnap.ActivePanel != nil
 
@@ -142,6 +148,14 @@ func (s *State) Render(c *ui.Context) {
 			s.renderAgentPickerPopover(c, colors, enqueue)
 		}
 	})
+
+	if s.mcpApps != nil {
+		mcpHost := s.mcpApps
+		appearance := s.currentAppearanceLocked(s.lastSystemDark)
+		deferAction(func() {
+			mcpHost.SyncAppearance(appearance)
+		})
+	}
 
 	s.mu.Unlock()
 	s.sendCommands(pending)
