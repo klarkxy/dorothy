@@ -1166,9 +1166,15 @@ func TestP216_V223_LightweightKanbanRefQueryAndUniversalSelectionNoUnrelatedDump
 	fakeWV := NewFakeWebViewBackend()
 	st.SetWebViewBackend(fakeWV)
 	sb := st.Sidebar()
-	ctxCoord := NewAppContextCoordinator(AppContextCoordinatorOptions{
+	tsHost := NewTSBridgeHost(TSBridgeHostOptions{
 		Sidebar: sb,
+		State:   st,
 		Now:     clk.Now,
+	})
+	ctxCoord := NewAppContextCoordinator(AppContextCoordinatorOptions{
+		Sidebar:  sb,
+		TSBridge: tsHost,
+		Now:      clk.Now,
 	})
 
 	kb, err := NewKanbanApp(KanbanAppOptions{
@@ -1228,6 +1234,38 @@ func TestP216_V223_LightweightKanbanRefQueryAndUniversalSelectionNoUnrelatedDump
 			"end_offset":       28,
 		}, nil
 	})
+
+	// Register a real AppContext provider on writer-v223 to PROVE that universal selection
+	// queries do NOT invoke business AppContext even when a provider is configured and enabled!
+	writerBinding, ok := sb.BindingFor("writer-v223")
+	if !ok {
+		t.Fatal("missing binding for writer-v223")
+	}
+	if err := tsHost.ConfigureViewGrant(TSBridgeGrant{
+		ViewID:  writerBinding.ViewID,
+		Origin:  writerBinding.Origin,
+		Enabled: true,
+		AllowedMethods: map[BridgeMethod]bool{
+			BridgeMethodContextProvide: true,
+			BridgeMethodChatAttach:     true,
+		},
+		AllowedObjects: map[string]bool{"doc:blog-1": true},
+		Timeout:        200 * time.Millisecond,
+	}); err != nil {
+		t.Fatalf("ConfigureViewGrant writer-v223: %v", err)
+	}
+	var providerCalls atomic.Int32
+	if _, err := tsHost.RegisterContextProvider(writerBinding.ViewID, writerBinding.NavEpoch, writerBinding.Origin, writerBinding.ChannelToken, func(ctx context.Context, req ContextQueryRequest) (ContextQueryResponse, error) {
+		providerCalls.Add(1)
+		return ContextQueryResponse{
+			Status:   "ok",
+			Object:   "doc:blog-1",
+			Revision: "1",
+			Text:     "SHOULD_NOT_BE_CALLED_FOR_UNIVERSAL_SELECTION",
+		}, nil
+	}); err != nil {
+		t.Fatalf("RegisterContextProvider writer-v223: %v", err)
+	}
 
 	// Switch back to Kanban so Kanban is the active view for Query 1.
 	if _, err := st.OpenSideApp(KanbanAppID); err != nil {
@@ -1297,7 +1335,7 @@ func TestP216_V223_LightweightKanbanRefQueryAndUniversalSelectionNoUnrelatedDump
 	excerpt, err := ctxCoord.ReadFrozenSegment(ctx, frozenWriter.RequestID, ReadSegmentOptions{
 		Caller:             ContextCallerMainTurn,
 		NeedExcerpt:        true,
-		AllowUniversalOnly: true,
+		AllowUniversalOnly: false,
 	})
 	if err != nil {
 		t.Fatalf("ReadFrozenSegment writer: %v", err)
@@ -1310,7 +1348,10 @@ func TestP216_V223_LightweightKanbanRefQueryAndUniversalSelectionNoUnrelatedDump
 	}
 	ctxCoord.ReleaseRequest(frozenWriter.RequestID)
 
-	// Verify ZERO business AppContext calls and ZERO screenshots across BOTH queries!
+	// Verify ZERO business AppContext calls (even with a live provider registered!) and ZERO screenshots across BOTH queries!
+	if providerCalls.Load() != 0 {
+		t.Fatalf("expected 0 business AppContext provider calls during V2-23 universal selection, got %d", providerCalls.Load())
+	}
 	ctxMetrics := ctxCoord.Metrics()
 	kbMetrics := kb.Metrics()
 	if ctxMetrics.ContextSummaryQueries != 0 || ctxMetrics.ContextSelectionQueries != 0 || ctxMetrics.ScreenshotsTaken != 0 {
@@ -1769,8 +1810,8 @@ func TestP216_V277_RealP210TasksPersistentReflexFailureSummaryZeroInference(t *t
 	}, "daily reflex rule firing after origin segment sealed")
 
 	runsAfterDaily, _ := eng.ListReflexRuleRuns(owner, rule.ID)
-	if len(runsAfterDaily) != 1 {
-		t.Fatalf("expected exactly 1 confirmed daily run, got %d", len(runsAfterDaily))
+	if len(runsAfterDaily) != 1 || !runsAfterDaily[0].NotificationSent || strings.TrimSpace(runsAfterDaily[0].HistoryMsgID) == "" {
+		t.Fatalf("expected exactly 1 confirmed daily run with delivered notification & HistoryMsgID, got %+v", runsAfterDaily)
 	}
 
 	// 4. Switch SAME rule to task.failed event trigger -> daily timer unscheduled, no replay of old results!
@@ -1808,8 +1849,8 @@ func TestP216_V277_RealP210TasksPersistentReflexFailureSummaryZeroInference(t *t
 		},
 	}
 	disp1, dErr1 := eng.DispatchReflexEvent(ctx, owner, failEv)
-	if dErr1 != nil || len(disp1.Runs) != 1 || disp1.Runs[0].Status != model.ReflexRuleRunSucceeded || disp1.ModelCalls != 0 {
-		t.Fatalf("expected 1 succeeded execution with 0 model calls on first task.failed event, got res=%+v err=%v", disp1, dErr1)
+	if dErr1 != nil || len(disp1.Runs) != 1 || disp1.Runs[0].Status != model.ReflexRuleRunSucceeded || !disp1.Runs[0].NotificationSent || strings.TrimSpace(disp1.Runs[0].HistoryMsgID) == "" || disp1.ModelCalls != 0 {
+		t.Fatalf("expected 1 succeeded execution with notification delivery & 0 model calls on first task.failed event, got res=%+v err=%v", disp1, dErr1)
 	}
 	disp2, dErr2 := eng.DispatchReflexEvent(ctx, owner, failEv)
 	if dErr2 != nil || len(disp2.Runs) != 1 || disp2.Runs[0].Status != model.ReflexRuleRunSkipped || disp2.ModelCalls != 0 {
@@ -1827,6 +1868,13 @@ func TestP216_V277_RealP210TasksPersistentReflexFailureSummaryZeroInference(t *t
 	disp3, dErr3 := eng2.DispatchReflexEvent(ctx, owner, failEv)
 	if dErr3 != nil || len(disp3.Runs) != 1 || disp3.Runs[0].Status != model.ReflexRuleRunSkipped || disp3.ModelCalls != 0 {
 		t.Fatalf("deduplication must survive Core restart, got res=%+v err=%v", disp3, dErr3)
+	}
+	// Fresh post-restart event must actually execute & deliver a notification with 0 model inference!
+	freshEv := failEv
+	freshEv.EventID = "evt-p210-fail-post-restart-2"
+	disp4, dErr4 := eng2.DispatchReflexEvent(ctx, owner, freshEv)
+	if dErr4 != nil || len(disp4.Runs) != 1 || disp4.Runs[0].Status != model.ReflexRuleRunSucceeded || !disp4.Runs[0].NotificationSent || strings.TrimSpace(disp4.Runs[0].HistoryMsgID) == "" || disp4.ModelCalls != 0 {
+		t.Fatalf("fresh post-restart event must execute & notify with 0 model calls, got res=%+v err=%v", disp4, dErr4)
 	}
 	if acp.starts.Load() != startsBeforeDisable || acp.prompts.Load() != 0 {
 		t.Fatalf("expected STRICT ZERO model starts/inference requests after disabling models in V2-77, got newStarts=%d prompts=%d", acp.starts.Load()-startsBeforeDisable, acp.prompts.Load())
@@ -2230,4 +2278,282 @@ func TestP216_ReviewRegressions(t *testing.T) {
 	if finalInt.Status != "completed" {
 		t.Fatalf("expected task completed via HandleViewCommand(complete), got %+v", finalInt)
 	}
+
+	// --- Gemini App Review Round 2 regressions ---
+
+	// Reg A: system-board AppID/Origin alignment + desktop runtime wiring (NewState(rb) auto-registers & opens Kanban, ApplyEvent forwards to DOM, native RPC rejects untrusted callers).
+	if KanbanAppID != "system-board" || KanbanAppOrigin != "dorothy-app://system-board" {
+		t.Fatalf("expected canonical system-board alignment, got appID=%q origin=%q", KanbanAppID, KanbanAppOrigin)
+	}
+	rb, err := NewRemoteBridge(ctx, RemoteBridgeOptions{
+		DataDir: dataDir,
+		Kind:    model.ClientKindDesktop,
+	})
+	if err != nil {
+		t.Fatalf("NewRemoteBridge: %v", err)
+	}
+	defer rb.Close()
+
+	desktopState := NewState(rb)
+	desktopWV := NewFakeWebViewBackend()
+	desktopState.SetWebViewBackend(desktopWV)
+	defer desktopState.Shutdown()
+
+	foundBoardInCatalog := false
+	for _, desc := range desktopState.Sidebar().Catalog() {
+		if desc.AppID == KanbanAppID && desc.Trust == AppTrustSystem && desc.Origin == KanbanAppOrigin {
+			foundBoardInCatalog = true
+			break
+		}
+	}
+	if !foundBoardInCatalog {
+		t.Fatalf("NewState(rb) must auto-register %q (%s) in Sidebar catalog", KanbanAppID, KanbanAppOrigin)
+	}
+	boardSnap, err := desktopState.OpenSideApp(KanbanAppID)
+	if err != nil {
+		t.Fatalf("desktopState.OpenSideApp(system-board): %v", err)
+	}
+	if boardSnap.AppID != KanbanAppID || boardSnap.Origin != KanbanAppOrigin || len(desktopState.Kanban().Cards()) == 0 {
+		t.Fatalf("expected OpenSideApp(system-board) to open & sync live Core tasks over RemoteBridge, snap=%+v cards=%d", boardSnap, len(desktopState.Kanban().Cards()))
+	}
+	desktopInsts := desktopWV.Instances()
+	if len(desktopInsts) == 0 {
+		t.Fatal("expected mounted WebView instance for system-board")
+	}
+	mountedHTML := desktopInsts[len(desktopInsts)-1].HTML()
+	if !strings.Contains(mountedHTML, fmt.Sprintf(`data-view-id="%s"`, boardSnap.ViewID)) ||
+		!strings.Contains(mountedHTML, fmt.Sprintf(`data-nav-epoch="%d"`, boardSnap.NavEpoch)) ||
+		!strings.Contains(mountedHTML, fmt.Sprintf(`data-origin="%s"`, KanbanAppOrigin)) ||
+		!strings.Contains(mountedHTML, `dorothyKanban.Dispatch`) {
+		t.Fatalf("mounted Kanban HTML missing live binding metadata or native mygo dispatch hook")
+	}
+	if tok := strings.TrimSpace(rb.token); tok != "" && strings.Contains(mountedHTML, tok) {
+		t.Fatal("mounted Kanban HTML leaked Core bearer token")
+	}
+	if bLive, ok := desktopState.Sidebar().BindingFor(KanbanAppID); ok && bLive.ChannelToken != "" && strings.Contains(mountedHTML, bLive.ChannelToken) {
+		t.Fatal("mounted Kanban HTML leaked view ChannelToken")
+	}
+	// Verify State.ApplyEvent automatically forwards task updates into mounted Kanban DOM.
+	pushedTask := model.ManagedTask{
+		ID:        "task-reg-live-push",
+		Workspace: wsAlpha.ID,
+		Title:     "桌面状态事件自动推送任务",
+		Status:    "in_progress",
+		Version:   1,
+		CreatedAt: clk.Now().UTC(),
+		UpdatedAt: clk.Now().UTC(),
+	}
+	desktopState.ApplyEvent(model.Event{Kind: model.EventTaskChanged, Task: &pushedTask})
+	if _, ok := desktopState.Kanban().Card(pushedTask.ID); !ok || !strings.Contains(desktopInsts[len(desktopInsts)-1].HTML(), pushedTask.ID) {
+		t.Fatalf("State.ApplyEvent(EventTaskChanged) failed to update KanbanApp & mounted DOM")
+	}
+	// Verify HandleNativeWebViewMessage rejects nil callerPage and privileged actions.
+	if _, nErr := desktopState.Kanban().HandleNativeWebViewMessage(ctx, fmt.Sprintf(`{"view_id":%q,"nav_epoch":%d,"origin":%q,"action":"select","task_id":%q}`, boardSnap.ViewID, boardSnap.NavEpoch, KanbanAppOrigin, pushedTask.ID), nil); !errors.Is(nErr, ErrUntrustedSystemClaim) {
+		t.Fatalf("expected ErrUntrustedSystemClaim for nil callerPage, got %v", nErr)
+	}
+	if _, nErr := desktopState.Kanban().HandleNativeWebViewMessage(ctx, `{"action":"exec_shell"}`, nil); !errors.Is(nErr, ErrViewPrivilegedForbidden) {
+		t.Fatalf("expected ErrViewPrivilegedForbidden for exec_shell native command, got %v", nErr)
+	}
+
+	// Reg B (Inline 1): Clearing PendingSteers==0 in ApplyEvent MUST revert DisplayPhase from steering_interrupt ("打断转向中") back to in_progress ("进行中").
+	steerTask := p216CreateTask(t, eng, model.TaskCreateRequest{
+		ID:          "task-reg-steer-clear",
+		WorkspaceID: wsAlpha.ID,
+		BranchRef:   "task/reg-steer-clear",
+		Title:       "打断转向清除状态验证",
+		Harness:     model.HarnessClaude,
+		Model:       "claude-sonnet",
+	})
+	steerFork := p216ForkTaskSegment(t, eng, wsAlpha.ID, "task/reg-steer-clear", steerTask.ID, filepath.Join(dataDir, "wt-steer-clear"), model.HarnessClaude, "claude-sonnet")
+	if _, _, aErr := eng.StartTaskAttempt(p216Owner(), steerTask.ID, model.TaskAttempt{
+		SegmentID: steerFork.Segment.SegmentID,
+		BranchRef: steerFork.Branch.Ref,
+		Harness:   model.HarnessClaude,
+		Model:     "claude-sonnet",
+	}, nil); aErr != nil {
+		t.Fatalf("StartTaskAttempt steerTask: %v", aErr)
+	}
+	if _, err := kb.SyncFromCore(ctx); err != nil {
+		t.Fatalf("SyncFromCore steerTask: %v", err)
+	}
+	if _, err := kb.SteerTaskSegment(ctx, steerTask.ID, "先改为处理接口校验", true, nil); err != nil {
+		t.Fatalf("SteerTaskSegment interrupt: %v", err)
+	}
+	sc1, _ := kb.Card(steerTask.ID)
+	if sc1.DisplayPhase != KanbanPhaseSteeringInterrupt || sc1.StatusLabelZH != "打断转向中" {
+		t.Fatalf("expected steering_interrupt after hard steer, got %+v", sc1)
+	}
+	clearedSeg := steerFork.Segment
+	clearedSeg.PendingSteers = 0
+	clearedSeg.ControlVersion = sc1.ControlVersion
+	if applied, rsn := kb.ApplyEvent(model.Event{Kind: model.EventSegmentChanged, Segment: &clearedSeg}); !applied {
+		t.Fatalf("expected PendingSteers==0 event applied, reason=%q", rsn)
+	}
+	sc2, _ := kb.Card(steerTask.ID)
+	if sc2.SteeringInterrupt || sc2.DisplayPhase != KanbanPhaseInProgress || sc2.StatusLabelZH != "进行中" {
+		t.Fatalf("expected DisplayPhase to revert to in_progress ('进行中') once PendingSteers==0, got %+v", sc2)
+	}
+
+	// Reg C (Inline 2): SyncFromCore returning stale branch/segment ControlVersion & RefVersion must NOT overwrite newer ApplyEvent state!
+	newerSeg := clearedSeg
+	newerSeg.ControlVersion = 5
+	newerSeg.TakenOver = true
+	newerSeg.Controller = "master:owner"
+	if applied, rsn := kb.ApplyEvent(model.Event{Kind: model.EventSegmentControlChanged, Segment: &newerSeg}); !applied {
+		t.Fatalf("ApplyEvent v5 takeover failed: %q", rsn)
+	}
+	if applied, rsn := kb.ApplyEvent(model.Event{
+		Kind: model.EventBranchHeadChanged,
+		BranchChange: &model.BranchHeadChange{
+			BranchRef:    steerFork.Branch.Ref,
+			NewSegmentID: newerSeg.SegmentID,
+			RefVersion:   9,
+			WorkspaceID:  wsAlpha.ID,
+		},
+	}); !applied {
+		t.Fatalf("ApplyEvent branch v9 failed: %q", rsn)
+	}
+	staleGW := &p216StaleSyncGateway{
+		inner: &p216EngineGateway{eng: eng},
+		staleBranch: model.BranchRefState{
+			Ref:            steerFork.Branch.Ref,
+			HeadSegmentID:  newerSeg.SegmentID,
+			RefVersion:     1,
+			Controller:     "dot",
+			TakenOver:      false,
+			ControlVersion: 1,
+			WorkspaceID:    wsAlpha.ID,
+		},
+		staleSegment: model.SegmentNode{
+			SegmentID:      newerSeg.SegmentID,
+			Ref:            steerFork.Branch.Ref,
+			TaskID:         steerTask.ID,
+			WorkspaceID:    wsAlpha.ID,
+			Status:         model.SegmentStatusActive,
+			Controller:     "dot",
+			TakenOver:      false,
+			ControlVersion: 1,
+		},
+	}
+	kb.SetGateway(staleGW)
+	if _, err := kb.SyncFromCore(ctx); err != nil {
+		t.Fatalf("SyncFromCore with stale branch/segment: %v", err)
+	}
+	scAfterSync, _ := kb.Card(steerTask.ID)
+	if !scAfterSync.TakenOver || scAfterSync.Controller != "master:owner" || scAfterSync.ControlVersion < 5 {
+		t.Fatalf("SyncFromCore regressed v5 taken-over card to stale v1: %+v", scAfterSync)
+	}
+
+	// Reg D (Inline 3): HandleViewCommand with Text (and empty Reason) passes text as Reason for cancel, retry, takeover, pause_segment, takeover_segment!
+	recGW := &p216CapturingGateway{inner: &p216EngineGateway{eng: eng}}
+	kb.SetGateway(recGW)
+	reasonTask := p216CreateTask(t, eng, model.TaskCreateRequest{
+		ID:          "task-reg-text-reason",
+		WorkspaceID: wsAlpha.ID,
+		BranchRef:   "task/reg-text-reason",
+		Title:       "文本框作为 Reason 透传验证",
+		Harness:     model.HarnessClaude,
+		Model:       "claude-sonnet",
+	})
+	reasonFork := p216ForkTaskSegment(t, eng, wsAlpha.ID, "task/reg-text-reason", reasonTask.ID, filepath.Join(dataDir, "wt-reason"), model.HarnessClaude, "claude-sonnet")
+	if _, _, aErr := eng.StartTaskAttempt(p216Owner(), reasonTask.ID, model.TaskAttempt{
+		SegmentID: reasonFork.Segment.SegmentID,
+		BranchRef: reasonFork.Branch.Ref,
+		Harness:   model.HarnessClaude,
+		Model:     "claude-sonnet",
+	}, nil); aErr != nil {
+		t.Fatalf("StartTaskAttempt reasonTask: %v", aErr)
+	}
+	if _, err := kb.SyncFromCore(ctx); err != nil {
+		t.Fatalf("SyncFromCore reasonTask: %v", err)
+	}
+	bCur, _ := sb.BindingFor(KanbanAppID)
+	mkTextCmd := func(action string, expCtrl *int64, text string) KanbanViewCommand {
+		return KanbanViewCommand{
+			ViewID:                 bCur.ViewID,
+			NavEpoch:               bCur.NavEpoch,
+			Origin:                 bCur.Origin,
+			ChannelToken:           bCur.ChannelToken,
+			Action:                 action,
+			TaskID:                 reasonTask.ID,
+			ExpectedControlVersion: expCtrl,
+			Text:                   text, // Reason intentionally empty (HTML inline input only sends text)!
+		}
+	}
+	if _, err := kb.HandleViewCommand(ctx, mkTextCmd("pause_segment", nil, "临时暂停排查日志")); err != nil {
+		t.Fatalf("HandleViewCommand(pause_segment via text): %v", err)
+	}
+	if !strings.Contains(recGW.lastParams(model.ActionSegmentPause), "临时暂停排查日志") {
+		t.Fatalf("pause_segment did not forward cmd.Text as Reason: %s", recGW.lastParams(model.ActionSegmentPause))
+	}
+	rCard, _ := kb.Card(reasonTask.ID)
+	cv := rCard.ControlVersion
+	if _, err := kb.HandleViewCommand(ctx, mkTextCmd("takeover_segment", &cv, "主人接管排查")); err != nil {
+		t.Fatalf("HandleViewCommand(takeover_segment via text): %v", err)
+	}
+	if !strings.Contains(recGW.lastParams(model.ActionSegmentTakeover), "主人接管排查") {
+		t.Fatalf("takeover_segment did not forward cmd.Text as Reason: %s", recGW.lastParams(model.ActionSegmentTakeover))
+	}
+	if _, err := kb.HandleViewCommand(ctx, mkTextCmd("retry", nil, "503 upstream timeout")); err != nil {
+		t.Fatalf("HandleViewCommand(retry via text): %v", err)
+	}
+	if !strings.Contains(recGW.lastParams(model.ActionTaskRetry), "503 upstream timeout") {
+		t.Fatalf("retry did not forward cmd.Text as ErrorText: %s", recGW.lastParams(model.ActionTaskRetry))
+	}
+	if _, err := kb.HandleViewCommand(ctx, mkTextCmd("takeover", nil, "跨底座切换原因")); err != nil {
+		t.Fatalf("HandleViewCommand(takeover via text): %v", err)
+	}
+	if !strings.Contains(recGW.lastParams(model.ActionTaskTakeover), "跨底座切换原因") {
+		t.Fatalf("takeover did not forward cmd.Text as Reason: %s", recGW.lastParams(model.ActionTaskTakeover))
+	}
+	if _, err := kb.HandleViewCommand(ctx, mkTextCmd("cancel", nil, "用户填写取消原因")); err != nil {
+		t.Fatalf("HandleViewCommand(cancel via text): %v", err)
+	}
+	if !strings.Contains(recGW.lastParams(model.ActionTaskCancel), "用户填写取消原因") {
+		t.Fatalf("cancel did not forward cmd.Text as Reason: %s", recGW.lastParams(model.ActionTaskCancel))
+	}
+}
+
+type p216StaleSyncGateway struct {
+	inner        KanbanCoreGateway
+	staleBranch  model.BranchRefState
+	staleSegment model.SegmentNode
+}
+
+func (g *p216StaleSyncGateway) InvokeAction(ctx context.Context, caller model.CallerIdentity, req model.ActionInvokeRequest) (model.ActionInvokeResponse, error) {
+	switch req.Action {
+	case model.ActionBranchList:
+		return model.ActionInvokeResponse{Data: []model.BranchRefState{g.staleBranch}}, nil
+	case model.ActionSegmentList:
+		return model.ActionInvokeResponse{
+			Data: model.SegmentListResponse{
+				Branches: []model.BranchRefState{g.staleBranch},
+				Segments: []model.SegmentNode{g.staleSegment},
+			},
+		}, nil
+	default:
+		return g.inner.InvokeAction(ctx, caller, req)
+	}
+}
+
+type p216CapturingGateway struct {
+	inner  KanbanCoreGateway
+	mu     sync.Mutex
+	params map[model.ActionName]string
+}
+
+func (g *p216CapturingGateway) InvokeAction(ctx context.Context, caller model.CallerIdentity, req model.ActionInvokeRequest) (model.ActionInvokeResponse, error) {
+	g.mu.Lock()
+	if g.params == nil {
+		g.params = make(map[model.ActionName]string)
+	}
+	g.params[req.Action] = string(req.Params)
+	g.mu.Unlock()
+	return g.inner.InvokeAction(ctx, caller, req)
+}
+
+func (g *p216CapturingGateway) lastParams(action model.ActionName) string {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return g.params[action]
 }

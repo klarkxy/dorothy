@@ -14,14 +14,17 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/egoist/mygo"
+
 	"dorothy/internal/model"
 )
 
 const (
 	// KanbanAppID is the built-in system WebView App ID for the P2-16 Task Kanban
 	// connected to authoritative P2-10 task/attempt/segment facts (Issue #18, D78).
-	KanbanAppID     = "kanban-tasks"
-	KanbanAppOrigin = "dorothy-app://kanban-tasks"
+	// Aligned with PR #69's canonical built-in system board identity ("system-board").
+	KanbanAppID     = "system-board"
+	KanbanAppOrigin = "dorothy-app://system-board"
 
 	maxKanbanAuditEntries = 256
 )
@@ -484,7 +487,7 @@ type KanbanApp struct {
 }
 
 // BuiltinKanbanDescriptor returns the authoritative system SideAppDescriptor for
-// the P2-16 Kanban system WebView App (AppTrustSystem, dorothy-app://kanban-tasks).
+// the P2-16 Kanban system WebView App (AppTrustSystem, dorothy-app://system-board).
 func BuiltinKanbanDescriptor(appID, title string) SideAppDescriptor {
 	id := strings.TrimSpace(appID)
 	if id == "" {
@@ -566,8 +569,40 @@ func NewKanbanApp(opts KanbanAppOptions) (*KanbanApp, error) {
 	opts.Sidebar.AddLifecycleListener(func(event, viewID, changedAppID string, _ uint64) {
 		app.handleSidebarLifecycle(event, viewID, changedAppID)
 	})
+	if opts.State != nil && appID == KanbanAppID {
+		opts.State.setKanbanApp(app)
+	}
 
 	return app, nil
+}
+
+// SetGateway sets or replaces the Core action gateway used by KanbanApp.
+func (k *KanbanApp) SetGateway(gw KanbanCoreGateway) {
+	k.mu.Lock()
+	k.gateway = gw
+	k.mu.Unlock()
+}
+
+func (k *KanbanApp) getGateway() KanbanCoreGateway {
+	k.mu.RLock()
+	gw := k.gateway
+	k.mu.RUnlock()
+	return gw
+}
+
+// detectKanbanGateway derives a KanbanCoreGateway from a desktop CoreBridge
+// without importing internal/core (preserving D32 UI/Core package separation).
+func detectKanbanGateway(bridge CoreBridge) KanbanCoreGateway {
+	if bridge == nil {
+		return nil
+	}
+	if gw, ok := bridge.(KanbanCoreGateway); ok {
+		return gw
+	}
+	if rb, ok := bridge.(*RemoteBridge); ok {
+		return NewRemoteKanbanGateway(rb)
+	}
+	return nil
 }
 
 // registerKanbanCatalog safely registers the Kanban system descriptor in SidebarManager
@@ -636,7 +671,7 @@ func (k *KanbanApp) Open(ctx context.Context, dark bool) (*SideAppSnapshot, erro
 	k.darkTheme = dark
 	k.mu.Unlock()
 
-	if k.gateway != nil {
+	if gw := k.getGateway(); gw != nil {
 		if _, err := k.SyncFromCore(ctx); err != nil {
 			return nil, err
 		}
@@ -660,9 +695,13 @@ func (k *KanbanApp) Open(ctx context.Context, dark bool) (*SideAppSnapshot, erro
 	} else if snap.Selection != nil && strings.TrimSpace(snap.Selection.ObjectID) != "" {
 		k.selectedTaskID = strings.TrimSpace(snap.Selection.ObjectID)
 	}
+	cards := k.cardsSliceLocked()
+	selID := k.selectedTaskID
 	k.mu.Unlock()
 
-	k.syncLivePanelGrantsAndHTML(proj.Tasks, htmlDoc, false)
+	liveHTML := RenderKanbanDocument(cards, selID, k.panelDraft(), snap.ViewID, snap.NavEpoch, snap.Origin, dark)
+	k.updateCatalogPresentation(proj.Tasks, liveHTML)
+	k.syncLivePanelGrantsAndHTML(proj.Tasks, liveHTML, true)
 	return snap, nil
 }
 
@@ -687,7 +726,7 @@ func (k *KanbanApp) Refresh(ctx context.Context, dark bool) (*SideAppSnapshot, e
 	k.darkTheme = dark
 	k.mu.Unlock()
 
-	if k.gateway != nil {
+	if gw := k.getGateway(); gw != nil {
 		if _, err := k.SyncFromCore(ctx); err != nil {
 			return nil, err
 		}
@@ -708,7 +747,12 @@ func (k *KanbanApp) Refresh(ctx context.Context, dark bool) (*SideAppSnapshot, e
 	k.selectedTaskID = ""
 	k.metrics.RefreshCount++
 	k.recordAuditLocked(KanbanEventStateSync, "refresh", "", "kanban", true, fmt.Sprintf("epoch=%d cards=%d", snap.NavEpoch, len(k.cards)))
+	cards := k.cardsSliceLocked()
 	k.mu.Unlock()
+
+	liveHTML := RenderKanbanDocument(cards, "", k.panelDraft(), snap.ViewID, snap.NavEpoch, snap.Origin, dark)
+	k.updateCatalogPresentation(proj.Tasks, liveHTML)
+	k.syncLivePanelGrantsAndHTML(proj.Tasks, liveHTML, true)
 
 	return snap, nil
 }
@@ -793,7 +837,8 @@ func (k *KanbanApp) buildProjection() ViewSnapshotProjection {
 // and projects them into stable single-card KanbanCards keyed by TaskID.
 // Stale snapshots never overwrite newer already-confirmed versions.
 func (k *KanbanApp) SyncFromCore(ctx context.Context) ([]KanbanCard, error) {
-	if k.gateway == nil {
+	gw := k.getGateway()
+	if gw == nil {
 		return nil, ErrKanbanGatewayUnavailable
 	}
 	if ctx == nil {
@@ -809,7 +854,7 @@ func (k *KanbanApp) SyncFromCore(ctx context.Context) ([]KanbanCard, error) {
 			Page:      page,
 			PageSize:  200,
 		})
-		resp, err := k.gateway.InvokeAction(ctx, k.owner, model.ActionInvokeRequest{
+		resp, err := gw.InvokeAction(ctx, k.owner, model.ActionInvokeRequest{
 			Action:    model.ActionTaskList,
 			Workspace: k.workspace,
 			Params:    paramsRaw,
@@ -832,7 +877,7 @@ func (k *KanbanApp) SyncFromCore(ctx context.Context) ([]KanbanCard, error) {
 	branchesMap := make(map[string]model.BranchRefState)
 	segmentsMap := make(map[string]model.SegmentNode)
 
-	if brResp, err := k.gateway.InvokeAction(ctx, k.owner, model.ActionInvokeRequest{
+	if brResp, err := gw.InvokeAction(ctx, k.owner, model.ActionInvokeRequest{
 		Action:    model.ActionBranchList,
 		Workspace: k.workspace,
 	}); err == nil {
@@ -843,7 +888,7 @@ func (k *KanbanApp) SyncFromCore(ctx context.Context) ([]KanbanCard, error) {
 		}
 	}
 
-	if segResp, err := k.gateway.InvokeAction(ctx, k.owner, model.ActionInvokeRequest{
+	if segResp, err := gw.InvokeAction(ctx, k.owner, model.ActionInvokeRequest{
 		Action:    model.ActionSegmentList,
 		Workspace: k.workspace,
 	}); err == nil {
@@ -860,7 +905,7 @@ func (k *KanbanApp) SyncFromCore(ctx context.Context) ([]KanbanCard, error) {
 	// 3. Enrich each task with its ordered attempts, pending ops, and stale receipts via task.attempts.
 	attemptsByTask := make(map[string]model.TaskAttemptsResponse, len(allTasks))
 	for _, t := range allTasks {
-		attResp, err := k.gateway.InvokeAction(ctx, k.owner, model.ActionInvokeRequest{
+		attResp, err := gw.InvokeAction(ctx, k.owner, model.ActionInvokeRequest{
 			Action:    model.ActionTaskAttempts,
 			TargetID:  t.ID,
 			Workspace: t.Workspace,
@@ -874,11 +919,11 @@ func (k *KanbanApp) SyncFromCore(ctx context.Context) ([]KanbanCard, error) {
 
 	// 4. Reconcile into stable TaskID-keyed projection respecting monotonic version fencing.
 	k.mu.Lock()
-	for ref, br := range branchesMap {
-		k.branches[ref] = br
+	for _, br := range branchesMap {
+		k.mergeBranchLocked(br)
 	}
-	for id, seg := range segmentsMap {
-		k.segments[id] = seg
+	for _, seg := range segmentsMap {
+		k.mergeSegmentLocked(seg)
 	}
 
 	seen := make(map[string]bool, len(allTasks))
@@ -911,6 +956,7 @@ func (k *KanbanApp) SyncFromCore(ctx context.Context) ([]KanbanCard, error) {
 	k.rebuildOrderLocked()
 	dark := k.darkTheme
 	out := k.cardsSliceLocked()
+	selID := k.selectedTaskID
 	k.mu.Unlock()
 
 	// Update live WebView grants & DOM cleanly without waking the Agent.
@@ -922,10 +968,78 @@ func (k *KanbanApp) SyncFromCore(ctx context.Context) ([]KanbanCard, error) {
 			Status: string(c.DisplayPhase),
 		})
 	}
-	htmlDoc := RenderKanbanHTML(out, k.SelectedTaskID(), k.panelDraft(), dark)
+	htmlDoc := k.renderHTMLWithLiveBinding(out, selID, k.panelDraft(), dark)
 	k.updateCatalogPresentation(projTasks, htmlDoc)
 	k.syncLivePanelGrantsAndHTML(projTasks, htmlDoc, true)
 	return out, nil
+}
+
+// SyncFromSnapshot reconciles Core's StateSnapshot (branches + tasks) into the
+// Kanban projection using the same monotonic version fencing and workspace filter
+// as SyncFromCore. Used by desktop State.Hydrate and EventSnapshot updates.
+func (k *KanbanApp) SyncFromSnapshot(snap model.StateSnapshot) {
+	k.mu.Lock()
+	for _, br := range snap.Branches {
+		if k.workspace != "" && strings.TrimSpace(br.WorkspaceID) != "" && strings.TrimSpace(br.WorkspaceID) != k.workspace {
+			continue
+		}
+		k.mergeBranchLocked(br)
+	}
+	for _, t := range snap.Tasks {
+		if k.workspace != "" && strings.TrimSpace(t.Workspace) != k.workspace {
+			continue
+		}
+		k.reconcileTaskLocked(t, nil)
+	}
+	k.rebuildOrderLocked()
+	dark := k.darkTheme
+	cards := k.cardsSliceLocked()
+	selID := k.selectedTaskID
+	k.mu.Unlock()
+
+	projTasks := make([]ViewTaskProjection, 0, len(cards))
+	for _, c := range cards {
+		projTasks = append(projTasks, ViewTaskProjection{
+			ID:     c.TaskID,
+			Title:  c.Title,
+			Status: string(c.DisplayPhase),
+		})
+	}
+	htmlDoc := k.renderHTMLWithLiveBinding(cards, selID, k.panelDraft(), dark)
+	k.updateCatalogPresentation(projTasks, htmlDoc)
+	k.syncLivePanelGrantsAndHTML(projTasks, htmlDoc, true)
+}
+
+func (k *KanbanApp) mergeBranchLocked(br model.BranchRefState) bool {
+	if strings.TrimSpace(br.Ref) == "" {
+		return false
+	}
+	if existing, ok := k.branches[br.Ref]; ok {
+		if existing.RefVersion > 0 && br.RefVersion > 0 && br.RefVersion < existing.RefVersion {
+			return false
+		}
+		if existing.ControlVersion > 0 && br.ControlVersion > 0 && br.ControlVersion < existing.ControlVersion {
+			return false
+		}
+	}
+	k.branches[br.Ref] = br
+	return true
+}
+
+func (k *KanbanApp) mergeSegmentLocked(seg model.SegmentNode) bool {
+	if strings.TrimSpace(seg.SegmentID) == "" {
+		return false
+	}
+	if existing, ok := k.segments[seg.SegmentID]; ok {
+		if existing.ControlVersion > 0 && seg.ControlVersion > 0 && seg.ControlVersion < existing.ControlVersion {
+			return false
+		}
+		if existing.IsTerminal() && !seg.IsTerminal() && seg.ControlVersion <= existing.ControlVersion {
+			return false
+		}
+	}
+	k.segments[seg.SegmentID] = seg
+	return true
 }
 
 // reconcileTaskLocked merges one Core ManagedTask into the single TaskID card.
@@ -1316,6 +1430,13 @@ func (k *KanbanApp) ApplyEvent(ev model.Event) (bool, string) {
 					if seg.PendingSteers == 0 {
 						delete(k.steeringInterrupt, id)
 						card.SteeringInterrupt = false
+						card.DisplayPhase = computeDisplayPhase(model.ManagedTask{
+							ID:         card.TaskID,
+							Status:     card.Status,
+							Cancelling: card.Cancelling,
+						}, k.pendingCancels[id], false)
+						card.StatusLabelZH = card.DisplayPhase.LabelZH()
+						card.ConfirmPending = card.DisplayPhase == KanbanPhaseCancelling
 					}
 					card.SegmentActions = computeSegmentActions(model.ManagedTask{
 						ID:        card.TaskID,
@@ -1367,7 +1488,7 @@ func (k *KanbanApp) ApplyEvent(ev model.Event) (bool, string) {
 				Status: string(c.DisplayPhase),
 			})
 		}
-		htmlDoc := RenderKanbanHTML(cards, selID, k.panelDraft(), dark)
+		htmlDoc := k.renderHTMLWithLiveBinding(cards, selID, k.panelDraft(), dark)
 		k.updateCatalogPresentation(projTasks, htmlDoc)
 		k.syncLivePanelGrantsAndHTML(projTasks, htmlDoc, true)
 	}
@@ -1437,9 +1558,26 @@ func (k *KanbanApp) AuditLog() []KanbanAuditEntry {
 	return out
 }
 
-// RenderHTML produces the self-contained offline Kanban HTML document.
+// RenderHTML produces the self-contained offline Kanban HTML document with
+// non-secret live view binding attributes (data-view-id, data-nav-epoch, data-origin).
 func (k *KanbanApp) RenderHTML(dark bool) string {
-	return RenderKanbanHTML(k.Cards(), k.SelectedTaskID(), k.panelDraft(), dark)
+	return k.renderHTMLWithLiveBinding(k.Cards(), k.SelectedTaskID(), k.panelDraft(), dark)
+}
+
+func (k *KanbanApp) renderHTMLWithLiveBinding(cards []KanbanCard, selectedTaskID, filterDraft string, dark bool) string {
+	viewID := ""
+	var navEpoch uint64
+	origin := k.origin
+	if k.sidebar != nil {
+		if binding, ok := k.sidebar.BindingFor(k.appID); ok && !binding.Revoked {
+			viewID = binding.ViewID
+			navEpoch = binding.NavEpoch
+			if binding.Origin != "" {
+				origin = binding.Origin
+			}
+		}
+	}
+	return RenderKanbanDocument(cards, selectedTaskID, filterDraft, viewID, navEpoch, origin, dark)
 }
 
 func (k *KanbanApp) panelDraft() string {
@@ -1677,7 +1815,8 @@ func (k *KanbanApp) executeManagedCancel(
 	expectedVersion *int,
 	reason string,
 ) (KanbanCancelOutcome, error) {
-	if k.gateway == nil {
+	gw := k.getGateway()
+	if gw == nil {
 		return KanbanCancelOutcome{}, ErrKanbanGatewayUnavailable
 	}
 	if ctx == nil {
@@ -1755,7 +1894,7 @@ func (k *KanbanApp) executeManagedCancel(
 		exp64 = &v
 	}
 
-	resp, err := k.gateway.InvokeAction(ctx, k.owner, model.ActionInvokeRequest{
+	resp, err := gw.InvokeAction(ctx, k.owner, model.ActionInvokeRequest{
 		Action:          model.ActionTaskCancel,
 		TargetID:        id,
 		Workspace:       ws,
@@ -1829,7 +1968,7 @@ func (k *KanbanApp) executeManagedCancel(
 	for _, c := range allCards {
 		projTasks = append(projTasks, ViewTaskProjection{ID: c.TaskID, Title: c.Title, Status: string(c.DisplayPhase)})
 	}
-	htmlDoc := RenderKanbanHTML(allCards, selID, k.panelDraft(), dark)
+	htmlDoc := k.renderHTMLWithLiveBinding(allCards, selID, k.panelDraft(), dark)
 	k.updateCatalogPresentation(projTasks, htmlDoc)
 	k.syncLivePanelGrantsAndHTML(projTasks, htmlDoc, true)
 	return outcome, nil
@@ -1838,14 +1977,15 @@ func (k *KanbanApp) executeManagedCancel(
 // RefreshExternalTask triggers a read-only external status query for an external
 // workflow card (e.g. A/42 or B/42) without re-executing writes or waking the model (V2-13).
 func (k *KanbanApp) RefreshExternalTask(ctx context.Context, taskID string) (KanbanCard, error) {
-	if k.gateway == nil {
+	gw := k.getGateway()
+	if gw == nil {
 		return KanbanCard{}, ErrKanbanGatewayUnavailable
 	}
 	if ctx == nil {
 		ctx = context.Background()
 	}
 	id := strings.TrimSpace(taskID)
-	if refresher, ok := k.gateway.(KanbanExternalRefresher); ok {
+	if refresher, ok := gw.(KanbanExternalRefresher); ok {
 		updated, err := refresher.RefreshExternalTask(ctx, k.owner, id)
 		if err != nil {
 			return KanbanCard{}, err
@@ -1859,7 +1999,7 @@ func (k *KanbanApp) RefreshExternalTask(ctx context.Context, taskID string) (Kan
 		k.pushRenderedDOM()
 		return card, nil
 	}
-	resp, err := k.gateway.InvokeAction(ctx, k.owner, model.ActionInvokeRequest{
+	resp, err := gw.InvokeAction(ctx, k.owner, model.ActionInvokeRequest{
 		Action:   model.ActionTaskGet,
 		TargetID: id,
 	})
@@ -1881,14 +2021,15 @@ func (k *KanbanApp) RefreshExternalTask(ctx context.Context, taskID string) (Kan
 
 // VerifyPendingOp submits Core's ActionTaskVerify for a task card in needs_verification state.
 func (k *KanbanApp) VerifyPendingOp(ctx context.Context, taskID string, req model.TaskExternalOpVerifyRequest) (model.TaskExternalOpVerifyResponse, error) {
-	if k.gateway == nil {
+	gw := k.getGateway()
+	if gw == nil {
 		return model.TaskExternalOpVerifyResponse{}, ErrKanbanGatewayUnavailable
 	}
 	if ctx == nil {
 		ctx = context.Background()
 	}
 	paramsRaw, _ := json.Marshal(req)
-	resp, err := k.gateway.InvokeAction(ctx, k.owner, model.ActionInvokeRequest{
+	resp, err := gw.InvokeAction(ctx, k.owner, model.ActionInvokeRequest{
 		Action:   model.ActionTaskVerify,
 		TargetID: strings.TrimSpace(taskID),
 		Params:   paramsRaw,
@@ -1911,14 +2052,15 @@ func (k *KanbanApp) VerifyPendingOp(ctx context.Context, taskID string, req mode
 // InspectTask fetches authoritative task + ordered attempts + pending ops + stale
 // receipts via ActionTaskAttempts without mutating state or waking any model.
 func (k *KanbanApp) InspectTask(ctx context.Context, taskID string) (model.TaskAttemptsResponse, error) {
-	if k.gateway == nil {
+	gw := k.getGateway()
+	if gw == nil {
 		return model.TaskAttemptsResponse{}, ErrKanbanGatewayUnavailable
 	}
 	if ctx == nil {
 		ctx = context.Background()
 	}
 	id := strings.TrimSpace(taskID)
-	resp, err := k.gateway.InvokeAction(ctx, k.owner, model.ActionInvokeRequest{
+	resp, err := gw.InvokeAction(ctx, k.owner, model.ActionInvokeRequest{
 		Action:    model.ActionTaskAttempts,
 		TargetID:  id,
 		Workspace: k.workspace,
@@ -1942,7 +2084,8 @@ func (k *KanbanApp) InspectTask(ctx context.Context, taskID string) (model.TaskA
 
 // RetryTask submits Core's bounded original-combo retry via ActionTaskRetry.
 func (k *KanbanApp) RetryTask(ctx context.Context, taskID string, req model.TaskRetryRequest) (model.TaskRetryResponse, error) {
-	if k.gateway == nil {
+	gw := k.getGateway()
+	if gw == nil {
 		return model.TaskRetryResponse{}, ErrKanbanGatewayUnavailable
 	}
 	if ctx == nil {
@@ -1955,7 +2098,7 @@ func (k *KanbanApp) RetryTask(ctx context.Context, taskID string, req model.Task
 		v := int64(*req.ExpectedVersion)
 		exp64 = &v
 	}
-	resp, err := k.gateway.InvokeAction(ctx, k.owner, model.ActionInvokeRequest{
+	resp, err := gw.InvokeAction(ctx, k.owner, model.ActionInvokeRequest{
 		Action:          model.ActionTaskRetry,
 		TargetID:        id,
 		Workspace:       k.workspace,
@@ -1980,7 +2123,8 @@ func (k *KanbanApp) RetryTask(ctx context.Context, taskID string, req model.Task
 
 // ReportTaskProgress submits progress/evidence via Core's managed ActionTaskReport.
 func (k *KanbanApp) ReportTaskProgress(ctx context.Context, taskID string, req model.TaskReportRequest) (model.ManagedTask, error) {
-	if k.gateway == nil {
+	gw := k.getGateway()
+	if gw == nil {
 		return model.ManagedTask{}, ErrKanbanGatewayUnavailable
 	}
 	if ctx == nil {
@@ -1993,7 +2137,7 @@ func (k *KanbanApp) ReportTaskProgress(ctx context.Context, taskID string, req m
 		v := int64(*req.ExpectedVersion)
 		exp64 = &v
 	}
-	resp, err := k.gateway.InvokeAction(ctx, k.owner, model.ActionInvokeRequest{
+	resp, err := gw.InvokeAction(ctx, k.owner, model.ActionInvokeRequest{
 		Action:          model.ActionTaskReport,
 		TargetID:        id,
 		Workspace:       k.workspace,
@@ -2017,7 +2161,8 @@ func (k *KanbanApp) ReportTaskProgress(ctx context.Context, taskID string, req m
 
 // CompleteTask submits task acceptance/completion via Core's managed ActionTaskComplete.
 func (k *KanbanApp) CompleteTask(ctx context.Context, taskID string, expectedVersion *int) (model.ManagedTask, error) {
-	if k.gateway == nil {
+	gw := k.getGateway()
+	if gw == nil {
 		return model.ManagedTask{}, ErrKanbanGatewayUnavailable
 	}
 	if ctx == nil {
@@ -2029,7 +2174,7 @@ func (k *KanbanApp) CompleteTask(ctx context.Context, taskID string, expectedVer
 		v := int64(*expectedVersion)
 		exp64 = &v
 	}
-	resp, err := k.gateway.InvokeAction(ctx, k.owner, model.ActionInvokeRequest{
+	resp, err := gw.InvokeAction(ctx, k.owner, model.ActionInvokeRequest{
 		Action:          model.ActionTaskComplete,
 		TargetID:        id,
 		Workspace:       k.workspace,
@@ -2054,14 +2199,15 @@ func (k *KanbanApp) CompleteTask(ctx context.Context, taskID string, expectedVer
 // RequestCrossHarnessTakeover submits Core's P2-10 ActionTaskTakeover through the card
 // while keeping the exact same TaskID across attempts and forked segments.
 func (k *KanbanApp) RequestCrossHarnessTakeover(ctx context.Context, taskID string, req model.TaskTakeoverRequest) (model.TaskTakeoverResponse, error) {
-	if k.gateway == nil {
+	gw := k.getGateway()
+	if gw == nil {
 		return model.TaskTakeoverResponse{}, ErrKanbanGatewayUnavailable
 	}
 	if ctx == nil {
 		ctx = context.Background()
 	}
 	paramsRaw, _ := json.Marshal(req)
-	resp, err := k.gateway.InvokeAction(ctx, k.owner, model.ActionInvokeRequest{
+	resp, err := gw.InvokeAction(ctx, k.owner, model.ActionInvokeRequest{
 		Action:   model.ActionTaskTakeover,
 		TargetID: strings.TrimSpace(taskID),
 		Params:   paramsRaw,
@@ -2094,7 +2240,8 @@ func (k *KanbanApp) RequestCrossHarnessTakeover(ctx context.Context, taskID stri
 // segment document via ActionSegmentRead. Viewing NEVER preempts, NEVER changes
 // Controller, and NEVER bumps ControlVersion (sessions.md §4, V2-61).
 func (k *KanbanApp) InspectTaskSegment(ctx context.Context, taskID string) (KanbanSegmentInspection, error) {
-	if k.gateway == nil {
+	gw := k.getGateway()
+	if gw == nil {
 		return KanbanSegmentInspection{}, ErrKanbanGatewayUnavailable
 	}
 	if ctx == nil {
@@ -2104,7 +2251,7 @@ func (k *KanbanApp) InspectTaskSegment(ctx context.Context, taskID string) (Kanb
 	if err != nil {
 		return KanbanSegmentInspection{}, err
 	}
-	resp, err := k.gateway.InvokeAction(ctx, k.owner, model.ActionInvokeRequest{
+	resp, err := gw.InvokeAction(ctx, k.owner, model.ActionInvokeRequest{
 		Action:    model.ActionSegmentRead,
 		TargetID:  segID,
 		Workspace: ws,
@@ -2163,7 +2310,8 @@ func (k *KanbanApp) SteerTaskSegment(
 	interrupt bool,
 	expectedControlVersion *int64,
 ) (model.SegmentSteerResponse, error) {
-	if k.gateway == nil {
+	gw := k.getGateway()
+	if gw == nil {
 		return model.SegmentSteerResponse{}, ErrKanbanGatewayUnavailable
 	}
 	if ctx == nil {
@@ -2180,7 +2328,7 @@ func (k *KanbanApp) SteerTaskSegment(
 		ExpectedVersion: expectedControlVersion,
 	}
 	paramsRaw, _ := json.Marshal(req)
-	resp, err := k.gateway.InvokeAction(ctx, k.owner, model.ActionInvokeRequest{
+	resp, err := gw.InvokeAction(ctx, k.owner, model.ActionInvokeRequest{
 		Action:          model.ActionSegmentSteer,
 		TargetID:        segID,
 		Workspace:       ws,
@@ -2230,7 +2378,8 @@ func (k *KanbanApp) TakeoverTaskSegment(
 	controller string,
 	reason string,
 ) (model.SegmentControlResponse, error) {
-	if k.gateway == nil {
+	gw := k.getGateway()
+	if gw == nil {
 		return model.SegmentControlResponse{}, ErrKanbanGatewayUnavailable
 	}
 	if ctx == nil {
@@ -2248,7 +2397,7 @@ func (k *KanbanApp) TakeoverTaskSegment(
 		Reason:          strings.TrimSpace(reason),
 	}
 	paramsRaw, _ := json.Marshal(req)
-	resp, err := k.gateway.InvokeAction(ctx, k.owner, model.ActionInvokeRequest{
+	resp, err := gw.InvokeAction(ctx, k.owner, model.ActionInvokeRequest{
 		Action:          model.ActionSegmentTakeover,
 		TargetID:        segID,
 		Workspace:       ws,
@@ -2280,7 +2429,8 @@ func (k *KanbanApp) SendMasterMessageToSegment(
 	text string,
 	expectedControlVersion *int64,
 ) (model.SegmentMessageResponse, error) {
-	if k.gateway == nil {
+	gw := k.getGateway()
+	if gw == nil {
 		return model.SegmentMessageResponse{}, ErrKanbanGatewayUnavailable
 	}
 	if ctx == nil {
@@ -2297,7 +2447,7 @@ func (k *KanbanApp) SendMasterMessageToSegment(
 		ExpectedVersion: expectedControlVersion,
 	}
 	paramsRaw, _ := json.Marshal(req)
-	resp, err := k.gateway.InvokeAction(ctx, k.owner, model.ActionInvokeRequest{
+	resp, err := gw.InvokeAction(ctx, k.owner, model.ActionInvokeRequest{
 		Action:          model.ActionSegmentMessage,
 		TargetID:        segID,
 		Workspace:       ws,
@@ -2330,7 +2480,8 @@ func (k *KanbanApp) ReleaseTaskSegment(
 	expectedControlVersion int64,
 	note string,
 ) (model.SegmentControlResponse, error) {
-	if k.gateway == nil {
+	gw := k.getGateway()
+	if gw == nil {
 		return model.SegmentControlResponse{}, ErrKanbanGatewayUnavailable
 	}
 	if ctx == nil {
@@ -2348,7 +2499,7 @@ func (k *KanbanApp) ReleaseTaskSegment(
 		TaskNote:        strings.TrimSpace(note),
 	}
 	paramsRaw, _ := json.Marshal(req)
-	resp, err := k.gateway.InvokeAction(ctx, k.owner, model.ActionInvokeRequest{
+	resp, err := gw.InvokeAction(ctx, k.owner, model.ActionInvokeRequest{
 		Action:          model.ActionSegmentRelease,
 		TargetID:        segID,
 		Workspace:       ws,
@@ -2383,7 +2534,8 @@ func (k *KanbanApp) ResumeTaskSegment(ctx context.Context, taskID string, expect
 }
 
 func (k *KanbanApp) segmentStatusAction(ctx context.Context, taskID string, action model.ActionName, expectedControlVersion *int64, reason string) (model.SegmentControlResponse, error) {
-	if k.gateway == nil {
+	gw := k.getGateway()
+	if gw == nil {
 		return model.SegmentControlResponse{}, ErrKanbanGatewayUnavailable
 	}
 	if ctx == nil {
@@ -2399,7 +2551,7 @@ func (k *KanbanApp) segmentStatusAction(ctx context.Context, taskID string, acti
 		Reason:          strings.TrimSpace(reason),
 	}
 	paramsRaw, _ := json.Marshal(req)
-	resp, err := k.gateway.InvokeAction(ctx, k.owner, model.ActionInvokeRequest{
+	resp, err := gw.InvokeAction(ctx, k.owner, model.ActionInvokeRequest{
 		Action:          action,
 		TargetID:        segID,
 		Workspace:       ws,
@@ -2499,7 +2651,8 @@ func (k *KanbanApp) RecordDocSave(ctx context.Context, dark bool) (*SideAppSnaps
 // managed ActionAgreementAdd gateway. Core marks next-turn rotation with zero
 // immediate model wake (V2-16).
 func (k *KanbanApp) SubmitAgreementRevision(ctx context.Context, sourceMsgID, text string) (model.Agreement, error) {
-	if k.gateway == nil {
+	gw := k.getGateway()
+	if gw == nil {
 		return model.Agreement{}, ErrKanbanGatewayUnavailable
 	}
 	if ctx == nil {
@@ -2509,7 +2662,7 @@ func (k *KanbanApp) SubmitAgreementRevision(ctx context.Context, sourceMsgID, te
 		Text:        strings.TrimSpace(text),
 		SourceMsgID: strings.TrimSpace(sourceMsgID),
 	})
-	resp, err := k.gateway.InvokeAction(ctx, k.owner, model.ActionInvokeRequest{
+	resp, err := gw.InvokeAction(ctx, k.owner, model.ActionInvokeRequest{
 		Action: model.ActionAgreementAdd,
 		Params: paramsRaw,
 	})
@@ -2609,6 +2762,9 @@ func (k *KanbanApp) HandleViewCommand(ctx context.Context, cmd KanbanViewCommand
 		return nil, ErrViewOriginMismatch
 	}
 
+	cmdReason := firstNonEmptyKanban(cmd.Reason, cmd.Text)
+	cmdNote := firstNonEmptyKanban(cmd.Text, cmd.Reason)
+
 	switch act {
 	case "select":
 		return k.SelectCard(cmd.TaskID)
@@ -2625,7 +2781,7 @@ func (k *KanbanApp) HandleViewCommand(ctx context.Context, cmd KanbanViewCommand
 		k.mu.RUnlock()
 		return k.Refresh(ctx, dark)
 	case "cancel":
-		return k.CancelTaskFromKanban(ctx, cmd.TaskID, cmd.ExpectedVersion, cmd.Reason)
+		return k.CancelTaskFromKanban(ctx, cmd.TaskID, cmd.ExpectedVersion, cmdReason)
 	case "refresh_external":
 		return k.RefreshExternalTask(ctx, cmd.TaskID)
 	case "verify":
@@ -2635,17 +2791,17 @@ func (k *KanbanApp) HandleViewCommand(ctx context.Context, cmd KanbanViewCommand
 		})
 	case "retry":
 		return k.RetryTask(ctx, cmd.TaskID, model.TaskRetryRequest{
-			ErrorText:       strings.TrimSpace(cmd.Reason),
+			ErrorText:       cmdReason,
 			ExpectedVersion: cmd.ExpectedVersion,
 		})
 	case "takeover", "cross_harness_takeover":
 		return k.RequestCrossHarnessTakeover(ctx, cmd.TaskID, model.TaskTakeoverRequest{
-			Reason:          strings.TrimSpace(cmd.Reason),
+			Reason:          cmdReason,
 			ExpectedVersion: cmd.ExpectedVersion,
 		})
 	case "report":
 		return k.ReportTaskProgress(ctx, cmd.TaskID, model.TaskReportRequest{
-			ProgressNote:    strings.TrimSpace(cmd.Text),
+			ProgressNote:    cmdNote,
 			Evidence:        strings.TrimSpace(cmd.Reason),
 			ExpectedVersion: cmd.ExpectedVersion,
 		})
@@ -2662,22 +2818,94 @@ func (k *KanbanApp) HandleViewCommand(ctx context.Context, cmd KanbanViewCommand
 		if cmd.ExpectedControlVersion != nil {
 			exp = *cmd.ExpectedControlVersion
 		}
-		return k.TakeoverTaskSegment(ctx, cmd.TaskID, exp, cmd.Controller, cmd.Reason)
+		return k.TakeoverTaskSegment(ctx, cmd.TaskID, exp, cmd.Controller, cmdReason)
 	case "release_segment":
 		var exp int64
 		if cmd.ExpectedControlVersion != nil {
 			exp = *cmd.ExpectedControlVersion
 		}
-		return k.ReleaseTaskSegment(ctx, cmd.TaskID, exp, cmd.Text)
+		return k.ReleaseTaskSegment(ctx, cmd.TaskID, exp, cmdNote)
 	case "master_message":
 		return k.SendMasterMessageToSegment(ctx, cmd.TaskID, cmd.Text, cmd.ExpectedControlVersion)
 	case "pause_segment":
-		return k.PauseTaskSegment(ctx, cmd.TaskID, cmd.ExpectedControlVersion, cmd.Reason)
+		return k.PauseTaskSegment(ctx, cmd.TaskID, cmd.ExpectedControlVersion, cmdReason)
 	case "resume_segment":
 		return k.ResumeTaskSegment(ctx, cmd.TaskID, cmd.ExpectedControlVersion)
 	default:
 		return nil, fmt.Errorf("%w: %s", ErrViewActionForbidden, act)
 	}
+}
+
+// HandleNativeWebViewMessage is the desktop mygo RPC entry point invoked by
+// window.mygo.call('dorothyKanban.Dispatch', ...). It verifies that callerPage
+// belongs strictly to the live mounted built-in system Kanban WebView, validates
+// (ViewID, NavEpoch, Origin), injects the host-side ChannelToken (never exposed
+// to HTML/JS), and dispatches through HandleViewCommand.
+func (k *KanbanApp) HandleNativeWebViewMessage(ctx context.Context, rawJSON string, callerPage *mygo.Page) (string, error) {
+	var cmd KanbanViewCommand
+	if err := json.Unmarshal([]byte(rawJSON), &cmd); err != nil {
+		return "", fmt.Errorf("kanban: decode native command: %w", err)
+	}
+	if IsPrivilegedForbiddenAction(ViewAction(strings.TrimSpace(cmd.Action))) {
+		return "", ErrViewPrivilegedForbidden
+	}
+	binding, err := k.verifyKanbanNativePage(cmd.ViewID, callerPage)
+	if err != nil {
+		return "", err
+	}
+	if strings.TrimSpace(cmd.ViewID) == "" || cmd.ViewID != binding.ViewID || cmd.NavEpoch != binding.NavEpoch {
+		return "", ErrViewChannelRevoked
+	}
+	normOrigin, valid := NormalizeOrigin(cmd.Origin)
+	if !valid || normOrigin != binding.Origin || normOrigin != k.origin {
+		return "", ErrViewOriginMismatch
+	}
+	// Populate secret ChannelToken strictly host-side; page DOM never holds it.
+	cmd.ChannelToken = binding.ChannelToken
+	res, err := k.HandleViewCommand(ctx, cmd)
+	if err != nil {
+		return "", err
+	}
+	out, err := json.Marshal(struct {
+		OK   bool `json:"ok"`
+		Data any  `json:"data,omitempty"`
+	}{
+		OK:   true,
+		Data: res,
+	})
+	if err != nil {
+		return "", err
+	}
+	return string(out), nil
+}
+
+func (k *KanbanApp) verifyKanbanNativePage(viewID string, callerPage *mygo.Page) (ViewBinding, error) {
+	if callerPage == nil {
+		return ViewBinding{}, fmt.Errorf("%w: missing native webview caller page", ErrUntrustedSystemClaim)
+	}
+	if k.sidebar == nil {
+		return ViewBinding{}, ErrKanbanViewNotOpen
+	}
+	k.sidebar.mu.Lock()
+	defer k.sidebar.mu.Unlock()
+	panel, ok := k.sidebar.panels[k.appID]
+	if !ok || panel == nil || panel.Binding.Revoked {
+		return ViewBinding{}, ErrViewChannelRevoked
+	}
+	if panel.Descriptor.Trust != AppTrustSystem || panel.Descriptor.AppID != k.appID {
+		return ViewBinding{}, ErrUntrustedSystemClaim
+	}
+	if strings.TrimSpace(viewID) != "" && panel.Binding.ViewID != strings.TrimSpace(viewID) {
+		return ViewBinding{}, ErrViewChannelRevoked
+	}
+	if panel.instance == nil || panel.instance.IsDestroyed() {
+		return ViewBinding{}, ErrViewChannelRevoked
+	}
+	wv, ok := panel.instance.NativeView().(*mygo.WebView)
+	if !ok || wv == nil || wv.Page() != callerPage {
+		return ViewBinding{}, fmt.Errorf("%w: native caller page does not match active system kanban webview", ErrUntrustedSystemClaim)
+	}
+	return panel.Binding.Clone(), nil
 }
 
 // SubscribeToCore attaches KanbanApp to a live CoreBridge event stream so task,
@@ -2733,7 +2961,7 @@ func (k *KanbanApp) pushRenderedDOM() {
 			Status: string(c.DisplayPhase),
 		})
 	}
-	htmlDoc := RenderKanbanHTML(cards, selID, k.panelDraft(), dark)
+	htmlDoc := k.renderHTMLWithLiveBinding(cards, selID, k.panelDraft(), dark)
 	k.updateCatalogPresentation(projTasks, htmlDoc)
 	k.syncLivePanelGrantsAndHTML(projTasks, htmlDoc, true)
 }

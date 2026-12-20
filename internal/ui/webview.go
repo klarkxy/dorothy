@@ -482,12 +482,19 @@ func (b *MyGoWebViewBackend) Create(opts WebViewCreateOptions) (WebViewInstance,
 		return nil, fmt.Errorf("%w: %s", ErrWebViewUnavailable, b.UnavailableReason())
 	}
 
+	isBuiltinKanban := opts.Trust == AppTrustSystem && opts.AppID == KanbanAppID
 	pageOpts := mygo.PageOptions{
-		// Defense in depth: every side App page runs Untrusted at the mygo layer
-		// so it can never invoke window.mygo.window, receive Broadcast events,
-		// or touch host IPC directly. Host actions must go through ViewBinding.
-		Untrusted:  true,
+		// Defense in depth: external side App pages always run Untrusted at the
+		// mygo layer so they can never invoke window.mygo.call, receive Broadcast
+		// events, or touch host IPC directly. Built-in system Kanban runs with
+		// TrustedOrigins pinned strictly to its dorothy-app://system-board origin
+		// and every native RPC call is verified against mygo.CallerPage(ctx) +
+		// live ViewBinding.
+		Untrusted:  !isBuiltinKanban,
 		ZoomFactor: opts.ZoomFactor,
+	}
+	if isBuiltinKanban && opts.Origin != "" {
+		pageOpts.TrustedOrigins = []string{opts.Origin}
 	}
 	if pageOpts.ZoomFactor <= 0 {
 		pageOpts.ZoomFactor = 1.0
