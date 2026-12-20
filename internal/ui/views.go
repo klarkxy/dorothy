@@ -61,12 +61,27 @@ func (s *State) Render(c *ui.Context) {
 	sbSnap := s.sidebar.Snapshot()
 	proj := s.sanitizedViewProjectionLocked()
 
+	winW, _ := c.Size()
+	wideMode := winW >= wideSplitBreakpoint
+
 	if s.config.EnableDeepUI {
 		if s.deepView == nil {
 			s.deepView = newDeepViewStore()
 		}
 		s.deepView.workspaceDir = s.config.WorkspaceDir
 		s.deepView.nowFn = s.now
+		s.deepView.activeSidePanel = sbSnap.ActivePanel
+		s.deepView.wideLayoutMode = wideMode
+		s.deepView.onLocateSidePanel = func(appID string) {
+			sb := s.sidebar
+			deferAction(func() {
+				if sb != nil {
+					if !sb.ShowSidePane() && appID != "" {
+						_, _ = sb.SwitchApp(appID, proj, dark)
+					}
+				}
+			})
+		}
 		s.deepView.onOpenSideDetail = func(cardKey, title, summary string) {
 			sb := s.sidebar
 			controls := s.windowControls
@@ -77,7 +92,9 @@ func (s *State) Render(c *ui.Context) {
 						controls.Resize(newW, newH)
 					}
 				}
-				_, _ = sb.OpenReadOnlyDetail(cardKey, title, summary, proj, dark)
+				if _, err := s.ExpandDeepViewCard(cardKey); err != nil {
+					_, _ = sb.OpenReadOnlyDetail(cardKey, title, summary, proj, dark)
+				}
 			})
 		}
 		s.md.Code = nil
@@ -141,8 +158,6 @@ func (s *State) Render(c *ui.Context) {
 		s.md.CodeBlock = nil
 	}
 
-	winW, _ := c.Size()
-	wideMode := winW >= wideSplitBreakpoint
 	if s.sidebar != nil {
 		sb := s.sidebar
 		deferAction(func() {
@@ -204,6 +219,13 @@ func (s *State) Render(c *ui.Context) {
 		appearance := s.currentAppearanceLocked(s.lastSystemDark)
 		deferAction(func() {
 			mcpHost.SyncAppearance(appearance)
+		})
+	}
+	if s.deepViewSide != nil {
+		dvHost := s.deepViewSide
+		curFontSize := int(fontSize)
+		deferAction(func() {
+			dvHost.SyncIfDirty(dark, curFontSize)
 		})
 	}
 

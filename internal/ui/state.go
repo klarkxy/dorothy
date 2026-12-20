@@ -164,6 +164,7 @@ type State struct {
 	sidebar                  *SidebarManager
 	kanban                   *KanbanApp
 	systemApps               *SystemAppHost
+	deepViewSide             *DeepViewSideAppHost
 	lastConfigChange         *model.ConfigChangeMeta
 	reflexRules              []model.ReflexRule
 	mcpApps                  *MCPAppHost
@@ -236,6 +237,7 @@ func NewState(bridge CoreBridge) *State {
 	}); err == nil {
 		st.kanban = kb
 	}
+	st.deepViewSide = NewDeepViewSideAppHost(st, sb)
 	if bridge != nil {
 		st.Hydrate(bridge.Snapshot())
 	}
@@ -585,8 +587,12 @@ func (s *State) BackToChatFromSide() {
 func (s *State) Shutdown() {
 	s.mu.Lock()
 	sysApps := s.systemApps
+	dvSide := s.deepViewSide
 	sb := s.sidebar
 	s.mu.Unlock()
+	if dvSide != nil {
+		dvSide.RevokeAll()
+	}
 	if sysApps != nil {
 		sysApps.Close()
 	}
@@ -730,6 +736,9 @@ func (s *State) applyConfigLocked(cfg model.AppConfig) {
 	nextWS := s.deepViewWorkspaceIDLocked()
 	if prevWS != nextWS && s.deepView != nil {
 		s.deepView.ReleaseWorkspace(prevWS)
+		if s.deepViewSide != nil {
+			s.deepViewSide.RevokeWorkspace(prevWS)
+		}
 	}
 }
 
@@ -973,6 +982,199 @@ func (s *State) DismissPendingDeepViewDraft() {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.pendingDeepViewDraft = nil
+}
+
+// DeepViewSide returns the GV-03 expanded DeepUI side App host.
+func (s *State) DeepViewSide() *DeepViewSideAppHost {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.sidebar == nil {
+		s.sidebar = NewSidebarManager(UnavailableWebViewBackend{})
+	}
+	if s.deepViewSide == nil {
+		s.deepViewSide = NewDeepViewSideAppHost(s, s.sidebar)
+	}
+	return s.deepViewSide
+}
+
+func (s *State) resolvedDarkLocked() bool {
+	if strings.EqualFold(strings.TrimSpace(s.config.Theme), "dark") {
+		return true
+	}
+	if strings.EqualFold(strings.TrimSpace(s.config.Theme), "light") {
+		return false
+	}
+	return s.lastSystemDark
+}
+
+// ExpandDeepViewCard expands an inline finalized DeepUI card into the SAME
+// interactive side WebView App without executing any new business query (GV-03).
+func (s *State) ExpandDeepViewCard(cardKey string) (*SideAppSnapshot, error) {
+	s.mu.Lock()
+	dark := s.resolvedDarkLocked()
+	if s.sidebar == nil {
+		s.sidebar = NewSidebarManager(UnavailableWebViewBackend{})
+	}
+	if s.deepViewSide == nil {
+		s.deepViewSide = NewDeepViewSideAppHost(s, s.sidebar)
+	}
+	host := s.deepViewSide
+	s.mu.Unlock()
+	return host.ExpandCard(cardKey, dark)
+}
+
+// AttachDeepViewSnapshot binds an immutable GV-01 factual ResultSnapshot onto a
+// rendered DeepUI card so both native UI and expanded side App share exact
+// GeneratedViewID, SnapshotID, ObservedAt, Coverage, and row ObjectRefs.
+func (s *State) AttachDeepViewSnapshot(cardKey string, snap model.GeneratedViewResultSnapshot, presentationRev int64, fieldMappings []model.FieldMapping) bool {
+	s.mu.Lock()
+	ok := s.deepView != nil && s.deepView.AttachSnapshot(cardKey, snap, presentationRev, fieldMappings)
+	dark := s.resolvedDarkLocked()
+	host := s.deepViewSide
+	s.mu.Unlock()
+	if ok && host != nil {
+		host.SyncCardToSideView(cardKey, dark)
+	}
+	return ok
+}
+
+// DeepViewCardExpansionStatus verifies whether cardKey is currently expanded as
+// the live active side panel by checking SidebarSnapshot.ActivePanel +
+// GeneratedViewID + SnapshotID.
+func (s *State) DeepViewCardExpansionStatus(cardKey string) DeepViewExpansionStatus {
+	sbSnap := s.Sidebar().Snapshot()
+	wide := s.Sidebar().WideLayoutMode()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.deepView == nil {
+		return DeepViewExpansionStatus{}
+	}
+	return BuildDeepViewExpansionStatus(s.deepView.cards[cardKey], sbSnap.ActivePanel, wide)
+}
+
+// ComputeDeepViewCardProjection returns the shared Go-side computed projection
+// for cardKey (zero queries, zero model wakes) for parity checks and CLI output.
+func (s *State) ComputeDeepViewCardProjection(cardKey string) (DeepViewComputedProjection, bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.deepView == nil {
+		return DeepViewComputedProjection{}, false
+	}
+	card := s.deepView.cards[cardKey]
+	if card == nil {
+		return DeepViewComputedProjection{}, false
+	}
+	return ComputeDeepViewProjection(card, s.resolvedDarkLocked(), model.ClampFontSize(s.config.FontSize), chatFontLabel(s.config.FontFamily)), true
+}
+
+// SetDeepViewControlValue updates a control value on cardKey from native UI and
+// pushes an in-place sync to any expanded side WebView App.
+func (s *State) SetDeepViewControlValue(cardKey, controlID string, val model.ProjectedValue) error {
+	s.mu.Lock()
+	if s.deepView == nil || s.deepView.cards[cardKey] == nil {
+		s.mu.Unlock()
+		return ErrDeepViewNotFound
+	}
+	err := applyValidatedControlMessage(s.deepView.cards[cardKey], controlID, &val)
+	dark := s.resolvedDarkLocked()
+	host := s.deepViewSide
+	s.mu.Unlock()
+	if err != nil {
+		return err
+	}
+	if host != nil {
+		host.SyncCardToSideView(cardKey, dark)
+	}
+	return nil
+}
+
+// SetDeepViewTableFilter updates a table's local filter on cardKey and syncs to
+// any expanded side WebView App without executing queries.
+func (s *State) SetDeepViewTableFilter(cardKey, tableID, colKey, query string) error {
+	s.mu.Lock()
+	if s.deepView == nil || s.deepView.cards[cardKey] == nil {
+		s.mu.Unlock()
+		return ErrDeepViewNotFound
+	}
+	err := applyValidatedTableFilter(s.deepView.cards[cardKey], tableID, colKey, query)
+	dark := s.resolvedDarkLocked()
+	host := s.deepViewSide
+	s.mu.Unlock()
+	if err != nil {
+		return err
+	}
+	if host != nil {
+		host.SyncCardToSideView(cardKey, dark)
+	}
+	return nil
+}
+
+// SetDeepViewTableSort updates a table's local sort on cardKey and syncs to any
+// expanded side WebView App without executing queries.
+func (s *State) SetDeepViewTableSort(cardKey, tableID, colKey string, asc bool) error {
+	s.mu.Lock()
+	if s.deepView == nil || s.deepView.cards[cardKey] == nil {
+		s.mu.Unlock()
+		return ErrDeepViewNotFound
+	}
+	err := applyValidatedTableSort(s.deepView.cards[cardKey], tableID, colKey, nil, &asc)
+	dark := s.resolvedDarkLocked()
+	host := s.deepViewSide
+	s.mu.Unlock()
+	if err != nil {
+		return err
+	}
+	if host != nil {
+		host.SyncCardToSideView(cardKey, dark)
+	}
+	return nil
+}
+
+// SelectDeepViewTableRow selects (or clears) a table row on cardKey and syncs
+// both the side WebView App and sidebar selection without executing queries.
+func (s *State) SelectDeepViewTableRow(cardKey, tableID, rowID string, clear bool) error {
+	s.mu.Lock()
+	if s.deepView == nil || s.deepView.cards[cardKey] == nil {
+		s.mu.Unlock()
+		return ErrDeepViewNotFound
+	}
+	card := s.deepView.cards[cardKey]
+	ref, cleared, err := applyValidatedRowSelect(card, tableID, rowID, nil, clear, nil, false)
+	gvID := card.effectiveGeneratedViewID()
+	dark := s.resolvedDarkLocked()
+	host := s.deepViewSide
+	sb := s.sidebar
+	s.mu.Unlock()
+	if err != nil {
+		return err
+	}
+	if sb != nil {
+		appID := DeepViewSideAppID(gvID)
+		if cleared {
+			sb.ClearPanelSelection(appID)
+		} else if ref != nil {
+			_, _ = sb.SetPanelSelection(appID, ref.RowID, ref.Summary, ref.RowID)
+		}
+	}
+	if host != nil {
+		host.SyncCardToSideView(cardKey, dark)
+	}
+	return nil
+}
+
+// ApplyDeepViewPresentationRevision updates the card's presentation layout
+// revision and syncs the side WebView in-place while keeping the factual
+// ResultSnapshot and historical messages completely immutable (D167, GV-03).
+func (s *State) ApplyDeepViewPresentationRevision(cardKey, newSrc string, nextRev int64) bool {
+	s.mu.Lock()
+	ok := s.deepView != nil && s.deepView.ApplyPresentationRevision(cardKey, newSrc, nextRev)
+	dark := s.resolvedDarkLocked()
+	host := s.deepViewSide
+	s.mu.Unlock()
+	if ok && host != nil {
+		host.SyncCardToSideView(cardKey, dark)
+	}
+	return ok
 }
 
 // DeepViewCardSnapshot returns a read-only copy of one DeepUI card's local state.
@@ -1530,6 +1732,9 @@ func (s *State) SetSelectedWorkspace(wsID string) {
 	nextWS := s.deepViewWorkspaceIDLocked()
 	if prevWS != nextWS && s.deepView != nil {
 		s.deepView.ReleaseWorkspace(prevWS)
+		if s.deepViewSide != nil {
+			s.deepViewSide.RevokeWorkspace(prevWS)
+		}
 	}
 }
 
