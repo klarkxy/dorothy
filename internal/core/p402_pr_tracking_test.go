@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"dorothy/internal/model"
+	"dorothy/internal/storage"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
 
@@ -1398,4 +1399,377 @@ func TestP402_D158RealVsMockBoundaryExplicitlyRecorded(t *testing.T) {
 		reloaded.PermissionBoundary.AllowPush {
 		t.Fatalf("reloaded D158/permission boundary mismatch: %+v", reloaded)
 	}
+}
+
+// TestP402_ReviewRegressions_GeminiApp verifies all fixes for PR #79 Gemini App review:
+//  1. CamelCase and concatenated lowercase write verbs (mergePullRequest, addComment,
+//     pushBranch, createReview, mergepullrequest, addcomment, ...) are blocked.
+//  2. `gh api` write requests (`-X POST`, `--method=PUT`, `repos/.../comments`) and
+//     short mutating flags (`-a`, `-b`, `-F`, `-m`, `-s`, `-d`, `-c`) are blocked,
+//     while benign `--repo acme/merge-tool` / `-R acme/merge-tool` read-only queries pass.
+//  3. `ProcessPRTrackingEvent` strictly respects `backoff_waiting` cooldown windows
+//     (0 capability calls on missing-field & verify-before-notify events before NextRetryAt).
+//  4. `CreatePRTrackingRule` rolls back rule, dedicated grant, and attached WaitTicket
+//     when `savePRTrackingRecord` fails; lifecycle/event save errors propagate cleanly.
+//  5. `applyConfirmedPRSnapshot` syncs structured `Approvals`/`Checks` (and populates
+//     `ChecksDetailed`) before escalating unapproved `AmbiguousComments` to Dot.
+func TestP402_ReviewRegressions_GeminiApp(t *testing.T) {
+	t.Run("CamelCaseAndConcatWriteVerbsBlocked", func(t *testing.T) {
+		dataDir := t.TempDir()
+		clk := newFakeClock(time.Date(2026, 12, 20, 17, 0, 0, 0, time.UTC))
+		acp := &p212CountingACPFactory{}
+		eng := newP402ModelFreeEngine(t, dataDir, clk, acp)
+		defer eng.Close()
+		owner := p212OwnerCaller()
+
+		fixture := newP402ReplayMCPFixture("gh-camel-mcp")
+		fixture.Attach(eng)
+		cfg := model.CapabilityConnectionConfig{
+			Name:      "gh-camel-mcp",
+			Kind:      model.CapabilityKindMCP,
+			Ownership: model.OwnershipExternal,
+			Workspace: "proj-dorothy",
+			Transport: "in_memory",
+			Readback:  model.ReadbackMCPNotify,
+			Enabled:   true,
+			Operations: []model.CapabilityOperationSpec{
+				{Name: "getPullRequest", ToolName: "getPullRequest", Exposure: model.ExposureOnDemand, Mutating: false, RevisionField: "head_sha"},
+				{Name: "mergePullRequest", ToolName: "get_pr", Exposure: model.ExposureOnDemand, Mutating: false},
+				{Name: "addComment", ToolName: "get_pr", Exposure: model.ExposureOnDemand, Mutating: false},
+				{Name: "pushBranch", ToolName: "get_pr", Exposure: model.ExposureOnDemand, Mutating: false},
+				{Name: "createReview", ToolName: "get_pr", Exposure: model.ExposureOnDemand, Mutating: false},
+				{Name: "closepullrequest", ToolName: "get_pr", Exposure: model.ExposureOnDemand, Mutating: false},
+				{Name: "submitreview", ToolName: "get_pr", Exposure: model.ExposureOnDemand, Mutating: false},
+				{Name: "safe-alias-1", ToolName: "mergePullRequest", Exposure: model.ExposureOnDemand, Mutating: false},
+				{Name: "safe-alias-2", ToolName: "addComment", Exposure: model.ExposureOnDemand, Mutating: false},
+				{Name: "safe-alias-3", ToolName: "pushBranch", Exposure: model.ExposureOnDemand, Mutating: false},
+				{Name: "safe-alias-4", ToolName: "createReview", Exposure: model.ExposureOnDemand, Mutating: false},
+			},
+		}
+		rawCfg, _ := json.Marshal(cfg)
+		if _, err := eng.ExecuteAction(context.Background(), owner, model.ActionInvokeRequest{
+			Action: model.ActionAppRegister,
+			Params: rawCfg,
+		}); err != nil {
+			t.Fatalf("register gh-camel-mcp: %v", err)
+		}
+
+		base := model.PRTrackingSpec{
+			Workspace:       "proj-dorothy",
+			Recipient:       "master",
+			Repo:            "klarkxy/dorothy",
+			PRNumber:        101,
+			Connection:      "gh-camel-mcp",
+			Operation:       "getPullRequest",
+			SimulatedReplay: true,
+		}
+		if _, _, err := eng.ValidatePRNotifyOnlyBoundary(base); err != nil {
+			t.Fatalf("read-only camelCase op getPullRequest should be allowed, got %v", err)
+		}
+
+		for _, opName := range []string{
+			"mergePullRequest", "addComment", "pushBranch", "createReview",
+			"closepullrequest", "submitreview",
+			"safe-alias-1", "safe-alias-2", "safe-alias-3", "safe-alias-4",
+		} {
+			bad := base
+			bad.Operation = opName
+			if _, _, err := eng.ValidatePRNotifyOnlyBoundary(bad); err == nil || err.Code != "pr_notify_only_violation" {
+				t.Fatalf("expected pr_notify_only_violation for camelCase/concat op %q, got %v", opName, err)
+			}
+		}
+	})
+
+	t.Run("GHAPIAndShortWriteFlagsBlocked", func(t *testing.T) {
+		dataDir := t.TempDir()
+		clk := newFakeClock(time.Date(2026, 12, 20, 17, 10, 0, 0, time.UTC))
+		acp := &p212CountingACPFactory{}
+		eng := newP402ModelFreeEngine(t, dataDir, clk, acp)
+		defer eng.Close()
+		owner := p212OwnerCaller()
+
+		fixture := newP402ReplayMCPFixture("gh-cli-args-mcp")
+		registerP402ReadOnlyMCP(t, eng, owner, "gh-cli-args-mcp", "proj-dorothy", fixture)
+
+		base := model.PRTrackingSpec{
+			Workspace:       "proj-dorothy",
+			Recipient:       "master",
+			Repo:            "klarkxy/dorothy",
+			PRNumber:        102,
+			Connection:      "gh-cli-args-mcp",
+			Operation:       "pr-view",
+			SimulatedReplay: true,
+		}
+
+		allowedArgSets := [][]string{
+			{"pr", "view", "102", "--repo", "acme/merge-tool", "--json", "headRefOid,reviews,statusCheckRollup"},
+			{"pr", "view", "102", "-R", "acme/merge-tool", "--jq", ".headRefOid"},
+			{"pr", "view", "102", "--repo=acme/merge-tool", "-t", "{{.headRefOid}}"},
+		}
+		for _, args := range allowedArgSets {
+			okSpec := base
+			okSpec.CLIArgs = args
+			if _, _, err := eng.ValidatePRNotifyOnlyBoundary(okSpec); err != nil {
+				t.Fatalf("expected read-only args %v to pass, got %v", args, err)
+			}
+		}
+
+		blockedArgSets := [][]string{
+			{"api", "-X", "POST", "repos/owner/repo/issues/33/comments"},
+			{"api", "--method=PUT", "repos/owner/repo/pulls/33/merge"},
+			{"repos/owner/repo/pulls/33/merge"},
+			{"pr", "view", "102", "-a"},
+			{"pr", "view", "102", "-b", "LGTM"},
+			{"pr", "view", "102", "-F", "body.txt"},
+			{"pr", "view", "102", "-m"},
+			{"pr", "view", "102", "-s"},
+			{"pr", "view", "102", "-d"},
+			{"pr", "view", "102", "-c"},
+			{"pr", "view", "102", "-X", "POST"},
+			{"pr", "review", "102"},
+			{"pr", "view", "--repo", "repos/owner/repo/pulls/33/merge"},
+		}
+		for _, args := range blockedArgSets {
+			bad := base
+			bad.CLIArgs = args
+			if _, _, err := eng.ValidatePRNotifyOnlyBoundary(bad); err == nil || err.Code != "pr_notify_only_violation" {
+				t.Fatalf("expected pr_notify_only_violation for CLI args %v, got %v", args, err)
+			}
+		}
+	})
+
+	t.Run("ProcessPRTrackingEventRespectsBackoffCooldown", func(t *testing.T) {
+		dataDir := t.TempDir()
+		startTime := time.Date(2026, 12, 20, 17, 20, 0, 0, time.UTC)
+		clk := newFakeClock(startTime)
+		acp := &p212CountingACPFactory{}
+		eng := newP402ModelFreeEngine(t, dataDir, clk, acp)
+		defer eng.Close()
+		owner := p212OwnerCaller()
+
+		fixture := newP402ReplayMCPFixture("gh-cooldown-mcp")
+		registerP402ReadOnlyMCP(t, eng, owner, "gh-cooldown-mcp", "proj-dorothy", fixture)
+		fixture.SetDisconnect("connection refused: offline")
+
+		_, rule, cErr := eng.CreatePRTrackingRule(owner, model.PRTrackingSpec{
+			Workspace:         "proj-dorothy",
+			Recipient:         "master",
+			Repo:              "klarkxy/dorothy",
+			PRNumber:          103,
+			InitialHeadSHA:    "sha-103",
+			RequiredReviewers: []string{"alice"},
+			RequiredChecks:    []string{"ci/test"},
+			Connection:        "gh-cooldown-mcp",
+			Operation:         "pr-view",
+			Backoff:           model.PRBackoffPolicy{BaseDelayMS: 10000, Factor: 2.0, MaxDelayMS: 60000, MaxAttempts: 3},
+			SimulatedReplay:   true,
+		})
+		if cErr != nil {
+			t.Fatalf("CreatePRTrackingRule: %v", cErr)
+		}
+		_, _, _ = eng.EnablePRTrackingRule(owner, rule.ID, "enable cooldown test")
+
+		// Trigger disconnect -> enters 10s backoff cooldown.
+		clk.Advance(time.Second)
+		outDisc, errDisc := eng.ProcessPRTrackingEvent(context.Background(), owner, rule.ID, model.PRTrackingEvent{
+			EventID: "ev-cd-disc", Kind: "pr.disconnected", Repo: "klarkxy/dorothy", PRNumber: 103, RemoteDisconnected: true,
+		})
+		if errDisc != nil || outDisc.Outcome != "backoff_waiting" || outDisc.NextRetryAt == nil {
+			t.Fatalf("expected backoff_waiting after disconnect, got out=%+v err=%v", outDisc, errDisc)
+		}
+
+		// During cooldown (+3s < 10s), missing-field AND verify-before-notify events MUST make ZERO capability calls!
+		fixture.readCalls.Store(0)
+		clk.Advance(3 * time.Second)
+		outMissing, errMissing := eng.ProcessPRTrackingEvent(context.Background(), owner, rule.ID, model.PRTrackingEvent{
+			EventID: "ev-cd-missing", Kind: "pr.webhook", Repo: "klarkxy/dorothy", PRNumber: 103, Incomplete: true,
+		})
+		if errMissing != nil || outMissing.Outcome != "backoff_waiting" || outMissing.CapabilityCalls != 0 {
+			t.Fatalf("missing-field event during cooldown must not call capability: out=%+v err=%v", outMissing, errMissing)
+		}
+		outMatch, errMatch := eng.ProcessPRTrackingEvent(context.Background(), owner, rule.ID, model.PRTrackingEvent{
+			EventID: "ev-cd-match", Kind: "pr.snapshot", Repo: "klarkxy/dorothy", PRNumber: 103, HeadSHA: "sha-103",
+			Approvals: map[string]string{"alice": "approved"}, Checks: map[string]string{"ci/test": "passed"},
+		})
+		if errMatch != nil || outMatch.Outcome != "backoff_waiting" || outMatch.CapabilityCalls != 0 || outMatch.NotificationSent {
+			t.Fatalf("verify-before-notify event during cooldown must not call capability or notify: out=%+v err=%v", outMatch, errMatch)
+		}
+		if fixture.readCalls.Load() != 0 {
+			t.Fatalf("expected strictly 0 capability calls during cooldown, got %d", fixture.readCalls.Load())
+		}
+
+		// After cooldown elapses and remote reconnects, event readback proceeds and notifies once!
+		fixture.SetPayload(map[string]any{
+			"object_ref": "pr:klarkxy/dorothy#103",
+			"repo":       "klarkxy/dorothy",
+			"pr_number":  103,
+			"head_sha":   "sha-103",
+			"url":        "https://github.com/klarkxy/dorothy/pull/103",
+			"approvals":  map[string]any{"alice": "approved"},
+			"checks":     map[string]any{"ci/test": "passed"},
+		})
+		clk.Advance(8 * time.Second)
+		outAfter, errAfter := eng.ProcessPRTrackingEvent(context.Background(), owner, rule.ID, model.PRTrackingEvent{
+			EventID: "ev-cd-after", Kind: "pr.webhook", Repo: "klarkxy/dorothy", PRNumber: 103, Incomplete: true,
+		})
+		if errAfter != nil || !outAfter.NotificationSent || outAfter.Outcome != "notified" {
+			t.Fatalf("expected recovery after cooldown elapsed, got out=%+v err=%v", outAfter, errAfter)
+		}
+	})
+
+	t.Run("CreateAndLifecyclePersistenceFailureRollbackAndErrorPropagation", func(t *testing.T) {
+		dataDir := t.TempDir()
+		clk := newFakeClock(time.Date(2026, 12, 20, 17, 30, 0, 0, time.UTC))
+		acp := &p212CountingACPFactory{}
+		eng := newP402ModelFreeEngine(t, dataDir, clk, acp)
+		defer eng.Close()
+		owner := p212OwnerCaller()
+
+		fixture := newP402ReplayMCPFixture("gh-rollback-mcp")
+		registerP402ReadOnlyMCP(t, eng, owner, "gh-rollback-mcp", "proj-dorothy", fixture)
+
+		// Inject save failure on CreatePRTrackingRule (with attached WaitTicket).
+		prTrackingSaveHookMu.Lock()
+		prTrackingSaveHook = func(_ *storage.Store, _ string, _ model.PRTrackingRecord) error {
+			return errors.New("injected bbolt write failure")
+		}
+		prTrackingSaveHookMu.Unlock()
+		t.Cleanup(func() {
+			prTrackingSaveHookMu.Lock()
+			prTrackingSaveHook = nil
+			prTrackingSaveHookMu.Unlock()
+		})
+
+		_, _, cErr := eng.CreatePRTrackingRule(owner, model.PRTrackingSpec{
+			Workspace:         "proj-dorothy",
+			Recipient:         "master",
+			Repo:              "klarkxy/dorothy",
+			PRNumber:          104,
+			InitialHeadSHA:    "sha-104",
+			RequiredReviewers: []string{"alice"},
+			RequiredChecks:    []string{"ci/test"},
+			Connection:        "gh-rollback-mcp",
+			Operation:         "pr-view",
+			SimulatedReplay:   true,
+			AttachWaitTicket: &model.WaitTicketRegisterRequest{
+				SegmentID: eng.currentSegmentID(),
+				BranchRef: "main",
+			},
+		})
+		if cErr == nil || cErr.Code != "storage_error" {
+			t.Fatalf("expected storage_error on save failure, got %v", cErr)
+		}
+
+		// Verify compensating rollback: rule revoked, grant revoked, WaitTicket cancelled!
+		rules, _ := eng.ListReflexRules(owner, true)
+		if len(rules) != 1 || rules[0].Status != model.ReflexRuleRevoked {
+			t.Fatalf("expected orphaned rule rolled back to revoked, got %+v", rules)
+		}
+		grants, _ := eng.ListReflexGrants(owner)
+		if len(grants) != 1 || grants[0].Status != model.ReflexGrantRevoked {
+			t.Fatalf("expected dedicated grant rolled back to revoked, got %+v", grants)
+		}
+		tickets, _ := eng.ListWaitTickets(model.WaitTicketFilter{})
+		if len(tickets) != 1 || tickets[0].Status != model.WaitTicketStatusCancelled {
+			t.Fatalf("expected attached WaitTicket rolled back to cancelled, got %+v", tickets)
+		}
+
+		// Clear hook, create & enable valid rule, then verify Pause propagates save error cleanly!
+		prTrackingSaveHookMu.Lock()
+		prTrackingSaveHook = nil
+		prTrackingSaveHookMu.Unlock()
+
+		_, okRule, okErr := eng.CreatePRTrackingRule(owner, model.PRTrackingSpec{
+			Workspace:         "proj-dorothy",
+			Recipient:         "master",
+			Repo:              "klarkxy/dorothy",
+			PRNumber:          105,
+			InitialHeadSHA:    "sha-105",
+			RequiredReviewers: []string{"alice"},
+			RequiredChecks:    []string{"ci/test"},
+			Connection:        "gh-rollback-mcp",
+			Operation:         "pr-view",
+			SimulatedReplay:   true,
+		})
+		if okErr != nil {
+			t.Fatalf("CreatePRTrackingRule valid: %v", okErr)
+		}
+		_, _, _ = eng.EnablePRTrackingRule(owner, okRule.ID, "enable")
+
+		prTrackingSaveHookMu.Lock()
+		prTrackingSaveHook = func(_ *storage.Store, _ string, _ model.PRTrackingRecord) error {
+			return errors.New("injected pause save failure")
+		}
+		prTrackingSaveHookMu.Unlock()
+
+		if _, _, pErr := eng.PausePRTrackingRule(owner, okRule.ID, "pause"); pErr == nil || pErr.Code != "storage_error" {
+			t.Fatalf("expected storage_error propagated from PausePRTrackingRule, got %v", pErr)
+		}
+	})
+
+	t.Run("AmbiguousSnapshotSyncsOtherApprovalsAndChecksBeforeDeferral", func(t *testing.T) {
+		dataDir := t.TempDir()
+		clk := newFakeClock(time.Date(2026, 12, 20, 17, 40, 0, 0, time.UTC))
+		acp := &p212CountingACPFactory{}
+		eng := newP402ModelFreeEngine(t, dataDir, clk, acp)
+		defer eng.Close()
+		owner := p212OwnerCaller()
+
+		fixture := newP402ReplayMCPFixture("gh-sync-ambig-mcp")
+		registerP402ReadOnlyMCP(t, eng, owner, "gh-sync-ambig-mcp", "proj-dorothy", fixture)
+		fixture.SetPayload(map[string]any{
+			"object_ref": "pr:klarkxy/dorothy#106",
+			"repo":       "klarkxy/dorothy",
+			"pr_number":  106,
+			"head_sha":   "sha-106",
+			"url":        "https://github.com/klarkxy/dorothy/pull/106",
+			"reviews": []any{
+				map[string]any{"reviewer": "bob", "state": "APPROVED", "commit_sha": "sha-106"},
+				map[string]any{"reviewer": "alice", "state": "COMMENTED", "commit_sha": "sha-106", "body": "大致可以，再看一眼"},
+			},
+			"statusCheckRollup": []any{
+				map[string]any{"name": "ci/test", "conclusion": "SUCCESS", "detailsUrl": "https://github.com/klarkxy/dorothy/runs/1"},
+				map[string]any{"name": "ci/vet", "conclusion": "SUCCESS", "detailsUrl": "https://github.com/klarkxy/dorothy/runs/2"},
+			},
+		})
+
+		spec := model.PRTrackingSpec{
+			Workspace:         "proj-dorothy",
+			Recipient:         "master",
+			Repo:              "klarkxy/dorothy",
+			PRNumber:          106,
+			InitialHeadSHA:    "sha-106",
+			RequiredReviewers: []string{"alice", "bob"},
+			RequiredChecks:    []string{"ci/test", "ci/vet"},
+			Connection:        "gh-sync-ambig-mcp",
+			Operation:         "pr-view",
+			SimulatedReplay:   true,
+		}
+		// One-shot query populates ChecksDetailed as well.
+		qRep, qErr := eng.QueryPRStatusViaReflex(context.Background(), owner, spec)
+		if qErr != nil || len(qRep.Snapshot.ChecksDetailed) != 2 || qRep.Snapshot.ChecksDetailed[0].EvidenceURL == "" {
+			t.Fatalf("expected ChecksDetailed populated from statusCheckRollup, got %+v (err=%v)", qRep.Snapshot, qErr)
+		}
+
+		_, rule, cErr := eng.CreatePRTrackingRule(owner, spec)
+		if cErr != nil {
+			t.Fatalf("CreatePRTrackingRule: %v", cErr)
+		}
+		_, _, _ = eng.EnablePRTrackingRule(owner, rule.ID, "enable")
+
+		clk.Advance(time.Second)
+		outAmbig, ambErr := eng.PollPRTrackingRule(context.Background(), owner, rule.ID)
+		if ambErr != nil || outAmbig.Outcome != "needs_model" || outAmbig.NotificationSent || outAmbig.PendingJudgmentID == "" {
+			t.Fatalf("expected ambiguous snapshot deferred to Dot: out=%+v err=%v", outAmbig, ambErr)
+		}
+
+		// Verify bob's approval AND ci/test + ci/vet checks were synced into rule.WaitState BEFORE deferring alice!
+		ruleNow, _ := eng.GetReflexRule(owner, rule.ID)
+		if ruleNow.WaitState == nil ||
+			ruleNow.WaitState.Approvals["bob"] != "approved" ||
+			ruleNow.WaitState.Checks["ci/test"] != "passed" ||
+			ruleNow.WaitState.Checks["ci/vet"] != "passed" {
+			t.Fatalf("expected bob's approval and passing checks synced onto WaitState before ambiguous deferral, got %+v", ruleNow.WaitState)
+		}
+	})
 }
