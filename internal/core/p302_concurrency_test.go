@@ -1,0 +1,1514 @@
+package core
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"path/filepath"
+	"slices"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"dorothy/internal/acpclient"
+	"dorothy/internal/model"
+)
+
+// --- Controllable Blocking Mock ACP Driver for P3-02 / V3-02 (D146, D158) ---
+
+type p302TurnBehavior struct {
+	blockCh         <-chan struct{} // when non-nil, Prompt blocks until closed or ctx cancelled
+	emitToolStart   bool            // emits TurnEventToolStart to advance segment into TurnPhaseConstructing
+	emitTextDelta   string          // optional streaming delta emitted before blocking (for debounce tests)
+	replyText       string
+	returnErr       error
+	killOnPromptErr bool // simulates unexpected subprocess exit (!Alive())
+}
+
+type p302BlockingDriverSpec struct {
+	mu             sync.Mutex
+	sessSeq        atomic.Int32
+	runnerCount    atomic.Int32
+	aliveRunners   atomic.Int32
+	activePrompts  atomic.Int32
+	peakPrompts    atomic.Int32
+	totalPrompts   atomic.Int32
+	restoreCalls   atomic.Int32
+	canResume      bool
+	behaviors      map[string]p302TurnBehavior // keyed by prompt substring token
+	enteredChByKey map[string]chan struct{}
+	promptsByKey   map[string]int
+	sessionIDsSeen map[string]int
+	defaultReply   string
+}
+
+func newP302BlockingDriverSpec() *p302BlockingDriverSpec {
+	return &p302BlockingDriverSpec{
+		canResume:      true,
+		behaviors:      make(map[string]p302TurnBehavior),
+		enteredChByKey: make(map[string]chan struct{}),
+		promptsByKey:   make(map[string]int),
+		sessionIDsSeen: make(map[string]int),
+		defaultReply:   "mock-p302-ok",
+	}
+}
+
+func (s *p302BlockingDriverSpec) setBehavior(token string, b p302TurnBehavior) <-chan struct{} {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.behaviors[token] = b
+	ch := make(chan struct{})
+	s.enteredChByKey[token] = ch
+	return ch
+}
+
+func (s *p302BlockingDriverSpec) promptCountForToken(token string) int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.promptsByKey[token]
+}
+
+func (s *p302BlockingDriverSpec) newRunner() acpclient.SessionRunner {
+	return &p302BlockingRunner{spec: s}
+}
+
+type p302BlockingRunner struct {
+	spec  *p302BlockingDriverSpec
+	mu    sync.RWMutex
+	alive atomic.Bool
+	opts  acpclient.StartOptions
+	meta  acpclient.ProbeResult
+}
+
+var (
+	_ acpclient.SessionRunner           = (*p302BlockingRunner)(nil)
+	_ acpclient.SessionMetadataProvider = (*p302BlockingRunner)(nil)
+)
+
+func (r *p302BlockingRunner) Start(ctx context.Context, opts acpclient.StartOptions) error {
+	if ctx != nil && ctx.Err() != nil {
+		return ctx.Err()
+	}
+	r.mu.Lock()
+	r.opts = opts
+	r.meta = acpclient.ProbeResult{
+		CurrentModel:        firstNonEmptyString(opts.Config.Model, "mock-p302-model"),
+		CurrentEffort:       firstNonEmptyString(opts.Config.Effort, "low"),
+		LoginEnvFingerprint: "mock-p302-fp-" + string(opts.Config.Kind),
+	}
+	r.mu.Unlock()
+	if r.alive.CompareAndSwap(false, true) {
+		r.spec.runnerCount.Add(1)
+		r.spec.aliveRunners.Add(1)
+	}
+	return nil
+}
+
+func (r *p302BlockingRunner) NewSession(ctx context.Context, cwd, modelID, effort string) (string, error) {
+	if !r.alive.Load() {
+		return "", acpclient.ErrNotStarted
+	}
+	r.mu.Lock()
+	if strings.TrimSpace(modelID) != "" {
+		r.meta.CurrentModel = strings.TrimSpace(modelID)
+	}
+	if strings.TrimSpace(effort) != "" {
+		r.meta.CurrentEffort = strings.TrimSpace(effort)
+	}
+	kind := r.opts.Config.Kind
+	r.mu.Unlock()
+	sid := fmt.Sprintf("acp-p302-%s-%04d", kind, r.spec.sessSeq.Add(1))
+	return sid, nil
+}
+
+func (r *p302BlockingRunner) RestoreSession(ctx context.Context, sessionID, cwd, modelID, effort string) (string, error) {
+	if !r.alive.Load() {
+		return "", acpclient.ErrNotStarted
+	}
+	r.spec.restoreCalls.Add(1)
+	return acpclient.RestoreMethodResume, nil
+}
+
+func (r *p302BlockingRunner) Prompt(ctx context.Context, sessionID, text string, onEvent func(model.TurnEvent)) (string, error) {
+	if !r.alive.Load() {
+		return "", acpclient.ErrNotStarted
+	}
+	cur := r.spec.activePrompts.Add(1)
+	for {
+		prev := r.spec.peakPrompts.Load()
+		if cur <= prev || r.spec.peakPrompts.CompareAndSwap(prev, cur) {
+			break
+		}
+	}
+	defer r.spec.activePrompts.Add(-1)
+	r.spec.totalPrompts.Add(1)
+
+	var matchedKey string
+	var beh p302TurnBehavior
+	var enteredCh chan struct{}
+
+	r.spec.mu.Lock()
+	r.spec.sessionIDsSeen[sessionID]++
+	for tok, b := range r.spec.behaviors {
+		if strings.Contains(text, tok) {
+			matchedKey = tok
+			beh = b
+			r.spec.promptsByKey[tok]++
+			enteredCh = r.spec.enteredChByKey[tok]
+			break
+		}
+	}
+	defaultReply := r.spec.defaultReply
+	r.spec.mu.Unlock()
+
+	if beh.emitToolStart && onEvent != nil {
+		onEvent(model.TurnEvent{
+			Type:       model.TurnEventToolStart,
+			ToolCallID: "tc-p302",
+			ToolTitle:  "mock-construct-tool",
+			ToolKind:   "execute",
+			ToolStatus: "in_progress",
+		})
+	}
+	if beh.emitTextDelta != "" && onEvent != nil {
+		onEvent(model.TurnEvent{
+			Type: model.TurnEventTextDelta,
+			Text: beh.emitTextDelta,
+		})
+	}
+
+	if enteredCh != nil {
+		select {
+		case <-enteredCh:
+		default:
+			close(enteredCh)
+		}
+	}
+
+	if beh.blockCh != nil {
+		select {
+		case <-beh.blockCh:
+		case <-ctx.Done():
+			return "", ctx.Err()
+		}
+	}
+
+	if ctx.Err() != nil {
+		return "", ctx.Err()
+	}
+
+	if beh.returnErr != nil {
+		if beh.killOnPromptErr {
+			r.markDead()
+		}
+		return "", beh.returnErr
+	}
+
+	reply := beh.replyText
+	if reply == "" {
+		if matchedKey != "" {
+			reply = fmt.Sprintf("done:%s:%s", matchedKey, sessionID)
+		} else {
+			reply = fmt.Sprintf("%s:%s", defaultReply, sessionID)
+		}
+	}
+	if onEvent != nil {
+		onEvent(model.TurnEvent{
+			Type: model.TurnEventTextDelta,
+			Text: reply,
+		})
+	}
+	return "end_turn", nil
+}
+
+func (r *p302BlockingRunner) Cancel(ctx context.Context, sessionID string) error {
+	return nil
+}
+
+func (r *p302BlockingRunner) Capabilities() acpclient.Capabilities {
+	return acpclient.Capabilities{
+		ProtocolVersion: 1,
+		AgentName:       "p302-mock",
+		CanResume:       r.spec.canResume,
+		CanLoad:         true,
+	}
+}
+
+func (r *p302BlockingRunner) Alive() bool {
+	return r.alive.Load()
+}
+
+func (r *p302BlockingRunner) markDead() {
+	if r.alive.CompareAndSwap(true, false) {
+		r.spec.aliveRunners.Add(-1)
+	}
+}
+
+func (r *p302BlockingRunner) Close() error {
+	r.markDead()
+	return nil
+}
+
+func (r *p302BlockingRunner) SessionMetadata() acpclient.ProbeResult {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	return r.meta
+}
+
+func startP302TestEngine(t *testing.T, spec *p302BlockingDriverSpec, clk *controllableClock) *Engine {
+	t.Helper()
+	dataDir := t.TempDir()
+	cfg := model.DefaultConfig(dataDir)
+	cfg.Harness = model.HarnessConfig{
+		Kind:   model.HarnessClaude,
+		Model:  "claude-sonnet-4",
+		Effort: "low",
+	}
+	cfg.Dream.Enabled = true
+	cfg.Dream.IdleMinutes = 0
+	cfg.IdleReapMinutes = 15
+	cfg.HarnessPolicies = map[string]model.HarnessPolicy{
+		string(model.HarnessClaude): {
+			HarnessID:              string(model.HarnessClaude),
+			Mode:                   model.PolicyModeAllowAll,
+			DefaultAllowAutonomous: true,
+		},
+		string(model.HarnessCodex): {
+			HarnessID:              string(model.HarnessCodex),
+			Mode:                   model.PolicyModeAllowAll,
+			DefaultAllowAutonomous: true,
+		},
+	}
+
+	opts := EngineOptions{
+		Config:            cfg,
+		NewACPClient:      spec.newRunner,
+		SchedulerInterval: time.Hour, // driven deterministically in tests
+	}
+	if clk != nil {
+		opts.Now = clk.Now
+	}
+
+	eng, err := NewEngine(opts)
+	if err != nil {
+		t.Fatalf("NewEngine: %v", err)
+	}
+	if err := eng.Start(context.Background()); err != nil {
+		t.Fatalf("Engine.Start: %v", err)
+	}
+	t.Cleanup(func() { _ = eng.Close() })
+	return eng
+}
+
+func forkBackgroundTaskSegment(t *testing.T, eng *Engine, name string, harness model.HarnessKind, modelName string) model.SegmentNode {
+	t.Helper()
+	owner := model.CallerIdentity{Kind: model.CallerOwnerClient, ID: "master-ui"}
+	wsDir := filepath.Join(t.TempDir(), name)
+	resp, _, execErr := eng.ForkSegmentWithGrant(context.Background(), owner, model.SegmentForkRequest{
+		BranchRef:    "task/" + name,
+		Role:         model.SegmentRoleTask,
+		WorkspaceDir: wsDir,
+		TaskID:       "task-" + name,
+		Harness:      harness,
+		Model:        modelName,
+		Brief:        "background task " + name,
+	})
+	if execErr != nil {
+		t.Fatalf("ForkSegmentWithGrant(%s): %v", name, execErr)
+	}
+	return resp.Segment
+}
+
+func waitForSignal(t *testing.T, ch <-chan struct{}, label string) {
+	t.Helper()
+	select {
+	case <-ch:
+	case <-time.After(5 * time.Second):
+		t.Fatalf("timed out waiting for %s", label)
+	}
+}
+
+func waitUntil(t *testing.T, timeout time.Duration, desc string, cond func() bool) {
+	t.Helper()
+	deadline := time.Now().Add(timeout)
+	for time.Now().Before(deadline) {
+		if cond() {
+			return
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Fatalf("timed out waiting for %s", desc)
+}
+
+func assertZeroSlotLeaks(t *testing.T, eng *Engine) {
+	t.Helper()
+	snap := eng.ConcurrencySnapshot()
+	if snap.TotalActiveTurns != 0 || snap.ForegroundActive != 0 || snap.BackgroundActive != 0 {
+		t.Fatalf("expected 0 active turns after drain, got fg=%d bg=%d total=%d active=%+v",
+			snap.ForegroundActive, snap.BackgroundActive, snap.TotalActiveTurns, snap.ActiveTurns)
+	}
+	if snap.QueuedCount != 0 {
+		t.Fatalf("expected 0 queued turns after drain, got %d (%+v)", snap.QueuedCount, snap.QueuedTurns)
+	}
+	if snap.Metrics.TotalAcquired != snap.Metrics.TotalReleased {
+		t.Fatalf("slot leak detected: acquired=%d != released=%d",
+			snap.Metrics.TotalAcquired, snap.Metrics.TotalReleased)
+	}
+	sumReleased := snap.Metrics.ReleasedBySuccess +
+		snap.Metrics.ReleasedByError +
+		snap.Metrics.ReleasedByCancelled +
+		snap.Metrics.ReleasedByProcessExit
+	if sumReleased != snap.Metrics.TotalReleased {
+		t.Fatalf("release accounting mismatch: total=%d sum=%d (ok=%d err=%d cancel=%d exit=%d)",
+			snap.Metrics.TotalReleased, sumReleased,
+			snap.Metrics.ReleasedBySuccess, snap.Metrics.ReleasedByError,
+			snap.Metrics.ReleasedByCancelled, snap.Metrics.ReleasedByProcessExit)
+	}
+}
+
+// TestP302_V3_02_TwoBackgroundOneQueuedForegroundImmediateReminderAndCancel covers the primary
+// V3-02 acceptance scenario end-to-end:
+//   - 2 blocking mock background turns execute concurrently (bg 2/2)
+//   - 3rd background turn is queued explicitly with background_slots_full
+//   - Main foreground master chat starts and responds immediately using reserved foreground slot
+//   - Deterministic reminder fires immediately without waiting on inference
+//   - Cancelling the 3rd queued background item prevents spurious launch after slots free up
+//   - Records peak concurrency, foreground first response, resident process counts, and D158 待实测 boundary
+func TestP302_V3_02_TwoBackgroundOneQueuedForegroundImmediateReminderAndCancel(t *testing.T) {
+	clk := newControllableClock(time.Date(2026, 12, 20, 10, 0, 0, 0, time.UTC))
+	spec := newP302BlockingDriverSpec()
+	eng := startP302TestEngine(t, spec, clk)
+
+	b1Seg := forkBackgroundTaskSegment(t, eng, "v302-b1", model.HarnessClaude, "claude-sonnet-4")
+	b2Seg := forkBackgroundTaskSegment(t, eng, "v302-b2", model.HarnessClaude, "claude-sonnet-4")
+	b3Seg := forkBackgroundTaskSegment(t, eng, "v302-b3", model.HarnessClaude, "claude-sonnet-4")
+
+	b1Unblock := make(chan struct{})
+	b2Unblock := make(chan struct{})
+	b1Entered := spec.setBehavior("TOKEN_B1", p302TurnBehavior{blockCh: b1Unblock, replyText: "b1-finished"})
+	b2Entered := spec.setBehavior("TOKEN_B2", p302TurnBehavior{blockCh: b2Unblock, replyText: "b2-finished"})
+	spec.setBehavior("TOKEN_B3", p302TurnBehavior{replyText: "b3-must-never-run"})
+	spec.setBehavior("TOKEN_MAIN_CHAT", p302TurnBehavior{replyText: "main-foreground-instant-reply"})
+
+	// Launch B1 and B2 -> both run concurrently and fill 2/2 background slots.
+	h1, err := eng.SubmitSegmentTurn(context.Background(), SegmentTurnSubmitRequest{
+		QueueID:   "q-b1",
+		SegmentID: b1Seg.SegmentID,
+		Prompt:    "run TOKEN_B1",
+	})
+	if err != nil {
+		t.Fatalf("submit B1: %v", err)
+	}
+	h2, err := eng.SubmitSegmentTurn(context.Background(), SegmentTurnSubmitRequest{
+		QueueID:   "q-b2",
+		SegmentID: b2Seg.SegmentID,
+		Prompt:    "run TOKEN_B2",
+	})
+	if err != nil {
+		t.Fatalf("submit B2: %v", err)
+	}
+	waitForSignal(t, b1Entered, "B1 prompt entered")
+	waitForSignal(t, b2Entered, "B2 prompt entered")
+
+	// Enqueue B3 -> must queue explicitly with WaitReasonBackgroundSlotsFull.
+	var b3QueuedInfo QueuedTurnInfo
+	var b3QueuedCalled atomic.Bool
+	h3, err := eng.SubmitSegmentTurn(context.Background(), SegmentTurnSubmitRequest{
+		QueueID:   "q-b3",
+		SegmentID: b3Seg.SegmentID,
+		Prompt:    "run TOKEN_B3",
+		OnQueued: func(info QueuedTurnInfo) {
+			b3QueuedInfo = info
+			b3QueuedCalled.Store(true)
+		},
+	})
+	if err != nil {
+		t.Fatalf("submit B3: %v", err)
+	}
+	if !b3QueuedCalled.Load() {
+		t.Fatal("expected B3 OnQueued callback to fire when 2/2 background slots are occupied")
+	}
+	if b3QueuedInfo.WaitReason != WaitReasonBackgroundSlotsFull {
+		t.Fatalf("expected B3 wait_reason=%q, got %q (%s)", WaitReasonBackgroundSlotsFull, b3QueuedInfo.WaitReason, b3QueuedInfo.WaitDetail)
+	}
+	if !slices.Contains(b3QueuedInfo.BlockingSegmentIDs, b1Seg.SegmentID) || !slices.Contains(b3QueuedInfo.BlockingSegmentIDs, b2Seg.SegmentID) {
+		t.Fatalf("expected B3 blockers to list B1 and B2, got %v", b3QueuedInfo.BlockingSegmentIDs)
+	}
+
+	snapMid := eng.ConcurrencySnapshot()
+	if snapMid.BackgroundActive != 2 || snapMid.ForegroundActive != 0 || snapMid.QueuedCount != 1 {
+		t.Fatalf("unexpected mid-load snapshot: fg=%d bg=%d queued=%d",
+			snapMid.ForegroundActive, snapMid.BackgroundActive, snapMid.QueuedCount)
+	}
+	if spec.promptCountForToken("TOKEN_B3") != 0 {
+		t.Fatalf("B3 must not have started while queued")
+	}
+
+	// Subscribe to events to verify main foreground reply AND deterministic reminder delivery.
+	events, unsub := eng.Subscribe()
+	defer unsub()
+
+	// 1) Main foreground chat starts immediately via CmdSendMessage (deliverTurn) while B1 & B2 remain blocked!
+	fgStart := time.Now()
+	if err := eng.Send(model.Command{
+		Kind: model.CmdSendMessage,
+		Text: "hello dot TOKEN_MAIN_CHAT",
+	}); err != nil {
+		t.Fatalf("CmdSendMessage: %v", err)
+	}
+
+	gotMainReply := false
+	deadline := time.After(5 * time.Second)
+	for !gotMainReply {
+		select {
+		case ev := <-events:
+			if ev.Kind == model.EventMessageAdded && ev.Message != nil &&
+				ev.Message.Speaker == model.SpeakerDot &&
+				strings.Contains(ev.Message.Text, "main-foreground-instant-reply") {
+				gotMainReply = true
+			}
+		case <-deadline:
+			t.Fatalf("timed out waiting for main foreground reply while 2 background turns were blocked; snapshot=%+v", eng.ConcurrencySnapshot())
+		}
+	}
+	fgElapsed := time.Since(fgStart)
+
+	// Confirm B1 & B2 are STILL actively blocked and distinct ACP sessions were used.
+	if spec.activePrompts.Load() != 2 {
+		t.Fatalf("expected B1 and B2 to still be actively blocked (2), got %d", spec.activePrompts.Load())
+	}
+	if eng.SegmentACPSessionID(b1Seg.SegmentID) == eng.SegmentACPSessionID(b2Seg.SegmentID) {
+		t.Fatalf("concurrent background segments must never share ACPSessionID")
+	}
+
+	// 2) Deterministic reminder (NeedsInference=false) fires immediately with ZERO inference wait!
+	promptsBeforeRem := spec.totalPrompts.Load()
+	fireAt := clk.Now().Add(30 * time.Second)
+	if err := eng.Send(model.Command{
+		Kind:           model.CmdAddReminder,
+		Text:           "喝水提醒 V3-02",
+		FireAt:         &fireAt,
+		NeedsInference: false,
+	}); err != nil {
+		t.Fatalf("CmdAddReminder: %v", err)
+	}
+	clk.Advance(time.Minute)
+	eng.checkDueReminders(context.Background(), clk.Now())
+
+	gotReminderNotif := false
+	remDeadline := time.After(3 * time.Second)
+	for !gotReminderNotif {
+		select {
+		case ev := <-events:
+			if ev.Kind == model.EventReminderNotification && ev.Reminder != nil && ev.Reminder.Text == "喝水提醒 V3-02" {
+				gotReminderNotif = true
+			}
+		case <-remDeadline:
+			t.Fatal("timed out waiting for deterministic reminder notification while background turns were blocked")
+		}
+	}
+	if spec.totalPrompts.Load() != promptsBeforeRem {
+		t.Fatalf("deterministic reminder unexpectedly triggered model inference: before=%d after=%d",
+			promptsBeforeRem, spec.totalPrompts.Load())
+	}
+
+	// 3) Cancel queued B3 BEFORE unblocking B1/B2 -> B3 must NEVER launch spuriously.
+	if !eng.CancelQueuedTurn(h3.QueueID()) {
+		t.Fatal("expected CancelQueuedTurn(q-b3) to return true")
+	}
+	if _, b3Err := h3.Wait(context.Background()); !errors.Is(b3Err, ErrTurnQueueCancelled) {
+		t.Fatalf("expected B3 wait error ErrTurnQueueCancelled, got %v", b3Err)
+	}
+
+	// Unblock B1 and B2 -> both finish cleanly; B3 never launches.
+	close(b1Unblock)
+	close(b2Unblock)
+	if msg1, err := h1.Wait(context.Background()); err != nil || !strings.Contains(msg1.Text, "b1-finished") {
+		t.Fatalf("B1 wait failed: msg=%+v err=%v", msg1, err)
+	}
+	if msg2, err := h2.Wait(context.Background()); err != nil || !strings.Contains(msg2.Text, "b2-finished") {
+		t.Fatalf("B2 wait failed: msg=%+v err=%v", msg2, err)
+	}
+	if spec.promptCountForToken("TOKEN_B3") != 0 {
+		t.Fatalf("cancelled queued item B3 launched spuriously! prompts=%d", spec.promptCountForToken("TOKEN_B3"))
+	}
+
+	finalSnap := eng.ConcurrencySnapshot()
+	if finalSnap.Metrics.PeakTotalActiveTurns < 3 {
+		t.Fatalf("expected PeakTotalActiveTurns >= 3 (2 bg + 1 fg), got %d", finalSnap.Metrics.PeakTotalActiveTurns)
+	}
+	if finalSnap.Metrics.PeakBackgroundActiveTurns < 2 {
+		t.Fatalf("expected PeakBackgroundActiveTurns >= 2, got %d", finalSnap.Metrics.PeakBackgroundActiveTurns)
+	}
+	if finalSnap.Metrics.QueuedCancelledBeforeRun != 1 {
+		t.Fatalf("expected QueuedCancelledBeforeRun == 1, got %d", finalSnap.Metrics.QueuedCancelledBeforeRun)
+	}
+	if finalSnap.Boundary.VerificationMode != P301MockVerificationMode ||
+		finalSnap.Boundary.RealCapacityAndPerfStatus != P302PendingRealCapacityStatus {
+		t.Fatalf("expected D158 boundary note (%s / %s), got %+v",
+			P301MockVerificationMode, P302PendingRealCapacityStatus, finalSnap.Boundary)
+	}
+	assertZeroSlotLeaks(t, eng)
+
+	t.Logf("V3-02 evidence (mock_acp_local_only, real capacity=%s): peak_total_turns=%d peak_bg=%d peak_fg=%d fg_first_resp_elapsed=%v peak_resident_procs=%d total_acquired=%d total_released=%d",
+		finalSnap.Boundary.RealCapacityAndPerfStatus,
+		finalSnap.Metrics.PeakTotalActiveTurns,
+		finalSnap.Metrics.PeakBackgroundActiveTurns,
+		finalSnap.Metrics.PeakForegroundActiveTurns,
+		fgElapsed,
+		finalSnap.Metrics.PeakResidentProcesses,
+		finalSnap.Metrics.TotalAcquired,
+		finalSnap.Metrics.TotalReleased,
+	)
+}
+
+// TestP302_D163_ForegroundConstructingPreemptDemotesToBackgroundAndS2RespondsImmediately verifies
+// the D163 + D146 full-load passive preemption path:
+//   - B1 & B2 occupy 2/2 background slots, B3 is queued
+//   - Foreground S1 (HEAD(main)) enters TurnPhaseConstructing (running tools)
+//   - Master interrupts -> S1 smoothly demotes to background draining (bg 3/2) WITHOUT cancelling S1
+//   - Newly forked S2 (HEAD(main)) immediately acquires the reserved foreground slot with zero waiting
+//   - B3 stays queued in WaitReasonBackgroundDraining until S1 drains and a background slot opens
+func TestP302_D163_ForegroundConstructingPreemptDemotesToBackgroundAndS2RespondsImmediately(t *testing.T) {
+	clk := newControllableClock(time.Date(2026, 12, 20, 11, 0, 0, 0, time.UTC))
+	spec := newP302BlockingDriverSpec()
+	eng := startP302TestEngine(t, spec, clk)
+	owner := model.CallerIdentity{Kind: model.CallerOwnerClient, ID: "master-ui"}
+
+	mainNode, _, err := eng.store.ResolveSegmentOrRef("main")
+	if err != nil {
+		t.Fatalf("resolve main: %v", err)
+	}
+	b1Seg := forkBackgroundTaskSegment(t, eng, "d163-b1", model.HarnessClaude, "claude-sonnet-4")
+	b2Seg := forkBackgroundTaskSegment(t, eng, "d163-b2", model.HarnessClaude, "claude-sonnet-4")
+	b3Seg := forkBackgroundTaskSegment(t, eng, "d163-b3", model.HarnessClaude, "claude-sonnet-4")
+
+	b1Unblock := make(chan struct{})
+	b2Unblock := make(chan struct{})
+	s1Unblock := make(chan struct{})
+	b1Entered := spec.setBehavior("D163_B1", p302TurnBehavior{blockCh: b1Unblock, replyText: "b1-done"})
+	b2Entered := spec.setBehavior("D163_B2", p302TurnBehavior{blockCh: b2Unblock, replyText: "b2-done"})
+	b3Entered := spec.setBehavior("D163_B3", p302TurnBehavior{replyText: "b3-done"})
+	s1Entered := spec.setBehavior("D163_S1_CONSTRUCT", p302TurnBehavior{
+		blockCh:       s1Unblock,
+		emitToolStart: true,
+		replyText:     "s1-background-finish",
+	})
+	spec.setBehavior("D163_S2_INTERRUPT", p302TurnBehavior{replyText: "s2-instant-fg-reply"})
+
+	hB1, err := eng.SubmitSegmentTurn(context.Background(), SegmentTurnSubmitRequest{SegmentID: b1Seg.SegmentID, Prompt: "D163_B1"})
+	if err != nil {
+		t.Fatalf("submit B1: %v", err)
+	}
+	hB2, err := eng.SubmitSegmentTurn(context.Background(), SegmentTurnSubmitRequest{SegmentID: b2Seg.SegmentID, Prompt: "D163_B2"})
+	if err != nil {
+		t.Fatalf("submit B2: %v", err)
+	}
+	waitForSignal(t, b1Entered, "B1 entered")
+	waitForSignal(t, b2Entered, "B2 entered")
+
+	hB3, err := eng.SubmitSegmentTurn(context.Background(), SegmentTurnSubmitRequest{SegmentID: b3Seg.SegmentID, Prompt: "D163_B3"})
+	if err != nil {
+		t.Fatalf("submit B3: %v", err)
+	}
+
+	// Start S1 foreground construction turn (acquires reserved foreground slot 1/1 while bg is 2/2).
+	hS1, err := eng.SubmitSegmentTurn(context.Background(), SegmentTurnSubmitRequest{
+		SegmentID: mainNode.SegmentID,
+		Prompt:    "D163_S1_CONSTRUCT",
+	})
+	if err != nil {
+		t.Fatalf("submit S1: %v", err)
+	}
+	waitForSignal(t, s1Entered, "S1 entered")
+	waitUntil(t, 3*time.Second, "S1 in TurnPhaseConstructing", func() bool {
+		return eng.getSegmentTurnPhase(mainNode.SegmentID) == model.TurnPhaseConstructing
+	})
+
+	// Master interrupts constructing S1 -> atomic passive preemptive fork S1 -> background draining, S2 -> HEAD(main).
+	msgResp, execErr := eng.SendSegmentMessage(context.Background(), owner, model.SegmentMessageRequest{
+		BranchRef: "main",
+		Text:      "master interrupt: quick question D163_S2_INTERRUPT",
+	})
+	if execErr != nil {
+		t.Fatalf("SendSegmentMessage interrupt: %v", execErr)
+	}
+	if !msgResp.Preempted || msgResp.DemotedSegmentID != mainNode.SegmentID || msgResp.NewForegroundSegmentID == "" {
+		t.Fatalf("expected passive preemption S1->S2, got %+v", msgResp)
+	}
+	s2ID := msgResp.NewForegroundSegmentID
+
+	// Verify S1 smoothly moved to background draining (bg 3/2, fg 0/1) WITHOUT cancelling S1,
+	// and B3 now reports WaitReasonBackgroundDraining.
+	snapDraining := eng.ConcurrencySnapshot()
+	if snapDraining.ForegroundActive != 0 {
+		t.Fatalf("expected foreground slot immediately freed (0) after S1 demotion, got %d", snapDraining.ForegroundActive)
+	}
+	if snapDraining.BackgroundActive != 3 || !snapDraining.BackgroundDraining {
+		t.Fatalf("expected background draining 3/2, got bg=%d draining=%v", snapDraining.BackgroundActive, snapDraining.BackgroundDraining)
+	}
+	if snapDraining.Metrics.ForegroundDemotions != 1 {
+		t.Fatalf("expected ForegroundDemotions==1, got %d", snapDraining.Metrics.ForegroundDemotions)
+	}
+	if snapDraining.QueuedCount != 1 || snapDraining.QueuedTurns[0].WaitReason != WaitReasonBackgroundDraining {
+		t.Fatalf("expected B3 queued with %q, got %+v", WaitReasonBackgroundDraining, snapDraining.QueuedTurns)
+	}
+
+	// Verify S2 contains the read-only in-flight notice referencing S1.
+	s2View, vErr := eng.ViewSegment(owner, s2ID)
+	if vErr != nil {
+		t.Fatalf("ViewSegment(S2): %v", vErr)
+	}
+	hasNotice := false
+	for _, m := range s2View.Messages {
+		if m.Speaker == model.SpeakerSystem && strings.Contains(m.Text, mainNode.SegmentID) {
+			hasNotice = true
+			break
+		}
+	}
+	if !hasNotice {
+		t.Fatalf("expected read-only background-in-flight notice for S1 on S2, msgs=%+v", s2View.Messages)
+	}
+
+	// Immediately execute S2 on reserved foreground slot -> MUST succeed with ZERO waiting while S1, B1, B2 stay blocked!
+	s2Reply, s2Err := eng.ExecuteSegmentTurn(context.Background(), s2ID, "D163_S2_INTERRUPT")
+	if s2Err != nil {
+		t.Fatalf("S2 foreground turn failed: %v", s2Err)
+	}
+	if !strings.Contains(s2Reply.Text, "s2-instant-fg-reply") {
+		t.Fatalf("unexpected S2 reply: %q", s2Reply.Text)
+	}
+	if eng.SegmentACPSessionID(s2ID) == eng.SegmentACPSessionID(mainNode.SegmentID) {
+		t.Fatalf("S2 and demoted S1 must have distinct ACPSessionIDs")
+	}
+	if spec.promptCountForToken("D163_B3") != 0 {
+		t.Fatalf("B3 must remain blocked during draining while S1, B1, B2 are still running")
+	}
+
+	// Unblock S1 -> background drops from 3/2 to 2/2 (no longer draining), B3 still waits on B1 & B2.
+	close(s1Unblock)
+	if s1Msg, err := hS1.Wait(context.Background()); err != nil || !strings.Contains(s1Msg.Text, "s1-background-finish") {
+		t.Fatalf("demoted S1 should finish cleanly in background, got msg=%+v err=%v", s1Msg, err)
+	}
+	waitUntil(t, 3*time.Second, "draining cleared to 2/2", func() bool {
+		s := eng.ConcurrencySnapshot()
+		return s.BackgroundActive == 2 && !s.BackgroundDraining
+	})
+	if spec.promptCountForToken("D163_B3") != 0 {
+		t.Fatalf("B3 should still wait while B1 and B2 hold 2/2 background slots")
+	}
+
+	// Unblock B1 -> B3 starts and finishes!
+	close(b1Unblock)
+	if _, err := hB1.Wait(context.Background()); err != nil {
+		t.Fatalf("B1 wait: %v", err)
+	}
+	waitForSignal(t, b3Entered, "B3 dispatched after B1 released")
+	if b3Msg, err := hB3.Wait(context.Background()); err != nil || !strings.Contains(b3Msg.Text, "b3-done") {
+		t.Fatalf("B3 wait: msg=%+v err=%v", b3Msg, err)
+	}
+
+	close(b2Unblock)
+	if _, err := hB2.Wait(context.Background()); err != nil {
+		t.Fatalf("B2 wait: %v", err)
+	}
+
+	finalSnap := eng.ConcurrencySnapshot()
+	if finalSnap.Metrics.PeakTotalActiveTurns < 4 || finalSnap.Metrics.PeakBackgroundActiveTurns < 3 {
+		t.Fatalf("expected peak total>=4 and peak bg>=3 during D163 draining, got %+v", finalSnap.Metrics)
+	}
+	assertZeroSlotLeaks(t, eng)
+}
+
+// TestP302_NonHumanEventsNeverPreemptForegroundSlot verifies D163 / V3-02:
+// background completions, reminders, reflexes, tool callbacks, merge records, and dreams
+// NEVER preempt or acquire the reserved foreground interactive slot; and pure-text streaming
+// debounce cancels in-place without passive-forking or leaking foreground capacity.
+func TestP302_NonHumanEventsNeverPreemptForegroundSlot(t *testing.T) {
+	spec := newP302BlockingDriverSpec()
+	eng := startP302TestEngine(t, spec, nil)
+	owner := model.CallerIdentity{Kind: model.CallerOwnerClient, ID: "master-ui"}
+
+	mainNode, _, err := eng.store.ResolveSegmentOrRef("main")
+	if err != nil {
+		t.Fatalf("resolve main: %v", err)
+	}
+
+	// 1. Every non-human event source is rejected from TurnSlotForeground.
+	nonHumanCases := []struct {
+		role   model.WakeupRole
+		source string
+	}{
+		{model.WakeupRoleNonHuman, "background_completion"},
+		{model.WakeupRoleNonHuman, "reminder"},
+		{model.WakeupRoleNonHuman, "reflex"},
+		{model.WakeupRoleNonHuman, "tool_callback"},
+		{model.WakeupRoleNonHuman, "dream"},
+		{model.WakeupRoleNonHuman, "merge"},
+		// Even a forged WakeupRoleMaster tagged with a non-human event source is rejected.
+		{model.WakeupRoleMaster, "reminder"},
+		{model.WakeupRoleMaster, "background_completion"},
+		{model.WakeupRoleMaster, "reflex"},
+		{model.WakeupRoleMaster, "tool_callback"},
+	}
+	for _, tc := range nonHumanCases {
+		_, acqErr := eng.Concurrency().AcquireTurnSlot(context.Background(), TurnAcquireRequest{
+			SegmentID:   mainNode.SegmentID,
+			BranchRef:   "main",
+			Harness:     model.HarnessClaude,
+			SlotClass:   TurnSlotForeground,
+			WakeupRole:  tc.role,
+			EventSource: tc.source,
+			AllowQueue:  true,
+		})
+		if !errors.Is(acqErr, ErrForegroundPreemptDenied) {
+			t.Fatalf("expected ErrForegroundPreemptDenied for role=%q source=%q, got %v", tc.role, tc.source, acqErr)
+		}
+	}
+
+	// 2. While S1 is constructing, non-human SendSegmentMessage NEVER triggers passive preemption.
+	s1Unblock := make(chan struct{})
+	s1Entered := spec.setBehavior("NH_S1_CONSTRUCT", p302TurnBehavior{
+		blockCh:       s1Unblock,
+		emitToolStart: true,
+		replyText:     "s1-done",
+	})
+	hS1, err := eng.SubmitSegmentTurn(context.Background(), SegmentTurnSubmitRequest{
+		SegmentID: mainNode.SegmentID,
+		Prompt:    "NH_S1_CONSTRUCT",
+	})
+	if err != nil {
+		t.Fatalf("submit S1: %v", err)
+	}
+	waitForSignal(t, s1Entered, "S1 entered")
+	waitUntil(t, 3*time.Second, "S1 constructing", func() bool {
+		return eng.getSegmentTurnPhase(mainNode.SegmentID) == model.TurnPhaseConstructing
+	})
+
+	sysResp, execErr := eng.SendSegmentMessage(context.Background(), owner, model.SegmentMessageRequest{
+		BranchRef:  "main",
+		Speaker:    model.SpeakerSystem,
+		WakeupRole: model.WakeupRoleNonHuman,
+		Text:       "background task completion callback",
+	})
+	if execErr != nil {
+		t.Fatalf("system SendSegmentMessage: %v", execErr)
+	}
+	if sysResp.Preempted || sysResp.Branch.HeadSegmentID != mainNode.SegmentID {
+		t.Fatalf("non-human message must NEVER preempt foreground head, got %+v", sysResp)
+	}
+	close(s1Unblock)
+	if _, err := hS1.Wait(context.Background()); err != nil {
+		t.Fatalf("S1 wait: %v", err)
+	}
+
+	// 3. Pure-text streaming debounce cancels in-place without passive-forking or leaking foreground slot.
+	debUnblock := make(chan struct{})
+	debEntered := spec.setBehavior("NH_S1_DEBOUNCE", p302TurnBehavior{
+		blockCh:       debUnblock,
+		emitToolStart: false,
+		emitTextDelta: "hi", // < 256 runes -> stays in TurnPhaseStreamingDebounce
+	})
+	hDeb, err := eng.SubmitSegmentTurn(context.Background(), SegmentTurnSubmitRequest{
+		SegmentID: mainNode.SegmentID,
+		Prompt:    "NH_S1_DEBOUNCE",
+	})
+	if err != nil {
+		t.Fatalf("submit debounce turn: %v", err)
+	}
+	waitForSignal(t, debEntered, "debounce turn entered")
+	waitUntil(t, 3*time.Second, "S1 in streaming_debounce", func() bool {
+		return eng.getSegmentTurnPhase(mainNode.SegmentID) == model.TurnPhaseStreamingDebounce
+	})
+
+	debResp, debExecErr := eng.SendSegmentMessage(context.Background(), owner, model.SegmentMessageRequest{
+		BranchRef: "main",
+		Text:      "wait add one more detail",
+	})
+	if debExecErr != nil {
+		t.Fatalf("debounce master message: %v", debExecErr)
+	}
+	if debResp.Preempted || debResp.Branch.HeadSegmentID != mainNode.SegmentID {
+		t.Fatalf("streaming_debounce must cancel in-place without passive fork, got %+v", debResp)
+	}
+	if _, debErr := hDeb.Wait(context.Background()); !errors.Is(debErr, context.Canceled) {
+		t.Fatalf("expected cancelled debounce turn, got %v", debErr)
+	}
+
+	// Resend on the same foreground slot immediately succeeds with zero leaks.
+	spec.setBehavior("NH_S1_RESEND", p302TurnBehavior{replyText: "resend-ok"})
+	if msg, rErr := eng.ExecuteSegmentTurn(context.Background(), mainNode.SegmentID, "NH_S1_RESEND"); rErr != nil || !strings.Contains(msg.Text, "resend-ok") {
+		t.Fatalf("resend after debounce failed: msg=%+v err=%v", msg, rErr)
+	}
+
+	snap := eng.ConcurrencySnapshot()
+	if snap.Metrics.NonHumanPreemptBlocked < uint64(len(nonHumanCases)) {
+		t.Fatalf("expected NonHumanPreemptBlocked >= %d, got %d", len(nonHumanCases), snap.Metrics.NonHumanPreemptBlocked)
+	}
+	assertZeroSlotLeaks(t, eng)
+}
+
+// TestP302_SingleSlotHarnessQueuingAndOrthogonalLocalCapacity verifies V3-02 harness tightening:
+//   - Tightening HarnessClaude to 1 active turn distinguishes local capacity from harness cap:
+//     a background task on HarnessCodex still runs concurrently, while any second turn on
+//     HarnessClaude (including foreground) explicitly reports WaitReasonHarnessConcurrencyCap
+//     with blocking segment ID and actionable steer --interrupt hint.
+//   - When the single-slot harness frees up, queued foreground ALWAYS runs before queued background.
+//   - Under D163 passive preemption on a single-slot harness, S2 is persisted and queued cleanly
+//     rather than colliding or killing S1, and runs immediately once S1 is steered/finished.
+func TestP302_SingleSlotHarnessQueuingAndOrthogonalLocalCapacity(t *testing.T) {
+	spec := newP302BlockingDriverSpec()
+	eng := startP302TestEngine(t, spec, nil)
+	owner := model.CallerIdentity{Kind: model.CallerOwnerClient, ID: "master-ui"}
+
+	// Tighten claude to 1 active turn while local capacity remains fg=1, bg=2, and codex uncapped.
+	eng.SetHarnessMaxActiveTurns(model.HarnessClaude, 1)
+
+	mainNode, _, err := eng.store.ResolveSegmentOrRef("main")
+	if err != nil {
+		t.Fatalf("resolve main: %v", err)
+	}
+	bClaude1 := forkBackgroundTaskSegment(t, eng, "cap-claude-1", model.HarnessClaude, "claude-sonnet-4")
+	bClaude2 := forkBackgroundTaskSegment(t, eng, "cap-claude-2", model.HarnessClaude, "claude-sonnet-4")
+	bCodex := forkBackgroundTaskSegment(t, eng, "cap-codex-1", model.HarnessCodex, "gpt-5-codex")
+
+	b1Unblock := make(chan struct{})
+	codexUnblock := make(chan struct{})
+	b1Entered := spec.setBehavior("CAP_CLAUDE_B1", p302TurnBehavior{blockCh: b1Unblock, replyText: "claude-b1-done"})
+	codexEntered := spec.setBehavior("CAP_CODEX_B1", p302TurnBehavior{blockCh: codexUnblock, replyText: "codex-b1-done"})
+
+	var orderMu sync.Mutex
+	var dispatchOrder []string
+	recordOrder := func(name string) {
+		orderMu.Lock()
+		dispatchOrder = append(dispatchOrder, name)
+		orderMu.Unlock()
+	}
+
+	fgUnblock := make(chan struct{})
+	fgEntered := spec.setBehavior("CAP_CLAUDE_FG", p302TurnBehavior{blockCh: fgUnblock, replyText: "claude-fg-done"})
+	b2Entered := spec.setBehavior("CAP_CLAUDE_B2", p302TurnBehavior{replyText: "claude-b2-done"})
+
+	// Start B1 on claude (claude 1/1, bg 1/2).
+	hB1, err := eng.SubmitSegmentTurn(context.Background(), SegmentTurnSubmitRequest{
+		SegmentID: bClaude1.SegmentID,
+		Prompt:    "CAP_CLAUDE_B1",
+	})
+	if err != nil {
+		t.Fatalf("submit claude B1: %v", err)
+	}
+	waitForSignal(t, b1Entered, "claude B1 entered")
+
+	// Start codex B1 -> MUST run concurrently because codex is not capped (bg 2/2, claude 1/1, codex 1/0).
+	hCodex, err := eng.SubmitSegmentTurn(context.Background(), SegmentTurnSubmitRequest{
+		SegmentID: bCodex.SegmentID,
+		Prompt:    "CAP_CODEX_B1",
+	})
+	if err != nil {
+		t.Fatalf("submit codex B1: %v", err)
+	}
+	waitForSignal(t, codexEntered, "codex B1 entered concurrently with claude B1")
+
+	// Enqueue background B2 on claude, then foreground S1 on claude -> BOTH queue on claude cap (1/1).
+	hB2, err := eng.SubmitSegmentTurn(context.Background(), SegmentTurnSubmitRequest{
+		SegmentID: bClaude2.SegmentID,
+		Prompt:    "CAP_CLAUDE_B2",
+		Priority:  PriorityUrgent,
+	})
+	if err != nil {
+		t.Fatalf("submit claude B2: %v", err)
+	}
+
+	var fgQueuedInfo QueuedTurnInfo
+	hFG, err := eng.SubmitSegmentTurn(context.Background(), SegmentTurnSubmitRequest{
+		SegmentID: mainNode.SegmentID,
+		Prompt:    "CAP_CLAUDE_FG",
+		OnQueued: func(info QueuedTurnInfo) {
+			fgQueuedInfo = info
+		},
+	})
+	if err != nil {
+		t.Fatalf("submit claude FG: %v", err)
+	}
+
+	if fgQueuedInfo.WaitReason != WaitReasonHarnessConcurrencyCap {
+		t.Fatalf("expected foreground WaitReason=%q on single-slot harness, got %q (%s)",
+			WaitReasonHarnessConcurrencyCap, fgQueuedInfo.WaitReason, fgQueuedInfo.WaitDetail)
+	}
+	if !slices.Contains(fgQueuedInfo.BlockingSegmentIDs, bClaude1.SegmentID) {
+		t.Fatalf("expected blocking segment %q, got %v", bClaude1.SegmentID, fgQueuedInfo.BlockingSegmentIDs)
+	}
+	wantSteerHint := "doro segment steer --interrupt " + bClaude1.SegmentID
+	if !slices.Contains(fgQueuedInfo.SuggestedActions, wantSteerHint) {
+		t.Fatalf("expected suggested action %q, got %v", wantSteerHint, fgQueuedInfo.SuggestedActions)
+	}
+
+	// Verify RuntimeStatus.WaitingReason surfaces the clear single-slot harness queued status!
+	st := eng.Snapshot().Status
+	if !strings.Contains(st.WaitingReason, "claude") || !strings.Contains(st.WaitingReason, "1 active turn") {
+		t.Fatalf("expected RuntimeStatus.WaitingReason to explain single-slot harness queuing, got %q", st.WaitingReason)
+	}
+	snap := eng.ConcurrencySnapshot()
+	var claudeOcc *HarnessOccupancy
+	for i := range snap.HarnessOccupancy {
+		if snap.HarnessOccupancy[i].Harness == string(model.HarnessClaude) {
+			claudeOcc = &snap.HarnessOccupancy[i]
+			break
+		}
+	}
+	if claudeOcc == nil || !claudeOcc.Saturated || claudeOcc.ActiveTurns != 1 || claudeOcc.MaxTurns != 1 || claudeOcc.QueuedTurns != 2 {
+		t.Fatalf("unexpected claude HarnessOccupancy: %+v", claudeOcc)
+	}
+
+	// Release claude B1 -> foreground S1 MUST win claude BEFORE background B2!
+	close(b1Unblock)
+	if _, err := hB1.Wait(context.Background()); err != nil {
+		t.Fatalf("claude B1 wait: %v", err)
+	}
+	waitForSignal(t, fgEntered, "foreground S1 wins single-slot harness first")
+	recordOrder("foreground")
+	if spec.promptCountForToken("CAP_CLAUDE_B2") != 0 {
+		t.Fatal("background B2 must wait behind foreground S1 on single-slot harness")
+	}
+
+	close(fgUnblock)
+	if _, err := hFG.Wait(context.Background()); err != nil {
+		t.Fatalf("foreground S1 wait: %v", err)
+	}
+	close(codexUnblock)
+	if _, err := hCodex.Wait(context.Background()); err != nil {
+		t.Fatalf("codex B1 wait: %v", err)
+	}
+	waitForSignal(t, b2Entered, "background B2 runs after foreground finishes")
+	recordOrder("background")
+	if _, err := hB2.Wait(context.Background()); err != nil {
+		t.Fatalf("claude B2 wait: %v", err)
+	}
+	if !slices.Equal(dispatchOrder, []string{"foreground", "background"}) {
+		t.Fatalf("unexpected dispatch order on single-slot harness: %v", dispatchOrder)
+	}
+
+	// Part B: D163 passive preemption on single-slot harness -> S2 created & explicitly queued waiting on S1;
+	// master interrupts S1 via SteerSegment(--interrupt) -> S1 cancels and S2 immediately proceeds!
+	s1Block := make(chan struct{})
+	s1ConstEntered := spec.setBehavior("CAP_S1_PREEMPT", p302TurnBehavior{
+		blockCh:       s1Block,
+		emitToolStart: true,
+	})
+	spec.setBehavior("CAP_S2_AFTER_STEER", p302TurnBehavior{replyText: "s2-after-interrupt-ok"})
+
+	hS1, err := eng.SubmitSegmentTurn(context.Background(), SegmentTurnSubmitRequest{
+		SegmentID: mainNode.SegmentID,
+		Prompt:    "CAP_S1_PREEMPT",
+	})
+	if err != nil {
+		t.Fatalf("submit S1: %v", err)
+	}
+	waitForSignal(t, s1ConstEntered, "S1 constructing on single-slot claude")
+	waitUntil(t, 3*time.Second, "S1 in TurnPhaseConstructing", func() bool {
+		return eng.getSegmentTurnPhase(mainNode.SegmentID) == model.TurnPhaseConstructing
+	})
+
+	preResp, pErr := eng.SendSegmentMessage(context.Background(), owner, model.SegmentMessageRequest{
+		BranchRef: "main",
+		Text:      "interrupt S1 on single-slot harness",
+	})
+	if pErr != nil || !preResp.Preempted {
+		t.Fatalf("expected passive preempt on single-slot harness, got resp=%+v err=%v", preResp, pErr)
+	}
+	s2ID := preResp.NewForegroundSegmentID
+
+	var s2Queued QueuedTurnInfo
+	hS2, err := eng.SubmitSegmentTurn(context.Background(), SegmentTurnSubmitRequest{
+		SegmentID: s2ID,
+		Prompt:    "CAP_S2_AFTER_STEER",
+		OnQueued: func(info QueuedTurnInfo) {
+			s2Queued = info
+		},
+	})
+	if err != nil {
+		t.Fatalf("submit S2: %v", err)
+	}
+	if s2Queued.WaitReason != WaitReasonHarnessConcurrencyCap || !slices.Contains(s2Queued.BlockingSegmentIDs, mainNode.SegmentID) {
+		t.Fatalf("expected S2 queued waiting on demoted S1 (%s), got %+v", mainNode.SegmentID, s2Queued)
+	}
+
+	// Master issues hard steer --interrupt on demoted S1 -> releases claude slot so S2 proceeds immediately!
+	steerResp, stErr := eng.SteerSegment(context.Background(), owner, model.SegmentSteerRequest{
+		TargetSegmentID: mainNode.SegmentID,
+		Text:            "stop current tool run now",
+		Interrupt:       true,
+	})
+	if stErr != nil || !steerResp.CancelledInFlight {
+		t.Fatalf("expected hard steer to cancel S1, got resp=%+v err=%v", steerResp, stErr)
+	}
+	if _, err := hS1.Wait(context.Background()); !errors.Is(err, context.Canceled) {
+		t.Fatalf("expected S1 cancelled after hard steer, got %v", err)
+	}
+	if s2Msg, err := hS2.Wait(context.Background()); err != nil || !strings.Contains(s2Msg.Text, "s2-after-interrupt-ok") {
+		t.Fatalf("expected S2 to run immediately after S1 interrupt, got msg=%+v err=%v", s2Msg, err)
+	}
+
+	assertZeroSlotLeaks(t, eng)
+}
+
+// TestP302_PriorityAndWaitTimeAgingSchedulingAndDreamDeferral verifies:
+//   - Higher-priority queued background tasks run ahead of lower-priority tasks
+//   - Wait-time aging boosts older low-priority tasks so they never starve
+//   - Dream passes (both TriggerDream and RunDreamOnSealedSegments) defer under active load
+//     without launching any ACP runner or advancing the dream cursor, then succeed once idle
+func TestP302_PriorityAndWaitTimeAgingSchedulingAndDreamDeferral(t *testing.T) {
+	clk := newControllableClock(time.Date(2026, 12, 20, 12, 0, 0, 0, time.UTC))
+	spec := newP302BlockingDriverSpec()
+	eng := startP302TestEngine(t, spec, clk)
+	owner := model.CallerIdentity{Kind: model.CallerOwnerClient, ID: "master-ui"}
+
+	// Seed a sealed main-reachable segment so RunDreamOnSealedSegments has eligible work.
+	mainNode, _, err := eng.store.ResolveSegmentOrRef("main")
+	if err != nil {
+		t.Fatalf("resolve main: %v", err)
+	}
+	if _, execErr := eng.SendSegmentMessage(context.Background(), owner, model.SegmentMessageRequest{
+		SegmentID: mainNode.SegmentID,
+		Text:      "dream source message",
+	}); execErr != nil {
+		t.Fatalf("append main msg: %v", execErr)
+	}
+	if _, err := eng.ExecuteSegmentTurn(context.Background(), mainNode.SegmentID, "seed main"); err != nil {
+		t.Fatalf("seed main turn: %v", err)
+	}
+	if _, sErr := eng.SealSegment(owner, model.SegmentSealRequest{
+		SegmentID: mainNode.SegmentID,
+		Summary:   "sealed for dream deferral test",
+	}); sErr != nil {
+		t.Fatalf("SealSegment: %v", sErr)
+	}
+	// Create fresh main head so main stays active while old mainNode is sealed & reachable.
+	nextMainSegID, idErr := eng.store.NextSegmentID()
+	if idErr != nil {
+		t.Fatalf("NextSegmentID: %v", idErr)
+	}
+	if _, _, _, _, fErr := eng.store.AdvanceMainSegmentForRotationAtomic(mainNode.SegmentID, nextMainSegID, nil, model.SegmentNode{
+		Harness:      model.HarnessClaude,
+		Model:        "claude-sonnet-4",
+		WorkspaceDir: eng.getConfig().WorkspaceDir,
+	}); fErr != nil {
+		t.Fatalf("advance main head: %v", fErr)
+	}
+
+	b1 := forkBackgroundTaskSegment(t, eng, "prio-b1", model.HarnessClaude, "claude-sonnet-4")
+	b2 := forkBackgroundTaskSegment(t, eng, "prio-b2", model.HarnessClaude, "claude-sonnet-4")
+	bLow := forkBackgroundTaskSegment(t, eng, "prio-low", model.HarnessClaude, "claude-sonnet-4")
+	bHigh := forkBackgroundTaskSegment(t, eng, "prio-high", model.HarnessClaude, "claude-sonnet-4")
+	bNormal := forkBackgroundTaskSegment(t, eng, "prio-norm", model.HarnessClaude, "claude-sonnet-4")
+	bFresh := forkBackgroundTaskSegment(t, eng, "prio-fresh", model.HarnessClaude, "claude-sonnet-4")
+
+	b1Unblock := make(chan struct{})
+	b2Unblock := make(chan struct{})
+	highUnblock := make(chan struct{})
+	lowUnblock := make(chan struct{})
+
+	b1Entered := spec.setBehavior("PRIO_B1", p302TurnBehavior{blockCh: b1Unblock})
+	b2Entered := spec.setBehavior("PRIO_B2", p302TurnBehavior{blockCh: b2Unblock})
+	highEntered := spec.setBehavior("PRIO_HIGH", p302TurnBehavior{blockCh: highUnblock})
+	lowEntered := spec.setBehavior("PRIO_LOW", p302TurnBehavior{blockCh: lowUnblock})
+	normEntered := spec.setBehavior("PRIO_NORM", p302TurnBehavior{})
+	freshEntered := spec.setBehavior("PRIO_FRESH", p302TurnBehavior{})
+
+	h1, err := eng.SubmitSegmentTurn(context.Background(), SegmentTurnSubmitRequest{SegmentID: b1.SegmentID, Prompt: "PRIO_B1"})
+	if err != nil {
+		t.Fatalf("submit b1: %v", err)
+	}
+	h2, err := eng.SubmitSegmentTurn(context.Background(), SegmentTurnSubmitRequest{SegmentID: b2.SegmentID, Prompt: "PRIO_B2"})
+	if err != nil {
+		t.Fatalf("submit b2: %v", err)
+	}
+	waitForSignal(t, b1Entered, "b1 entered")
+	waitForSignal(t, b2Entered, "b2 entered")
+
+	// While background load is active: BOTH TriggerDream and RunDreamOnSealedSegments must defer!
+	promptsBeforeDream := spec.totalPrompts.Load()
+	dreamBefore, _ := eng.store.GetDreamState()
+	if !eng.Concurrency().ShouldDeferDream() {
+		t.Fatal("expected ShouldDeferDream() == true under active background load")
+	}
+	// Seed legacy history too so TriggerDream reaches the concurrency gate instead of no_history.
+	if _, hErr := eng.history.Append(model.SpeakerMaster, "legacy history for dream", mainNode.SegmentID, ""); hErr != nil {
+		t.Fatalf("append history: %v", hErr)
+	}
+	tdResp, tdErr := eng.TriggerDream(context.Background(), true)
+	if tdErr != nil || tdResp.Triggered || tdResp.SkippedReason != "dream_deferred_under_load" {
+		t.Fatalf("expected TriggerDream deferred under load, got resp=%+v err=%v", tdResp, tdErr)
+	}
+	segDreamResp, _, segDreamErr := eng.RunDreamOnSealedSegments(context.Background())
+	if segDreamErr != nil || segDreamResp.Triggered || segDreamResp.SkippedReason != "dream_deferred_under_load" {
+		t.Fatalf("expected RunDreamOnSealedSegments deferred under load, got resp=%+v err=%v", segDreamResp, segDreamErr)
+	}
+	if spec.totalPrompts.Load() != promptsBeforeDream {
+		t.Fatalf("deferred dream must launch ZERO prompts: before=%d after=%d", promptsBeforeDream, spec.totalPrompts.Load())
+	}
+	dreamAfterDefer, _ := eng.store.GetDreamState()
+	if len(dreamAfterDefer.DreamedSegmentIDs) != len(dreamBefore.DreamedSegmentIDs) {
+		t.Fatalf("deferred dream must not advance DreamedSegmentIDs")
+	}
+
+	// Enqueue Low (10), Normal (50), High (80) at t=0.
+	hLow, err := eng.SubmitSegmentTurn(context.Background(), SegmentTurnSubmitRequest{SegmentID: bLow.SegmentID, Prompt: "PRIO_LOW", Priority: PriorityLow})
+	if err != nil {
+		t.Fatalf("submit low: %v", err)
+	}
+	hNorm, err := eng.SubmitSegmentTurn(context.Background(), SegmentTurnSubmitRequest{SegmentID: bNormal.SegmentID, Prompt: "PRIO_NORM", Priority: PriorityNormal})
+	if err != nil {
+		t.Fatalf("submit norm: %v", err)
+	}
+	hHigh, err := eng.SubmitSegmentTurn(context.Background(), SegmentTurnSubmitRequest{SegmentID: bHigh.SegmentID, Prompt: "PRIO_HIGH", Priority: PriorityHigh})
+	if err != nil {
+		t.Fatalf("submit high: %v", err)
+	}
+
+	// Free slot 1 at t=0 -> High (80) MUST run before Normal (50) and Low (10)!
+	close(b1Unblock)
+	if _, err := h1.Wait(context.Background()); err != nil {
+		t.Fatalf("b1 wait: %v", err)
+	}
+	waitForSignal(t, highEntered, "High priority dispatched first")
+	if spec.promptCountForToken("PRIO_NORM") != 0 || spec.promptCountForToken("PRIO_LOW") != 0 {
+		t.Fatal("Normal and Low must still be queued while High holds slot 1")
+	}
+
+	// Advance clock by 12 minutes -> Low (base 10) gains +72 aging boost (effective 82),
+	// Normal (base 50) gains +72 (effective 122), and enqueue a fresh task with base 60 (effective 60).
+	// Wait: let's cancel Normal or let Normal run next? Let's test Low beating Fresh (60) cleanly:
+	// First cancel Normal so we directly pit aged Low (effective 82) vs brand-new Fresh (effective 60)!
+	if !eng.CancelQueuedTurn(hNorm.QueueID()) {
+		t.Fatal("expected Normal queued item to cancel cleanly")
+	}
+	_, _ = hNorm.Wait(context.Background())
+
+	clk.Advance(12 * time.Minute)
+	hFresh, err := eng.SubmitSegmentTurn(context.Background(), SegmentTurnSubmitRequest{SegmentID: bFresh.SegmentID, Prompt: "PRIO_FRESH", Priority: 60})
+	if err != nil {
+		t.Fatalf("submit fresh: %v", err)
+	}
+
+	// Verify ConcurrencySnapshot reflects aged effective priority for Low (> Fresh 60).
+	snapAged := eng.ConcurrencySnapshot()
+	if snapAged.QueuedCount != 2 {
+		t.Fatalf("expected 2 queued items (Low + Fresh), got %d", snapAged.QueuedCount)
+	}
+	if snapAged.QueuedTurns[0].SegmentID != bLow.SegmentID || snapAged.QueuedTurns[0].EffectivePriority <= 60 {
+		t.Fatalf("expected aged Low to lead queue with effective_priority > 60, got %+v", snapAged.QueuedTurns)
+	}
+
+	// Free slot 2 -> aged Low (effective 82) beats Fresh (effective 60)!
+	close(b2Unblock)
+	if _, err := h2.Wait(context.Background()); err != nil {
+		t.Fatalf("b2 wait: %v", err)
+	}
+	waitForSignal(t, lowEntered, "aged Low dispatched before Fresh")
+	if spec.promptCountForToken("PRIO_FRESH") != 0 {
+		t.Fatal("Fresh (60) must wait behind aged Low (82)")
+	}
+
+	// Drain remaining tasks cleanly.
+	close(highUnblock)
+	close(lowUnblock)
+	if _, err := hHigh.Wait(context.Background()); err != nil {
+		t.Fatalf("high wait: %v", err)
+	}
+	if _, err := hLow.Wait(context.Background()); err != nil {
+		t.Fatalf("low wait: %v", err)
+	}
+	waitForSignal(t, freshEntered, "Fresh dispatched once slot opens")
+	if _, err := hFresh.Wait(context.Background()); err != nil {
+		t.Fatalf("fresh wait: %v", err)
+	}
+	_ = normEntered
+
+	// Now system is idle -> RunDreamOnSealedSegments succeeds and advances DreamedSegmentIDs!
+	spec.setBehavior("dream", p302TurnBehavior{
+		replyText: `{"cognitions":[],"agreement_notes":""}`,
+	})
+	// Match any dream prompt via defaultReply too.
+	spec.mu.Lock()
+	spec.defaultReply = `{"cognitions":[],"agreement_notes":""}`
+	spec.mu.Unlock()
+
+	okDreamResp, dreamSeg, okDreamErr := eng.RunDreamOnSealedSegments(context.Background())
+	if okDreamErr != nil || !okDreamResp.Triggered || dreamSeg.Status != model.SegmentStatusSealed {
+		t.Fatalf("expected dream to succeed when idle, got resp=%+v seg=%+v err=%v", okDreamResp, dreamSeg, okDreamErr)
+	}
+	if !slices.Contains(okDreamResp.State.DreamedSegmentIDs, mainNode.SegmentID) {
+		t.Fatalf("expected DreamedSegmentIDs to include %q, got %v", mainNode.SegmentID, okDreamResp.State.DreamedSegmentIDs)
+	}
+	snapFinal := eng.ConcurrencySnapshot()
+	if snapFinal.Metrics.DreamDeferredCount < 2 {
+		t.Fatalf("expected DreamDeferredCount >= 2, got %d", snapFinal.Metrics.DreamDeferredCount)
+	}
+	assertZeroSlotLeaks(t, eng)
+}
+
+// TestP302_IdleProcessResidencySeparatedFromActiveTurns verifies D146:
+//   - Active turns and idle resident processes are tracked independently
+//   - MaxIdleResidentProcesses never kills active in-flight turn processes
+//   - Excess idle processes are evicted LRU-first while keeping persisted ACPSessionID intact for D39 restore
+//   - Idle timeout reaping also evicts aged idle processes cleanly
+func TestP302_IdleProcessResidencySeparatedFromActiveTurns(t *testing.T) {
+	clk := newControllableClock(time.Date(2026, 12, 20, 13, 0, 0, 0, time.UTC))
+	spec := newP302BlockingDriverSpec()
+	eng := startP302TestEngine(t, spec, clk)
+
+	// Set MaxIdleResidentProcesses = 1 while allowing 1 fg + 2 bg = 3 active turns!
+	cfg := eng.ConcurrencyConfig()
+	cfg.MaxIdleResidentProcesses = 1
+	eng.SetConcurrencyConfig(cfg)
+
+	mainNode, _, err := eng.store.ResolveSegmentOrRef("main")
+	if err != nil {
+		t.Fatalf("resolve main: %v", err)
+	}
+	b1 := forkBackgroundTaskSegment(t, eng, "res-b1", model.HarnessClaude, "claude-sonnet-4")
+	b2 := forkBackgroundTaskSegment(t, eng, "res-b2", model.HarnessClaude, "claude-sonnet-4")
+
+	fgUnblock := make(chan struct{})
+	b1Unblock := make(chan struct{})
+	b2Unblock := make(chan struct{})
+	fgEntered := spec.setBehavior("RES_FG", p302TurnBehavior{blockCh: fgUnblock, replyText: "fg-ok"})
+	b1Entered := spec.setBehavior("RES_B1", p302TurnBehavior{blockCh: b1Unblock, replyText: "b1-ok"})
+	b2Entered := spec.setBehavior("RES_B2", p302TurnBehavior{blockCh: b2Unblock, replyText: "b2-ok"})
+
+	hFG, err := eng.SubmitSegmentTurn(context.Background(), SegmentTurnSubmitRequest{SegmentID: mainNode.SegmentID, Prompt: "RES_FG"})
+	if err != nil {
+		t.Fatalf("submit fg: %v", err)
+	}
+	hB1, err := eng.SubmitSegmentTurn(context.Background(), SegmentTurnSubmitRequest{SegmentID: b1.SegmentID, Prompt: "RES_B1"})
+	if err != nil {
+		t.Fatalf("submit b1: %v", err)
+	}
+	hB2, err := eng.SubmitSegmentTurn(context.Background(), SegmentTurnSubmitRequest{SegmentID: b2.SegmentID, Prompt: "RES_B2"})
+	if err != nil {
+		t.Fatalf("submit b2: %v", err)
+	}
+	waitForSignal(t, fgEntered, "fg entered")
+	waitForSignal(t, b1Entered, "b1 entered")
+	waitForSignal(t, b2Entered, "b2 entered")
+
+	// All 3 processes are active: ActiveResidentProcesses == 3, IdleResidentProcesses == 0,
+	// and enforcing idle residency limit (1) MUST NOT kill any active turn process!
+	if reaped := eng.EnforceIdleResidentLimit(); reaped != 0 {
+		t.Fatalf("must not reap active turn processes, reaped=%d", reaped)
+	}
+	snapActive := eng.ConcurrencySnapshot()
+	if snapActive.TotalActiveTurns != 3 || snapActive.ActiveResidentProcesses != 3 || snapActive.IdleResidentProcesses != 0 {
+		t.Fatalf("expected 3 active turns / 3 active procs / 0 idle procs, got %+v", snapActive)
+	}
+
+	// Finish B1 at t+1m, B2 at t+2m, FG at t+3m so idle LRU order is B1 (oldest), B2, FG (main head).
+	clk.Advance(time.Minute)
+	close(b1Unblock)
+	if _, err := hB1.Wait(context.Background()); err != nil {
+		t.Fatalf("b1 wait: %v", err)
+	}
+	b1Persisted, _, _ := eng.store.ResolveSegmentOrRef(b1.SegmentID)
+	if b1Persisted.ACPSessionID == "" {
+		t.Fatal("expected B1 ACPSessionID persisted before idle reap")
+	}
+
+	clk.Advance(time.Minute)
+	close(b2Unblock)
+	if _, err := hB2.Wait(context.Background()); err != nil {
+		t.Fatalf("b2 wait: %v", err)
+	}
+
+	clk.Advance(time.Minute)
+	close(fgUnblock)
+	if _, err := hFG.Wait(context.Background()); err != nil {
+		t.Fatalf("fg wait: %v", err)
+	}
+
+	// Idle resident processes must be trimmed to MaxIdleResidentProcesses (1), keeping main head warm
+	// and reaping background idle processes while preserving persisted ACPSessionID!
+	snapIdle := eng.ConcurrencySnapshot()
+	if snapIdle.TotalActiveTurns != 0 || snapIdle.ActiveResidentProcesses != 0 {
+		t.Fatalf("expected 0 active after all turns finish, got %+v", snapIdle)
+	}
+	if snapIdle.IdleResidentProcesses != 1 {
+		t.Fatalf("expected IdleResidentProcesses == 1 (capped by MaxIdleResidentProcesses), got %d", snapIdle.IdleResidentProcesses)
+	}
+	if snapIdle.Metrics.IdleProcessesReaped < 2 {
+		t.Fatalf("expected at least 2 idle processes reaped, got %d", snapIdle.Metrics.IdleProcessesReaped)
+	}
+
+	// Verify B1's persisted ACPSessionID is STILL intact and next turn on B1 D39-restores via session/resume!
+	b1AfterReap, _, _ := eng.store.ResolveSegmentOrRef(b1.SegmentID)
+	if b1AfterReap.ACPSessionID != b1Persisted.ACPSessionID {
+		t.Fatalf("idle reap must preserve ACPSessionID: before=%q after=%q", b1Persisted.ACPSessionID, b1AfterReap.ACPSessionID)
+	}
+	restoresBefore := spec.restoreCalls.Load()
+	if _, err := eng.ExecuteSegmentTurn(context.Background(), b1.SegmentID, "RES_B1_RESUME"); err != nil {
+		t.Fatalf("resume B1 after idle reap: %v", err)
+	}
+	if spec.restoreCalls.Load() != restoresBefore+1 {
+		t.Fatalf("expected D39 RestoreSession call after idle reap, before=%d after=%d", restoresBefore, spec.restoreCalls.Load())
+	}
+
+	// Advance clock past IdleReapMinutes (15m -> 20m) and reap all remaining idle slots.
+	clk.Advance(20 * time.Minute)
+	eng.ReapIdleSegmentSlots(clk.Now())
+	snapReapedAll := eng.ConcurrencySnapshot()
+	if snapReapedAll.IdleResidentProcesses != 0 {
+		t.Fatalf("expected 0 idle resident processes after IdleReapMinutes timeout, got %d", snapReapedAll.IdleResidentProcesses)
+	}
+	assertZeroSlotLeaks(t, eng)
+}
+
+// TestP302_DeterministicCapacityReleaseAllFourPathsZeroLeaks verifies zero slot leaks across
+// all four termination paths: success, error, cancellation (queued & in-flight), and process exit.
+func TestP302_DeterministicCapacityReleaseAllFourPathsZeroLeaks(t *testing.T) {
+	spec := newP302BlockingDriverSpec()
+	eng := startP302TestEngine(t, spec, nil)
+
+	// Tighten background cap to 1 so each release immediately proves the next queued turn unblocks.
+	cfg := eng.ConcurrencyConfig()
+	cfg.MaxBackgroundActiveTurns = 1
+	eng.SetConcurrencyConfig(cfg)
+
+	bSuccess := forkBackgroundTaskSegment(t, eng, "rel-ok", model.HarnessClaude, "claude-sonnet-4")
+	bError := forkBackgroundTaskSegment(t, eng, "rel-err", model.HarnessClaude, "claude-sonnet-4")
+	bCancelRun := forkBackgroundTaskSegment(t, eng, "rel-cancel-run", model.HarnessClaude, "claude-sonnet-4")
+	bCancelQ := forkBackgroundTaskSegment(t, eng, "rel-cancel-q", model.HarnessClaude, "claude-sonnet-4")
+	bProcExit := forkBackgroundTaskSegment(t, eng, "rel-exit", model.HarnessClaude, "claude-sonnet-4")
+	bProcCrashNotify := forkBackgroundTaskSegment(t, eng, "rel-notify-exit", model.HarnessClaude, "claude-sonnet-4")
+	bFinal := forkBackgroundTaskSegment(t, eng, "rel-final", model.HarnessClaude, "claude-sonnet-4")
+
+	// 1. Success path.
+	spec.setBehavior("REL_OK", p302TurnBehavior{replyText: "ok"})
+	if _, err := eng.ExecuteSegmentTurn(context.Background(), bSuccess.SegmentID, "REL_OK"); err != nil {
+		t.Fatalf("success turn failed: %v", err)
+	}
+
+	// 2. Error path (driver alive, returns prompt error).
+	spec.setBehavior("REL_ERR", p302TurnBehavior{
+		returnErr:       errors.New("transient model error"),
+		killOnPromptErr: false,
+	})
+	if _, err := eng.ExecuteSegmentTurn(context.Background(), bError.SegmentID, "REL_ERR"); err == nil {
+		t.Fatal("expected error turn to fail")
+	}
+
+	// 3. Cancellation path: (a) cancel queued item before launch + (b) cancel in-flight turn.
+	cancelBlock := make(chan struct{})
+	cancelEntered := spec.setBehavior("REL_CANCEL_RUN", p302TurnBehavior{blockCh: cancelBlock})
+	spec.setBehavior("REL_CANCEL_Q", p302TurnBehavior{replyText: "must-not-run"})
+
+	hCancelRun, err := eng.SubmitSegmentTurn(context.Background(), SegmentTurnSubmitRequest{
+		SegmentID: bCancelRun.SegmentID,
+		Prompt:    "REL_CANCEL_RUN",
+	})
+	if err != nil {
+		t.Fatalf("submit cancel-run: %v", err)
+	}
+	waitForSignal(t, cancelEntered, "cancel-run entered")
+
+	hCancelQ, err := eng.SubmitSegmentTurn(context.Background(), SegmentTurnSubmitRequest{
+		SegmentID: bCancelQ.SegmentID,
+		Prompt:    "REL_CANCEL_Q",
+	})
+	if err != nil {
+		t.Fatalf("submit cancel-q: %v", err)
+	}
+	// Cancel queued item via CancelSegment (also cancels queued turns for that segment).
+	owner := model.CallerIdentity{Kind: model.CallerOwnerClient, ID: "master-ui"}
+	if _, cErr := eng.CancelSegment(owner, model.SegmentControlRequest{SegmentID: bCancelQ.SegmentID}); cErr != nil {
+		t.Fatalf("CancelSegment(bCancelQ): %v", cErr)
+	}
+	if _, qErr := hCancelQ.Wait(context.Background()); !errors.Is(qErr, ErrTurnQueueCancelled) {
+		t.Fatalf("expected ErrTurnQueueCancelled for cancelled queued segment, got %v", qErr)
+	}
+
+	// Now cancel the in-flight turn -> must release slot cleanly.
+	hCancelRun.Cancel()
+	if _, runErr := hCancelRun.Wait(context.Background()); !errors.Is(runErr, context.Canceled) {
+		t.Fatalf("expected context.Canceled for cancelled in-flight turn, got %v", runErr)
+	}
+	if spec.promptCountForToken("REL_CANCEL_Q") != 0 {
+		t.Fatal("cancelled queued segment launched spuriously")
+	}
+
+	// 4a. Process exit path via dead runner returning error (!Alive()).
+	spec.setBehavior("REL_EXIT", p302TurnBehavior{
+		returnErr:       errors.New("eof: subprocess died"),
+		killOnPromptErr: true,
+	})
+	if _, err := eng.ExecuteSegmentTurn(context.Background(), bProcExit.SegmentID, "REL_EXIT"); err == nil {
+		t.Fatal("expected process-exit turn to fail")
+	}
+
+	// 4b. Process exit path via explicit NotifySegmentProcessExit while a turn is hung and another is queued.
+	hungBlock := make(chan struct{})
+	hungEntered := spec.setBehavior("REL_HUNG", p302TurnBehavior{blockCh: hungBlock})
+	finalEntered := spec.setBehavior("REL_FINAL", p302TurnBehavior{replyText: "final-ok"})
+
+	hHung, err := eng.SubmitSegmentTurn(context.Background(), SegmentTurnSubmitRequest{
+		SegmentID: bProcCrashNotify.SegmentID,
+		Prompt:    "REL_HUNG",
+	})
+	if err != nil {
+		t.Fatalf("submit hung: %v", err)
+	}
+	waitForSignal(t, hungEntered, "hung turn entered")
+
+	hFinal, err := eng.SubmitSegmentTurn(context.Background(), SegmentTurnSubmitRequest{
+		SegmentID: bFinal.SegmentID,
+		Prompt:    "REL_FINAL",
+	})
+	if err != nil {
+		t.Fatalf("submit final: %v", err)
+	}
+
+	// Notify process exit -> immediately releases bProcCrashNotify's slot so bFinal runs!
+	if released := eng.NotifySegmentProcessExit(bProcCrashNotify.SegmentID); released != 1 {
+		t.Fatalf("expected NotifySegmentProcessExit to release 1 lease, got %d", released)
+	}
+	close(hungBlock)
+	_, _ = hHung.Wait(context.Background())
+
+	waitForSignal(t, finalEntered, "final turn unblocked after process exit")
+	if finalMsg, err := hFinal.Wait(context.Background()); err != nil || !strings.Contains(finalMsg.Text, "final-ok") {
+		t.Fatalf("final turn failed: msg=%+v err=%v", finalMsg, err)
+	}
+
+	// Verify sync.Once idempotency on manual lease release.
+	lease, err := eng.Concurrency().AcquireTurnSlot(context.Background(), TurnAcquireRequest{
+		SegmentID:   "manual-once-check",
+		Harness:     model.HarnessClaude,
+		SlotClass:   TurnSlotBackground,
+		WakeupRole:  model.WakeupRoleNonHuman,
+		EventSource: "task_fork",
+		AllowQueue:  false,
+	})
+	if err != nil {
+		t.Fatalf("AcquireTurnSlot manual check: %v", err)
+	}
+	lease.Release(ReleaseReasonSuccess)
+	lease.Release(ReleaseReasonError)
+	lease.Release(ReleaseReasonCancelled)
+	if lease.ReleaseReason() != ReleaseReasonSuccess {
+		t.Fatalf("sync.Once must preserve first ReleaseReason=%q, got %q", ReleaseReasonSuccess, lease.ReleaseReason())
+	}
+
+	snap := eng.ConcurrencySnapshot()
+	if snap.Metrics.ReleasedBySuccess == 0 ||
+		snap.Metrics.ReleasedByError == 0 ||
+		snap.Metrics.ReleasedByCancelled == 0 ||
+		snap.Metrics.ReleasedByProcessExit == 0 {
+		t.Fatalf("expected all 4 release paths exercised (>0), got ok=%d err=%d cancel=%d exit=%d",
+			snap.Metrics.ReleasedBySuccess,
+			snap.Metrics.ReleasedByError,
+			snap.Metrics.ReleasedByCancelled,
+			snap.Metrics.ReleasedByProcessExit)
+	}
+	assertZeroSlotLeaks(t, eng)
+}

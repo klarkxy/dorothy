@@ -133,6 +133,10 @@ type Engine struct {
 	slotsMu sync.RWMutex
 	slots   map[string]*segmentSlot
 
+	// concurrency coordinates P3-02 active inference slots, reserved foreground
+	// capacity, per-harness concurrency caps, and idle process residency (D146, V3-02).
+	concurrency *ConcurrencyManager
+
 	// acpMu serializes main-session ACP lifecycle and prompt execution.
 	acpMu          sync.Mutex
 	acpClient      acpclient.SessionRunner
@@ -309,6 +313,7 @@ func NewEngine(opts EngineOptions) (*Engine, error) {
 		clients:                  make(map[string]*model.ClientSession),
 		clientStreams:            make(map[string]int),
 		slots:                    make(map[string]*segmentSlot),
+		concurrency:              newConcurrencyManager(DefaultConcurrencyConfig(), nowFn),
 		reflexReqLocks:           make(map[string]*reflexRequestLock),
 		reflexWriteVerifier:      opts.ReflexWriteVerifier,
 		reflexAfterMutateHook:    opts.ReflexAfterMutateHook,
@@ -529,6 +534,9 @@ func (e *Engine) Close() error {
 	}
 	if runCancel != nil {
 		runCancel()
+	}
+	if e.concurrency != nil {
+		e.concurrency.Close()
 	}
 	e.cancelCurrentTurn()
 
@@ -1242,6 +1250,11 @@ func (e *Engine) runtimeStatus() model.RuntimeStatus {
 			status.PendingViewReminders = pendingView
 		}
 	}
+	if status.WaitingReason == "" && e.concurrency != nil {
+		if fgWait := e.concurrency.ForegroundWaitReason(); fgWait != "" {
+			status.WaitingReason = fgWait
+		}
+	}
 	return status
 }
 
@@ -1368,10 +1381,14 @@ func (e *Engine) WithdrawPendingMessage(msgID string) error {
 	if err != nil {
 		return err
 	}
+	concCancelled := 0
+	if e.concurrency != nil {
+		concCancelled = e.concurrency.CancelQueuedByRef(msgID)
+	}
 	e.turnMu.RLock()
 	matchesActive := e.activeMsgID == msgID
 	e.turnMu.RUnlock()
-	if cancelled == 0 && !matchesActive {
+	if cancelled == 0 && concCancelled == 0 && !matchesActive {
 		status, found, sErr := e.store.QueueStatusByRef(msgID)
 		if sErr != nil {
 			return sErr
