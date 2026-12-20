@@ -658,6 +658,9 @@ func (e *Engine) restoreOrFallbackCore(
 	if node.Model != "" {
 		harnessCfg.Model = node.Model
 	}
+	if node.Role == model.SegmentRoleTask && strings.TrimSpace(node.RequestedEffort) != "" {
+		harnessCfg.Effort = strings.TrimSpace(node.RequestedEffort)
+	}
 
 	// P2-08: Enforce live model policy BEFORE launching or restoring any ACP subprocess.
 	turnPurpose := segmentTurnPurpose(node)
