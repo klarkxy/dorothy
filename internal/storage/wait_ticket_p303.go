@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"slices"
 	"sort"
 	"strings"
@@ -291,7 +292,12 @@ func pairEarlyReceiptsIntoTicketTx(
 				disp = model.WaitEvidenceExpiredReceipt
 				ticket.LateDeliveries++
 				counters.ExpiredReceiptsIgnored++
-			} else if ticket.Outcome != nil && (rec.ReceiptID == ticket.Outcome.ReceiptID || (rec.TargetVersion == ticket.Outcome.TargetVersion && rec.Status == ticket.Outcome.Status && rec.Payload == ticket.Outcome.Payload)) {
+			} else if ticket.Outcome != nil &&
+				(rec.ReceiptID == ticket.Outcome.ReceiptID ||
+					(rec.TargetVersion == ticket.Outcome.TargetVersion &&
+						rec.Status == ticket.Outcome.Status &&
+						rec.Payload == ticket.Outcome.Payload &&
+						maps.Equal(rec.Fields, ticket.Outcome.Fields))) {
 				disp = model.WaitEvidenceDuplicate
 				ticket.DuplicateDeliveries++
 				counters.DuplicateReceiptsIgnored++
@@ -1149,7 +1155,8 @@ func (s *Store) DeliverWaitResultAtomic(in model.WaitResultDelivery) (WaitResult
 					(cur.TargetVersion == strings.TrimSpace(in.TargetVersion) &&
 						cur.Status == strings.TrimSpace(in.Status) &&
 						cur.Payload == in.Payload &&
-						cur.Summary == strings.TrimSpace(in.Summary)) {
+						cur.Summary == strings.TrimSpace(in.Summary) &&
+						maps.Equal(cur.Fields, in.Fields)) {
 					cCopy := cur
 					existingDup = &cCopy
 				}
@@ -1293,7 +1300,8 @@ func (s *Store) DeliverWaitResultAtomic(in model.WaitResultDelivery) (WaitResult
 					((in.ReceiptID != "" && ticket.Outcome.ReceiptID == strings.TrimSpace(in.ReceiptID)) ||
 						(ticket.Outcome.TargetVersion == strings.TrimSpace(in.TargetVersion) &&
 							ticket.Outcome.Status == strings.TrimSpace(in.Status) &&
-							ticket.Outcome.Payload == in.Payload)) {
+							ticket.Outcome.Payload == in.Payload &&
+							maps.Equal(ticket.Outcome.Fields, in.Fields))) {
 					disp = model.WaitEvidenceDuplicate
 					reason = "duplicate delivery for already fulfilled wait ticket"
 					ticket.DuplicateDeliveries++
@@ -1720,6 +1728,7 @@ func (s *Store) CancelWaitTicketAtomic(ticketID, reason, cancelledBy string) (Wa
 			return err
 		}
 		clearTaskWaitReasonTx(tx, ticket.TaskID, ticket.TicketID, now)
+		clearSegmentWaitReasonTx(tx, ticket.SegmentID, ticket.TicketID, now)
 		if err := saveWaitCountersTx(tx, counters, now); err != nil {
 			return err
 		}
@@ -1775,6 +1784,8 @@ func (s *Store) CancelWaitTicketsByOwnerAtomic(taskID, segmentID, reason, cancel
 				if err := putJSON(bt, []byte(t.TicketID), t); err != nil {
 					return err
 				}
+				clearTaskWaitReasonTx(tx, t.TaskID, t.TicketID, now)
+				clearSegmentWaitReasonTx(tx, t.SegmentID, t.TicketID, now)
 				affected = append(affected, t)
 				changed = true
 			} else if t.ResumeStatus == model.WaitResumePending || t.ResumeStatus == model.WaitResumePendingJudgment {
@@ -1785,6 +1796,8 @@ func (s *Store) CancelWaitTicketsByOwnerAtomic(taskID, segmentID, reason, cancel
 				if err := putJSON(bt, []byte(t.TicketID), t); err != nil {
 					return err
 				}
+				clearTaskWaitReasonTx(tx, t.TaskID, t.TicketID, now)
+				clearSegmentWaitReasonTx(tx, t.SegmentID, t.TicketID, now)
 				affected = append(affected, t)
 				changed = true
 			}
@@ -1798,6 +1811,20 @@ func (s *Store) CancelWaitTicketsByOwnerAtomic(taskID, segmentID, reason, cancel
 		return nil
 	})
 	return affected, err
+}
+
+func clearSegmentWaitReasonTx(tx *bbolt.Tx, segmentID, ticketID string, now time.Time) {
+	if sid := strings.TrimSpace(segmentID); sid != "" {
+		if bSegs := tx.Bucket(bucketSegments); bSegs != nil {
+			if seg, sOK, sErr := getJSON[model.SegmentNode](bSegs, []byte(sid)); sErr == nil && sOK && !seg.IsTerminal() {
+				if strings.Contains(seg.WaitingReason, ticketID) {
+					seg.WaitingReason = ""
+					seg.UpdatedAt = now
+					_ = putJSON(bSegs, []byte(seg.SegmentID), seg)
+				}
+			}
+		}
+	}
 }
 
 func clearTaskWaitReasonTx(tx *bbolt.Tx, taskID, ticketID string, now time.Time) {
@@ -2237,6 +2264,9 @@ func (s *Store) ReconcileWaitTicketsForStartupAtomic(
 					ticketChanged = true
 					if paired, _, pErr := pairEarlyReceiptsIntoTicketTx(be, &ticket, &counters, now); pErr == nil && paired {
 						report.PairedEarlyReceipts++
+					}
+					if ticket.Status == model.WaitTicketStatusArmed {
+						saveWaitResponsibilityCheckpointTx(tx, ticket, now)
 					}
 				}
 

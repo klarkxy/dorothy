@@ -609,6 +609,7 @@ func (e *Engine) ResumeWaitTicket(ctx context.Context, ticketID string) (model.W
 		existingSlot.stateMu.RUnlock()
 	}
 
+	turnCtx := withHeldTurnLease(ctx, lease)
 	if !hasLiveSlot {
 		if strings.TrimSpace(node.ACPSessionID) != "" || strings.TrimSpace(ticket.ACPSessionID) != "" {
 			if strings.TrimSpace(node.ACPSessionID) == "" && strings.TrimSpace(ticket.ACPSessionID) != "" {
@@ -616,7 +617,7 @@ func (e *Engine) ResumeWaitTicket(ctx context.Context, ticketID string) (model.W
 					node = updatedNode
 				}
 			}
-			restoreRes, restoreErr := e.RestoreOrFallbackSegmentSession(ctx, node.SegmentID)
+			restoreRes, restoreErr := e.RestoreOrFallbackSegmentSession(turnCtx, node.SegmentID)
 			if restoreErr != nil {
 				releaseReason = classifyTurnReleaseReason(e, node.SegmentID, ctx, restoreErr)
 				return revertOrPark(restoreErr)
@@ -640,8 +641,7 @@ func (e *Engine) ResumeWaitTicket(ctx context.Context, ticketID string) (model.W
 	_ = e.store.UpdateWaitTicketResumeTargetAtomic(ticket.TicketID, resumeSegID, resumeMethod)
 
 	// Write an idempotent system wakeup marker into the target segment's Markdown
-	// document before invoking the model turn so post-turn crash recovery can prove
-	// the reply already landed on disk without duplicating turns.
+	// document before invoking the model turn.
 	if e.segDocs != nil {
 		if resumeNode, _, nErr := e.store.ResolveSegmentOrRef(resumeSegID); nErr == nil && !resumeNode.IsTerminal() {
 			marker := waitWakeupMarker(ticket.WakeupID)
@@ -656,8 +656,27 @@ func (e *Engine) ResumeWaitTicket(ctx context.Context, ticketID string) (model.W
 	}
 
 	prompt := buildWaitTicketResumePrompt(ticket, resumeMethod)
-	replyMsg, turnErr := e.ExecuteSegmentTurn(withHeldTurnLease(ctx, lease), resumeSegID, prompt)
+	replyMsg, turnErr := e.ExecuteSegmentTurn(withWaitWakeupID(turnCtx, ticket.WakeupID), resumeSegID, prompt)
 	if turnErr != nil {
+		if errors.Is(turnErr, ErrTurnYielded) {
+			// The resumed turn registered a new wait ticket and intentionally yielded
+			// its active slot. Mark this previous ticket's resume completed (never revert
+			// to pending) and release with ReleaseReasonYielded so restart never replays it.
+			completed, cErr := e.store.CompleteWaitTicketResumeAtomic(ticket.TicketID, resumeSegID, resumeMethod, "")
+			if cErr != nil {
+				releaseReason = ReleaseReasonYielded
+				return model.WaitTicketResumeResult{}, cErr
+			}
+			releaseReason = ReleaseReasonYielded
+			e.syncWaitTicketTaskCache(completed.TaskID)
+			e.emitStatusChanged()
+			return model.WaitTicketResumeResult{
+				Ticket:          completed,
+				ExecutedTurn:    true,
+				ResumeSegmentID: resumeSegID,
+				ResumeMethod:    resumeMethod,
+			}, nil
+		}
 		releaseReason = classifyTurnReleaseReason(e, resumeSegID, ctx, turnErr)
 		return revertOrPark(turnErr)
 	}
@@ -943,6 +962,47 @@ func (e *Engine) syncWaitTicketTaskCache(taskID string) {
 	}
 }
 
+type ctxKeyWaitWakeupID struct{}
+
+func withWaitWakeupID(ctx context.Context, wakeupID string) context.Context {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	wID := strings.TrimSpace(wakeupID)
+	if wID == "" {
+		return ctx
+	}
+	return context.WithValue(ctx, ctxKeyWaitWakeupID{}, wID)
+}
+
+func waitWakeupIDFromContext(ctx context.Context) string {
+	if ctx == nil {
+		return ""
+	}
+	wID, _ := ctx.Value(ctxKeyWaitWakeupID{}).(string)
+	return strings.TrimSpace(wID)
+}
+
+func waitWakeupConfirmTag(wakeupID string) string {
+	return "wait_wakeup=" + strings.TrimSpace(wakeupID)
+}
+
+func messageConfirmsWaitWakeup(m model.HistoryMessage, wakeupID string) bool {
+	if m.Speaker != model.SpeakerDot {
+		return false
+	}
+	want := waitWakeupConfirmTag(wakeupID)
+	if want == "wait_wakeup=" {
+		return false
+	}
+	for _, part := range strings.Split(m.ResultSummary, ";") {
+		if strings.TrimSpace(part) == want {
+			return true
+		}
+	}
+	return false
+}
+
 func waitWakeupMarker(wakeupID string) string {
 	return "[wait-wakeup:" + strings.TrimSpace(wakeupID) + "]"
 }
@@ -967,8 +1027,7 @@ func (e *Engine) hasConfirmedWaitWakeupOnDisk(ticket model.WaitTicket) (bool, st
 	if e == nil || e.segDocs == nil || strings.TrimSpace(ticket.WakeupID) == "" {
 		return false, ""
 	}
-	marker := waitWakeupMarker(ticket.WakeupID)
-	candidates := make([]string, 0, 2)
+	candidates := make([]string, 0, 3)
 	if s := strings.TrimSpace(ticket.ResumeSegmentID); s != "" {
 		candidates = append(candidates, s)
 	}
@@ -987,13 +1046,8 @@ func (e *Engine) hasConfirmedWaitWakeupOnDisk(ticket model.WaitTicket) (bool, st
 		if err != nil {
 			continue
 		}
-		seenMarker := false
 		for _, m := range msgs {
-			if strings.Contains(m.Text, marker) {
-				seenMarker = true
-				continue
-			}
-			if seenMarker && m.Speaker == model.SpeakerDot {
+			if messageConfirmsWaitWakeup(m, ticket.WakeupID) {
 				return true, m.ID
 			}
 		}

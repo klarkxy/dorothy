@@ -10,6 +10,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"dorothy/internal/acpclient"
@@ -235,6 +236,14 @@ func (e *Engine) InspectDriverSlot(segmentID string) (DriverProcessSlotInfo, boo
 		TurnPhase:          model.TurnPhaseIdle,
 	}
 
+	// Check persisted ForkMethod meta first so native_fork survives slot close and Core restart.
+	if e.store != nil {
+		var savedMethod ForkPreparationMethod
+		if found, mErr := e.store.GetMetaJSON("p301:fork_method:"+segID, &savedMethod); mErr == nil && found && savedMethod != "" {
+			info.ForkMethod = savedMethod
+		}
+	}
+
 	if hasSlot && slot != nil {
 		slot.stateMu.RLock()
 		client := slot.acpClient
@@ -266,19 +275,21 @@ func (e *Engine) InspectDriverSlot(segmentID string) (DriverProcessSlotInfo, boo
 			}
 		}
 
-		if nativeForked {
-			info.ForkMethod = ForkMethodNativeACPFork
-		} else if hasNode && node.ParentSegmentID != "" && e.store != nil {
-			if pNode, okP, pErr := e.store.GetSegmentNode(node.ParentSegmentID); pErr == nil && okP {
-				cfg := e.getConfig()
-				pH := firstNonEmptyHarness(pNode.ActualHarness, pNode.Harness, cfg.Harness.Kind)
-				pM := firstNonEmptyString(pNode.ActualModel, pNode.Model, cfg.Harness.Model)
-				cH := firstNonEmptyHarness(node.RequestedHarness, node.Harness, cfg.Harness.Kind)
-				cM := firstNonEmptyString(node.RequestedModel, node.Model, cfg.Harness.Model)
-				if pH == cH && pM == cM {
-					info.ForkMethod = ForkMethodPrefixReplay
-				} else {
-					info.ForkMethod = ForkMethodCrossModelWakeup
+		if info.ForkMethod == "" {
+			if nativeForked {
+				info.ForkMethod = ForkMethodNativeACPFork
+			} else if hasNode && node.ParentSegmentID != "" && e.store != nil {
+				if pNode, okP, pErr := e.store.GetSegmentNode(node.ParentSegmentID); pErr == nil && okP {
+					cfg := e.getConfig()
+					pH := firstNonEmptyHarness(pNode.ActualHarness, pNode.Harness, cfg.Harness.Kind)
+					pM := firstNonEmptyString(pNode.ActualModel, pNode.Model, cfg.Harness.Model)
+					cH := firstNonEmptyHarness(node.RequestedHarness, node.Harness, cfg.Harness.Kind)
+					cM := firstNonEmptyString(node.RequestedModel, node.Model, cfg.Harness.Model)
+					if pH == cH && pM == cM {
+						info.ForkMethod = ForkMethodPrefixReplay
+					} else {
+						info.ForkMethod = ForkMethodCrossModelWakeup
+					}
 				}
 			}
 		}
@@ -310,6 +321,13 @@ func (e *Engine) DelegateTaskFork(
 		return TaskDelegationResult{}, &ActionExecError{Status: http.StatusNotFound, Code: "unavailable_in_standalone", Message: ErrStandaloneInference.Error()}
 	}
 
+	// Serialize concurrent delegations targeting the same TaskID so branch refs and
+	// attempt transitions cannot race or leave orphaned active attempts.
+	if tid := strings.TrimSpace(req.TaskID); tid != "" {
+		unlock := lockP301TaskDelegation(e.getConfig().DataDir, tid)
+		defer unlock()
+	}
+
 	boundary := e.BuildVerificationBoundaryNote()
 
 	parentRefOrID := strings.TrimSpace(req.ParentSegmentID)
@@ -339,11 +357,41 @@ func (e *Engine) DelegateTaskFork(
 			Message: fmt.Sprintf("parent branch %q is taken over by master; automatic delegation is paused", parentBr.Ref),
 		}
 	}
-	if caller.Kind == model.CallerSegmentAttempt && !caller.Scope.AllowFork {
-		return TaskDelegationResult{}, &ActionExecError{
-			Status:  http.StatusForbidden,
-			Code:    "fork_forbidden",
-			Message: fmt.Sprintf("segment %q is not permitted to delegate/fork child segments", caller.SegmentID),
+
+	// Compute effective parent scope ceiling upfront (mirroring ForkSegmentWithGrant) so ALL
+	// caller, task, workspace, and branch checks fail closed BEFORE any filesystem or DB side effect.
+	effectiveParentScope := parentNode.Scope
+	if effectiveParentScope.Role == "" {
+		effectiveParentScope = model.DefaultSegmentScope(parentNode.Role, parentNode.WorkspaceID, parentNode.TaskID)
+	}
+	switch caller.Kind {
+	case model.CallerSegmentAttempt:
+		if !caller.Scope.AllowFork {
+			return TaskDelegationResult{}, &ActionExecError{
+				Status:  http.StatusForbidden,
+				Code:    "fork_forbidden",
+				Message: fmt.Sprintf("segment %q is not permitted to delegate/fork child segments", caller.SegmentID),
+			}
+		}
+		if caller.Scope.IsProjectRestricted() && parentNode.WorkspaceID != "" && !caller.Scope.AllowsProject(parentNode.WorkspaceID) {
+			return TaskDelegationResult{}, &ActionExecError{
+				Status:  http.StatusForbidden,
+				Code:    "workspace_out_of_scope",
+				Message: fmt.Sprintf("parent segment %q workspace %q is outside caller scope", parentNode.SegmentID, parentNode.WorkspaceID),
+			}
+		}
+		effectiveParentScope = model.AttenuateSegmentScope(caller.Scope, effectiveParentScope, caller.SegmentID)
+	case model.CallerAppView, model.CallerReflexRule:
+		if ws := strings.TrimSpace(caller.Workspace); ws != "" {
+			if !e.callerAllowsWorkspace(caller, parentNode.WorkspaceID) {
+				return TaskDelegationResult{}, &ActionExecError{
+					Status:  http.StatusForbidden,
+					Code:    "workspace_out_of_scope",
+					Message: fmt.Sprintf("parent segment %q workspace %q is outside caller workspace %q", parentNode.SegmentID, parentNode.WorkspaceID, ws),
+				}
+			}
+			callerCeiling := model.DefaultSegmentScope(model.SegmentRoleBranch, ws, "")
+			effectiveParentScope = model.AttenuateSegmentScope(callerCeiling, effectiveParentScope, parentNode.SegmentID)
 		}
 	}
 	if parentNode.WorkspaceID != "" && !e.callerAllowsWorkspace(caller, parentNode.WorkspaceID) {
@@ -354,15 +402,93 @@ func (e *Engine) DelegateTaskFork(
 		}
 	}
 
-	// Resolve or create isolated workspace directory binding (only after caller scope authorization).
 	wsID := strings.TrimSpace(req.WorkspaceID)
 	wsDir := strings.TrimSpace(req.WorkspaceDir)
 	isUnrestricted := e.callerAllowsWorkspace(caller, "__unrestricted_probe__")
+	reqTaskID := strings.TrimSpace(req.TaskID)
+
+	// Pre-authorize existing task binding (if req.TaskID is supplied) BEFORE touching filesystem or creating state.
+	var existingTaskPriorSegID string
+	var existingTaskFound bool
+	var existingTask model.ManagedTask
+	if reqTaskID != "" {
+		if caller.Kind == model.CallerSegmentAttempt && caller.Scope.TaskID != "" && reqTaskID != caller.Scope.TaskID {
+			return TaskDelegationResult{}, &ActionExecError{
+				Status:  http.StatusForbidden,
+				Code:    "task_out_of_scope",
+				Message: fmt.Sprintf("caller bound to task %q cannot delegate for task %q", caller.Scope.TaskID, reqTaskID),
+			}
+		}
+		tRec, found, tErr := e.loadTaskAuthoritative(reqTaskID)
+		if tErr != nil {
+			return TaskDelegationResult{}, translateStorageError(tErr)
+		}
+		if found {
+			existingTask = tRec
+			existingTaskFound = true
+			if !e.taskAllowedForCaller(caller, tRec, "") {
+				return TaskDelegationResult{}, &ActionExecError{
+					Status:  http.StatusForbidden,
+					Code:    "workspace_out_of_scope",
+					Message: fmt.Sprintf("task %q belongs to workspace %q outside caller scope", tRec.ID, tRec.Workspace),
+				}
+			}
+			if tRec.Status == "completed" || tRec.Status == "cancelled" {
+				return TaskDelegationResult{}, &ActionExecError{
+					Status:  http.StatusConflict,
+					Code:    "task_terminal",
+					Message: fmt.Sprintf("task %q is already %s", tRec.ID, tRec.Status),
+				}
+			}
+			if wsID != "" && tRec.Workspace != "" && wsID != tRec.Workspace {
+				return TaskDelegationResult{}, &ActionExecError{
+					Status:  http.StatusForbidden,
+					Code:    "workspace_out_of_scope",
+					Message: fmt.Sprintf("task %q belongs to workspace %q, not %q", tRec.ID, tRec.Workspace, wsID),
+				}
+			}
+			if wsID == "" && tRec.Workspace != "" {
+				wsID = tRec.Workspace
+			}
+			if tRec.ActiveAttemptID != "" {
+				if prevAtt, okPrev, pErr := e.store.GetTaskAttempt(tRec.ActiveAttemptID); pErr == nil && okPrev && !prevAtt.Status.IsTerminal() {
+					existingTaskPriorSegID = strings.TrimSpace(prevAtt.SegmentID)
+				}
+			}
+		}
+	}
+
+	// Fall back workspace ID from parent or caller when omitted (matching ForkSegmentWithGrant),
+	// then enforce workspace + parent scope authorization BEFORE any os.MkdirAll or task creation.
+	if wsID == "" {
+		wsID = strings.TrimSpace(parentNode.WorkspaceID)
+	}
+	if wsID == "" {
+		wsID = strings.TrimSpace(caller.Workspace)
+	}
 	if wsID != "" && !e.callerAllowsWorkspace(caller, wsID) {
 		return TaskDelegationResult{}, &ActionExecError{
 			Status:  http.StatusForbidden,
 			Code:    "workspace_out_of_scope",
 			Message: fmt.Sprintf("target workspace %q is outside caller scope", wsID),
+		}
+	}
+	isOwnUnboundTask := caller.Kind == model.CallerSegmentAttempt && caller.Scope.TaskID != "" && caller.Scope.TaskID == reqTaskID &&
+		existingTaskFound && strings.TrimSpace(existingTask.Workspace) == "" && strings.TrimSpace(parentNode.WorkspaceID) == ""
+	if !(isOwnUnboundTask && wsID == "") && !e.callerAllowsWorkspace(caller, wsID) {
+		return TaskDelegationResult{}, &ActionExecError{
+			Status:  http.StatusForbidden,
+			Code:    "workspace_out_of_scope",
+			Message: fmt.Sprintf("cannot delegate into workspace %q outside caller scope", wsID),
+		}
+	}
+	isUnboundMasterFork := (isMaster || (caller.Kind == model.CallerSegmentAttempt && caller.Scope.Role == model.SegmentRoleMain && !caller.Scope.IsProjectRestricted())) &&
+		wsID == "" && strings.TrimSpace(parentNode.WorkspaceID) == "" && len(effectiveParentScope.AllowedProjects) == 0
+	if !((isOwnUnboundTask || isUnboundMasterFork) && wsID == "") && effectiveParentScope.IsProjectRestricted() && !effectiveParentScope.AllowsProject(wsID) {
+		return TaskDelegationResult{}, &ActionExecError{
+			Status:  http.StatusForbidden,
+			Code:    "workspace_out_of_scope",
+			Message: fmt.Sprintf("cannot delegate into workspace %q outside parent scope %v", wsID, effectiveParentScope.AllowedProjects),
 		}
 	}
 	if wsDir != "" && wsID == "" && !isUnrestricted {
@@ -372,6 +498,56 @@ func (e *Engine) DelegateTaskFork(
 			Message: "workspace-restricted caller cannot bind arbitrary workspace_dir",
 		}
 	}
+
+	// Pre-validate explicit target BranchRef BEFORE any filesystem or task-card mutation.
+	if rawRef := strings.TrimSpace(req.BranchRef); rawRef != "" {
+		normRef := model.NormalizeBranchRef(rawRef)
+		if normRef == "main" {
+			return TaskDelegationResult{}, &ActionExecError{
+				Status:  http.StatusConflict,
+				Code:    "active_fork_cannot_replace_main",
+				Message: "active delegation cannot replace foreground refs/heads/main; use task/* ref",
+			}
+		}
+		if normRef == "dream" {
+			return TaskDelegationResult{}, &ActionExecError{
+				Status:  http.StatusForbidden,
+				Code:    "dream_readonly",
+				Message: "cannot delegate onto read-only refs/dream",
+			}
+		}
+		if existingBr, exists, bErr := e.store.GetBranch(normRef); bErr == nil && exists {
+			if existingBr.ReadOnly {
+				return TaskDelegationResult{}, &ActionExecError{
+					Status:  http.StatusForbidden,
+					Code:    "dream_readonly",
+					Message: fmt.Sprintf("branch %q is read-only", normRef),
+				}
+			}
+			if existingBr.TakenOver && !isMaster {
+				return TaskDelegationResult{}, &ActionExecError{
+					Status:  http.StatusConflict,
+					Code:    "takeover_active",
+					Message: fmt.Sprintf("branch %q is currently taken over by master", normRef),
+				}
+			}
+			if !e.callerAllowsWorkspace(caller, existingBr.WorkspaceID) {
+				return TaskDelegationResult{}, &ActionExecError{
+					Status:  http.StatusForbidden,
+					Code:    "workspace_out_of_scope",
+					Message: fmt.Sprintf("existing branch %q workspace %q is outside caller scope", normRef, existingBr.WorkspaceID),
+				}
+			}
+			if existingBr.HeadSegmentID != "" {
+				if existingHead, okHead, hErr := e.store.GetSegmentNode(existingBr.HeadSegmentID); hErr == nil && okHead {
+					if mutErr := e.callerCanMutateSegment(caller, existingHead, existingBr); mutErr != nil {
+						return TaskDelegationResult{}, mutErr
+					}
+				}
+			}
+		}
+	}
+
 	if wsID != "" {
 		ws, found, wErr := e.store.GetWorkspace(wsID)
 		if wErr != nil {
@@ -422,9 +598,6 @@ func (e *Engine) DelegateTaskFork(
 			wsDir = filepath.Clean(abs)
 		}
 	}
-	if wsID == "" {
-		wsID = strings.TrimSpace(parentNode.WorkspaceID)
-	}
 	if wsDir == "" {
 		wsDir = firstNonEmptyString(parentNode.WorkspaceDir, e.getConfig().WorkspaceDir)
 	}
@@ -465,19 +638,21 @@ func (e *Engine) DelegateTaskFork(
 			fullWait = reason
 		}
 		parked, uErr := e.store.UpdateTaskWithVersion(task.ID, nil, "core:delegation-wait", func(t *model.ManagedTask) error {
-			if t.Status != "completed" && t.Status != "cancelled" {
-				t.Status = "blocked"
+			if t.Status == "completed" || t.Status == "cancelled" {
+				return storage.ErrTaskTerminal
 			}
+			t.Status = "blocked"
 			t.WaitingReason = fullWait
 			t.FailureReason = reason
 			t.AvailableActions = model.ComputeTaskAvailableActions(*t)
 			return nil
 		})
-		if uErr == nil {
-			task = parked
-			e.syncTaskCache(task)
-			e.broadcastTaskChanged(task)
+		if uErr != nil {
+			return TaskDelegationResult{}, translateStorageError(uErr)
 		}
+		task = parked
+		e.syncTaskCache(task)
+		e.broadcastTaskChanged(task)
 		return TaskDelegationResult{
 			Delegated:         false,
 			Waiting:           true,
@@ -509,7 +684,15 @@ func (e *Engine) DelegateTaskFork(
 	// Pre-launch Gate 2: P2-08 per-harness & autonomous model policy check before touching any driver.
 	branchRef := strings.TrimSpace(req.BranchRef)
 	if branchRef == "" {
-		branchRef = fmt.Sprintf("task/%s-att-%d", task.ID, task.AttemptCount+1)
+		seq := task.AttemptCount + 1
+		for {
+			cand := fmt.Sprintf("task/%s-att-%d", task.ID, seq)
+			if _, exists, _ := e.store.GetBranch(model.NormalizeBranchRef(cand)); !exists {
+				branchRef = cand
+				break
+			}
+			seq++
+		}
 	}
 	forkReq := model.SegmentForkRequest{
 		ParentSegmentID:     parentNode.SegmentID,
@@ -551,7 +734,10 @@ func (e *Engine) DelegateTaskFork(
 	// Launch lossless fork (Path A native session/fork, Path B prefix replay, or Path C cross-model wakeup).
 	forkRes, fErr := e.ForkSegmentLossless(ctx, caller, forkReq)
 	if fErr != nil {
-		waitCode, waitReason := e.classifyDelegationLaunchError(targetHarness, fErr)
+		waitCode, waitReason, isWaitable := e.classifyDelegationLaunchError(targetHarness, fErr)
+		if !isWaitable {
+			return TaskDelegationResult{}, fErr
+		}
 		return recordWaiting(waitCode, waitReason)
 	}
 
@@ -655,6 +841,17 @@ func (e *Engine) DelegateTaskFork(
 	e.syncTaskCache(updatedTask)
 	e.broadcastTaskChanged(updatedTask)
 
+	// Persist ForkMethod durably so native_fork does not degrade to prefix_replay after slot close/restart.
+	if e.store != nil && forkRes.Method != "" {
+		_ = e.store.SetMetaJSON("p301:fork_method:"+childNode.SegmentID, forkRes.Method)
+	}
+
+	// If a prior active attempt on this task was superseded by this new delegation, immediately
+	// seal its segment (core-checkpoint), close its slot, and revoke its attempt token.
+	if existingTaskPriorSegID != "" && existingTaskPriorSegID != childNode.SegmentID {
+		_ = e.sealSegmentCheckpointQuietly(existingTaskPriorSegID, "superseded_by_new_delegation_attempt")
+	}
+
 	slotInfo, _ = e.InspectDriverSlot(childNode.SegmentID)
 	slotInfo.ForkMethod = forkRes.Method
 	slotInfo.ActualModel = effectiveActualModel
@@ -734,6 +931,15 @@ func (e *Engine) CompleteTaskDelegation(
 		}
 	}
 
+	// Reject terminal tasks BEFORE touching any segment or attempt state (never seal/merge a cancelled or completed task).
+	if task.Status == "completed" || task.Status == "cancelled" {
+		return DelegationCompletionResult{}, &ActionExecError{
+			Status:  http.StatusConflict,
+			Code:    "task_terminal",
+			Message: fmt.Sprintf("task %q is already %s and cannot be completed or merged", task.ID, task.Status),
+		}
+	}
+
 	attID := strings.TrimSpace(req.AttemptID)
 	if attID == "" {
 		attID = strings.TrimSpace(task.ActiveAttemptID)
@@ -774,21 +980,44 @@ func (e *Engine) CompleteTaskDelegation(
 		}
 	}
 
-	var att model.TaskAttempt
-	var hasAtt bool
-	if attID != "" {
-		att, hasAtt, err = e.store.GetTaskAttempt(attID)
-		if err != nil {
-			return DelegationCompletionResult{}, translateStorageError(err)
+	// Require an authoritative, non-terminal delegated TaskAttempt so waiting/blocked tasks
+	// (whose task.SegmentID still points to parent/main) NEVER seal or merge main!
+	if attID == "" {
+		return DelegationCompletionResult{}, &ActionExecError{
+			Status:  http.StatusConflict,
+			Code:    "no_active_attempt",
+			Message: fmt.Sprintf("task %q has no active delegated attempt (status=%s)", task.ID, task.Status),
+		}
+	}
+	att, hasAtt, err := e.store.GetTaskAttempt(attID)
+	if err != nil {
+		return DelegationCompletionResult{}, translateStorageError(err)
+	}
+	if !hasAtt {
+		return DelegationCompletionResult{}, &ActionExecError{
+			Status:  http.StatusConflict,
+			Code:    "no_active_attempt",
+			Message: fmt.Sprintf("delegated attempt %q not found for task %q", attID, task.ID),
+		}
+	}
+	if att.TaskID != task.ID || att.Status.IsTerminal() {
+		return DelegationCompletionResult{}, &ActionExecError{
+			Status:  http.StatusConflict,
+			Code:    "stale_attempt",
+			Message: fmt.Sprintf("attempt %q is terminal (%s) or does not belong to task %q", att.ID, att.Status, task.ID),
 		}
 	}
 
+	// Resolve delegated child segment strictly from the attempt (or its rotated task successor if
+	// different from ParentSegmentID), never falling back to main or the parent segment.
 	segID := strings.TrimSpace(att.SegmentID)
-	if segID == "" {
-		segID = strings.TrimSpace(task.SegmentID)
+	if strings.TrimSpace(task.SegmentID) != "" && task.SegmentID != segID && task.SegmentID != att.ParentSegmentID {
+		if candNode, okCand, cErr := e.store.GetSegmentNode(task.SegmentID); cErr == nil && okCand && candNode.Role == model.SegmentRoleTask {
+			segID = candNode.SegmentID
+		}
 	}
 	if segID == "" {
-		return DelegationCompletionResult{}, &ActionExecError{Status: http.StatusConflict, Code: "segment_missing", Message: "task has no bound delegated segment"}
+		return DelegationCompletionResult{}, &ActionExecError{Status: http.StatusConflict, Code: "segment_missing", Message: "delegated attempt has no bound segment"}
 	}
 
 	allArtifacts := slices.Clone(task.ReusedArtifacts)
@@ -801,6 +1030,21 @@ func (e *Engine) CompleteTaskDelegation(
 	segNode, _, err := e.store.ResolveSegmentOrRef(segID)
 	if err != nil {
 		return DelegationCompletionResult{}, translateStorageError(err)
+	}
+	if segNode.Role == model.SegmentRoleMain || segNode.Ref == "main" ||
+		(att.ParentSegmentID != "" && segNode.SegmentID == att.ParentSegmentID) {
+		return DelegationCompletionResult{}, &ActionExecError{
+			Status:  http.StatusConflict,
+			Code:    "invalid_delegated_segment",
+			Message: fmt.Sprintf("segment %q (role=%s, ref=%s) is not a delegated child task segment", segNode.SegmentID, segNode.Role, segNode.Ref),
+		}
+	}
+	if segNode.Status == model.SegmentStatusCancelled {
+		return DelegationCompletionResult{}, &ActionExecError{
+			Status:  http.StatusConflict,
+			Code:    "segment_cancelled",
+			Message: fmt.Sprintf("delegated segment %q was cancelled and cannot be merged", segNode.SegmentID),
+		}
 	}
 
 	// Seal segment if not yet sealed, preserving [handoff:<segment-id>] if the delegated
@@ -989,38 +1233,52 @@ func (e *Engine) InspectTaskDelegation(
 	var visibleActions []model.ActionName
 	var mergeReceipt *DelegationMergeReceipt
 
+	var mainSealedSet map[string]bool
+	if caller.Kind == model.CallerSegmentAttempt && caller.Scope.Role == model.SegmentRoleDream {
+		if reachable, rErr := e.store.MainReachableSealedSegments(); rErr == nil {
+			mainSealedSet = make(map[string]bool, len(reachable))
+			for _, s := range reachable {
+				mainSealedSet[s.SegmentID] = true
+			}
+		}
+	}
+
 	if segID != "" {
 		if n, br, rErr := e.store.ResolveSegmentOrRef(segID); rErr == nil {
-			segNode = n
-			segBr = br
-			handoff = n.Handoff
-			if info, okSlot := e.InspectDriverSlot(n.SegmentID); okSlot {
-				slotInfo = info
-			}
-			if e.segDocs != nil {
-				if _, docMsgs, docHandoff, dErr := e.segDocs.ReadSegmentDoc(n.SegmentID); dErr == nil {
-					msgs = docMsgs
-					if handoff == nil && docHandoff != nil {
-						handoff = docHandoff
-					}
-					if docHandoff != nil {
-						hasHandoffBlock = true
-					}
+			// Enforce segment read scope BEFORE reading Markdown messages, handoff, or merge receipts
+			// so restricted views, branches, or superseded attempts can never inspect main or newer attempts.
+			if e.callerCanReadSegment(caller, n, mainSealedSet) {
+				segNode = n
+				segBr = br
+				handoff = n.Handoff
+				if info, okSlot := e.InspectDriverSlot(n.SegmentID); okSlot {
+					slotInfo = info
 				}
-				if !hasHandoffBlock && strings.TrimSpace(n.MarkdownPath) != "" {
-					if raw, rErr := os.ReadFile(n.MarkdownPath); rErr == nil {
-						if strings.Contains(string(raw), fmt.Sprintf("## [handoff:%s]", n.SegmentID)) {
+				if e.segDocs != nil {
+					if _, docMsgs, docHandoff, dErr := e.segDocs.ReadSegmentDoc(n.SegmentID); dErr == nil {
+						msgs = docMsgs
+						if handoff == nil && docHandoff != nil {
+							handoff = docHandoff
+						}
+						if docHandoff != nil {
 							hasHandoffBlock = true
 						}
 					}
+					if !hasHandoffBlock && strings.TrimSpace(n.MarkdownPath) != "" {
+						if raw, rErr := os.ReadFile(n.MarkdownPath); rErr == nil {
+							if strings.Contains(string(raw), fmt.Sprintf("## [handoff:%s]", n.SegmentID)) {
+								hasHandoffBlock = true
+							}
+						}
+					}
 				}
+				attID := ""
+				if activeAtt != nil {
+					attID = activeAtt.ID
+				}
+				visibleActions = e.visibleActionsForSegmentScope(n.SegmentID, attID, n.Scope)
+				mergeReceipt = e.reconstructMergeReceipt(n, task)
 			}
-			attID := ""
-			if activeAtt != nil {
-				attID = activeAtt.ID
-			}
-			visibleActions = e.visibleActionsForSegmentScope(n.SegmentID, attID, n.Scope)
-			mergeReceipt = e.reconstructMergeReceipt(n, task)
 		}
 	}
 
@@ -1234,30 +1492,44 @@ func formatDelegationForkBrief(
 	return strings.TrimSpace(b.String())
 }
 
-func (e *Engine) classifyDelegationLaunchError(harness model.HarnessKind, execErr *ActionExecError) (string, string) {
+func (e *Engine) classifyDelegationLaunchError(harness model.HarnessKind, execErr *ActionExecError) (waitCode string, waitReason string, isWaitable bool) {
 	if execErr == nil {
-		return "driver_unavailable", "unknown delegation launch error"
+		return "driver_unavailable", "unknown delegation launch error", true
 	}
 	msg := strings.TrimSpace(execErr.Message)
 	lower := strings.ToLower(msg)
-	avail, availReason := ClassifyDriverError(errors.New(msg))
 
+	// Policy denials are explicit waiting reasons (NEVER mark harness unreachable!).
+	if execErr.Code == "model_policy_blocked" || execErr.Code == "model_autonomous_forbidden" {
+		return execErr.Code, msg, true
+	}
+
+	// Only driver startup/session errors (502/503 or explicit driver/session codes) should be
+	// classified as driver availability waits; 400/403/404/409 auth/scope/conflict errors must
+	// NEVER poison harness availability or be swallowed into Waiting: true!
+	isDriverLaunchErr := execErr.Code == "driver_unavailable" ||
+		execErr.Code == "session_start_failed" ||
+		execErr.Status == http.StatusServiceUnavailable ||
+		execErr.Status == http.StatusBadGateway
+	if !isDriverLaunchErr {
+		return "", "", false
+	}
+
+	avail, availReason := ClassifyDriverError(errors.New(msg))
 	switch {
 	case avail == model.AvailabilityUnauthenticated:
 		e.RecordHarnessAvailability(string(harness), avail, availReason)
-		return "harness_unauthenticated", firstNonEmptyString(availReason, msg)
+		return "harness_unauthenticated", firstNonEmptyString(availReason, msg), true
 	case avail == model.AvailabilityQuotaExhausted:
 		e.RecordHarnessAvailability(string(harness), avail, availReason)
-		return "quota_exhausted", firstNonEmptyString(availReason, msg)
+		return "quota_exhausted", firstNonEmptyString(availReason, msg), true
 	case strings.Contains(lower, "rejected requested model") || strings.Contains(lower, "model_mismatch") || strings.Contains(lower, "model not found"):
-		return "combination_changed", msg
-	case execErr.Code == "model_policy_blocked" || execErr.Code == "model_autonomous_forbidden":
-		return execErr.Code, msg
+		return "combination_changed", msg, true
 	case avail == model.AvailabilityNotInstalled || avail == model.AvailabilityUnreachable || execErr.Code == "driver_unavailable":
 		e.RecordHarnessAvailability(string(harness), avail, availReason)
-		return "driver_unavailable", firstNonEmptyString(availReason, msg)
+		return "driver_unavailable", firstNonEmptyString(availReason, msg), true
 	default:
-		return firstNonEmptyString(execErr.Code, "driver_unavailable"), msg
+		return "driver_unavailable", msg, true
 	}
 }
 
@@ -1311,12 +1583,14 @@ func (e *Engine) reconstructMergeReceipt(srcNode model.SegmentNode, task model.M
 	}
 	var targetNode model.SegmentNode
 	var okTarget bool
+	mergedViaMessageID := false
 	if n, ok, tErr := e.store.GetSegmentNode(mergedInto); tErr == nil && ok {
 		targetNode = n
 		okTarget = true
 	} else {
 		// In hot_merge, UpdateSegmentMergedInto stores the merge message ID on srcNode.MergedInto
 		// while the target head records srcNode.SegmentID in its MergedSegments slice.
+		mergedViaMessageID = true
 		receipt.MergeMessageID = mergedInto
 		if allSegs, lErr := e.store.ListSegmentNodes(); lErr == nil {
 			for _, cand := range allSegs {
@@ -1331,25 +1605,34 @@ func (e *Engine) reconstructMergeReceipt(srcNode model.SegmentNode, task model.M
 	if okTarget {
 		receipt.TargetSegmentID = targetNode.SegmentID
 		receipt.TargetBranchRef = targetNode.Ref
-		if targetNode.ForkTrigger == model.ForkTriggerRotate && slices.Contains(targetNode.MergedSegments, srcNode.SegmentID) {
+		// Check whether targetNode's Markdown doc has a SpeakerMerge record from srcNode.SegmentID
+		// so a later hot_merge onto a rotate-created head is NEVER misclassified as rotate_merge.
+		var matchedMergeMsg *model.HistoryMessage
+		if e.segDocs != nil {
+			if _, dstMsgs, _, dErr := e.segDocs.ReadSegmentDoc(targetNode.SegmentID); dErr == nil {
+				for i := len(dstMsgs) - 1; i >= 0; i-- {
+					if dstMsgs[i].Speaker == model.SpeakerMerge &&
+						(dstMsgs[i].MergeFromSegmentID == srcNode.SegmentID || dstMsgs[i].SourceSegmentID == srcNode.SegmentID) {
+						cp := dstMsgs[i]
+						matchedMergeMsg = &cp
+						break
+					}
+				}
+			}
+		}
+		if !mergedViaMessageID && matchedMergeMsg == nil &&
+			targetNode.ForkTrigger == model.ForkTriggerRotate &&
+			slices.Contains(targetNode.MergedSegments, srcNode.SegmentID) {
 			receipt.Mode = "rotate_merge"
 			receipt.RotatedFromSegmentID = targetNode.ParentSegmentID
 			receipt.MergedAt = targetNode.CreatedAt
 		} else {
 			receipt.Mode = "hot_merge"
-			if e.segDocs != nil {
-				if _, dstMsgs, _, dErr := e.segDocs.ReadSegmentDoc(targetNode.SegmentID); dErr == nil {
-					for i := len(dstMsgs) - 1; i >= 0; i-- {
-						if dstMsgs[i].Speaker == model.SpeakerMerge &&
-							(dstMsgs[i].MergeFromSegmentID == srcNode.SegmentID || dstMsgs[i].SourceSegmentID == srcNode.SegmentID) {
-							receipt.MergeMessageID = dstMsgs[i].ID
-							receipt.MergedAt = dstMsgs[i].Timestamp
-							if receipt.Summary == "" {
-								receipt.Summary = dstMsgs[i].Text
-							}
-							break
-						}
-					}
+			if matchedMergeMsg != nil {
+				receipt.MergeMessageID = matchedMergeMsg.ID
+				receipt.MergedAt = matchedMergeMsg.Timestamp
+				if receipt.Summary == "" {
+					receipt.Summary = matchedMergeMsg.Text
 				}
 			}
 		}
@@ -1433,4 +1716,22 @@ func (e *Engine) syncAuthAttemptSeqFromStore() {
 			break
 		}
 	}
+}
+
+var (
+	p301TaskLocksMu sync.Mutex
+	p301TaskLocks   = make(map[string]*sync.Mutex)
+)
+
+func lockP301TaskDelegation(dataDir, taskID string) func() {
+	key := filepath.Clean(strings.TrimSpace(dataDir)) + "|" + strings.TrimSpace(taskID)
+	p301TaskLocksMu.Lock()
+	mu, ok := p301TaskLocks[key]
+	if !ok {
+		mu = &sync.Mutex{}
+		p301TaskLocks[key] = mu
+	}
+	p301TaskLocksMu.Unlock()
+	mu.Lock()
+	return mu.Unlock
 }
