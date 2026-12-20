@@ -125,6 +125,7 @@ Commands:
 
   doro app list [--all]
   doro app register (--json-stdin | --file <path>)
+  doro app import-plugin <local-dir> [--dry-run] [--yes] [--json] [--overwrite] [--rename <server>=<alias>[,...]]
   doro app probe <connection>
   doro app revoke <connection> <operation> [--reason <r>]
   doro app remove <connection>
