@@ -26,6 +26,20 @@ param(
 
 $ErrorActionPreference = "Stop"
 
+function Invoke-Checked {
+    param(
+        [Parameter(Mandatory = $true)][string]$Exe,
+        [Parameter(Mandatory = $true)][string[]]$ArgumentList,
+        [string]$Description = ""
+    )
+    $global:LASTEXITCODE = 0
+    & $Exe @ArgumentList
+    if ($LASTEXITCODE -ne 0) {
+        $label = if ($Description) { $Description } else { "$Exe $($ArgumentList -join ' ')" }
+        throw "Command failed with exit code ${LASTEXITCODE}: $label"
+    }
+}
+
 function Wait-CoreStatus {
     param(
         [string]$DoroBin,
@@ -48,13 +62,13 @@ function Wait-CoreStatus {
 }
 
 Write-Host "==> [1/6] Go toolchain, OS/Arch & Git revision"
-go version
-go env GOOS GOARCH
-git rev-parse HEAD
+Invoke-Checked -Exe "go" -ArgumentList @("version") -Description "go version"
+Invoke-Checked -Exe "go" -ArgumentList @("env", "GOOS", "GOARCH") -Description "go env GOOS GOARCH"
+Invoke-Checked -Exe "git" -ArgumentList @("rev-parse", "HEAD") -Description "git rev-parse HEAD"
 
 Write-Host "==> [2/6] Building all packages & running go vet"
-go build ./...
-go vet ./...
+Invoke-Checked -Exe "go" -ArgumentList @("build", "./...") -Description "go build ./..."
+Invoke-Checked -Exe "go" -ArgumentList @("vet", "./...") -Description "go vet ./..."
 
 Write-Host "==> [3/6] Local binary packaging smoke (empty-dir standalone Core + CLI + attach-first headless + render-tabs)"
 $smokeRoot = Join-Path ([System.IO.Path]::GetTempPath()) ("dorothy-p405-smoke-" + [guid]::NewGuid().ToString("N"))
@@ -70,8 +84,8 @@ $serveProc = $null
 
 try {
     $buildSw = [System.Diagnostics.Stopwatch]::StartNew()
-    go build -trimpath -o $dorothyBin ./cmd/dorothy
-    go build -trimpath -o $doroBin ./cmd/doro
+    Invoke-Checked -Exe "go" -ArgumentList @("build", "-trimpath", "-o", $dorothyBin, "./cmd/dorothy") -Description "go build ./cmd/dorothy"
+    Invoke-Checked -Exe "go" -ArgumentList @("build", "-trimpath", "-o", $doroBin, "./cmd/doro") -Description "go build ./cmd/doro"
     $buildSw.Stop()
 
     $dorothySizeMB = [math]::Round((Get-Item $dorothyBin).Length / 1MB, 2)
@@ -110,9 +124,13 @@ try {
         throw "Failed to capture DORO_OWNER_TOKEN from doro serve stdout"
     }
 
-    # Verify owner token is NOT present in ipc.json.
+    # Verify owner token format and confirm secret is NOT present in ipc.json.
     $ipcRaw = Get-Content (Join-Path $dataDir "ipc.json") -Raw
-    $tokenSecret = ($ownerToken -split '\.')[1]
+    $tokenParts = $ownerToken -split '\.'
+    if ($tokenParts.Count -ne 2 -or -not $tokenParts[0] -or -not $tokenParts[1]) {
+        throw "Unexpected DORO_OWNER_TOKEN format (expected <port>.<secret>)"
+    }
+    $tokenSecret = $tokenParts[1]
     if ($ipcRaw -like "*$tokenSecret*") {
         throw "Security violation: DORO_OWNER_TOKEN secret leaked into ipc.json"
     }
@@ -190,14 +208,14 @@ try {
 }
 
 Write-Host "==> [4/6] Running P4-05 / V4-05 automated Core + Desktop acceptance suites"
-go test -v -count=1 -run "TestP405" ./internal/core/... ./internal/ui/...
+Invoke-Checked -Exe "go" -ArgumentList @("test", "-v", "-count=1", "-run", "TestP405", "./internal/core/...", "./internal/ui/...") -Description "go test TestP405"
 
 Write-Host "==> [5/6] Running P4-01..P4-04 & P90 desktop workbench regression suites"
-go test -count=1 -run "TestP40[1-4]|TestP90" ./internal/core/... ./internal/browser/... ./internal/ui/...
+Invoke-Checked -Exe "go" -ArgumentList @("test", "-count=1", "-run", "TestP40[1-4]|TestP90", "./internal/core/...", "./internal/browser/...", "./internal/ui/...") -Description "go test P4-01..04 & P90"
 
 if ($Full) {
     Write-Host "==> [6/6] Running FULL repository test suite (all packages)"
-    go test -count=1 ./...
+    Invoke-Checked -Exe "go" -ArgumentList @("test", "-count=1", "./...") -Description "go test ./..."
 } else {
     Write-Host "==> [6/6] Skipped full-repo suite (pass -Full to run go test -count=1 ./...)"
 }
