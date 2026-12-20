@@ -218,6 +218,61 @@ func (s *Store) Close() error {
 	return s.db.Close()
 }
 
+// GetMetaJSON decodes a JSON payload stored under key in bucketMeta.
+func (s *Store) GetMetaJSON(key string, dst any) (bool, error) {
+	if s == nil || s.db == nil {
+		return false, errors.New("storage: store is closed")
+	}
+	k := strings.TrimSpace(key)
+	if k == "" {
+		return false, errors.New("storage: meta key is required")
+	}
+	var raw []byte
+	err := s.db.View(func(tx *bbolt.Tx) error {
+		b := tx.Bucket(bucketMeta)
+		if b == nil {
+			return nil
+		}
+		v := b.Get([]byte(k))
+		if v != nil {
+			raw = append([]byte(nil), v...)
+		}
+		return nil
+	})
+	if err != nil {
+		return false, err
+	}
+	if len(raw) == 0 {
+		return false, nil
+	}
+	if err := json.Unmarshal(raw, dst); err != nil {
+		return false, fmt.Errorf("storage: decode meta %q: %w", k, err)
+	}
+	return true, nil
+}
+
+// SetMetaJSON atomically encodes and stores val under key in bucketMeta.
+func (s *Store) SetMetaJSON(key string, val any) error {
+	if s == nil || s.db == nil {
+		return errors.New("storage: store is closed")
+	}
+	k := strings.TrimSpace(key)
+	if k == "" {
+		return errors.New("storage: meta key is required")
+	}
+	raw, err := json.Marshal(val)
+	if err != nil {
+		return fmt.Errorf("storage: encode meta %q: %w", k, err)
+	}
+	return s.db.Update(func(tx *bbolt.Tx) error {
+		b := tx.Bucket(bucketMeta)
+		if b == nil {
+			return errors.New("storage: meta bucket missing")
+		}
+		return b.Put([]byte(k), raw)
+	})
+}
+
 func nextCounter(tx *bbolt.Tx, key []byte) (uint64, error) {
 	meta := tx.Bucket(bucketMeta)
 	if meta == nil {

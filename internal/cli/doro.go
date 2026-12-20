@@ -39,10 +39,11 @@ Commands:
   doro notifications list [--all]
   doro notifications ack --id <id>
   doro actions
-  doro config get
-  doro config set [--theme <t>] [--font-size <n>] [--address <a>] [--harness <h>] [--model <m>] [--effort <e>]
+  doro config list|describe|get|set|reset|history|rollback
+  doro harness list|status|probe|use|policy get|policy set
+  doro model list|use|policy set
   doro stop
-  doro settings
+  doro settings [list|describe|get|set|reset|history|rollback]
   doro message (--text <text> | --stdin | --file <path>)
   doro message withdraw --id <msg-id>
   doro workspace list
@@ -384,8 +385,10 @@ func parseFlags(args []string, boolFlags, valueFlags map[string]bool, global *Cl
 
 func dispatch(ctx context.Context, cmd string, args []string, global ClientConfig, stdin io.Reader, stdout, stderr io.Writer) int {
 	switch cmd {
-	case "serve", "stop", "settings":
+	case "serve", "stop":
 		return handleLocalCore(ctx, cmd, args, global, stdin, stdout, stderr)
+	case "settings":
+		return handleSettingsCmd(ctx, args, global, stdin, stdout, stderr)
 	case "message":
 		if len(args) > 0 && args[0] == "withdraw" {
 			return handleMessageWithdraw(ctx, args[1:], global, stdout, stderr)
@@ -397,6 +400,10 @@ func dispatch(ctx context.Context, cmd string, args []string, global ClientConfi
 		return handleActions(ctx, args, global, stdout, stderr)
 	case "config":
 		return handleConfig(ctx, args, global, stdin, stdout, stderr)
+	case "harness":
+		return handleHarnessCmd(ctx, args, global, stdin, stdout, stderr)
+	case "model":
+		return handleModelCmd(ctx, args, global, stdin, stdout, stderr)
 	case "agreement":
 		return handleAgreement(ctx, args, global, stdin, stdout, stderr)
 	case "cognition":
