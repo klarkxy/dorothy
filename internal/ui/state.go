@@ -885,7 +885,21 @@ func (s *State) ApplyEvent(ev model.Event) bool {
 	if sysApps != nil {
 		out := sysApps.HandleCoreEvent(ev)
 		if !out.EchoSkipped && len(out.ViewsRefreshed) > 0 && sb != nil {
-			sb.RefreshOpenSystemViews(out.ViewsRefreshed, proj, dark)
+			views := out.ViewsRefreshed
+			if syncKanban != nil {
+				// KanbanApp already pushed an in-place/live update for its view above;
+				// skip duplicate full refresh for system-board on the same event.
+				filtered := make([]string, 0, len(views))
+				for _, id := range views {
+					if id != syncKanban.AppID() {
+						filtered = append(filtered, id)
+					}
+				}
+				views = filtered
+			}
+			if len(views) > 0 {
+				sb.RefreshOpenSystemViews(views, proj, dark)
+			}
 		}
 	}
 	return needsHydrate
@@ -923,6 +937,9 @@ func (s *State) applyEventLocked(ev model.Event, syncHost **MCPAppHost, syncApp 
 			s.upsertMessageLocked(msg)
 			if msg.Speaker == model.SpeakerDot {
 				s.clearStreamingStateLocked()
+				if msg.SegmentID != "" {
+					*syncKanban = s.kanban
+				}
 			}
 			if msg.Speaker == model.SpeakerMaster {
 				s.dismissedWelcome = true

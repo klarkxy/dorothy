@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"reflect"
 	"slices"
 	"sort"
 	"strconv"
@@ -160,11 +161,111 @@ func NewScopedRemoteKanbanGateway(bridge *RemoteBridge, scopedToken string) *Rem
 	}
 }
 
+// allowedKanbanCoreActions is the strict fail-closed allowlist of Core actions
+// that KanbanApp / RemoteKanbanGateway is permitted to invoke (V2-07, V2-44).
+// Unrelated Core actions (e.g. config.set, harness.policy.set, secret.set) are
+// rejected unconditionally with ErrViewActionForbidden.
+var allowedKanbanCoreActions = map[model.ActionName]bool{
+	model.ActionStatusGet:       true,
+	model.ActionWorkspaceList:   true,
+	model.ActionBranchList:      true,
+	model.ActionTaskList:        true,
+	model.ActionTaskGet:         true,
+	model.ActionTaskAttempts:    true,
+	model.ActionTaskCreate:      true,
+	model.ActionTaskUpdate:      true,
+	model.ActionTaskReport:      true,
+	model.ActionTaskComplete:    true,
+	model.ActionTaskCancel:      true,
+	model.ActionTaskRetry:       true,
+	model.ActionTaskTakeover:    true,
+	model.ActionTaskVerify:      true,
+	model.ActionSegmentList:     true,
+	model.ActionSegmentRead:     true,
+	model.ActionSegmentSteer:    true,
+	model.ActionSegmentPause:    true,
+	model.ActionSegmentResume:   true,
+	model.ActionSegmentTakeover: true,
+	model.ActionSegmentRelease:  true,
+	model.ActionSegmentMessage:  true,
+	model.ActionAgreementAdd:    true,
+}
+
+// IsKanbanAllowedCoreAction reports whether action is within Kanban's explicit
+// managed Core action allowlist.
+func IsKanbanAllowedCoreAction(action model.ActionName) bool {
+	return allowedKanbanCoreActions[action]
+}
+
+// isKanbanAppViewScopedAction reports whether action is permitted under a
+// server-issued CallerAppView scoped view grant for SystemAppBoardID.
+func isKanbanAppViewScopedAction(action model.ActionName) bool {
+	spec, ok := LookupSystemAppSpec(SystemAppBoardID)
+	if !ok {
+		return false
+	}
+	return slices.Contains(spec.AllowedCoreActions, action)
+}
+
+// translateKanbanActionError converts structured Core action errors (such as
+// embedded *core.ActionExecError or *RemoteBridgeError) into *KanbanActionError
+// without importing internal/core (preserving D32).
+func translateKanbanActionError(err error) error {
+	if err == nil {
+		return nil
+	}
+	var kErr *KanbanActionError
+	if errors.As(err, &kErr) {
+		return err
+	}
+	var rErr *RemoteBridgeError
+	if errors.As(err, &rErr) {
+		return &KanbanActionError{
+			Status:  rErr.StatusCode,
+			Code:    rErr.Code,
+			Message: rErr.Message,
+			Details: rErr.Details,
+		}
+	}
+	for cur := err; cur != nil; cur = errors.Unwrap(cur) {
+		rv := reflect.ValueOf(cur)
+		if rv.Kind() == reflect.Ptr && !rv.IsNil() {
+			rv = rv.Elem()
+		}
+		if rv.Kind() != reflect.Struct {
+			continue
+		}
+		fStatus := rv.FieldByName("Status")
+		fCode := rv.FieldByName("Code")
+		fMsg := rv.FieldByName("Message")
+		if fStatus.IsValid() && fStatus.Kind() == reflect.Int && fCode.IsValid() && fCode.Kind() == reflect.String && fMsg.IsValid() && fMsg.Kind() == reflect.String {
+			var details any
+			if fDet := rv.FieldByName("Details"); fDet.IsValid() && fDet.CanInterface() {
+				details = fDet.Interface()
+			}
+			return &KanbanActionError{
+				Status:  int(fStatus.Int()),
+				Code:    fCode.String(),
+				Message: fMsg.String(),
+				Details: details,
+			}
+		}
+	}
+	return err
+}
+
 // InvokeAction submits req to Core's /v1/actions/invoke endpoint with stable
 // client/request/version headers and translates RemoteBridgeError into KanbanActionError.
 func (g *RemoteKanbanGateway) InvokeAction(ctx context.Context, _ model.CallerIdentity, req model.ActionInvokeRequest) (model.ActionInvokeResponse, error) {
+	return g.invokeWithToken(ctx, g.scopedToken, req)
+}
+
+func (g *RemoteKanbanGateway) invokeWithToken(ctx context.Context, tokenOverride string, req model.ActionInvokeRequest) (model.ActionInvokeResponse, error) {
 	if g == nil || g.bridge == nil {
 		return model.ActionInvokeResponse{}, ErrKanbanGatewayUnavailable
+	}
+	if !IsKanbanAllowedCoreAction(req.Action) {
+		return model.ActionInvokeResponse{}, fmt.Errorf("%w: %s", ErrViewActionForbidden, req.Action)
 	}
 	if ctx == nil {
 		ctx = context.Background()
@@ -190,31 +291,40 @@ func (g *RemoteKanbanGateway) InvokeAction(ctx context.Context, _ model.CallerId
 		raw []byte
 		err error
 	)
-	if g.scopedToken != "" {
+	if tokenOverride != "" {
 		g.bridge.mu.RLock()
 		addr := g.bridge.addr
 		g.bridge.mu.RUnlock()
-		raw, err = g.bridge.doJSONWithEndpoint(ctx, addr, g.scopedToken, http.MethodPost, "/v1/actions/invoke", req, headers)
+		raw, err = g.bridge.doJSONWithEndpoint(ctx, addr, tokenOverride, http.MethodPost, "/v1/actions/invoke", req, headers)
 	} else {
 		raw, err = g.bridge.doJSON(ctx, http.MethodPost, "/v1/actions/invoke", req, headers)
 	}
 	if err != nil {
-		var rErr *RemoteBridgeError
-		if errors.As(err, &rErr) {
-			return model.ActionInvokeResponse{}, &KanbanActionError{
-				Status:  rErr.StatusCode,
-				Code:    rErr.Code,
-				Message: rErr.Message,
-				Details: rErr.Details,
-			}
-		}
-		return model.ActionInvokeResponse{}, err
+		return model.ActionInvokeResponse{}, translateKanbanActionError(err)
 	}
 	var out model.ActionInvokeResponse
 	if err := json.Unmarshal(raw, &out); err != nil {
 		return model.ActionInvokeResponse{}, fmt.Errorf("kanban: decode action response: %w", err)
 	}
 	return out, nil
+}
+
+type adaptedKanbanGateway struct {
+	inner KanbanCoreGateway
+}
+
+func (g *adaptedKanbanGateway) InvokeAction(ctx context.Context, caller model.CallerIdentity, req model.ActionInvokeRequest) (model.ActionInvokeResponse, error) {
+	if g == nil || g.inner == nil {
+		return model.ActionInvokeResponse{}, ErrKanbanGatewayUnavailable
+	}
+	if !IsKanbanAllowedCoreAction(req.Action) {
+		return model.ActionInvokeResponse{}, fmt.Errorf("%w: %s", ErrViewActionForbidden, req.Action)
+	}
+	resp, err := g.inner.InvokeAction(ctx, caller, req)
+	if err != nil {
+		return model.ActionInvokeResponse{}, translateKanbanActionError(err)
+	}
+	return resp, nil
 }
 
 // KanbanReceiptAudit records a stale or out-of-order receipt rejected at the
@@ -571,6 +681,15 @@ func NewKanbanApp(opts KanbanAppOptions) (*KanbanApp, error) {
 	})
 	if opts.State != nil && appID == KanbanAppID {
 		opts.State.setKanbanApp(app)
+	} else if opts.State == nil && IsBuiltinSystemAppID(appID) {
+		// Standalone KanbanApp without State: register systemHTMLRenderer so
+		// SidebarManager renders live binding metadata instead of stale CustomHTML.
+		opts.Sidebar.SetSystemHTMLRenderer(func(renderAppID string, proj ViewSnapshotProjection, boot *SystemViewBootstrap, dark bool) string {
+			if renderAppID == app.appID {
+				return app.renderFromBootstrap(boot, dark)
+			}
+			return RenderSystemAppHTML(renderAppID, SystemAppProjection{Base: proj, ViewBootstrap: boot}, dark)
+		})
 	}
 
 	return app, nil
@@ -590,6 +709,51 @@ func (k *KanbanApp) getGateway() KanbanCoreGateway {
 	return gw
 }
 
+// invokeCoreAction enforces the strict Kanban action allowlist, routes
+// CallerAppView-permitted actions through a live server-issued scoped view grant
+// when available (D86, V2-44), and translates Core action errors consistently.
+func (k *KanbanApp) invokeCoreAction(ctx context.Context, req model.ActionInvokeRequest) (model.ActionInvokeResponse, error) {
+	gw := k.getGateway()
+	if gw == nil {
+		return model.ActionInvokeResponse{}, ErrKanbanGatewayUnavailable
+	}
+	if !IsKanbanAllowedCoreAction(req.Action) {
+		return model.ActionInvokeResponse{}, fmt.Errorf("%w: %s", ErrViewActionForbidden, req.Action)
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+
+	caller := k.owner
+	scopedTok := ""
+	if isKanbanAppViewScopedAction(req.Action) && k.state != nil && k.sidebar != nil {
+		if binding, ok := k.sidebar.BindingFor(k.appID); ok && !binding.Revoked {
+			if spec, okSpec := LookupSystemAppSpec(k.appID); okSpec {
+				if sysApps := k.state.SystemApps(); sysApps != nil {
+					if ident, tok, gErr := sysApps.ensureViewGrantWithToken(spec, binding); gErr == nil && ident.Kind == model.CallerAppView {
+						caller = ident
+						scopedTok = tok
+					}
+				}
+			}
+		}
+	}
+
+	var (
+		resp model.ActionInvokeResponse
+		err  error
+	)
+	if rkg, ok := gw.(*RemoteKanbanGateway); ok && scopedTok != "" && rkg.scopedToken == "" {
+		resp, err = rkg.invokeWithToken(ctx, scopedTok, req)
+	} else {
+		resp, err = gw.InvokeAction(ctx, caller, req)
+	}
+	if err != nil {
+		return model.ActionInvokeResponse{}, translateKanbanActionError(err)
+	}
+	return resp, nil
+}
+
 // detectKanbanGateway derives a KanbanCoreGateway from a desktop CoreBridge
 // without importing internal/core (preserving D32 UI/Core package separation).
 func detectKanbanGateway(bridge CoreBridge) KanbanCoreGateway {
@@ -600,9 +764,40 @@ func detectKanbanGateway(bridge CoreBridge) KanbanCoreGateway {
 		return NewRemoteKanbanGateway(rb)
 	}
 	if gw, ok := bridge.(KanbanCoreGateway); ok {
-		return gw
+		return &adaptedKanbanGateway{inner: gw}
 	}
 	return nil
+}
+
+func (k *KanbanApp) renderFromBootstrap(boot *SystemViewBootstrap, dark bool) string {
+	viewID := ""
+	var navEpoch uint64
+	origin := k.origin
+	draft := ""
+	if boot != nil {
+		viewID = boot.ViewID
+		navEpoch = boot.NavEpoch
+		if boot.Origin != "" {
+			origin = boot.Origin
+		}
+		draft = boot.LocalDraft
+	}
+	return RenderKanbanDocument(k.Cards(), k.SelectedTaskID(), draft, viewID, navEpoch, origin, dark)
+}
+
+func (k *KanbanApp) effectiveDark() bool {
+	if k.state != nil {
+		k.state.mu.Lock()
+		theme := strings.TrimSpace(k.state.config.Theme)
+		k.state.mu.Unlock()
+		if theme != "" {
+			return strings.EqualFold(theme, "dark")
+		}
+	}
+	k.mu.RLock()
+	dark := k.darkTheme
+	k.mu.RUnlock()
+	return dark
 }
 
 // registerKanbanCatalog safely registers the Kanban system descriptor in SidebarManager
@@ -678,8 +873,7 @@ func (k *KanbanApp) Open(ctx context.Context, dark bool) (*SideAppSnapshot, erro
 	}
 
 	proj := k.buildProjection()
-	htmlDoc := k.RenderHTML(dark)
-	k.updateCatalogPresentation(proj.Tasks, htmlDoc)
+	k.updateCatalogPresentation(proj.Tasks, "")
 
 	snap, err := k.sidebar.OpenApp(k.appID, proj, dark)
 	if err != nil {
@@ -733,9 +927,8 @@ func (k *KanbanApp) Refresh(ctx context.Context, dark bool) (*SideAppSnapshot, e
 	}
 
 	proj := k.buildProjection()
-	htmlDoc := k.RenderHTML(dark)
-	k.updateCatalogPresentation(proj.Tasks, htmlDoc)
-	k.setLivePanelCustomHTML(htmlDoc, proj.Tasks)
+	k.updateCatalogPresentation(proj.Tasks, "")
+	k.setLivePanelCustomHTML("", proj.Tasks)
 
 	snap, err := k.sidebar.RefreshApp(k.appID, proj, dark)
 	if err != nil {
@@ -758,20 +951,33 @@ func (k *KanbanApp) Refresh(ctx context.Context, dark bool) (*SideAppSnapshot, e
 }
 
 func (k *KanbanApp) updateCatalogPresentation(tasks []ViewTaskProjection, htmlDoc string) {
+	isSys := IsBuiltinSystemAppID(k.appID)
 	k.sidebar.mu.Lock()
 	defer k.sidebar.mu.Unlock()
 	if desc, ok := k.sidebar.catalog[k.appID]; ok {
-		desc.CustomHTML = htmlDoc
+		// Never cache binding-specific HTML in catalog.CustomHTML for built-in system
+		// apps so SidebarManager.OpenApp/RefreshApp always invokes SystemHTMLRenderer
+		// with the live (ViewID, NavEpoch, Origin) bootstrap.
+		if isSys {
+			desc.CustomHTML = ""
+		} else {
+			desc.CustomHTML = htmlDoc
+		}
 		desc.GrantedObjects = syncBoardTaskGrants(desc.GrantedObjects, tasks)
 		k.sidebar.catalog[k.appID] = desc
 	}
 }
 
 func (k *KanbanApp) setLivePanelCustomHTML(htmlDoc string, tasks []ViewTaskProjection) {
+	isSys := IsBuiltinSystemAppID(k.appID)
 	k.sidebar.mu.Lock()
 	defer k.sidebar.mu.Unlock()
 	if panel, ok := k.sidebar.panels[k.appID]; ok {
-		panel.Descriptor.CustomHTML = htmlDoc
+		if isSys {
+			panel.Descriptor.CustomHTML = ""
+		} else {
+			panel.Descriptor.CustomHTML = htmlDoc
+		}
 		panel.Descriptor.GrantedObjects = syncBoardTaskGrants(panel.Descriptor.GrantedObjects, tasks)
 		if !panel.Binding.Revoked {
 			panel.Binding.GrantedObjects = syncBoardTaskGrants(panel.Binding.GrantedObjects, tasks)
@@ -782,11 +988,17 @@ func (k *KanbanApp) setLivePanelCustomHTML(htmlDoc string, tasks []ViewTaskProje
 }
 
 func (k *KanbanApp) syncLivePanelGrantsAndHTML(tasks []ViewTaskProjection, htmlDoc string, reloadDOM bool) {
+	isSys := IsBuiltinSystemAppID(k.appID)
 	var inst WebViewInstance
 	var origin string
+	var boot *SystemViewBootstrap
 	k.sidebar.mu.Lock()
 	if panel, ok := k.sidebar.panels[k.appID]; ok {
-		panel.Descriptor.CustomHTML = htmlDoc
+		if isSys {
+			panel.Descriptor.CustomHTML = ""
+		} else {
+			panel.Descriptor.CustomHTML = htmlDoc
+		}
 		panel.Descriptor.GrantedObjects = syncBoardTaskGrants(panel.Descriptor.GrantedObjects, tasks)
 		if !panel.Binding.Revoked {
 			panel.Binding.GrantedObjects = syncBoardTaskGrants(panel.Binding.GrantedObjects, tasks)
@@ -796,12 +1008,36 @@ func (k *KanbanApp) syncLivePanelGrantsAndHTML(tasks []ViewTaskProjection, htmlD
 		if reloadDOM && panel.instance != nil && !panel.instance.IsDestroyed() {
 			inst = panel.instance
 			origin = panel.Binding.Origin
+			// Sanitized non-secret bootstrap for in-place DOM patching (never includes ChannelToken).
+			boot = &SystemViewBootstrap{
+				AppID:      k.appID,
+				ViewID:     panel.Binding.ViewID,
+				NavEpoch:   panel.Binding.NavEpoch,
+				Origin:     panel.Binding.Origin,
+				LocalDraft: panel.LocalDraft,
+				ScrollY:    panel.ScrollY,
+			}
 		}
 	}
 	k.sidebar.mu.Unlock()
 
 	if inst != nil {
-		_ = inst.LoadHTML(htmlDoc, origin+"/")
+		applied := false
+		if innerBody, okBody := extractSystemAppRootHTML(htmlDoc); okBody && boot != nil {
+			bodyJSON, errB := json.Marshal(innerBody)
+			bootJSON, errBoot := json.Marshal(boot)
+			if errB == nil && errBoot == nil {
+				script := fmt.Sprintf("(function(){ return typeof window.__dorothySystemApplyUpdate === 'function' ? Boolean(window.__dorothySystemApplyUpdate(%s, %s)) : false; })()", string(bodyJSON), string(bootJSON))
+				if res, err := inst.Eval(script); err == nil {
+					if okFlag, isBool := res.(bool); isBool && okFlag {
+						applied = true
+					}
+				}
+			}
+		}
+		if !applied {
+			_ = inst.LoadHTML(htmlDoc, origin+"/")
+		}
 	}
 }
 
@@ -837,8 +1073,7 @@ func (k *KanbanApp) buildProjection() ViewSnapshotProjection {
 // and projects them into stable single-card KanbanCards keyed by TaskID.
 // Stale snapshots never overwrite newer already-confirmed versions.
 func (k *KanbanApp) SyncFromCore(ctx context.Context) ([]KanbanCard, error) {
-	gw := k.getGateway()
-	if gw == nil {
+	if k.getGateway() == nil {
 		return nil, ErrKanbanGatewayUnavailable
 	}
 	if ctx == nil {
@@ -854,7 +1089,7 @@ func (k *KanbanApp) SyncFromCore(ctx context.Context) ([]KanbanCard, error) {
 			Page:      page,
 			PageSize:  200,
 		})
-		resp, err := gw.InvokeAction(ctx, k.owner, model.ActionInvokeRequest{
+		resp, err := k.invokeCoreAction(ctx, model.ActionInvokeRequest{
 			Action:    model.ActionTaskList,
 			Workspace: k.workspace,
 			Params:    paramsRaw,
@@ -877,7 +1112,7 @@ func (k *KanbanApp) SyncFromCore(ctx context.Context) ([]KanbanCard, error) {
 	branchesMap := make(map[string]model.BranchRefState)
 	segmentsMap := make(map[string]model.SegmentNode)
 
-	if brResp, err := gw.InvokeAction(ctx, k.owner, model.ActionInvokeRequest{
+	if brResp, err := k.invokeCoreAction(ctx, model.ActionInvokeRequest{
 		Action:    model.ActionBranchList,
 		Workspace: k.workspace,
 	}); err == nil {
@@ -888,7 +1123,7 @@ func (k *KanbanApp) SyncFromCore(ctx context.Context) ([]KanbanCard, error) {
 		}
 	}
 
-	if segResp, err := gw.InvokeAction(ctx, k.owner, model.ActionInvokeRequest{
+	if segResp, err := k.invokeCoreAction(ctx, model.ActionInvokeRequest{
 		Action:    model.ActionSegmentList,
 		Workspace: k.workspace,
 	}); err == nil {
@@ -905,7 +1140,7 @@ func (k *KanbanApp) SyncFromCore(ctx context.Context) ([]KanbanCard, error) {
 	// 3. Enrich each task with its ordered attempts, pending ops, and stale receipts via task.attempts.
 	attemptsByTask := make(map[string]model.TaskAttemptsResponse, len(allTasks))
 	for _, t := range allTasks {
-		attResp, err := gw.InvokeAction(ctx, k.owner, model.ActionInvokeRequest{
+		attResp, err := k.invokeCoreAction(ctx, model.ActionInvokeRequest{
 			Action:    model.ActionTaskAttempts,
 			TargetID:  t.ID,
 			Workspace: t.Workspace,
@@ -954,10 +1189,10 @@ func (k *KanbanApp) SyncFromCore(ctx context.Context) ([]KanbanCard, error) {
 	}
 	// Preserve stable order sorted by CreatedAt then TaskID (no duplicate cards).
 	k.rebuildOrderLocked()
-	dark := k.darkTheme
 	out := k.cardsSliceLocked()
 	selID := k.selectedTaskID
 	k.mu.Unlock()
+	dark := k.effectiveDark()
 
 	// Update live WebView grants & DOM cleanly without waking the Agent.
 	projTasks := make([]ViewTaskProjection, 0, len(out))
@@ -992,10 +1227,10 @@ func (k *KanbanApp) SyncFromSnapshot(snap model.StateSnapshot) {
 		k.reconcileTaskLocked(t, nil)
 	}
 	k.rebuildOrderLocked()
-	dark := k.darkTheme
 	cards := k.cardsSliceLocked()
 	selID := k.selectedTaskID
 	k.mu.Unlock()
+	dark := k.effectiveDark()
 
 	projTasks := make([]ViewTaskProjection, 0, len(cards))
 	for _, c := range cards {
@@ -1164,16 +1399,18 @@ func (k *KanbanApp) projectCardLocked(task model.ManagedTask, detail *model.Task
 		readableSource = "内部任务 · " + task.BranchRef
 	}
 
+	if hasSeg && segNode.PendingSteers == 0 {
+		delete(k.steeringInterrupt, task.ID)
+	}
 	localCancelling := k.pendingCancels[task.ID]
 	steeringInterrupt := k.steeringInterrupt[task.ID]
 
 	phase := computeDisplayPhase(task, localCancelling, steeringInterrupt)
 	confirmPending := phase == KanbanPhaseCancelling
 
-	avail := slices.Clone(task.AvailableActions)
-	if len(avail) == 0 {
-		avail = model.ComputeTaskAvailableActions(task)
-	}
+	// Always recompute AvailableActions from current authoritative task.Status so
+	// transitions (e.g. task.complete / task.update) never leak stale actions.
+	avail := model.ComputeTaskAvailableActions(task)
 	if task.Status == "failed" {
 		// Legacy or externally persisted failed tasks expose failure-recovery actions,
 		// never active-task report/complete controls.
@@ -1449,6 +1686,25 @@ func (k *KanbanApp) ApplyEvent(ev model.Event) (bool, string) {
 				}
 			}
 		}
+	case model.EventMessageAdded:
+		if ev.Message != nil && strings.TrimSpace(ev.Message.SegmentID) != "" && ev.Message.Speaker == model.SpeakerDot {
+			segID := strings.TrimSpace(ev.Message.SegmentID)
+			for id, card := range k.cards {
+				if card.ActiveSegmentID == segID && (k.steeringInterrupt[id] || card.SteeringInterrupt || card.DisplayPhase == KanbanPhaseSteeringInterrupt) {
+					delete(k.steeringInterrupt, id)
+					card.SteeringInterrupt = false
+					card.DisplayPhase = computeDisplayPhase(model.ManagedTask{
+						ID:         card.TaskID,
+						Status:     card.Status,
+						Cancelling: card.Cancelling,
+					}, k.pendingCancels[id], false)
+					card.StatusLabelZH = card.DisplayPhase.LabelZH()
+					card.ConfirmPending = card.DisplayPhase == KanbanPhaseCancelling
+					k.cards[id] = card
+					applied = true
+				}
+			}
+		}
 	case model.EventBranchHeadChanged:
 		if ev.BranchChange != nil {
 			bc := *ev.BranchChange
@@ -1474,10 +1730,10 @@ func (k *KanbanApp) ApplyEvent(ev model.Event) (bool, string) {
 		}
 	}
 
-	dark := k.darkTheme
 	cards := k.cardsSliceLocked()
 	selID := k.selectedTaskID
 	k.mu.Unlock()
+	dark := k.effectiveDark()
 
 	if applied {
 		projTasks := make([]ViewTaskProjection, 0, len(cards))
@@ -1894,7 +2150,7 @@ func (k *KanbanApp) executeManagedCancel(
 		exp64 = &v
 	}
 
-	resp, err := gw.InvokeAction(ctx, k.owner, model.ActionInvokeRequest{
+	resp, err := k.invokeCoreAction(ctx, model.ActionInvokeRequest{
 		Action:          model.ActionTaskCancel,
 		TargetID:        id,
 		Workspace:       ws,
@@ -1954,10 +2210,10 @@ func (k *KanbanApp) executeManagedCancel(
 	k.reconcileTaskLocked(updatedTask, nil)
 	card := cloneKanbanCard(k.cards[id])
 	k.recordAuditLocked(KanbanEventControlFast, "cancel_task", id, source, true, fmt.Sprintf("status=%s v%d", card.Status, card.Version))
-	dark := k.darkTheme
 	allCards := k.cardsSliceLocked()
 	selID := k.selectedTaskID
 	k.mu.Unlock()
+	dark := k.effectiveDark()
 
 	outcome.Confirmed = true
 	outcome.FinalStatus = card.Status
@@ -1999,7 +2255,7 @@ func (k *KanbanApp) RefreshExternalTask(ctx context.Context, taskID string) (Kan
 		k.pushRenderedDOM()
 		return card, nil
 	}
-	resp, err := gw.InvokeAction(ctx, k.owner, model.ActionInvokeRequest{
+	resp, err := k.invokeCoreAction(ctx, model.ActionInvokeRequest{
 		Action:   model.ActionTaskGet,
 		TargetID: id,
 	})
@@ -2029,7 +2285,7 @@ func (k *KanbanApp) VerifyPendingOp(ctx context.Context, taskID string, req mode
 		ctx = context.Background()
 	}
 	paramsRaw, _ := json.Marshal(req)
-	resp, err := gw.InvokeAction(ctx, k.owner, model.ActionInvokeRequest{
+	resp, err := k.invokeCoreAction(ctx, model.ActionInvokeRequest{
 		Action:   model.ActionTaskVerify,
 		TargetID: strings.TrimSpace(taskID),
 		Params:   paramsRaw,
@@ -2060,7 +2316,7 @@ func (k *KanbanApp) InspectTask(ctx context.Context, taskID string) (model.TaskA
 		ctx = context.Background()
 	}
 	id := strings.TrimSpace(taskID)
-	resp, err := gw.InvokeAction(ctx, k.owner, model.ActionInvokeRequest{
+	resp, err := k.invokeCoreAction(ctx, model.ActionInvokeRequest{
 		Action:    model.ActionTaskAttempts,
 		TargetID:  id,
 		Workspace: k.workspace,
@@ -2092,13 +2348,20 @@ func (k *KanbanApp) RetryTask(ctx context.Context, taskID string, req model.Task
 		ctx = context.Background()
 	}
 	id := strings.TrimSpace(taskID)
+	if strings.TrimSpace(req.ErrorText) == "" {
+		k.mu.RLock()
+		if card, ok := k.cards[id]; ok && strings.TrimSpace(card.FailureReason) != "" {
+			req.ErrorText = strings.TrimSpace(card.FailureReason)
+		}
+		k.mu.RUnlock()
+	}
 	paramsRaw, _ := json.Marshal(req)
 	var exp64 *int64
 	if req.ExpectedVersion != nil {
 		v := int64(*req.ExpectedVersion)
 		exp64 = &v
 	}
-	resp, err := gw.InvokeAction(ctx, k.owner, model.ActionInvokeRequest{
+	resp, err := k.invokeCoreAction(ctx, model.ActionInvokeRequest{
 		Action:          model.ActionTaskRetry,
 		TargetID:        id,
 		Workspace:       k.workspace,
@@ -2137,7 +2400,7 @@ func (k *KanbanApp) ReportTaskProgress(ctx context.Context, taskID string, req m
 		v := int64(*req.ExpectedVersion)
 		exp64 = &v
 	}
-	resp, err := gw.InvokeAction(ctx, k.owner, model.ActionInvokeRequest{
+	resp, err := k.invokeCoreAction(ctx, model.ActionInvokeRequest{
 		Action:          model.ActionTaskReport,
 		TargetID:        id,
 		Workspace:       k.workspace,
@@ -2174,7 +2437,7 @@ func (k *KanbanApp) CompleteTask(ctx context.Context, taskID string, expectedVer
 		v := int64(*expectedVersion)
 		exp64 = &v
 	}
-	resp, err := gw.InvokeAction(ctx, k.owner, model.ActionInvokeRequest{
+	resp, err := k.invokeCoreAction(ctx, model.ActionInvokeRequest{
 		Action:          model.ActionTaskComplete,
 		TargetID:        id,
 		Workspace:       k.workspace,
@@ -2207,7 +2470,7 @@ func (k *KanbanApp) RequestCrossHarnessTakeover(ctx context.Context, taskID stri
 		ctx = context.Background()
 	}
 	paramsRaw, _ := json.Marshal(req)
-	resp, err := gw.InvokeAction(ctx, k.owner, model.ActionInvokeRequest{
+	resp, err := k.invokeCoreAction(ctx, model.ActionInvokeRequest{
 		Action:   model.ActionTaskTakeover,
 		TargetID: strings.TrimSpace(taskID),
 		Params:   paramsRaw,
@@ -2251,7 +2514,7 @@ func (k *KanbanApp) InspectTaskSegment(ctx context.Context, taskID string) (Kanb
 	if err != nil {
 		return KanbanSegmentInspection{}, err
 	}
-	resp, err := gw.InvokeAction(ctx, k.owner, model.ActionInvokeRequest{
+	resp, err := k.invokeCoreAction(ctx, model.ActionInvokeRequest{
 		Action:    model.ActionSegmentRead,
 		TargetID:  segID,
 		Workspace: ws,
@@ -2270,18 +2533,27 @@ func (k *KanbanApp) InspectTaskSegment(ctx context.Context, taskID string) (Kanb
 	}
 
 	k.mu.Lock()
-	k.segments[readResp.Segment.SegmentID] = readResp.Segment
+	k.mergeSegmentLocked(readResp.Segment)
 	if brState.Ref != "" {
-		k.branches[brState.Ref] = brState
+		k.mergeBranchLocked(brState)
 	}
 	if card, ok := k.cards[taskID]; ok {
-		card.Controller = firstNonEmptyKanban(brState.Controller, readResp.Segment.Controller, card.Controller)
-		card.TakenOver = brState.TakenOver || readResp.Segment.TakenOver
-		if brState.ControlVersion > card.ControlVersion {
-			card.ControlVersion = brState.ControlVersion
-		}
-		if readResp.Segment.ControlVersion > card.ControlVersion {
-			card.ControlVersion = readResp.Segment.ControlVersion
+		isBranchHead := brState.Ref != "" && (brState.HeadSegmentID == readResp.Segment.SegmentID || readResp.Segment.SegmentID == "")
+		if isBranchHead {
+			card.Controller = firstNonEmptyKanban(brState.Controller, readResp.Segment.Controller, card.Controller)
+			card.TakenOver = brState.TakenOver || readResp.Segment.TakenOver
+			if brState.ControlVersion > card.ControlVersion {
+				card.ControlVersion = brState.ControlVersion
+			}
+			if readResp.Segment.ControlVersion > card.ControlVersion {
+				card.ControlVersion = readResp.Segment.ControlVersion
+			}
+		} else {
+			card.Controller = firstNonEmptyKanban(readResp.Segment.Controller, card.Controller)
+			card.TakenOver = readResp.Segment.TakenOver
+			if readResp.Segment.ControlVersion > 0 {
+				card.ControlVersion = readResp.Segment.ControlVersion
+			}
 		}
 		k.cards[taskID] = card
 	}
@@ -2328,7 +2600,7 @@ func (k *KanbanApp) SteerTaskSegment(
 		ExpectedVersion: expectedControlVersion,
 	}
 	paramsRaw, _ := json.Marshal(req)
-	resp, err := gw.InvokeAction(ctx, k.owner, model.ActionInvokeRequest{
+	resp, err := k.invokeCoreAction(ctx, model.ActionInvokeRequest{
 		Action:          model.ActionSegmentSteer,
 		TargetID:        segID,
 		Workspace:       ws,
@@ -2397,7 +2669,7 @@ func (k *KanbanApp) TakeoverTaskSegment(
 		Reason:          strings.TrimSpace(reason),
 	}
 	paramsRaw, _ := json.Marshal(req)
-	resp, err := gw.InvokeAction(ctx, k.owner, model.ActionInvokeRequest{
+	resp, err := k.invokeCoreAction(ctx, model.ActionInvokeRequest{
 		Action:          model.ActionSegmentTakeover,
 		TargetID:        segID,
 		Workspace:       ws,
@@ -2447,7 +2719,7 @@ func (k *KanbanApp) SendMasterMessageToSegment(
 		ExpectedVersion: expectedControlVersion,
 	}
 	paramsRaw, _ := json.Marshal(req)
-	resp, err := gw.InvokeAction(ctx, k.owner, model.ActionInvokeRequest{
+	resp, err := k.invokeCoreAction(ctx, model.ActionInvokeRequest{
 		Action:          model.ActionSegmentMessage,
 		TargetID:        segID,
 		Workspace:       ws,
@@ -2499,7 +2771,7 @@ func (k *KanbanApp) ReleaseTaskSegment(
 		TaskNote:        strings.TrimSpace(note),
 	}
 	paramsRaw, _ := json.Marshal(req)
-	resp, err := gw.InvokeAction(ctx, k.owner, model.ActionInvokeRequest{
+	resp, err := k.invokeCoreAction(ctx, model.ActionInvokeRequest{
 		Action:          model.ActionSegmentRelease,
 		TargetID:        segID,
 		Workspace:       ws,
@@ -2551,7 +2823,7 @@ func (k *KanbanApp) segmentStatusAction(ctx context.Context, taskID string, acti
 		Reason:          strings.TrimSpace(reason),
 	}
 	paramsRaw, _ := json.Marshal(req)
-	resp, err := gw.InvokeAction(ctx, k.owner, model.ActionInvokeRequest{
+	resp, err := k.invokeCoreAction(ctx, model.ActionInvokeRequest{
 		Action:          action,
 		TargetID:        segID,
 		Workspace:       ws,
@@ -2576,22 +2848,31 @@ func (k *KanbanApp) segmentStatusAction(ctx context.Context, taskID string, acti
 
 func (k *KanbanApp) applySegmentControlLocked(taskID string, out model.SegmentControlResponse) {
 	if out.Segment.SegmentID != "" {
-		k.segments[out.Segment.SegmentID] = out.Segment
+		k.mergeSegmentLocked(out.Segment)
 	}
 	if out.Branch.Ref != "" {
-		k.branches[out.Branch.Ref] = out.Branch
+		k.mergeBranchLocked(out.Branch)
 	}
 	if out.Task != nil {
 		k.reconcileTaskLocked(*out.Task, nil)
 	}
 	if card, ok := k.cards[taskID]; ok {
-		card.Controller = firstNonEmptyKanban(out.Branch.Controller, out.Segment.Controller, card.Controller)
-		card.TakenOver = out.Branch.TakenOver || out.Segment.TakenOver
-		if out.Branch.ControlVersion > card.ControlVersion {
-			card.ControlVersion = out.Branch.ControlVersion
-		}
-		if out.Segment.ControlVersion > card.ControlVersion {
-			card.ControlVersion = out.Segment.ControlVersion
+		isBranchHead := out.Branch.Ref != "" && (out.Branch.HeadSegmentID == out.Segment.SegmentID || out.Segment.SegmentID == "")
+		if isBranchHead {
+			card.Controller = firstNonEmptyKanban(out.Branch.Controller, out.Segment.Controller, card.Controller)
+			card.TakenOver = out.Branch.TakenOver || out.Segment.TakenOver
+			if out.Branch.ControlVersion > card.ControlVersion {
+				card.ControlVersion = out.Branch.ControlVersion
+			}
+			if out.Segment.ControlVersion > card.ControlVersion {
+				card.ControlVersion = out.Segment.ControlVersion
+			}
+		} else {
+			card.Controller = firstNonEmptyKanban(out.Segment.Controller, card.Controller)
+			card.TakenOver = out.Segment.TakenOver
+			if out.Segment.ControlVersion > 0 {
+				card.ControlVersion = out.Segment.ControlVersion
+			}
 		}
 		card.SegmentStatus = out.Segment.Status
 		card.SegmentActions = computeSegmentActions(model.ManagedTask{
@@ -2662,7 +2943,7 @@ func (k *KanbanApp) SubmitAgreementRevision(ctx context.Context, sourceMsgID, te
 		Text:        strings.TrimSpace(text),
 		SourceMsgID: strings.TrimSpace(sourceMsgID),
 	})
-	resp, err := gw.InvokeAction(ctx, k.owner, model.ActionInvokeRequest{
+	resp, err := k.invokeCoreAction(ctx, model.ActionInvokeRequest{
 		Action: model.ActionAgreementAdd,
 		Params: paramsRaw,
 	})
@@ -2776,15 +3057,15 @@ func (k *KanbanApp) HandleViewCommand(ctx context.Context, cmd KanbanViewCommand
 				return k.RefreshExternalTask(ctx, id)
 			}
 		}
-		k.mu.RLock()
-		dark := k.darkTheme
-		k.mu.RUnlock()
-		return k.Refresh(ctx, dark)
+		return k.Refresh(ctx, k.effectiveDark())
 	case "cancel":
 		return k.CancelTaskFromKanban(ctx, cmd.TaskID, cmd.ExpectedVersion, cmdReason)
 	case "refresh_external":
 		return k.RefreshExternalTask(ctx, cmd.TaskID)
 	case "verify":
+		if card, exists := k.Card(cmd.TaskID); exists && len(card.PendingOps) == 0 && card.ExternalRef != nil {
+			return k.RefreshExternalTask(ctx, cmd.TaskID)
+		}
 		return k.VerifyPendingOp(ctx, cmd.TaskID, model.TaskExternalOpVerifyRequest{
 			UseRemoteVerifier: true,
 			ExpectedVersion:   cmd.ExpectedVersion,
@@ -2801,7 +3082,7 @@ func (k *KanbanApp) HandleViewCommand(ctx context.Context, cmd KanbanViewCommand
 		})
 	case "report":
 		return k.ReportTaskProgress(ctx, cmd.TaskID, model.TaskReportRequest{
-			ProgressNote:    cmdNote,
+			ProgressNote:    strings.TrimSpace(cmd.Text),
 			Evidence:        strings.TrimSpace(cmd.Reason),
 			ExpectedVersion: cmd.ExpectedVersion,
 		})
@@ -2948,10 +3229,10 @@ func (k *KanbanApp) SubscribeToCore(ctx context.Context, bridge CoreBridge) func
 
 func (k *KanbanApp) pushRenderedDOM() {
 	k.mu.RLock()
-	dark := k.darkTheme
 	cards := k.cardsSliceLocked()
 	selID := k.selectedTaskID
 	k.mu.RUnlock()
+	dark := k.effectiveDark()
 
 	projTasks := make([]ViewTaskProjection, 0, len(cards))
 	for _, c := range cards {
