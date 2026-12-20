@@ -208,7 +208,6 @@ func TestGV08_Matrix_CrossSegmentAnchorForkSealMergeDiscardWorkspaceSwitch(t *te
 			t.Fatalf("discarded branch C leaked into Dream scan: %+v", ref)
 		}
 	}
-	_ = branchAHashBefore
 
 	// 4. Cross-workspace isolation: ws-beta scoped caller cannot resolve ws-alpha view!
 	betaGrant, err := eng.auth.IssueSegmentAttempt(mergedMain.SegmentID, "turn-beta-check", model.DefaultSegmentScope(model.SegmentRoleBranch, "ws-beta", ""))
