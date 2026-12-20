@@ -83,16 +83,17 @@ type EffortSetter interface {
 
 // StartOptions configures spawning and initializing an ACP subprocess.
 type StartOptions struct {
-	CWD          string
-	Config       model.HarnessConfig
-	CustomAgents []model.CustomAgentConfig
-	DoroAddr     string
-	DoroToken    string
+	CWD            string
+	Config         model.HarnessConfig
+	CustomAgents   []model.CustomAgentConfig
+	AgentsDir      string
+	DoroAddr       string
+	DoroToken      string
 	DoroHome       string
 	DoroBinDir     string
 	DoroRestricted bool
-	ExtraEnv     map[string]string
-	Stderr       io.Writer
+	ExtraEnv       map[string]string
+	Stderr         io.Writer
 }
 
 // Capabilities summarizes the agent capabilities discovered during Initialize.
@@ -175,7 +176,7 @@ func (c *Client) Start(ctx context.Context, opts StartOptions) error {
 		return fmt.Errorf("create workspace dir %q: %w", absCWD, err)
 	}
 
-	profile, err := ResolveProfileWithCustom(opts.Config, opts.CustomAgents)
+	profile, err := ResolveProfileWithRegistry(opts.Config, opts.CustomAgents, opts.AgentsDir)
 	if err != nil {
 		return err
 	}
@@ -214,13 +215,14 @@ func (c *Client) Start(ctx context.Context, opts StartOptions) error {
 		mergedOverrides[model.RestrictedCallerEnv] = "1"
 	}
 
-	childEnv := SanitizeChildEnv(
+	childEnv := SanitizeChildEnvWithPassthrough(
 		osEnv,
 		mergedOverrides,
 		opts.DoroBinDir,
 		searchDirs(),
 		string(os.PathListSeparator),
 		runtime.GOOS == "windows",
+		profile.EnvPassthrough,
 	)
 
 	exe, args, err := ResolveCommand(profile)
@@ -368,7 +370,7 @@ func (c *Client) NewSession(ctx context.Context, cwd, modelID, effort string) (s
 		return "", fmt.Errorf("acp session/new failed: %w", err)
 	}
 
-	meta := parseSessionMetadata(res.ConfigOptions, res.Modes, res.Models)
+	meta := parseSessionMetadataWithHints(res.ConfigOptions, res.Modes, res.Models, profile.ModelOptionID, profile.EffortOptID)
 	c.setSessionMetadataFor(string(res.SessionId), meta, true)
 
 	if optErr := c.applySessionOptions(callCtx, conn, res.SessionId, profile, meta, modelID, effort); optErr != nil {
@@ -414,7 +416,7 @@ func (c *Client) ForkSession(ctx context.Context, sourceSessionID, cwd, modelID,
 		return "", fmt.Errorf("acp session/fork returned invalid or non-distinct session id %q", newID)
 	}
 
-	meta := parseSessionMetadata(res.ConfigOptions, res.Modes, res.Models)
+	meta := parseSessionMetadataWithHints(res.ConfigOptions, res.Modes, res.Models, profile.ModelOptionID, profile.EffortOptID)
 	c.setSessionMetadataFor(newID, meta, false)
 
 	if optErr := c.applySessionOptions(callCtx, conn, res.SessionId, profile, meta, modelID, effort); optErr != nil {
@@ -499,7 +501,7 @@ func (c *Client) RestoreSession(ctx context.Context, sessionID, cwd, modelID, ef
 		return "", restoreErr
 	}
 
-	meta := parseSessionMetadata(configOpts, modes, legacyModels)
+	meta := parseSessionMetadataWithHints(configOpts, modes, legacyModels, profile.ModelOptionID, profile.EffortOptID)
 	c.setSessionMetadataFor(string(sid), meta, true)
 
 	if optErr := c.applySessionOptions(callCtx, conn, sid, profile, meta, modelID, effort); optErr != nil {
@@ -702,7 +704,11 @@ func (c *Client) handleConfigOptionUpdate(sessionID string, opts []acp.SessionCo
 		return
 	}
 	sid := strings.TrimSpace(sessionID)
-	parsed := parseSessionMetadata(opts, nil, nil)
+	c.mu.RLock()
+	modelHint := c.profile.ModelOptionID
+	effortHint := c.profile.EffortOptID
+	c.mu.RUnlock()
+	parsed := parseSessionMetadataWithHints(opts, nil, nil, modelHint, effortHint)
 	c.metaMu.Lock()
 	if sid != "" {
 		if c.sessionMetas == nil {

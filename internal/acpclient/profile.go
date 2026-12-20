@@ -47,6 +47,7 @@ type HarnessProfile struct {
 	PreferredAutoModes []string
 	ModelOptionID      string
 	EffortOptID        string
+	EnvPassthrough     []string
 
 	// PrepareWorkspace writes workspace-scoped isolation configuration (never
 	// touching global user configs such as ~/.claude, ~/.codex, or ~/.config/opencode)
@@ -114,11 +115,19 @@ func prepareClaudeWorkspace(cwd string, baseEnv map[string]string, cfg model.Har
 }
 
 func prepareCodexWorkspace(baseEnv map[string]string, cfg model.HarnessConfig) (map[string]string, error) {
+	return prepareCodexWorkspaceWithAutoMode(baseEnv, cfg, codexAutoModeID)
+}
+
+func prepareCodexWorkspaceWithAutoMode(baseEnv map[string]string, cfg model.HarnessConfig, autoModeID string) (map[string]string, error) {
 	out := cloneStringMap(cfg.ExtraEnv)
 	if out == nil {
 		out = make(map[string]string)
 	}
-	out["INITIAL_AGENT_MODE"] = codexAutoModeID
+	mode := strings.TrimSpace(autoModeID)
+	if mode == "" {
+		mode = codexAutoModeID
+	}
+	out["INITIAL_AGENT_MODE"] = mode
 
 	codexCfg := make(map[string]any)
 	if raw := lookupEnvValue(baseEnv, cfg.ExtraEnv, "CODEX_CONFIG"); strings.TrimSpace(raw) != "" {
