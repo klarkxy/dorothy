@@ -1,6 +1,7 @@
 package ui
 
 import (
+	"encoding/json"
 	"fmt"
 	"html"
 	"strings"
@@ -9,14 +10,18 @@ import (
 )
 
 // RenderSystemAppHTML renders a completely offline, zero-network-dependency
-// local HTML document for one of Dorothy's built-in system WebView Apps
-// (Settings, Memory, Schedule, or Board). It strictly consumes sanitized
-// projections and NEVER embeds IPC endpoints, bearer tokens, raw credentials,
-// or internal ACP session secrets (V2-07, V2-43, V2-44).
+// interactive local HTML document for one of Dorothy's built-in system WebView
+// Apps (Settings, Memory, Schedule, or Board).
+//
+// Security & isolation invariants:
+//   - Offline CSP: default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src data:;
+//   - Interactive forms/buttons dispatch strictly through window.mygo.call("dorothySystem.Dispatch", ...)
+//     with the view's host-bound SystemViewBootstrap (ViewID, NavEpoch, Origin, ChannelToken).
+//   - Strictly omits IPC endpoints, bearer tokens, raw credentials, and internal ACP session IDs (V2-07, V2-43, V2-44).
 func RenderSystemAppHTML(appID string, proj SystemAppProjection, dark bool) string {
-	bg, fg, card, muted, accent, warnBg, warnFg := "#FAF7F4", "#2B2127", "#FFFFFF", "#5D4E57", "#A83862", "#FDF2F4", "#9E2A4B"
+	bg, fg, card, muted, accent, warnBg, warnFg, inputBg := "#FAF7F4", "#2B2127", "#FFFFFF", "#5D4E57", "#A83862", "#FDF2F4", "#9E2A4B", "#FAF7F4"
 	if dark {
-		bg, fg, card, muted, accent, warnBg, warnFg = "#161317", "#F1E9ED", "#1F1A20", "#C2B3BC", "#E58AAA", "#2D1820", "#F3A3B8"
+		bg, fg, card, muted, accent, warnBg, warnFg, inputBg = "#161317", "#F1E9ED", "#1F1A20", "#C2B3BC", "#E58AAA", "#2D1820", "#F3A3B8", "#161317"
 	}
 
 	spec, ok := LookupSystemAppSpec(appID)
@@ -39,12 +44,20 @@ func RenderSystemAppHTML(appID string, proj SystemAppProjection, dark bool) stri
 		fmt.Fprintf(&body, `<h1>%s</h1><p class="muted">内置系统 App 视图</p>`, html.EscapeString(title))
 	}
 
+	bootJSON := "null"
+	if proj.ViewBootstrap != nil {
+		if raw, err := json.Marshal(proj.ViewBootstrap); err == nil {
+			// Escape "</" to prevent any accidental script-tag breakout.
+			bootJSON = strings.ReplaceAll(string(raw), "</", `<\/`)
+		}
+	}
+
 	return fmt.Sprintf(`<!DOCTYPE html>
 <html lang="zh-CN">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; img-src data:;">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src data:;">
 <title>Dorothy 系统 App - %s</title>
 <style>
   * { box-sizing: border-box; }
@@ -53,20 +66,138 @@ func RenderSystemAppHTML(appID string, proj SystemAppProjection, dark bool) stri
   h2 { font-size: 13px; margin: 14px 0 8px 0; color: %s; text-transform: none; }
   .muted { color: %s; font-size: 12px; margin: 0 0 10px 0; }
   .card { background: %s; border: 1px solid rgba(128,128,128,0.22); border-radius: 10px; padding: 12px; margin-bottom: 10px; }
-  .row { display: flex; justify-content: space-between; align-items: baseline; gap: 8px; padding: 4px 0; }
+  .row { display: flex; justify-content: space-between; align-items: center; gap: 8px; padding: 4px 0; flex-wrap: wrap; }
   .badge { display: inline-block; padding: 1px 7px; border-radius: 99px; background: %s; color: #fff; font-size: 11px; }
   .badge-muted { display: inline-block; padding: 1px 7px; border-radius: 99px; background: rgba(128,128,128,0.18); color: %s; font-size: 11px; }
   .warn { background: %s; color: %s; border: 1px solid rgba(158,42,75,0.28); border-radius: 10px; padding: 10px 12px; margin-bottom: 10px; font-size: 12px; }
+  .status-banner { display: none; border-radius: 8px; padding: 8px 10px; margin-bottom: 10px; font-size: 12px; border: 1px solid rgba(128,128,128,0.28); background: %s; }
+  .status-banner.visible { display: block; }
   code { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 11.5px; }
   .quote { border-left: 2px solid %s; padding-left: 8px; margin: 6px 0; color: %s; font-size: 12px; }
+  input, select, textarea { background: %s; color: %s; border: 1px solid rgba(128,128,128,0.32); border-radius: 7px; padding: 5px 8px; font: inherit; font-size: 12.5px; }
+  button { cursor: pointer; border-radius: 7px; border: 1px solid rgba(128,128,128,0.28); background: %s; color: %s; padding: 5px 10px; font-size: 12px; }
+  button.primary { background: %s; color: #fff; border-color: transparent; }
+  .actions { display: flex; gap: 6px; flex-wrap: wrap; margin-top: 8px; }
 </style>
 </head>
-<body data-system-app="%s" data-offline="true">%s</body>
+<body data-system-app="%s" data-offline="true">
+<div id="doro-feedback" class="status-banner" role="status" aria-live="polite"></div>
+%s
+<script>
+(function() {
+  var boot = %s;
+  window.__dorothySystemView = boot;
+  var feedback = document.getElementById("doro-feedback");
+  function showFeedback(text, isErr) {
+    if (!feedback) return;
+    feedback.textContent = text;
+    feedback.className = isErr ? "status-banner visible warn" : "status-banner visible";
+  }
+  async function invokeHost(envelope) {
+    if (!boot || !boot.view_id || !boot.channel_token) {
+      showFeedback("视图尚未绑定有效通道，请刷新重试。", true);
+      return null;
+    }
+    var payload = Object.assign({
+      view_id: boot.view_id,
+      nav_epoch: boot.nav_epoch,
+      origin: boot.origin,
+      channel_token: boot.channel_token
+    }, envelope);
+    var raw = JSON.stringify(payload);
+    if (window.mygo && typeof window.mygo.call === "function") {
+      try {
+        var resStr = await window.mygo.call("dorothySystem.Dispatch", raw);
+        var parsed = typeof resStr === "string" ? JSON.parse(resStr) : resStr;
+        if (parsed && parsed.ok) {
+          showFeedback("已确认 · " + (parsed.effective || "immediate") + (parsed.source ? " · 来源 " + parsed.source : ""), false);
+        } else if (parsed && parsed.error) {
+          showFeedback("操作未提交：" + parsed.error, true);
+        }
+        return parsed;
+      } catch (err) {
+        var msg = (err && err.message) ? err.message : String(err);
+        showFeedback("操作未提交：" + msg, true);
+        return { ok: false, error: msg };
+      }
+    }
+    if (window.__dorothySystemBridge && typeof window.__dorothySystemBridge.dispatch === "function") {
+      return await window.__dorothySystemBridge.dispatch(raw);
+    }
+    showFeedback("当前预览环境未挂载原生桥接。", true);
+    return null;
+  }
+  window.__dorothySystemInvoke = invokeHost;
+
+  document.addEventListener("click", function(ev) {
+    var btn = ev.target && ev.target.closest ? ev.target.closest("[data-doro-action]") : null;
+    if (!btn) return;
+    ev.preventDefault();
+    var kind = btn.getAttribute("data-doro-kind") || "action";
+    var action = btn.getAttribute("data-doro-action") || "";
+    var targetId = btn.getAttribute("data-doro-target") || "";
+    var paramsRaw = btn.getAttribute("data-doro-params");
+    var env = { kind: kind, action: action, target_id: targetId };
+    if (paramsRaw) {
+      try { env.params = JSON.parse(paramsRaw); } catch (e) {}
+    }
+    var srcMsg = btn.getAttribute("data-doro-source-msg");
+    if (srcMsg) env.source_msg_id = srcMsg;
+    var expVer = btn.getAttribute("data-doro-expected-version");
+    if (expVer) env.expected_version = parseInt(expVer, 10);
+    invokeHost(env);
+  });
+
+  document.addEventListener("submit", function(ev) {
+    var form = ev.target && ev.target.closest ? ev.target.closest("form[data-doro-form]") : null;
+    if (!form) return;
+    ev.preventDefault();
+    var kind = form.getAttribute("data-doro-kind") || "action";
+    var action = form.getAttribute("data-doro-form") || "";
+    var targetId = form.getAttribute("data-doro-target") || "";
+    var fd = new FormData(form);
+    if (kind === "protected_secret") {
+      var sk = String(fd.get("secret_key") || "").trim();
+      var sv = String(fd.get("secret_value") || "");
+      invokeHost({ kind: "protected_secret", secret_key: sk, secret_value: sv }).then(function() {
+        var pw = form.querySelector('input[type="password"]');
+        if (pw) pw.value = "";
+      });
+      return;
+    }
+    var params = {};
+    fd.forEach(function(val, key) {
+      if (key === "_expected_version" || key === "_user_draft") return;
+      var s = String(val);
+      if (s === "") return;
+      if (key === "font_size") {
+        params[key] = parseInt(s, 10);
+      } else {
+        params[key] = s;
+      }
+    });
+    var env = { kind: kind, action: action, target_id: targetId, params: params };
+    var expVal = fd.get("_expected_version");
+    if (expVal) env.expected_version = parseInt(String(expVal), 10);
+    var draftVal = fd.get("_user_draft");
+    if (draftVal) env.user_draft = String(draftVal);
+    invokeHost(env);
+  });
+
+  document.addEventListener("input", function(ev) {
+    var el = ev.target;
+    if (!el || !el.hasAttribute || !el.hasAttribute("data-doro-draft")) return;
+    invokeHost({ kind: "local_draft", user_draft: String(el.value || ""), scroll_y: window.scrollY || 0 });
+  });
+})();
+</script>
+</body>
 </html>`,
 		html.EscapeString(title),
-		bg, fg, muted, muted, card, accent, fg, warnBg, warnFg, accent, muted,
+		bg, fg, muted, muted, card, accent, fg, warnBg, warnFg, card, accent, muted, inputBg, fg, card, fg, accent,
 		html.EscapeString(appID),
 		body.String(),
+		bootJSON,
 	)
 }
 
@@ -78,8 +209,10 @@ func renderSystemSettingsBody(b *strings.Builder, proj SystemAppProjection) {
 	theme := proj.Base.Theme
 	fontSize := proj.Base.FontSize
 	fontFamily := proj.Base.FontFamily
+	address := model.DefaultAddress
 	savedHarness := string(proj.Base.HarnessKind)
 	savedModel := proj.Base.Model
+	savedEffort := ""
 	actualHarness := ""
 	actualModel := ""
 	actualStatus := ""
@@ -100,9 +233,13 @@ func renderSystemSettingsBody(b *strings.Builder, proj SystemAppProjection) {
 		if proj.ConfigView.FontFamily != "" {
 			fontFamily = proj.ConfigView.FontFamily
 		}
+		if proj.ConfigView.Address != "" {
+			address = proj.ConfigView.Address
+		}
 		if proj.ConfigView.Saved != nil {
 			savedHarness = string(proj.ConfigView.Saved.Harness)
 			savedModel = proj.ConfigView.Saved.Model
+			savedEffort = proj.ConfigView.Saved.Effort
 		}
 		if proj.ConfigView.Actual != nil {
 			actualHarness = string(proj.ConfigView.Actual.Harness)
@@ -146,6 +283,40 @@ func renderSystemSettingsBody(b *strings.Builder, proj SystemAppProjection) {
 	}
 	b.WriteString(`</div>`)
 
+	// Interactive settings form -> ActionConfigSet with expected_version.
+	fmt.Fprintf(b, `<h2>交互设置与模型切换</h2>
+<form class="card" data-doro-form="config.set" data-section="settings-form">
+  <input type="hidden" name="_expected_version" value="%d">
+  <div class="row"><label>主题</label><select name="theme">
+    <option value="system"%s>跟随系统</option>
+    <option value="light"%s>浅色</option>
+    <option value="dark"%s>深色</option>
+  </select></div>
+  <div class="row"><label>字号（%d-%d）</label><input type="number" name="font_size" min="%d" max="%d" value="%d"></div>
+  <div class="row"><label>称呼</label><input type="text" name="address" value="%s" data-doro-draft="true"></div>
+  <div class="row"><label>主线底座</label><input type="text" name="harness" value="%s"></div>
+  <div class="row"><label>主线模型</label><input type="text" name="model" value="%s"></div>
+  <div class="row"><label>思考强度</label><input type="text" name="effort" value="%s"></div>
+  <div class="actions"><button type="submit" class="primary">保存设置</button></div>
+</form>`,
+		ver,
+		selectedAttr(theme == "system"), selectedAttr(theme == "light"), selectedAttr(theme == "dark"),
+		model.MinFontSize, model.MaxFontSize, model.MinFontSize, model.MaxFontSize, fontSize,
+		html.EscapeString(address),
+		html.EscapeString(savedHarness),
+		html.EscapeString(savedModel),
+		html.EscapeString(savedEffort),
+	)
+
+	if len(proj.Harnesses) > 0 {
+		b.WriteString(`<h2>可用底座与策略状态</h2><div class="card" data-section="harnesses">`)
+		for _, h := range proj.Harnesses {
+			fmt.Fprintf(b, `<div class="row"><span><strong>%s</strong> (<code>%s</code>)</span><span class="badge-muted">%s · %s</span></div>`,
+				html.EscapeString(h.Name), html.EscapeString(h.ID), html.EscapeString(string(h.Availability)), html.EscapeString(string(h.Policy.Mode)))
+		}
+		b.WriteString(`</div>`)
+	}
+
 	fields := proj.ConfigFields
 	if len(fields) == 0 {
 		fields = model.BuiltinConfigFieldSpecs()
@@ -165,7 +336,7 @@ func renderSystemSettingsBody(b *strings.Builder, proj SystemAppProjection) {
 	}
 	b.WriteString(`</div>`)
 
-	b.WriteString(`<h2>受保护凭据状态</h2><div class="card" data-section="secrets">`)
+	b.WriteString(`<h2>受保护凭据输入</h2><div class="card" data-section="secrets">`)
 	if len(secrets) == 0 {
 		b.WriteString(`<div class="muted">尚未配置凭据环境变量（仅通过受保护输入写入，永不进入事件、对话或历史）。</div>`)
 	} else {
@@ -178,7 +349,9 @@ func renderSystemSettingsBody(b *strings.Builder, proj SystemAppProjection) {
 				html.EscapeString(sec.Key), html.EscapeString(status))
 		}
 	}
-	b.WriteString(`</div>`)
+	b.WriteString(`<form data-doro-form="protected_secret" data-doro-kind="protected_secret">
+  <div class="row"><input type="text" name="secret_key" placeholder="环境变量名（如 OPENAI_API_KEY）"><input type="password" name="secret_value" autocomplete="off" placeholder="受保护凭据值"><button type="submit">写入凭据</button></div>
+</form></div>`)
 
 	if len(proj.ConfigHistory) > 0 {
 		b.WriteString(`<h2>配置历史与回退</h2><div class="card" data-section="history">`)
@@ -188,11 +361,19 @@ func renderSystemSettingsBody(b *strings.Builder, proj SystemAppProjection) {
 		}
 		for i := len(proj.ConfigHistory) - 1; i >= start; i-- {
 			rev := proj.ConfigHistory[i]
-			fmt.Fprintf(b, `<div class="row"><span><strong>v%d</strong> · %s (%s)</span><span class="badge-muted">%s</span></div>`,
-				rev.Version, html.EscapeString(rev.Source), html.EscapeString(rev.Reason), html.EscapeString(rev.Effective))
+			rbParams := fmt.Sprintf(`{"target_version":%d}`, rev.Version)
+			fmt.Fprintf(b, `<div class="row"><span><strong>v%d</strong> · %s (%s)</span><span class="actions" style="margin:0"><span class="badge-muted">%s</span><button type="button" data-doro-action="config.rollback" data-doro-params='%s'>回退到此版本</button></span></div>`,
+				rev.Version, html.EscapeString(rev.Source), html.EscapeString(rev.Reason), html.EscapeString(rev.Effective), html.EscapeString(rbParams))
 		}
 		b.WriteString(`</div>`)
 	}
+}
+
+func selectedAttr(cond bool) string {
+	if cond {
+		return " selected"
+	}
+	return ""
 }
 
 func renderSystemMemoryBody(b *strings.Builder, proj SystemAppProjection) {
@@ -206,34 +387,53 @@ func renderSystemMemoryBody(b *strings.Builder, proj SystemAppProjection) {
 		}
 	}
 
-	fmt.Fprintf(b, `<h2>长期约定（%d）</h2>`, len(proj.Agreements))
-	if len(proj.Agreements) == 0 {
-		b.WriteString(`<div class="card"><div class="muted">暂无长期约定。</div></div>`)
-	} else {
-		for _, ag := range proj.Agreements {
-			if !ag.Active {
-				continue
-			}
-			fmt.Fprintf(b, `<div class="card" data-agreement-id="%s">
-  <div><strong>%s</strong> <span class="badge">master 原话核验</span></div>
-  <div class="quote">原话（<code>%s</code>）：“%s”</div>
-</div>`,
-				html.EscapeString(ag.ID),
-				html.EscapeString(ag.Text),
-				html.EscapeString(ag.SourceMsgID),
-				html.EscapeString(ag.SourceQuote),
-			)
+	var activeAgreements []model.Agreement
+	for _, ag := range proj.Agreements {
+		if ag.Active {
+			activeAgreements = append(activeAgreements, ag)
+		}
+	}
+	var activeCognitions []model.Cognition
+	for _, cg := range proj.Cognitions {
+		if cg.Active {
+			activeCognitions = append(activeCognitions, cg)
 		}
 	}
 
-	fmt.Fprintf(b, `<h2>长期认知（%d · 存储版本 v%d）</h2>`, len(proj.Cognitions), proj.Dream.CognitionStoreVersion)
-	if len(proj.Cognitions) == 0 {
+	fmt.Fprintf(b, `<h2>长期约定（%d）</h2>`, len(activeAgreements))
+	if len(activeAgreements) == 0 {
+		b.WriteString(`<div class="card"><div class="muted">暂无长期约定。</div></div>`)
+	} else {
+		for _, ag := range activeAgreements {
+			hasSrc := strings.TrimSpace(ag.SourceMsgID) != ""
+			badge := `<span class="badge-muted">待核验出处</span>`
+			if hasSrc {
+				badge = `<span class="badge">master 原话核验</span>`
+			}
+			fmt.Fprintf(b, `<div class="card" data-agreement-id="%s">
+  <div><strong>%s</strong> %s</div>
+  <div class="quote">原话（<code>%s</code>）：“%s”</div>
+  <div class="actions">`,
+				html.EscapeString(ag.ID),
+				html.EscapeString(ag.Text),
+				badge,
+				html.EscapeString(ag.SourceMsgID),
+				html.EscapeString(ag.SourceQuote),
+			)
+			if hasSrc {
+				fmt.Fprintf(b, `<button type="button" data-doro-kind="verify_agreement" data-doro-action="history.get" data-doro-target="%s" data-doro-source-msg="%s">核对本地原话</button>`,
+					html.EscapeString(ag.ID), html.EscapeString(ag.SourceMsgID))
+			}
+			fmt.Fprintf(b, `<button type="button" data-doro-action="agreement.remove" data-doro-target="%s">撤回约定</button></div></div>`,
+				html.EscapeString(ag.ID))
+		}
+	}
+
+	fmt.Fprintf(b, `<h2>长期认知（%d · 存储版本 v%d）</h2>`, len(activeCognitions), proj.Dream.CognitionStoreVersion)
+	if len(activeCognitions) == 0 {
 		b.WriteString(`<div class="card"><div class="muted">暂无长期认知。</div></div>`)
 	} else {
-		for _, cg := range proj.Cognitions {
-			if !cg.Active {
-				continue
-			}
+		for _, cg := range activeCognitions {
 			pinTag := ""
 			if cg.Pinned {
 				pinTag = ` <span class="badge">已置顶</span>`
@@ -246,7 +446,11 @@ func renderSystemMemoryBody(b *strings.Builder, proj SystemAppProjection) {
 				fmt.Fprintf(b, `<div class="muted">最近修订：v%d · 来源 %s · %s</div>`,
 					last.Version, html.EscapeString(last.Source), html.EscapeString(last.Reason))
 			}
-			b.WriteString(`</div>`)
+			fmt.Fprintf(b, `<form data-doro-form="cognition.update" data-doro-target="%s" style="margin-top:8px">
+    <input type="hidden" name="_expected_version" value="%d">
+    <div class="row"><input type="text" name="text" value="%s" data-doro-draft="true" style="flex:1"><button type="submit">保存修订</button><button type="button" data-doro-action="cognition.remove" data-doro-target="%s">删除</button></div>
+  </form></div>`,
+				html.EscapeString(cg.ID), cg.Version, html.EscapeString(cg.Text), html.EscapeString(cg.ID))
 		}
 	}
 
@@ -269,6 +473,10 @@ func renderSystemScheduleBody(b *strings.Builder, proj SystemAppProjection) {
 	b.WriteString(`<h1>日程与反射（系统 App）</h1>`)
 	b.WriteString(`<p class="muted">无模型时提醒与持久反射照常独立运行 · 支持暂停、试跑、命中原因核查与撤销</p>`)
 
+	b.WriteString(`<form class="card" data-doro-form="reminder.add" data-section="reminder-add">
+  <div class="row"><input type="text" name="text" placeholder="新提醒内容" data-doro-draft="true" style="flex:1"><input type="text" name="when" value="+30m" style="width:110px"><button type="submit" class="primary">添加提醒</button></div>
+</form>`)
+
 	fmt.Fprintf(b, `<h2>提醒（%d）</h2>`, len(proj.Reminders))
 	if len(proj.Reminders) == 0 {
 		b.WriteString(`<div class="card"><div class="muted">暂无提醒。</div></div>`)
@@ -281,9 +489,28 @@ func renderSystemScheduleBody(b *strings.Builder, proj SystemAppProjection) {
 			fmt.Fprintf(b, `<div class="card" data-reminder-id="%s">
   <div class="row"><strong>%s</strong><span class="badge-muted">%s</span></div>
   <div class="muted">%s</div>
-</div>`,
+  <div class="actions">`,
 				html.EscapeString(rem.ID), html.EscapeString(rem.Text), html.EscapeString(string(rem.Status)), html.EscapeString(sched))
+			switch rem.Status {
+			case model.ReminderActive:
+				fmt.Fprintf(b, `<button type="button" data-doro-action="reminder.pause" data-doro-target="%s">暂停</button>`, html.EscapeString(rem.ID))
+			case model.ReminderPaused:
+				fmt.Fprintf(b, `<button type="button" data-doro-action="reminder.resume" data-doro-target="%s">恢复</button>`, html.EscapeString(rem.ID))
+			}
+			if rem.Status != model.ReminderCancelled {
+				fmt.Fprintf(b, `<button type="button" data-doro-action="reminder.delete" data-doro-target="%s">取消</button>`, html.EscapeString(rem.ID))
+			}
+			b.WriteString(`</div></div>`)
 		}
+	}
+
+	if len(proj.Triggers) > 0 {
+		fmt.Fprintf(b, `<h2>最近提醒触发记录（%d）</h2><div class="card" data-section="triggers">`, len(proj.Triggers))
+		for _, tr := range proj.Triggers {
+			fmt.Fprintf(b, `<div class="row"><span><code>%s</code> · %s</span><button type="button" data-doro-action="reminder.ack" data-doro-target="%s">确认已读</button></div>`,
+				html.EscapeString(tr.ID), html.EscapeString(string(tr.Status)), html.EscapeString(tr.ID))
+		}
+		b.WriteString(`</div>`)
 	}
 
 	fmt.Fprintf(b, `<h2>持久反射规则（%d）</h2>`, len(proj.ReflexRules))
@@ -299,8 +526,23 @@ func renderSystemScheduleBody(b *strings.Builder, proj SystemAppProjection) {
 			if rule.BlockedReason != "" {
 				fmt.Fprintf(b, `<div class="warn">阻塞原因：%s</div>`, html.EscapeString(rule.BlockedReason))
 			}
-			b.WriteString(`</div>`)
+			fmt.Fprintf(b, `<div class="actions">
+    <button type="button" data-doro-action="reflex.test_run" data-doro-target="%s">试跑</button>
+    <button type="button" data-doro-action="reflex.pause" data-doro-target="%s">暂停</button>
+    <button type="button" data-doro-action="reflex.resume" data-doro-target="%s">恢复</button>
+    <button type="button" data-doro-action="reflex.revoke" data-doro-target="%s">撤销</button>
+  </div></div>`,
+				html.EscapeString(rule.ID), html.EscapeString(rule.ID), html.EscapeString(rule.ID), html.EscapeString(rule.ID))
 		}
+	}
+
+	if len(proj.ReflexRuns) > 0 {
+		fmt.Fprintf(b, `<h2>反射执行记录（%d）</h2><div class="card" data-section="reflex-runs">`, len(proj.ReflexRuns))
+		for _, run := range proj.ReflexRuns {
+			fmt.Fprintf(b, `<div class="row"><code>%s</code><span class="badge-muted">%s · %s</span></div>`,
+				html.EscapeString(run.RuleID), html.EscapeString(string(run.Status)), html.EscapeString(run.Reason))
+		}
+		b.WriteString(`</div>`)
 	}
 
 	if len(proj.Candidates) > 0 {
@@ -328,9 +570,10 @@ func renderSystemBoardBody(b *strings.Builder, proj SystemAppProjection) {
 			fmt.Fprintf(b, `<div class="card" data-task-id="%s" data-version="%d">
   <div class="row"><strong>%s</strong><span class="badge">%s</span></div>
   <div class="muted">ID: <code>%s</code> · v%d · 来源: %s</div>
+  <div class="actions"><button type="button" data-doro-action="task.cancel" data-doro-target="%s">立即取消任务</button></div>
 </div>`,
 				html.EscapeString(t.ID), t.Version, html.EscapeString(t.Title), html.EscapeString(t.Status),
-				html.EscapeString(t.ID), t.Version, html.EscapeString(t.UpdatedBy))
+				html.EscapeString(t.ID), t.Version, html.EscapeString(t.UpdatedBy), html.EscapeString(t.ID))
 		}
 		return
 	}
@@ -338,7 +581,8 @@ func renderSystemBoardBody(b *strings.Builder, proj SystemAppProjection) {
 		fmt.Fprintf(b, `<div class="card" data-task-id="%s">
   <div class="row"><strong>%s</strong><span class="badge">%s</span></div>
   <div class="muted">ID: <code>%s</code></div>
+  <div class="actions"><button type="button" data-doro-action="task.cancel" data-doro-target="%s">立即取消任务</button></div>
 </div>`,
-			html.EscapeString(t.ID), html.EscapeString(t.Title), html.EscapeString(t.Status), html.EscapeString(t.ID))
+			html.EscapeString(t.ID), html.EscapeString(t.Title), html.EscapeString(t.Status), html.EscapeString(t.ID), html.EscapeString(t.ID))
 	}
 }

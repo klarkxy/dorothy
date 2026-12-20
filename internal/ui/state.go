@@ -1,6 +1,8 @@
 package ui
 
 import (
+	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -82,6 +84,7 @@ type State struct {
 	agreements           []model.Agreement
 	cognitions           []model.Cognition
 	reminders            []model.Reminder
+	reminderTriggers     []model.ReminderTrigger
 	dream                model.DreamState
 	segment              model.SegmentState
 	branches             []model.BranchRefState
@@ -210,9 +213,10 @@ func NewState(bridge CoreBridge) *State {
 	if bridge != nil {
 		st.Hydrate(bridge.Snapshot())
 	}
-	sb.SetSystemHTMLRenderer(func(appID string, proj ViewSnapshotProjection, dark bool) string {
+	sb.SetSystemHTMLRenderer(func(appID string, proj ViewSnapshotProjection, boot *SystemViewBootstrap, dark bool) string {
 		sysProj := st.BuildSystemAppProjection()
 		sysProj.Base = proj
+		sysProj.ViewBootstrap = boot
 		return RenderSystemAppHTML(appID, sysProj, dark)
 	})
 	return st
@@ -287,14 +291,20 @@ func (s *State) LastConfigChange() *model.ConfigChangeMeta {
 	return &cp
 }
 
-// BuildSystemAppProjection constructs a sanitized SystemAppProjection for
-// offline HTML rendering of built-in system WebView Apps.
+// BuildSystemAppProjection constructs a complete sanitized SystemAppProjection
+// for offline HTML rendering of built-in system WebView Apps, populating live
+// ConfigView, ConfigHistory, Harnesses, Segments, Triggers, ReflexRules,
+// ReflexRuns, and Candidates via read-only Core actions without waking models.
 func (s *State) BuildSystemAppProjection() SystemAppProjection {
 	s.mu.Lock()
 	base := s.sanitizedViewProjectionLocked()
+	cfgCopy := model.SanitizeAppConfig(s.config)
+	statusCopy := s.status
+	segCopy := s.segment
 	ags := append([]model.Agreement(nil), s.agreements...)
 	cogs := cloneCognitions(s.cognitions)
 	rems := append([]model.Reminder(nil), s.reminders...)
+	trigs := append([]model.ReminderTrigger(nil), s.reminderTriggers...)
 	rules := append([]model.ReflexRule(nil), s.reflexRules...)
 	tasks := append([]model.ManagedTask(nil), s.tasks...)
 	dream := s.dream
@@ -305,24 +315,106 @@ func (s *State) BuildSystemAppProjection() SystemAppProjection {
 		lastCh = &cp
 	}
 	sysApps := s.systemApps
+	bridge := s.bridge
 	s.mu.Unlock()
 
-	var conflicts []DraftConflict
-	if sysApps != nil {
-		conflicts = sysApps.Conflicts()
+	fallbackCV := model.RedactConfigView(cfgCopy, false, statusCopy.AgentConnected, segCopy.NeedsRotation)
+	fallbackCV.Actual = &model.HarnessSelectionView{
+		Harness:            statusCopy.ActualHarness,
+		Model:              statusCopy.ActualModel,
+		Effort:             statusCopy.ActualEffort,
+		VerificationStatus: statusCopy.ModelVerificationStatus,
 	}
-	return SystemAppProjection{
+	fallbackCV.WaitingReason = statusCopy.WaitingReason
+
+	out := SystemAppProjection{
 		Base:         base,
+		ConfigView:   &fallbackCV,
 		ConfigFields: model.BuiltinConfigFieldSpecs(),
 		Agreements:   ags,
 		Cognitions:   cogs,
 		Reminders:    rems,
+		Triggers:     trigs,
 		ReflexRules:  rules,
 		Tasks:        tasks,
-		Conflicts:    conflicts,
 		LastChange:   lastCh,
 		Dream:        dream,
 	}
+	if sysApps != nil {
+		out.Conflicts = sysApps.Conflicts()
+	}
+
+	if ab, ok := bridge.(ActionBridge); ok && ab != nil {
+		ctx, cancel := context.WithTimeout(context.Background(), 1*time.Second)
+		defer cancel()
+		reader := model.CallerIdentity{Kind: model.CallerOwnerClient, ID: "ui_projection"}
+		decodeInto := func(data any, dst any) bool {
+			if data == nil {
+				return false
+			}
+			raw, err := json.Marshal(data)
+			if err != nil {
+				return false
+			}
+			return json.Unmarshal(raw, dst) == nil
+		}
+
+		if resp, err := ab.InvokeAction(ctx, reader, model.ActionInvokeRequest{Action: model.ActionConfigGet}); err == nil {
+			if cv, okCV := decodeConfigView(resp.Data); okCV {
+				out.ConfigView = &cv
+			}
+		}
+		if resp, err := ab.InvokeAction(ctx, reader, model.ActionInvokeRequest{Action: model.ActionConfigHistory}); err == nil {
+			if revs, okR := decodeConfigRevisions(resp.Data); okR {
+				out.ConfigHistory = revs
+			}
+		}
+		if resp, err := ab.InvokeAction(ctx, reader, model.ActionInvokeRequest{Action: model.ActionHarnessList}); err == nil {
+			var harnesses []model.HarnessSummaryView
+			if decodeInto(resp.Data, &harnesses) {
+				out.Harnesses = harnesses
+			}
+		}
+		if resp, err := ab.InvokeAction(ctx, reader, model.ActionInvokeRequest{Action: model.ActionSegmentList}); err == nil {
+			var segResp struct {
+				Segments []model.SegmentNode `json:"segments"`
+			}
+			if decodeInto(resp.Data, &segResp) && len(segResp.Segments) > 0 {
+				out.Segments = segResp.Segments
+			} else {
+				var segs []model.SegmentNode
+				if decodeInto(resp.Data, &segs) && len(segs) > 0 {
+					out.Segments = segs
+				}
+			}
+		}
+		if resp, err := ab.InvokeAction(ctx, reader, model.ActionInvokeRequest{Action: model.ActionReminderTriggers}); err == nil {
+			var fetchedTrigs []model.ReminderTrigger
+			if decodeInto(resp.Data, &fetchedTrigs) && len(fetchedTrigs) > 0 {
+				out.Triggers = fetchedTrigs
+			}
+		}
+		if resp, err := ab.InvokeAction(ctx, reader, model.ActionInvokeRequest{Action: model.ActionReflexList, Params: json.RawMessage(`{"all":true}`)}); err == nil {
+			var fetchedRules []model.ReflexRule
+			if decodeInto(resp.Data, &fetchedRules) {
+				out.ReflexRules = fetchedRules
+			}
+		}
+		if resp, err := ab.InvokeAction(ctx, reader, model.ActionInvokeRequest{Action: model.ActionReflexRuns}); err == nil {
+			var runs []model.ReflexRuleRun
+			if decodeInto(resp.Data, &runs) {
+				out.ReflexRuns = runs
+			}
+		}
+		if resp, err := ab.InvokeAction(ctx, reader, model.ActionInvokeRequest{Action: model.ActionReflexCandidateList, Params: json.RawMessage(`{"all":true}`)}); err == nil {
+			var cands []model.ReflexCandidate
+			if decodeInto(resp.Data, &cands) {
+				out.Candidates = cands
+			}
+		}
+	}
+
+	return out
 }
 
 // SetWebViewBackend binds the host WebView backend used for side App containers.
@@ -418,6 +510,7 @@ func (s *State) applySnapshotLocked(snap model.StateSnapshot) {
 	s.agreements = append([]model.Agreement(nil), snap.Agreements...)
 	s.cognitions = cloneCognitions(snap.Cognitions)
 	s.reminders = append([]model.Reminder(nil), snap.Reminders...)
+	s.reminderTriggers = append([]model.ReminderTrigger(nil), snap.ReminderTriggers...)
 	s.dream = snap.Dream
 	s.segment = snap.Segment
 	s.branches = append([]model.BranchRefState(nil), snap.Branches...)
@@ -636,14 +729,21 @@ func (s *State) upsertStreamingToolLocked(turn model.TurnEvent, ts time.Time) {
 }
 
 // ApplyEvent applies a single Core event to the UI projection. It deduplicates
-// already-processed cursor sequence numbers (V2-47) and returns true when the
-// event signals an update without carrying full payload data.
+// already-processed cursor sequence numbers (V2-47), notifies SystemAppHost for
+// echo deduplication, and pushes live re-rendered HTML into affected mounted
+// system WebViews without clobbering drafts or waking the Agent.
 func (s *State) ApplyEvent(ev model.Event) bool {
 	s.mu.Lock()
 	needsHydrate, sysApps := s.applyEventLocked(ev)
+	sb := s.sidebar
+	proj := s.sanitizedViewProjectionLocked()
+	dark := strings.EqualFold(strings.TrimSpace(s.config.Theme), "dark")
 	s.mu.Unlock()
 	if sysApps != nil {
-		sysApps.HandleCoreEvent(ev)
+		out := sysApps.HandleCoreEvent(ev)
+		if !out.EchoSkipped && len(out.ViewsRefreshed) > 0 && sb != nil {
+			sb.RefreshOpenSystemViews(out.ViewsRefreshed, proj, dark)
+		}
 	}
 	return needsHydrate
 }

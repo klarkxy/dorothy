@@ -2,6 +2,7 @@ package ui
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"fmt"
 	"image/png"
@@ -12,6 +13,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/egoist/mygo"
 	"github.com/egoist/mygo/ui"
 
 	"dorothy/internal/model"
@@ -227,12 +229,13 @@ type SidebarManager struct {
 	preExpandHeight   int
 	refreshCount      int
 	wakeCount         int
-	auditLog           []ViewAuditEntry
-	onInvalidate       func()
-	systemHTMLRenderer func(appID string, proj ViewSnapshotProjection, dark bool) string
-	lifecycleListeners []func(event, viewID, appID string, epoch uint64)
-	nowFn              func() time.Time
-	observer           *WebViewObserver
+	auditLog             []ViewAuditEntry
+	onInvalidate         func()
+	systemHTMLRenderer   func(appID string, proj ViewSnapshotProjection, boot *SystemViewBootstrap, dark bool) string
+	systemMessageHandler func(ctx context.Context, rawJSON string) (string, error)
+	lifecycleListeners   []func(event, viewID, appID string, epoch uint64)
+	nowFn                func() time.Time
+	observer             *WebViewObserver
 }
 
 // NewSidebarManager creates a SidebarManager initialized with the built-in
@@ -296,13 +299,109 @@ func (m *SidebarManager) SetInvalidateHook(fn func()) {
 
 // SetSystemHTMLRenderer registers an optional renderer invoked (without holding
 // SidebarManager.mu) to generate live offline HTML for built-in system Apps.
-func (m *SidebarManager) SetSystemHTMLRenderer(fn func(appID string, proj ViewSnapshotProjection, dark bool) string) {
+func (m *SidebarManager) SetSystemHTMLRenderer(fn func(appID string, proj ViewSnapshotProjection, boot *SystemViewBootstrap, dark bool) string) {
 	m.mu.Lock()
 	m.systemHTMLRenderer = fn
 	m.mu.Unlock()
 }
 
-func (m *SidebarManager) renderHTMLOutsideLock(desc SideAppDescriptor, proj ViewSnapshotProjection, dark bool) string {
+// SetSystemMessageHandler registers the host message handler for interactive
+// built-in system WebView App pages (never exposed to external pages).
+func (m *SidebarManager) SetSystemMessageHandler(fn func(ctx context.Context, rawJSON string) (string, error)) {
+	m.mu.Lock()
+	m.systemMessageHandler = fn
+	m.mu.Unlock()
+}
+
+func (m *SidebarManager) makeSystemOnMessage(appID string) func(string) (string, error) {
+	if _, isSys := LookupSystemAppSpec(appID); !isSys {
+		return nil
+	}
+	return func(rawJSON string) (string, error) {
+		m.mu.Lock()
+		fn := m.systemMessageHandler
+		m.mu.Unlock()
+		if fn == nil {
+			return "", ErrViewActionForbidden
+		}
+		return fn(context.Background(), rawJSON)
+	}
+}
+
+// VerifyNativePageForView verifies that a live mygo.Page RPC caller matches
+// the exact mounted built-in system WebView instance for viewID.
+func (m *SidebarManager) VerifyNativePageForView(viewID string, page *mygo.Page) bool {
+	if page == nil || strings.TrimSpace(viewID) == "" {
+		return false
+	}
+	m.mu.Lock()
+	panel := m.findPanelByViewIDLocked(strings.TrimSpace(viewID))
+	if panel == nil || panel.Binding.Revoked || panel.Descriptor.Trust != AppTrustSystem {
+		m.mu.Unlock()
+		return false
+	}
+	if _, isSys := LookupSystemAppSpec(panel.Descriptor.AppID); !isSys {
+		m.mu.Unlock()
+		return false
+	}
+	inst := panel.instance
+	m.mu.Unlock()
+	if inst == nil || inst.IsDestroyed() {
+		return false
+	}
+	if mwv, ok := inst.NativeView().(*mygo.WebView); ok && mwv != nil {
+		return mwv.Page() == page
+	}
+	return false
+}
+
+// RefreshOpenSystemViews re-renders and pushes fresh offline HTML into every
+// mounted built-in system WebView App listed in appIDs without rotating
+// NavEpoch or clobbering LocalDraft/ScrollY (Blocking 2: live Core event sync).
+func (m *SidebarManager) RefreshOpenSystemViews(appIDs []string, proj ViewSnapshotProjection, dark bool) int {
+	refreshed := 0
+	for _, appID := range appIDs {
+		if _, isSys := LookupSystemAppSpec(appID); !isSys {
+			continue
+		}
+		m.mu.Lock()
+		panel, open := m.panels[appID]
+		if !open || panel == nil || panel.Binding.Revoked || panel.Status == ViewStatusDegraded || panel.instance == nil || panel.instance.IsDestroyed() {
+			m.mu.Unlock()
+			continue
+		}
+		desc := panel.Descriptor.clone()
+		boot := &SystemViewBootstrap{
+			AppID:        desc.AppID,
+			ViewID:       panel.Binding.ViewID,
+			NavEpoch:     panel.Binding.NavEpoch,
+			Origin:       panel.Binding.Origin,
+			ChannelToken: panel.Binding.ChannelToken,
+		}
+		origin := panel.Binding.Origin
+		inst := panel.instance
+		m.mu.Unlock()
+
+		htmlDoc := m.renderHTMLOutsideLock(desc, proj, boot, dark)
+		if htmlDoc == "" {
+			continue
+		}
+		if err := inst.LoadHTML(htmlDoc, origin+"/"); err == nil {
+			m.mu.Lock()
+			if cur, still := m.panels[appID]; still && cur.Binding.ViewID == boot.ViewID {
+				cur.LastRefreshedAt = m.nowLocked()
+			}
+			m.mu.Unlock()
+			refreshed++
+		}
+	}
+	if refreshed > 0 {
+		m.notifyInvalidate()
+	}
+	return refreshed
+}
+
+func (m *SidebarManager) renderHTMLOutsideLock(desc SideAppDescriptor, proj ViewSnapshotProjection, boot *SystemViewBootstrap, dark bool) string {
 	if desc.CustomHTML != "" {
 		return desc.CustomHTML
 	}
@@ -311,10 +410,11 @@ func (m *SidebarManager) renderHTMLOutsideLock(desc SideAppDescriptor, proj View
 		fn := m.systemHTMLRenderer
 		m.mu.Unlock()
 		if fn != nil {
-			if doc := fn(desc.AppID, proj, dark); doc != "" {
+			if doc := fn(desc.AppID, proj, boot, dark); doc != "" {
 				return doc
 			}
 		}
+		return RenderSystemAppHTML(desc.AppID, SystemAppProjection{Base: proj, ViewBootstrap: boot}, dark)
 	}
 	return RenderSideAppHTML(desc, proj, dark)
 }
@@ -724,11 +824,18 @@ func (m *SidebarManager) OpenApp(appID string, proj ViewSnapshotProjection, dark
 	// New view starts with NO inherited selection!
 	m.activeSelection = nil
 	backend := m.backend
+	openBoot := &SystemViewBootstrap{
+		AppID:        desc.AppID,
+		ViewID:       binding.ViewID,
+		NavEpoch:     binding.NavEpoch,
+		Origin:       binding.Origin,
+		ChannelToken: binding.ChannelToken,
+	}
 	m.mu.Unlock()
 
 	htmlDoc := ""
 	if !urlBacked {
-		htmlDoc = m.renderHTMLOutsideLock(desc, proj, dark)
+		htmlDoc = m.renderHTMLOutsideLock(desc, proj, openBoot, dark)
 	}
 	bg := "#FAF7F4"
 	if dark {
@@ -760,6 +867,7 @@ func (m *SidebarManager) OpenApp(appID string, proj ViewSnapshotProjection, dark
 		OnRenderProcessGone: func(reason string) {
 			m.handleRenderProcessGone(viewID, reason)
 		},
+		OnMessage: m.makeSystemOnMessage(appID),
 	}
 
 	inst, err := backend.Create(createOpts)
@@ -972,13 +1080,20 @@ func (m *SidebarManager) RefreshApp(appID string, proj ViewSnapshotProjection, d
 	panel.LastRefreshedAt = now
 	m.refreshCount++
 
+	refreshBoot := &SystemViewBootstrap{
+		AppID:        desc.AppID,
+		ViewID:       panel.Binding.ViewID,
+		NavEpoch:     panel.Binding.NavEpoch,
+		Origin:       panel.Binding.Origin,
+		ChannelToken: panel.Binding.ChannelToken,
+	}
 	backend := m.backend
 	snap := m.panelSnapshotLocked(panel)
 	m.mu.Unlock()
 
 	htmlDoc := ""
 	if !urlBacked {
-		htmlDoc = m.renderHTMLOutsideLock(desc, proj, dark)
+		htmlDoc = m.renderHTMLOutsideLock(desc, proj, refreshBoot, dark)
 	}
 
 	if inst != nil && !inst.IsDestroyed() {
@@ -1045,6 +1160,7 @@ func (m *SidebarManager) RefreshApp(appID string, proj ViewSnapshotProjection, d
 			OnRenderProcessGone: func(reason string) {
 				m.handleRenderProcessGone(viewID, reason)
 			},
+			OnMessage: m.makeSystemOnMessage(appID),
 		})
 		m.mu.Lock()
 		cur, stillOpen := m.panels[appID]

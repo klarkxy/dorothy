@@ -231,10 +231,16 @@ func (s *State) renderHeaderBar(c *ui.Context, colors palette, sb SidebarSnapsho
 								controls.Resize(newW, newH)
 							}
 						}
+						var openErr error
 						if sysApps != nil {
-							_, _ = sysApps.OpenSystemApp(systemAppID, proj, dark)
+							_, openErr = sysApps.OpenSystemApp(systemAppID, proj, dark)
 						} else {
-							_, _ = sidebar.OpenApp(systemAppID, proj, dark)
+							_, openErr = sidebar.OpenApp(systemAppID, proj, dark)
+						}
+						if openErr != nil {
+							s.mu.Lock()
+							s.errorBanner = fmt.Sprintf("打开系统 App (%s) 失败：%v", systemAppID, openErr)
+							s.mu.Unlock()
 						}
 					})
 					return
