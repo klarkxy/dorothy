@@ -15,103 +15,104 @@ import (
 	"github.com/egoist/mygo/ui"
 
 	"dorothy/internal/deepui"
+	"dorothy/internal/model"
 )
 
-// deepViewStore holds per-card reactive input state, active tabs, and parsed
-// document caches across frames for every rendered Deep View card.
+// deepViewStore holds per-card reactive input state, active tabs, local table
+// filter/sort/selection state, turn-migration guards, and parsed document
+// caches across frames for every rendered Deep View card.
 type deepViewStore struct {
-	cards        map[string]*deepViewCardState
-	images       map[string]*ui.Bitmap
+	cards            map[string]*deepViewCardState
+	images           map[string]*ui.Bitmap
+	migratedTurns    map[string]bool
+	migratedStreams  map[string]model.GeneratedViewStreamMigration
+	abortedTurns     map[string]bool
+	maxCards         int
+	accessSeq        uint64
+	nowFn            func() time.Time
 	workspaceDir     string
 	onCopy           func(string) // optional hook used by tests alongside c.WriteClipboard
 	onOpenSideDetail func(cardKey, title, summary string)
 }
 
 type deepViewCardState struct {
+	cardKey       string
 	src           string
 	doc           *deepui.Doc
+	lastValidDoc  *deepui.Doc
+	lastValidSrc  string
+	controls      map[string]cardControlInfo
 	values        map[string]deepui.Value
-	sliders       map[string]*float64
-	toggles       map[string]*bool
-	inputs        map[string]*string
-	tabSelected   map[string]*int
-	stepsExpanded map[string]bool
-	sortCol       map[string]int
-	sortAsc       map[string]bool
-	copiedUntil   time.Time
+	edited        map[string]bool
+	invalidated   map[string]InvalidatedControlInput
+	dirty         bool
+	workspaceID   string
+	segmentID     string
+	turnID        string
+	blockIndex    int
+	schemaVersion int
+	sourceKey     *model.GeneratedViewSourceKey
+	streamKey     *model.GeneratedViewStreamKey
+	migratedFrom  *model.GeneratedViewStreamKey
+	streaming     bool
+	turnClosing   bool
+	aborted       bool
+	degraded      bool
+	degradeReason string
+	lastStreaming bool
+	lastFenceOpen bool
+	lastSchemaVer int
+	lastAborted   bool
+	lastAccessSeq uint64
+
+	sliders          map[string]*float64
+	toggles          map[string]*bool
+	inputs           map[string]*string
+	tabSelected      map[string]*int
+	stepsExpanded    map[string]bool
+	sortCol          map[string]int
+	sortAsc          map[string]bool
+	tableFilterCol   map[string]string
+	tableFilterVal   map[string]string
+	tableFilterInput map[string]*string
+	tableFilterOpen  map[string]bool
+	selectedRows     map[string]int
+	selectedRowRefs  map[string]DeepViewRowRef
+	copiedUntil      time.Time
 }
 
 func newDeepViewStore() *deepViewStore {
 	return &deepViewStore{
-		cards:  map[string]*deepViewCardState{},
-		images: map[string]*ui.Bitmap{},
+		cards:           map[string]*deepViewCardState{},
+		images:          map[string]*ui.Bitmap{},
+		migratedTurns:   map[string]bool{},
+		migratedStreams: map[string]model.GeneratedViewStreamMigration{},
+		abortedTurns:    map[string]bool{},
+		maxCards:        defaultMaxDeepViewCards,
+		nowFn:           time.Now,
 	}
 }
 
 func (s *deepViewStore) cardState(cardKey, src string) *deepViewCardState {
-	if s.cards == nil {
-		s.cards = map[string]*deepViewCardState{}
-	}
-	st := s.cards[cardKey]
-	if st == nil {
-		st = &deepViewCardState{
-			values:        map[string]deepui.Value{},
-			sliders:       map[string]*float64{},
-			toggles:       map[string]*bool{},
-			inputs:        map[string]*string{},
-			tabSelected:   map[string]*int{},
-			stepsExpanded: map[string]bool{},
-			sortCol:       map[string]int{},
-			sortAsc:       map[string]bool{},
-		}
-		s.cards[cardKey] = st
-	}
-	if st.src != src || st.doc == nil {
-		st.src = src
-		st.doc = deepui.Parse(src)
-		initEnv := st.doc.InitialEnv()
-		for k, v := range initEnv.Values {
-			if _, exists := st.values[k]; !exists {
-				st.values[k] = v
-			}
-		}
-	}
-	return st
+	return s.cardStateWithScope(cardKey, src, DeepViewCardScope{})
 }
 
 // setValue updates a bound input value for cardKey so reactive formulas
-// recompute on the next frame.
+// recompute on the next frame, marking the control as user-edited.
 func (s *deepViewStore) setValue(cardKey, inputID string, v deepui.Value) {
 	if s == nil || inputID == "" {
 		return
 	}
 	st := s.cards[cardKey]
 	if st == nil {
-		st = &deepViewCardState{
-			values:        map[string]deepui.Value{},
-			sliders:       map[string]*float64{},
-			toggles:       map[string]*bool{},
-			inputs:        map[string]*string{},
-			tabSelected:   map[string]*int{},
-			stepsExpanded: map[string]bool{},
-			sortCol:       map[string]int{},
-			sortAsc:       map[string]bool{},
-		}
+		st = newDeepViewCardState()
 		if s.cards == nil {
 			s.cards = map[string]*deepViewCardState{}
 		}
 		s.cards[cardKey] = st
 	}
-	st.values[inputID] = v
-	if ptr := st.sliders[inputID]; ptr != nil && v.Kind == deepui.ValNumber {
-		*ptr = v.Num
-	}
-	if ptr := st.toggles[inputID]; ptr != nil && v.Kind == deepui.ValBool {
-		*ptr = v.Bool
-	}
-	if ptr := st.inputs[inputID]; ptr != nil && v.Kind == deepui.ValString {
-		*ptr = v.Str
-	}
+	s.touchCard(st)
+	st.recordUserEdit(inputID, v)
 }
 
 func (s *deepViewStore) loadLocalBitmap(src string) *ui.Bitmap {
@@ -172,25 +173,48 @@ func dvTonesFor(colors palette) dvTones {
 // Dorothy's paper-and-brass palette. onFillDraft is called (never auto-send)
 // when the user clicks an Options button or Submit button.
 func renderDeepUICard(c *ui.Context, store *deepViewStore, cardKey, src string, streaming bool, colors palette, onFillDraft func(string)) {
+	var onPropose func(DeepViewDraftProposal)
+	if onFillDraft != nil {
+		onPropose = func(prop DeepViewDraftProposal) {
+			if strings.TrimSpace(prop.Text) != "" {
+				onFillDraft(prop.Text)
+			}
+		}
+	}
+	renderDeepUICardWithContext(c, store, cardKey, src, DeepViewCardScope{
+		Streaming: streaming,
+		FenceOpen: streaming,
+	}, colors, onPropose)
+}
+
+// renderDeepUICardWithContext renders a DeepUI card with full GV-02 turn/source
+// provenance, compatibility reconciliation, streaming action guards, and
+// draft-preserving proposals.
+func renderDeepUICardWithContext(c *ui.Context, store *deepViewStore, cardKey, src string, scope DeepViewCardScope, colors palette, onProposeDraft func(DeepViewDraftProposal)) {
 	if store == nil {
 		store = newDeepViewStore()
+	}
+	if canonical := scope.CanonicalCardKey(); canonical != "" {
+		cardKey = canonical
 	}
 	if cardKey == "" {
 		cardKey = "dv-card"
 	}
-	st := store.cardState(cardKey, src)
+	st := store.cardStateWithScope(cardKey, src, scope)
 	doc := st.doc
-	env := deepui.Env{Values: st.values, Lets: doc.Lets}
+	isStreaming := scope.Streaming
+	actionsDisabled := st.actionsDisabled(isStreaming)
 
-	// Root missing: streaming skeleton or quiet mono fallback.
-	if doc == nil || doc.Root == nil {
-		renderDeepCardFallback(c, cardKey, src, streaming, colors)
+	// Root missing or locally degraded: streaming skeleton or quiet mono fallback.
+	if st.degraded || doc == nil || doc.Root == nil {
+		renderDeepCardFallbackWithReason(c, cardKey, src, isStreaming, st.aborted, st.degradeReason, colors)
 		return
 	}
 
+	env := deepui.Env{Values: st.values, Lets: doc.Lets}
 	hasCopy := docHasTabularOrChart(doc.Root)
-	hasSideDetail := !streaming && store.onOpenSideDetail != nil
-	showHeader := strings.TrimSpace(doc.Title) != "" || hasCopy || hasSideDetail
+	hasSideDetail := store.onOpenSideDetail != nil
+	showHeader := strings.TrimSpace(doc.Title) != "" || hasCopy || hasSideDetail || isStreaming || st.aborted
 
 	ui.Column(c.Key(cardKey)).
 		FillWidth().
@@ -200,19 +224,22 @@ func renderDeepUICard(c *ui.Context, store *deepViewStore, cardKey, src string, 
 		Clip().
 		Children(func() {
 			if showHeader {
-				renderDeepCardHeader(c, store, st, cardKey, doc, env, hasCopy, hasSideDetail, colors)
+				renderDeepCardHeader(c, store, st, cardKey, doc, env, hasCopy, hasSideDetail, isStreaming, actionsDisabled, colors)
 			}
 			ui.Column(c.Key(cardKey + "-body")).
 				FillWidth().
 				Padding(12).
 				Gap(12).
 				Children(func() {
-					renderDeepNode(c, store, st, doc, doc.Root, env, cardKey+"/root", colors, onFillDraft)
+					if len(st.invalidated) > 0 {
+						renderDeepInvalidatedNotices(c, st, cardKey, actionsDisabled, colors, onProposeDraft)
+					}
+					renderDeepNode(c, store, st, doc, doc.Root, env, cardKey+"/root", "root", actionsDisabled, colors, onProposeDraft)
 				})
 		})
 }
 
-func renderDeepCardHeader(c *ui.Context, store *deepViewStore, st *deepViewCardState, cardKey string, doc *deepui.Doc, env deepui.Env, hasCopy, hasSideDetail bool, colors palette) {
+func renderDeepCardHeader(c *ui.Context, store *deepViewStore, st *deepViewCardState, cardKey string, doc *deepui.Doc, env deepui.Env, hasCopy, hasSideDetail, streaming, actionsDisabled bool, colors palette) {
 	ui.Row(c.Key(cardKey+"-head")).
 		FillWidth().
 		AlignItems(ui.Center).
@@ -233,15 +260,31 @@ func renderDeepCardHeader(c *ui.Context, store *deepViewStore, st *deepViewCardS
 			} else {
 				ui.Spacer(c)
 			}
+			if streaming {
+				renderDeepBadgeParts(c, "生成中", "accent", colors)
+			} else if st.aborted {
+				renderDeepBadgeParts(c, "已中断", "warn", colors)
+			}
 			if hasSideDetail {
-				if uiIconButton(c, cardKey+"-side-detail", "在侧边查看详情", iconArrowUpRight, iconBtnSmall, colors, false).Clicked() {
+				tooltip := "在侧边查看详情"
+				if actionsDisabled {
+					if st.aborted {
+						tooltip = "生成已中断，不可展开"
+					} else {
+						tooltip = "生成完成后可展开"
+					}
+				}
+				if uiIconButton(c, cardKey+"-side-detail", tooltip, iconArrowUpRight, iconBtnSmall, colors, actionsDisabled).Clicked() && !actionsDisabled {
 					detailTitle := title
 					if detailTitle == "" {
 						detailTitle = "卡片详情"
 					}
-					summary := strings.TrimSpace(st.src)
-					if len(summary) > 600 {
-						summary = truncateRunes(summary, 600)
+					summary := deepui.RedactSummary(st.src, 600)
+					if summary == "" {
+						summary = strings.TrimSpace(st.src)
+						if len(summary) > 600 {
+							summary = truncateRunes(summary, 600)
+						}
 					}
 					store.onOpenSideDetail(cardKey, detailTitle, summary)
 				}
@@ -266,7 +309,58 @@ func renderDeepCardHeader(c *ui.Context, store *deepViewStore, st *deepViewCardS
 		})
 }
 
+func renderDeepInvalidatedNotices(c *ui.Context, st *deepViewCardState, cardKey string, actionsDisabled bool, colors palette, onProposeDraft func(DeepViewDraftProposal)) {
+	ids := make([]string, 0, len(st.invalidated))
+	for id := range st.invalidated {
+		ids = append(ids, id)
+	}
+	sort.Strings(ids)
+	tones := dvTonesFor(colors)
+	for _, id := range ids {
+		inv := st.invalidated[id]
+		invID := id
+		invCopy := inv
+		ui.Column(c.Key(cardKey+"-inv-"+invID)).
+			FillWidth().
+			Background(tones.warnSoft).
+			Radius(8).
+			Padding(8, 10).
+			Gap(6).
+			Children(func() {
+				ui.Row(c).FillWidth().AlignItems(ui.Start).Gap(6).Children(func() {
+					ui.Icon(c, iconTriangleAlert).FontSize(13).TextColor(tones.warn).Shrink(0)
+					ui.Text(c, invCopy.Message).
+						FontSize(12).
+						LineHeight(1.45).
+						TextColor(colors.Text).
+						Grow(1).
+						MinWidth(0)
+				})
+				ui.Row(c).FillWidth().Justify(ui.End).Gap(6).Children(func() {
+					if !actionsDisabled && onProposeDraft != nil && strings.TrimSpace(invCopy.RecoverableDraft) != "" {
+						if uiButton(c, cardKey+"-inv-rec-"+invID, "恢复到草稿", nil, btnGhost, colors, false).Clicked() {
+							onProposeDraft(DeepViewDraftProposal{
+								Text:        invCopy.RecoverableDraft,
+								SourceLabel: "失效输入恢复",
+								CardKey:     cardKey,
+								Kind:        "recovery",
+							})
+							delete(st.invalidated, invID)
+						}
+					}
+					if uiButton(c, cardKey+"-inv-dismiss-"+invID, "忽略", nil, btnGhost, colors, false).Clicked() {
+						delete(st.invalidated, invID)
+					}
+				})
+			})
+	}
+}
+
 func renderDeepCardFallback(c *ui.Context, cardKey, src string, streaming bool, colors palette) {
+	renderDeepCardFallbackWithReason(c, cardKey, src, streaming, false, "", colors)
+}
+
+func renderDeepCardFallbackWithReason(c *ui.Context, cardKey, src string, streaming, aborted bool, reason string, colors palette) {
 	ui.Column(c.Key(cardKey + "-fallback")).
 		FillWidth().
 		Background(colors.Surface).
@@ -276,14 +370,26 @@ func renderDeepCardFallback(c *ui.Context, cardKey, src string, streaming bool, 
 		Gap(8).
 		Clip().
 		Children(func() {
-			if streaming {
+			if streaming && reason == "" {
 				ui.Box(c).FillWidth().Height(14).Radius(5).Background(colors.Surface2)
 				ui.Box(c).WidthPercent(72).Height(38).Radius(7).Background(colors.Surface2)
 				return
 			}
+			if strings.TrimSpace(reason) != "" || aborted {
+				notice := strings.TrimSpace(reason)
+				if notice == "" && aborted {
+					notice = "生成已中断，保留可读文本"
+				}
+				ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(6).Children(func() {
+					ui.Icon(c, iconInfo).FontSize(13).TextColor(colors.Text3).Shrink(0)
+					ui.Text(c, notice).FontSize(12).TextColor(colors.Text2).Grow(1).MinWidth(0)
+				})
+			}
 			preview := strings.TrimSpace(src)
 			if preview == "" {
 				preview = "（空视图）"
+			} else if utf8.RuneCountInString(preview) > 600 {
+				preview = truncateRunes(preview, 600) + fmt.Sprintf("\n…（已截断，共 %d 字节）", len(src))
 			}
 			ui.Column(c).
 				FillWidth().
@@ -300,7 +406,7 @@ func renderDeepCardFallback(c *ui.Context, cardKey, src string, streaming bool, 
 		})
 }
 
-func renderDeepNode(c *ui.Context, store *deepViewStore, st *deepViewCardState, doc *deepui.Doc, node *deepui.Node, env deepui.Env, pathKey string, colors palette, onFillDraft func(string)) {
+func renderDeepNode(c *ui.Context, store *deepViewStore, st *deepViewCardState, doc *deepui.Doc, node *deepui.Node, env deepui.Env, pathKey, relPath string, actionsDisabled bool, colors palette, onProposeDraft func(DeepViewDraftProposal)) {
 	if node == nil {
 		return
 	}
@@ -308,7 +414,7 @@ func renderDeepNode(c *ui.Context, store *deepViewStore, st *deepViewCardState, 
 	case deepui.TypeStack:
 		ui.Column(c.Key(pathKey)).FillWidth().Gap(10).Children(func() {
 			for i, child := range node.Children {
-				renderDeepNode(c, store, st, doc, child, env, fmt.Sprintf("%s/s%d", pathKey, i), colors, onFillDraft)
+				renderDeepNode(c, store, st, doc, child, env, fmt.Sprintf("%s/s%d", pathKey, i), fmt.Sprintf("%s/s%d", relPath, i), actionsDisabled, colors, onProposeDraft)
 			}
 		})
 
@@ -317,14 +423,15 @@ func renderDeepNode(c *ui.Context, store *deepViewStore, st *deepViewCardState, 
 			for i, child := range node.Children {
 				childNode := child
 				childKey := fmt.Sprintf("%s/r%d", pathKey, i)
+				childRel := fmt.Sprintf("%s/r%d", relPath, i)
 				ui.Column(c.Key(childKey+"-slot")).Grow(1).MinWidth(0).Children(func() {
-					renderDeepNode(c, store, st, doc, childNode, env, childKey, colors, onFillDraft)
+					renderDeepNode(c, store, st, doc, childNode, env, childKey, childRel, actionsDisabled, colors, onProposeDraft)
 				})
 			}
 		})
 
 	case deepui.TypeTabs:
-		renderDeepTabs(c, store, st, doc, node, env, pathKey, colors, onFillDraft)
+		renderDeepTabs(c, store, st, doc, node, env, pathKey, relPath, actionsDisabled, colors, onProposeDraft)
 
 	case deepui.TypeText:
 		renderDeepText(c, node, env, pathKey, colors)
@@ -342,13 +449,13 @@ func renderDeepNode(c *ui.Context, store *deepViewStore, st *deepViewCardState, 
 		renderDeepProgress(c, node, env, pathKey, colors)
 
 	case deepui.TypeTable:
-		renderDeepTable(c, st, node, env, pathKey, colors)
+		renderDeepTable(c, st, doc, node, env, pathKey, relPath, actionsDisabled, colors, onProposeDraft)
 
 	case deepui.TypeChart:
 		renderDeepChart(c, node, env, pathKey, colors)
 
 	case deepui.TypeSteps:
-		renderDeepSteps(c, st, node, env, pathKey, colors)
+		renderDeepSteps(c, st, doc, node, env, pathKey, relPath, colors)
 
 	case deepui.TypeSources:
 		renderDeepSources(c, node, pathKey, colors)
@@ -360,7 +467,7 @@ func renderDeepNode(c *ui.Context, store *deepViewStore, st *deepViewCardState, 
 		renderDeepFlow(c, node, env, pathKey, colors)
 
 	case deepui.TypeSlider:
-		renderDeepSlider(c, st, node, env, pathKey, colors)
+		renderDeepSlider(c, st, node, env, pathKey, relPath, colors)
 
 	case deepui.TypeNumber:
 		renderDeepNumber(c, st, node, env, pathKey, colors)
@@ -369,16 +476,16 @@ func renderDeepNode(c *ui.Context, store *deepViewStore, st *deepViewCardState, 
 		renderDeepChoice(c, st, node, env, pathKey, colors)
 
 	case deepui.TypeToggle:
-		renderDeepToggle(c, st, node, env, pathKey, colors)
+		renderDeepToggle(c, st, node, env, pathKey, relPath, colors)
 
 	case deepui.TypeInput:
-		renderDeepInput(c, st, node, env, pathKey, colors)
+		renderDeepInput(c, st, node, env, pathKey, relPath, colors)
 
 	case deepui.TypeOptions:
-		renderDeepOptions(c, node, pathKey, colors, onFillDraft)
+		renderDeepOptions(c, st, node, pathKey, actionsDisabled, colors, onProposeDraft)
 
 	case deepui.TypeSubmit:
-		renderDeepSubmit(c, doc, node, env, pathKey, colors, onFillDraft)
+		renderDeepSubmit(c, st, doc, node, env, pathKey, actionsDisabled, colors, onProposeDraft)
 
 	case deepui.TypePlaceholder:
 		renderDeepPlaceholder(c, node, pathKey, colors)
@@ -390,15 +497,16 @@ func renderDeepNode(c *ui.Context, store *deepViewStore, st *deepViewCardState, 
 
 // --- Layout ---
 
-func renderDeepTabs(c *ui.Context, store *deepViewStore, st *deepViewCardState, doc *deepui.Doc, node *deepui.Node, env deepui.Env, pathKey string, colors palette, onFillDraft func(string)) {
+func renderDeepTabs(c *ui.Context, store *deepViewStore, st *deepViewCardState, doc *deepui.Doc, node *deepui.Node, env deepui.Env, pathKey, relPath string, actionsDisabled bool, colors palette, onProposeDraft func(DeepViewDraftProposal)) {
 	if len(node.Children) == 0 {
 		return
 	}
-	selPtr := st.tabSelected[pathKey]
+	stateKey := stableNodeStateKey(doc, node, relPath)
+	selPtr := st.tabSelected[stateKey]
 	if selPtr == nil {
 		v := 0
 		selPtr = &v
-		st.tabSelected[pathKey] = selPtr
+		st.tabSelected[stateKey] = selPtr
 	}
 	if *selPtr < 0 || *selPtr >= len(node.Children) {
 		*selPtr = 0
@@ -420,7 +528,7 @@ func renderDeepTabs(c *ui.Context, store *deepViewStore, st *deepViewCardState, 
 		uiSegmentedControl(c, pathKey+"-seg", selPtr, labels, nil, colors)
 		idx := *selPtr
 		if idx >= 0 && idx < len(node.Children) {
-			renderDeepNode(c, store, st, doc, node.Children[idx], env, fmt.Sprintf("%s/t%d", pathKey, idx), colors, onFillDraft)
+			renderDeepNode(c, store, st, doc, node.Children[idx], env, fmt.Sprintf("%s/t%d", pathKey, idx), fmt.Sprintf("%s/t%d", relPath, idx), actionsDisabled, colors, onProposeDraft)
 		}
 	})
 }
@@ -807,12 +915,13 @@ func renderDeepProgress(c *ui.Context, node *deepui.Node, env deepui.Env, pathKe
 	})
 }
 
-func renderDeepSteps(c *ui.Context, st *deepViewCardState, node *deepui.Node, env deepui.Env, pathKey string, colors palette) {
+func renderDeepSteps(c *ui.Context, st *deepViewCardState, doc *deepui.Doc, node *deepui.Node, env deepui.Env, pathKey, relPath string, colors palette) {
 	items := node.StepItems
 	if len(items) == 0 {
 		return
 	}
-	collapsed := node.Collapsible && len(items) > 3 && !st.stepsExpanded[pathKey]
+	stateKey := stableNodeStateKey(doc, node, relPath)
+	collapsed := node.Collapsible && len(items) > 3 && !st.stepsExpanded[stateKey]
 	visibleCount := len(items)
 	if collapsed {
 		visibleCount = 3
@@ -901,7 +1010,7 @@ func renderDeepSteps(c *ui.Context, st *deepViewCardState, node *deepui.Node, en
 
 		if node.Collapsible && len(items) > 3 {
 			toggleLbl := fmt.Sprintf("展开全部 %d 步", len(items))
-			if st.stepsExpanded[pathKey] {
+			if st.stepsExpanded[stateKey] {
 				toggleLbl = "收起步骤"
 			}
 			btn := ui.ButtonBase(c.Key(pathKey + "-toggle")).
@@ -921,7 +1030,7 @@ func renderDeepSteps(c *ui.Context, st *deepViewCardState, node *deepui.Node, en
 				ui.Text(c, toggleLbl).FontSize(11.5).TextColor(fg).NoWrap()
 			})
 			if btn.Clicked() {
-				st.stepsExpanded[pathKey] = !st.stepsExpanded[pathKey]
+				st.stepsExpanded[stateKey] = !st.stepsExpanded[stateKey]
 			}
 		}
 	})
@@ -1030,25 +1139,23 @@ func renderDeepImage(c *ui.Context, store *deepViewStore, node *deepui.Node, env
 
 // --- Table ---
 
-func renderDeepTable(c *ui.Context, st *deepViewCardState, node *deepui.Node, env deepui.Env, pathKey string, colors palette) {
+func renderDeepTable(c *ui.Context, st *deepViewCardState, doc *deepui.Doc, node *deepui.Node, env deepui.Env, pathKey, relPath string, actionsDisabled bool, colors palette, onProposeDraft func(DeepViewDraftProposal)) {
 	cols := node.Columns
 	if len(cols) == 0 {
 		return
 	}
+	st.ensureMaps()
+	tableKey := stableNodeStateKey(doc, node, relPath)
 
 	// Build resolved row representations and track numeric alignment + bar maxima.
 	type resolvedCell struct {
-		val    deepui.Value
-		text   string
-		badge  *deepui.Node
-		num    float64
-		hasNum bool
-		spark  []float64
-	}
-
-	rowOrder := make([]int, len(node.Rows))
-	for i := range rowOrder {
-		rowOrder[i] = i
+		val     deepui.Value
+		text    string
+		badge   *deepui.Node
+		num     float64
+		hasNum  bool
+		unknown bool
+		spark   []float64
 	}
 
 	resolved := make([][]resolvedCell, len(node.Rows))
@@ -1063,20 +1170,35 @@ func renderDeepTable(c *ui.Context, st *deepViewCardState, node *deepui.Node, en
 		resolved[ri] = make([]resolvedCell, len(cols))
 		for ci := range cols {
 			if ci >= len(row) {
+				resolved[ri][ci] = resolvedCell{unknown: true, text: "未知"}
 				continue
 			}
 			cell := row[ci]
 			if cell.Badge != nil {
+				bt := resolveString(cell.Badge.Text, env)
 				resolved[ri][ci] = resolvedCell{
-					badge: cell.Badge,
-					text:  resolveString(cell.Badge.Text, env),
+					badge:   cell.Badge,
+					text:    bt,
+					unknown: strings.TrimSpace(bt) == "",
 				}
 				colAllNum[ci] = false
 				continue
 			}
-			v, _ := cell.Value.Resolve(env)
+			v, err := cell.Value.Resolve(env)
 			rc := resolvedCell{val: v}
+			if err != nil || v.Kind == deepui.ValNull {
+				rc.unknown = true
+				rc.text = "未知"
+				resolved[ri][ci] = rc
+				continue
+			}
 			if v.Kind == deepui.ValNumber {
+				if math.IsNaN(v.Num) || math.IsInf(v.Num, 0) {
+					rc.unknown = true
+					rc.text = "未知"
+					resolved[ri][ci] = rc
+					continue
+				}
 				rc.num = v.Num
 				rc.hasNum = true
 				colHasVal[ci] = true
@@ -1134,20 +1256,80 @@ func renderDeepTable(c *ui.Context, st *deepViewCardState, node *deepui.Node, en
 		tracks[ci] = ui.Fr(weight)
 	}
 
-	// Optional sorting.
-	sortCol, hasSort := st.sortCol[pathKey]
+	// Client-local column filter (zero model calls, zero queries).
+	filterColKey := strings.TrimSpace(st.tableFilterCol[tableKey])
+	rawFilterVal := st.tableFilterVal[tableKey]
+	filterVal := strings.TrimSpace(rawFilterVal)
+	filterColIdx := -1
+	if filterColKey != "" {
+		for ci, col := range cols {
+			if strings.EqualFold(col.Key, filterColKey) || strings.EqualFold(col.Label, filterColKey) {
+				filterColIdx = ci
+				break
+			}
+		}
+	}
+
+	matchesCell := func(rc resolvedCell, needle string) bool {
+		if needle == "" {
+			return true
+		}
+		lowerNeedle := strings.ToLower(needle)
+		if rc.unknown {
+			return lowerNeedle == "unknown" || needle == "未知"
+		}
+		return strings.Contains(strings.ToLower(strings.TrimSpace(rc.text)), lowerNeedle)
+	}
+
+	rowOrder := make([]int, 0, len(node.Rows))
+	for ri := range node.Rows {
+		if filterVal != "" {
+			if filterColIdx >= 0 {
+				if !matchesCell(resolved[ri][filterColIdx], filterVal) {
+					continue
+				}
+			} else {
+				matched := false
+				for ci := range cols {
+					if matchesCell(resolved[ri][ci], filterVal) {
+						matched = true
+						break
+					}
+				}
+				if !matched {
+					continue
+				}
+			}
+		}
+		rowOrder = append(rowOrder, ri)
+	}
+
+	// Optional client-local sorting (unknown cells always sort deterministically after known values).
+	sortCol, hasSort := st.sortCol[tableKey]
 	if !hasSort {
 		sortCol = -1
 	}
-	sortAsc := st.sortAsc[pathKey]
+	sortAsc := st.sortAsc[tableKey]
 	if node.Sortable && sortCol >= 0 && sortCol < len(cols) {
 		sort.SliceStable(rowOrder, func(a, b int) bool {
 			ca := resolved[rowOrder[a]][sortCol]
 			cb := resolved[rowOrder[b]][sortCol]
+			if ca.unknown != cb.unknown {
+				return !ca.unknown
+			}
+			if ca.unknown && cb.unknown {
+				return false
+			}
 			var less bool
 			if ca.hasNum && cb.hasNum {
+				if ca.num == cb.num {
+					return false
+				}
 				less = ca.num < cb.num
 			} else {
+				if ca.text == cb.text {
+					return false
+				}
 				less = ca.text < cb.text
 			}
 			if sortAsc {
@@ -1162,12 +1344,66 @@ func renderDeepTable(c *ui.Context, st *deepViewCardState, node *deepui.Node, en
 		hlSet[rIdx] = true
 	}
 
+	selRowIdx, hasSelRow := st.selectedRows[tableKey]
+	if hasSelRow && (selRowIdx < 0 || selRowIdx >= len(node.Rows)) {
+		delete(st.selectedRows, tableKey)
+		delete(st.selectedRowRefs, tableKey)
+		hasSelRow = false
+	}
+
 	caption := ""
 	if node.Caption.IsSet() {
 		caption = resolveString(node.Caption, env)
 	}
 
+	filterInputPtr := st.tableFilterInput[tableKey]
+	if filterInputPtr == nil {
+		v := rawFilterVal
+		filterInputPtr = &v
+		st.tableFilterInput[tableKey] = filterInputPtr
+	} else {
+		*filterInputPtr = rawFilterVal
+	}
+
 	ui.Column(c.Key(pathKey)).FillWidth().Gap(0).Children(func() {
+		// Compact local filter bar for sortable or actively filtered tables.
+		if node.Sortable || st.tableFilterOpen[tableKey] || filterVal != "" {
+			ui.Row(c.Key(pathKey+"-filter-bar")).
+				FillWidth().
+				AlignItems(ui.Center).
+				Gap(6).
+				Margin(0, 0, 6, 0).
+				Children(func() {
+					filterBox := ui.Row(c.Key(pathKey + "-filter-box")).
+						Grow(1).
+						MinWidth(0).
+						Height(26).
+						PaddingX(8).
+						Radius(7).
+						Background(colors.Canvas).
+						Border(1, colors.Line).
+						AlignItems(ui.Center)
+					filterBox.Children(func() {
+						in := ui.TextInputBase(c.Key(pathKey+"-filter-in"), filterInputPtr).
+							Grow(1).
+							Placeholder("本地筛选表格…").
+							FontSize(11.5).
+							TextColor(colors.Text)
+						in.Label("本地筛选表格")
+					})
+					if *filterInputPtr != rawFilterVal {
+						st.tableFilterVal[tableKey] = *filterInputPtr
+					}
+					if filterVal != "" {
+						if uiButton(c, pathKey+"-filter-clear", "清除筛选", nil, btnGhost, colors, false).Clicked() {
+							st.tableFilterVal[tableKey] = ""
+							st.tableFilterCol[tableKey] = ""
+							*filterInputPtr = ""
+						}
+					}
+				})
+		}
+
 		// Header row.
 		ui.Grid(c.Key(pathKey+"-hdr")).
 			FillWidth().
@@ -1205,10 +1441,10 @@ func renderDeepTable(c *ui.Context, st *deepViewCardState, node *deepui.Node, en
 						})
 						if btn.Clicked() {
 							if sortCol == colIdx {
-								st.sortAsc[pathKey] = !st.sortAsc[pathKey]
+								st.sortAsc[tableKey] = !st.sortAsc[tableKey]
 							} else {
-								st.sortCol[pathKey] = colIdx
-								st.sortAsc[pathKey] = true
+								st.sortCol[tableKey] = colIdx
+								st.sortAsc[tableKey] = true
 							}
 						}
 					} else {
@@ -1219,23 +1455,39 @@ func renderDeepTable(c *ui.Context, st *deepViewCardState, node *deepui.Node, en
 				}
 			})
 
-		// Data rows.
+		// Empty filtered state.
+		if len(rowOrder) == 0 && len(node.Rows) > 0 {
+			ui.Row(c.Key(pathKey+"-empty")).FillWidth().Padding(10, 4).Justify(ui.Center).Children(func() {
+				ui.Text(c, "当前筛选条件下无匹配记录").FontSize(12).TextColor(colors.Text3)
+			})
+		}
+
+		// Data rows (clickable for local row selection / quoting).
 		for displayIdx, origIdx := range rowOrder {
-			isHL := hlSet[origIdx]
+			rowOrigIdx := origIdx
+			isHL := hlSet[rowOrigIdx]
+			isSel := hasSelRow && selRowIdx == rowOrigIdx
 			isLast := displayIdx == len(rowOrder)-1
-			rowBox := ui.Box(c.Key(fmt.Sprintf("%s-r%d", pathKey, origIdx))).FillWidth()
-			if isHL {
-				rowBox.Background(colors.AccentSoft)
+			rowBtn := ui.ButtonBase(c.Key(fmt.Sprintf("%s-r%d", pathKey, rowOrigIdx))).
+				FillWidth().
+				Cursor(ui.CursorPointer).
+				Transition(uiColorTransition)
+			if isSel {
+				rowBtn.Background(colors.AccentSoft)
+			} else if isHL {
+				rowBtn.Background(colors.AccentSoft)
+			} else if rowBtn.Hovered() {
+				rowBtn.Background(colors.Hover)
 			}
 			if !isLast {
-				rowBox.BorderWidth(0, 0, 1, 0).BorderColor(colors.Line)
+				rowBtn.BorderWidth(0, 0, 1, 0).BorderColor(colors.Line)
 			}
 			leftPad := float32(4)
-			if isHL {
+			if isHL || isSel {
 				leftPad = 8
 			}
-			rowBox.Children(func() {
-				if isHL {
+			rowBtn.Children(func() {
+				if isHL || isSel {
 					ui.Box(c).Absolute().Left(0).Top(0).Bottom(0).Width(2).Background(colors.Accent)
 				}
 				ui.Grid(c).
@@ -1246,7 +1498,7 @@ func renderDeepTable(c *ui.Context, st *deepViewCardState, node *deepui.Node, en
 					AlignItems(ui.Center).
 					Children(func() {
 						for ci, col := range cols {
-							rc := resolved[origIdx][ci]
+							rc := resolved[rowOrigIdx][ci]
 							fmtKind := strings.ToLower(strings.TrimSpace(col.Format))
 							align := ui.Start
 							if colNumeric[ci] {
@@ -1277,10 +1529,14 @@ func renderDeepTable(c *ui.Context, st *deepViewCardState, node *deepui.Node, en
 										drawMiniSparkline(p, r, vals, colors.Accent)
 									})
 								default:
+									fg := colors.Text
+									if rc.unknown {
+										fg = colors.Text3
+									}
 									txt := ui.Text(c, rc.text).
 										FontSize(12.5).
 										LineHeight(1.35).
-										TextColor(colors.Text).
+										TextColor(fg).
 										FontFeatures("tnum")
 									if colNumeric[ci] {
 										txt.NoWrap()
@@ -1290,6 +1546,85 @@ func renderDeepTable(c *ui.Context, st *deepViewCardState, node *deepui.Node, en
 						}
 					})
 			})
+			if rowBtn.Clicked() {
+				if isSel {
+					delete(st.selectedRows, tableKey)
+					delete(st.selectedRowRefs, tableKey)
+				} else {
+					st.selectedRows[tableKey] = rowOrigIdx
+					cellsMap := make(map[string]string, len(cols))
+					parts := make([]string, 0, len(cols))
+					for ci, col := range cols {
+						key := strings.TrimSpace(col.Key)
+						if key == "" {
+							key = fmt.Sprintf("c%d", ci)
+						}
+						lbl := strings.TrimSpace(col.Label)
+						if lbl == "" {
+							lbl = key
+						}
+						txt := resolved[rowOrigIdx][ci].text
+						cellsMap[key] = txt
+						parts = append(parts, fmt.Sprintf("%s=%s", lbl, txt))
+					}
+					rowID := fmt.Sprintf("row-%d", rowOrigIdx)
+					if len(cols) > 0 && !resolved[rowOrigIdx][0].unknown && strings.TrimSpace(resolved[rowOrigIdx][0].text) != "" {
+						rowID = strings.TrimSpace(resolved[rowOrigIdx][0].text)
+					}
+					var srcCopy *model.GeneratedViewSourceKey
+					if st.sourceKey != nil {
+						cp := *st.sourceKey
+						srcCopy = &cp
+					}
+					st.selectedRowRefs[tableKey] = DeepViewRowRef{
+						CardKey:   st.cardKey,
+						SourceKey: srcCopy,
+						TableID:   tableKey,
+						RowIndex:  rowOrigIdx,
+						RowID:     rowID,
+						Summary:   strings.Join(parts, " · "),
+						Cells:     cellsMap,
+					}
+				}
+			}
+		}
+
+		if selRef, ok := st.selectedRowRefs[tableKey]; ok {
+			refCopy := selRef
+			ui.Row(c.Key(pathKey+"-row-ref-bar")).
+				FillWidth().
+				AlignItems(ui.Center).
+				Justify(ui.SpaceBetween).
+				Gap(8).
+				Margin(6, 0, 0, 0).
+				Padding(6, 8).
+				Radius(8).
+				Background(colors.Canvas).
+				Children(func() {
+					ui.Text(c, "已选中："+refCopy.RowID).
+						FontSize(11.5).
+						TextColor(colors.Text2).
+						Grow(1).
+						MinWidth(0).
+						MaxLines(1).
+						Ellipsis("…")
+					ui.Row(c).AlignItems(ui.Center).Gap(6).Shrink(0).Children(func() {
+						if onProposeDraft != nil {
+							if uiButton(c, pathKey+"-quote-row", "引用到草稿", nil, btnGhost, colors, actionsDisabled).Clicked() && !actionsDisabled {
+								onProposeDraft(DeepViewDraftProposal{
+									Text:        refCopy.FormatDraftQuote(),
+									SourceLabel: "表格行引用",
+									CardKey:     st.cardKey,
+									Kind:        "row_ref",
+								})
+							}
+						}
+						if uiButton(c, pathKey+"-clear-row", "取消选择", nil, btnGhost, colors, false).Clicked() {
+							delete(st.selectedRows, tableKey)
+							delete(st.selectedRowRefs, tableKey)
+						}
+					})
+				})
 		}
 
 		if caption != "" {
@@ -1300,7 +1635,7 @@ func renderDeepTable(c *ui.Context, st *deepViewCardState, node *deepui.Node, en
 
 // --- Interactive controls ---
 
-func renderDeepSlider(c *ui.Context, st *deepViewCardState, node *deepui.Node, env deepui.Env, pathKey string, colors palette) {
+func renderDeepSlider(c *ui.Context, st *deepViewCardState, node *deepui.Node, env deepui.Env, pathKey, relPath string, colors palette) {
 	minVal := resolveFloat(node.Min, env, 0)
 	maxVal := resolveFloat(node.Max, env, 100)
 	if maxVal <= minVal {
@@ -1309,17 +1644,23 @@ func renderDeepSlider(c *ui.Context, st *deepViewCardState, node *deepui.Node, e
 	stepVal := resolveFloat(node.Step, env, 0)
 
 	cur := resolveFloat(node.Value, env, minVal)
-	if v, ok := st.values[node.ID]; ok && v.Kind == deepui.ValNumber {
-		cur = v.Num
+	if node.ID != "" {
+		if v, ok := st.values[node.ID]; ok && v.Kind == deepui.ValNumber {
+			cur = v.Num
+		}
 	}
 	cur = max(minVal, min(maxVal, cur))
 
-	ptr := st.sliders[node.ID]
+	ptrKey := node.ID
+	if ptrKey == "" {
+		ptrKey = "anon:" + relPath
+	}
+	ptr := st.sliders[ptrKey]
 	if ptr == nil {
 		v := cur
 		ptr = &v
-		st.sliders[node.ID] = ptr
-	} else {
+		st.sliders[ptrKey] = ptr
+	} else if node.ID != "" {
 		*ptr = cur
 	}
 
@@ -1374,7 +1715,7 @@ func renderDeepSlider(c *ui.Context, st *deepViewCardState, node *deepui.Node, e
 					*ptr = next
 				}
 				if node.ID != "" {
-					st.values[node.ID] = deepui.NumberValue(next)
+					st.recordUserEdit(node.ID, deepui.NumberValue(next))
 				}
 			}
 		})
@@ -1458,7 +1799,7 @@ func renderDeepNumber(c *ui.Context, st *deepViewCardState, node *deepui.Node, e
 					ui.Icon(c, iconMinus).FontSize(12).TextColor(colors.Text2)
 				})
 				if decBtn.Clicked() && !decDisabled && node.ID != "" {
-					st.values[node.ID] = deepui.NumberValue(clampNum(cur - stepVal))
+					st.recordUserEdit(node.ID, deepui.NumberValue(clampNum(cur-stepVal)))
 				}
 
 				incBtn := ui.ButtonBase(c.Key(pathKey + "-inc")).
@@ -1476,7 +1817,7 @@ func renderDeepNumber(c *ui.Context, st *deepViewCardState, node *deepui.Node, e
 					ui.Icon(c, iconPlus).FontSize(12).TextColor(colors.Text2)
 				})
 				if incBtn.Clicked() && !incDisabled && node.ID != "" {
-					st.values[node.ID] = deepui.NumberValue(clampNum(cur + stepVal))
+					st.recordUserEdit(node.ID, deepui.NumberValue(clampNum(cur+stepVal)))
 				}
 			})
 	})
@@ -1546,9 +1887,9 @@ func renderDeepChoice(c *ui.Context, st *deepViewCardState, node *deepui.Node, e
 						if !found {
 							next = append(next, ov)
 						}
-						st.values[node.ID] = deepui.ListValue(next...)
+						st.recordUserEdit(node.ID, deepui.ListValue(next...))
 					} else {
-						st.values[node.ID] = ov
+						st.recordUserEdit(node.ID, ov)
 					}
 				}
 			}
@@ -1556,21 +1897,30 @@ func renderDeepChoice(c *ui.Context, st *deepViewCardState, node *deepui.Node, e
 	})
 }
 
-func renderDeepToggle(c *ui.Context, st *deepViewCardState, node *deepui.Node, env deepui.Env, pathKey string, colors palette) {
+func renderDeepToggle(c *ui.Context, st *deepViewCardState, node *deepui.Node, env deepui.Env, pathKey, relPath string, colors palette) {
 	cur := false
-	if v, ok := st.values[node.ID]; ok && v.Kind == deepui.ValBool {
-		cur = v.Bool
+	if node.ID != "" {
+		if v, ok := st.values[node.ID]; ok && v.Kind == deepui.ValBool {
+			cur = v.Bool
+		} else if node.Value.IsSet() {
+			rv, _ := node.Value.Resolve(env)
+			cur = rv.Kind == deepui.ValBool && rv.Bool
+		}
 	} else if node.Value.IsSet() {
 		rv, _ := node.Value.Resolve(env)
 		cur = rv.Kind == deepui.ValBool && rv.Bool
 	}
 
-	ptr := st.toggles[node.ID]
+	ptrKey := node.ID
+	if ptrKey == "" {
+		ptrKey = "anon:" + relPath
+	}
+	ptr := st.toggles[ptrKey]
 	if ptr == nil {
 		v := cur
 		ptr = &v
-		st.toggles[node.ID] = ptr
-	} else {
+		st.toggles[ptrKey] = ptr
+	} else if node.ID != "" {
 		*ptr = cur
 	}
 
@@ -1593,7 +1943,7 @@ func renderDeepToggle(c *ui.Context, st *deepViewCardState, node *deepui.Node, e
 				if lblBtn.Clicked() {
 					*ptr = !*ptr
 					if node.ID != "" {
-						st.values[node.ID] = deepui.BoolValue(*ptr)
+						st.recordUserEdit(node.ID, deepui.BoolValue(*ptr))
 					}
 				}
 			}
@@ -1603,26 +1953,34 @@ func renderDeepToggle(c *ui.Context, st *deepViewCardState, node *deepui.Node, e
 			}
 			if sw.Changed() || (node.ID != "" && *ptr != cur) {
 				if node.ID != "" {
-					st.values[node.ID] = deepui.BoolValue(*ptr)
+					st.recordUserEdit(node.ID, deepui.BoolValue(*ptr))
 				}
 			}
 		})
 }
 
-func renderDeepInput(c *ui.Context, st *deepViewCardState, node *deepui.Node, env deepui.Env, pathKey string, colors palette) {
+func renderDeepInput(c *ui.Context, st *deepViewCardState, node *deepui.Node, env deepui.Env, pathKey, relPath string, colors palette) {
 	cur := ""
-	if v, ok := st.values[node.ID]; ok {
-		cur = v.String()
+	if node.ID != "" {
+		if v, ok := st.values[node.ID]; ok {
+			cur = v.String()
+		} else if node.Value.IsSet() {
+			cur = resolveString(node.Value, env)
+		}
 	} else if node.Value.IsSet() {
 		cur = resolveString(node.Value, env)
 	}
 
-	ptr := st.inputs[node.ID]
+	ptrKey := node.ID
+	if ptrKey == "" {
+		ptrKey = "anon:" + relPath
+	}
+	ptr := st.inputs[ptrKey]
 	if ptr == nil {
 		v := cur
 		ptr = &v
-		st.inputs[node.ID] = ptr
-	} else {
+		st.inputs[ptrKey] = ptr
+	} else if node.ID != "" {
 		*ptr = cur
 	}
 
@@ -1687,12 +2045,12 @@ func renderDeepInput(c *ui.Context, st *deepViewCardState, node *deepui.Node, en
 			*ptr = string(runes[:node.MaxLength])
 		}
 		if node.ID != "" && *ptr != cur {
-			st.values[node.ID] = deepui.StringValue(*ptr)
+			st.recordUserEdit(node.ID, deepui.StringValue(*ptr))
 		}
 	})
 }
 
-func renderDeepOptions(c *ui.Context, node *deepui.Node, pathKey string, colors palette, onFillDraft func(string)) {
+func renderDeepOptions(c *ui.Context, st *deepViewCardState, node *deepui.Node, pathKey string, actionsDisabled bool, colors palette, onProposeDraft func(DeepViewDraftProposal)) {
 	if len(node.Options) == 0 {
 		return
 	}
@@ -1705,44 +2063,60 @@ func renderDeepOptions(c *ui.Context, node *deepui.Node, pathKey string, colors 
 				Radius(8).
 				Center().
 				Cursor(ui.CursorPointer).
+				Disabled(actionsDisabled).
 				Transition(uiColorTransition)
 			if o.Description != "" {
 				btn.Tooltip(o.Description)
+			} else if actionsDisabled {
+				btn.Tooltip("生成完成后可选择")
 			}
 			border := colors.LineStrong
 			fg := colors.Text
-			if btn.Hovered() || btn.Pressed() {
+			if actionsDisabled {
+				border = colors.Line
+				fg = colors.Text3
+			} else if btn.Hovered() || btn.Pressed() {
 				border = colors.Accent
 				fg = colors.Accent
 			}
 			btn.Background(colors.Surface).Border(1, border).Children(func() {
 				ui.Text(c, o.Label).FontSize(12.5).TextColor(fg).NoWrap()
 			})
-			if btn.Clicked() && onFillDraft != nil {
+			if !actionsDisabled && btn.Clicked() && onProposeDraft != nil {
 				draft := strings.TrimSpace(o.Label)
 				if draft == "" {
 					draft = strings.TrimSpace(o.Description)
 				}
 				if draft != "" {
-					onFillDraft(draft)
+					onProposeDraft(DeepViewDraftProposal{
+						Text:        draft,
+						SourceLabel: "卡片选项",
+						CardKey:     st.cardKey,
+						Kind:        "option",
+					})
 				}
 			}
 		}
 	})
 }
 
-func renderDeepSubmit(c *ui.Context, doc *deepui.Doc, node *deepui.Node, env deepui.Env, pathKey string, colors palette, onFillDraft func(string)) {
+func renderDeepSubmit(c *ui.Context, st *deepViewCardState, doc *deepui.Doc, node *deepui.Node, env deepui.Env, pathKey string, actionsDisabled bool, colors palette, onProposeDraft func(DeepViewDraftProposal)) {
 	label := strings.TrimSpace(node.Label)
 	if label == "" {
 		label = "填入输入框"
 	}
 	ui.Row(c.Key(pathKey)).FillWidth().Justify(ui.End).Children(func() {
-		if uiButton(c, pathKey+"-btn", label, nil, btnPrimary, colors, false).Clicked() && onFillDraft != nil {
+		if uiButton(c, pathKey+"-btn", label, nil, btnPrimary, colors, actionsDisabled).Clicked() && !actionsDisabled && onProposeDraft != nil {
 			summary := formatDeepViewSummary(doc, env)
 			if summary == "" {
 				summary = label
 			}
-			onFillDraft(summary)
+			onProposeDraft(DeepViewDraftProposal{
+				Text:        summary,
+				SourceLabel: "表单汇总",
+				CardKey:     st.cardKey,
+				Kind:        "submit",
+			})
 		}
 	})
 }
