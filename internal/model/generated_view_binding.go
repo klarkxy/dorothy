@@ -120,6 +120,11 @@ type VerifiedExecutionEvidence struct {
 	AvailableFields []string                    `json:"available_fields"`
 	Rows            []map[string]ProjectedValue `json:"rows,omitempty"`
 	Metrics         map[string]ProjectedValue   `json:"metrics,omitempty"`
+	StatusFilter    string                      `json:"status_filter,omitempty"`
+	WindowDays      int                         `json:"window_days,omitempty"`
+	TimeField       string                      `json:"time_field,omitempty"`
+	GroupBy         string                      `json:"group_by,omitempty"`
+	UnknownLabel    string                      `json:"unknown_label,omitempty"`
 }
 
 // ViewBindingVerifier is the Core-side verification interface consumed when
@@ -277,6 +282,11 @@ func EvaluateViewBinding(req ViewBindingRequest, verifier ViewBindingVerifier, n
 			ResultStepID:      ev.StepID,
 			AllowedFields:     slices.Clone(approved),
 			Refreshable:       true,
+			StatusFilter:      strings.TrimSpace(ev.StatusFilter),
+			WindowDays:        ev.WindowDays,
+			TimeField:         strings.TrimSpace(ev.TimeField),
+			GroupBy:           strings.TrimSpace(ev.GroupBy),
+			UnknownLabel:      strings.TrimSpace(ev.UnknownLabel),
 		},
 		Coverage:       cov,
 		Objects:        slices.Clone(ev.Objects),

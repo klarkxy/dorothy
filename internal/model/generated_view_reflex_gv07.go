@@ -440,11 +440,13 @@ type GeneratedViewReflexDiscoveryItem struct {
 	GrantExpiresAt          *time.Time        `json:"grant_expires_at,omitempty"`
 	SourceDefinitionID      string            `json:"source_definition_id,omitempty"`
 	LinkedPinIDs            []string          `json:"linked_pin_ids,omitempty"`
-	HasPinnedEntry          bool              `json:"has_pinned_entry"`
-	OrphanFromPins          bool              `json:"orphan_from_pins"`
-	LatestConfirmedRun      *ReflexRuleRun    `json:"latest_confirmed_run,omitempty"`
-	ManageableInScheduleApp bool              `json:"manageable_in_schedule_app"`
-	ReadOnlyResultView      bool              `json:"read_only_result_view"`
+	HasPinnedEntry          bool                `json:"has_pinned_entry"`
+	OrphanFromPins          bool                `json:"orphan_from_pins"`
+	LatestConfirmedRun      *ReflexRuleRun      `json:"latest_confirmed_run,omitempty"`
+	LatestAttemptStatus     ReflexRuleRunStatus `json:"latest_attempt_status,omitempty"`
+	LatestAttemptReason     string              `json:"latest_attempt_reason,omitempty"`
+	ManageableInScheduleApp bool                `json:"manageable_in_schedule_app"`
+	ReadOnlyResultView      bool                `json:"read_only_result_view"`
 }
 
 // GeneratedViewReflexDiscoveryResponse is returned by view.reflex.discover.

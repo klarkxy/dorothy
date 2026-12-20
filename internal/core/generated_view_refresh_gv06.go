@@ -594,6 +594,11 @@ func (e *Engine) RefreshGeneratedView(
 			AvailableFields: slices.Clone(normRecipe.AllowedFields),
 			Rows:            projected.Rows,
 			Metrics:         projected.Metrics,
+			StatusFilter:    normRecipe.StatusFilter,
+			WindowDays:      normRecipe.WindowDays,
+			TimeField:       normRecipe.TimeField,
+			GroupBy:         normRecipe.GroupBy,
+			UnknownLabel:    normRecipe.UnknownLabel,
 		}
 		bindReq := model.ViewBindingRequest{
 			SourceExecutionID: tempRes.RunID,

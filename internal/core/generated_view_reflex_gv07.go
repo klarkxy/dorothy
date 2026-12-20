@@ -96,7 +96,10 @@ func (e *Engine) ProposeGeneratedViewReflexCandidate(
 		}
 	}
 
-	groupBy := firstNonEmpty(req.GroupBy, src.Recipe.GroupBy, "failure_reason")
+	groupBy := firstNonEmpty(req.GroupBy, src.Recipe.GroupBy)
+	if groupBy == "" && strings.EqualFold(strings.TrimSpace(src.Recipe.StatusFilter), "failed") {
+		groupBy = "failure_reason"
+	}
 	unknownLabel := firstNonEmpty(req.UnknownLabel, src.Recipe.UnknownLabel, "未知")
 	recipient := strings.TrimSpace(req.Recipient)
 
@@ -399,11 +402,18 @@ func (e *Engine) EnableGeneratedViewReflex(
 				Message: fmt.Sprintf("grant %q permits writes; GV-07 view reflex requires a read-only + notify-only grant", verified.ID),
 			}
 		}
-		if strings.TrimSpace(verified.Workspace) == "" && len(verified.AllowedWorkspaces) == 0 {
+		if len(verified.AllowedActions) != 1 || verified.AllowedActions[0] != model.ActionTaskList {
 			return model.GeneratedViewReflexEnableResponse{}, &ActionExecError{
 				Status:  http.StatusForbidden,
 				Code:    "grant_too_broad",
-				Message: fmt.Sprintf("grant %q has unrestricted workspace scope; GV-07 requires an explicit project-scoped grant", verified.ID),
+				Message: fmt.Sprintf("grant %q allowed_actions must be strictly [%s] for GV-07 view reflex", verified.ID, model.ActionTaskList),
+			}
+		}
+		if !grantStrictlyScopedToWorkspace(verified, cand.Scope.Workspace) {
+			return model.GeneratedViewReflexEnableResponse{}, &ActionExecError{
+				Status:  http.StatusForbidden,
+				Code:    "grant_too_broad",
+				Message: fmt.Sprintf("grant %q must be strictly scoped to single workspace %q for GV-07 view reflex", verified.ID, cand.Scope.Workspace),
 			}
 		}
 		grant = verified
@@ -458,9 +468,11 @@ func (e *Engine) EnableGeneratedViewReflex(
 		DefinitionID:      sourceDefID,
 		SourceExecutionID: sourceExecID,
 		WorkspaceID:       cand.Scope.Workspace,
+		Recipe:            extractRecipeSummaryFromCandidate(cand),
 		SourcePinned:      pinned,
 	}
-	review := buildGV07ReviewDiff(cand, liveDigest, srcMeta, nil, nil, grant.ExpiresAt)
+	includedFilters := extractExplicitFiltersFromCandidate(cand)
+	review := buildGV07ReviewDiff(cand, liveDigest, srcMeta, includedFilters, nil, grant.ExpiresAt)
 
 	return model.GeneratedViewReflexEnableResponse{
 		Rule:               enabledRule,
@@ -566,17 +578,18 @@ func (e *Engine) DiscoverGeneratedViewReflexRules(
 		}
 
 		var latestConfirmed *model.ReflexRuleRun
+		var latestAttemptStatus model.ReflexRuleRunStatus
+		var latestAttemptReason string
 		if runs, runErr := e.store.ListReflexRuleRuns(r.ID); runErr == nil && len(runs) > 0 {
+			last := runs[len(runs)-1]
+			latestAttemptStatus = last.Status
+			latestAttemptReason = last.Reason
 			for i := len(runs) - 1; i >= 0; i-- {
 				if runs[i].Status == model.ReflexRuleRunSucceeded {
 					cp := runs[i]
 					latestConfirmed = &cp
 					break
 				}
-			}
-			if latestConfirmed == nil {
-				cp := runs[len(runs)-1]
-				latestConfirmed = &cp
 			}
 		}
 
@@ -593,6 +606,8 @@ func (e *Engine) DiscoverGeneratedViewReflexRules(
 			HasPinnedEntry:          hasPin,
 			OrphanFromPins:          !hasPin,
 			LatestConfirmedRun:      latestConfirmed,
+			LatestAttemptStatus:     latestAttemptStatus,
+			LatestAttemptReason:     latestAttemptReason,
 			ManageableInScheduleApp: true,
 			ReadOnlyResultView:      true,
 		})
