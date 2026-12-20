@@ -736,10 +736,14 @@ func (e *Engine) ListReflexRules(caller model.CallerIdentity, includeAll bool) (
 }
 
 func (e *Engine) EnableReflexRule(caller model.CallerIdentity, ruleID string, req model.ReflexRuleEnableRequest) (model.ReflexRule, *ActionExecError) {
+	return e.enableReflexRuleWithAction(caller, "reflex.enable", ruleID, req)
+}
+
+func (e *Engine) enableReflexRuleWithAction(caller model.CallerIdentity, actionName, ruleID string, req model.ReflexRuleEnableRequest) (model.ReflexRule, *ActionExecError) {
 	if err := e.ensureRunning(); err != nil {
 		return model.ReflexRule{}, &ActionExecError{Status: http.StatusServiceUnavailable, Code: "engine_unavailable", Message: err.Error()}
 	}
-	if authErr := e.requireReflexOwner(caller, "reflex.enable"); authErr != nil {
+	if authErr := e.requireReflexOwner(caller, actionName); authErr != nil {
 		return model.ReflexRule{}, authErr
 	}
 
@@ -823,7 +827,7 @@ func (e *Engine) EnableReflexRule(caller model.CallerIdentity, ruleID string, re
 }
 
 func (e *Engine) ResumeReflexRule(caller model.CallerIdentity, ruleID, reason string) (model.ReflexRule, *ActionExecError) {
-	return e.EnableReflexRule(caller, ruleID, model.ReflexRuleEnableRequest{Reason: firstNonEmpty(reason, "resumed")})
+	return e.enableReflexRuleWithAction(caller, "reflex.resume", ruleID, model.ReflexRuleEnableRequest{Reason: firstNonEmpty(reason, "resumed")})
 }
 
 func (e *Engine) UpdateReflexRule(caller model.CallerIdentity, ruleID string, req model.ReflexRuleUpdateRequest) (model.ReflexRule, *ActionExecError) {

@@ -392,7 +392,7 @@ func (s *State) BuildSystemAppProjection() SystemAppProjection {
 		}
 		if resp, err := ab.InvokeAction(ctx, reader, model.ActionInvokeRequest{Action: model.ActionReminderTriggers}); err == nil {
 			var fetchedTrigs []model.ReminderTrigger
-			if decodeInto(resp.Data, &fetchedTrigs) && len(fetchedTrigs) > 0 {
+			if decodeInto(resp.Data, &fetchedTrigs) {
 				out.Triggers = fetchedTrigs
 			}
 		}
