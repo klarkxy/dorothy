@@ -34,14 +34,16 @@ type WaitTicketManager struct {
 	modelUnavailable atomic.Bool
 	inFlight         map[string]context.CancelFunc
 	doneByTicket     map[string]chan struct{}
+	retryNotBefore   map[string]time.Time
 	wg               sync.WaitGroup
 }
 
 func newWaitTicketManager() *WaitTicketManager {
 	return &WaitTicketManager{
-		autoResume:   true,
-		inFlight:     make(map[string]context.CancelFunc),
-		doneByTicket: make(map[string]chan struct{}),
+		autoResume:     true,
+		inFlight:       make(map[string]context.CancelFunc),
+		doneByTicket:   make(map[string]chan struct{}),
+		retryNotBefore: make(map[string]time.Time),
 	}
 }
 
@@ -108,6 +110,44 @@ func (m *WaitTicketManager) doneChan(ticketID string) <-chan struct{} {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	return m.doneByTicket[ticketID]
+}
+
+func (m *WaitTicketManager) isInFlight(ticketID string) bool {
+	if m == nil {
+		return false
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	_, ok := m.inFlight[ticketID]
+	return ok
+}
+
+func (m *WaitTicketManager) setRetryNotBefore(ticketID string, next time.Time) {
+	if m == nil || strings.TrimSpace(ticketID) == "" {
+		return
+	}
+	m.mu.Lock()
+	if m.retryNotBefore == nil {
+		m.retryNotBefore = make(map[string]time.Time)
+	}
+	if next.IsZero() {
+		delete(m.retryNotBefore, ticketID)
+	} else {
+		m.retryNotBefore[ticketID] = next
+	}
+	m.mu.Unlock()
+}
+
+func (m *WaitTicketManager) canRetryAt(ticketID string, now time.Time) bool {
+	if m == nil {
+		return true
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if next, ok := m.retryNotBefore[ticketID]; ok && now.Before(next) {
+		return false
+	}
+	return true
 }
 
 // Close cancels all in-flight wait-ticket resume goroutines and prevents new ones.
@@ -339,7 +379,8 @@ func (e *Engine) cancelWaitTicketsForOwner(taskID, segmentID, reason string) {
 
 // CheckDueWaitTickets scans open wait tickets against now (using Core's
 // controllable clock), closes any expired tickets with single-winner timeout
-// arbitration, and triggers timeout wakeups when configured.
+// arbitration, triggers timeout wakeups when configured, and retries any
+// previously reverted pending resumes whose segment is now eligible.
 func (e *Engine) CheckDueWaitTickets(ctx context.Context, now time.Time) ([]model.WaitTicket, error) {
 	if e == nil || e.store == nil {
 		return nil, nil
@@ -351,7 +392,7 @@ func (e *Engine) CheckDueWaitTickets(ctx context.Context, now time.Time) ([]mode
 		now = e.now()
 	}
 	expired, err := e.store.ExpireDueWaitTicketsAtomic(now)
-	if err != nil || len(expired) == 0 {
+	if err != nil {
 		return expired, err
 	}
 	for _, t := range expired {
@@ -360,8 +401,63 @@ func (e *Engine) CheckDueWaitTickets(ctx context.Context, now time.Time) ([]mode
 			e.dispatchWaitTicketWakeup(t)
 		}
 	}
-	e.emitStatusChanged()
+	if len(expired) > 0 {
+		e.emitStatusChanged()
+	}
+	e.dispatchEligiblePendingWaitResumes(now)
 	return expired, nil
+}
+
+func (e *Engine) dispatchEligiblePendingWaitResumes(now time.Time) {
+	if e == nil || e.store == nil || !e.waitTicketMgr().isAutoResume() || e.isShuttingDown() {
+		return
+	}
+	tickets, err := e.store.ListWaitTickets(model.WaitTicketFilter{
+		Statuses: []model.WaitTicketStatus{model.WaitTicketStatusFulfilled, model.WaitTicketStatusTimedOut},
+	})
+	if err != nil || len(tickets) == 0 {
+		return
+	}
+	mgr := e.waitTicketMgr()
+	for _, t := range tickets {
+		if t.ResumeStatus != model.WaitResumePending || t.WakeupCount != 1 {
+			continue
+		}
+		if mgr.isInFlight(t.TicketID) || !mgr.canRetryAt(t.TicketID, now) {
+			continue
+		}
+		if node, _, rErr := e.resolveActiveWaitTargetSegment(t); rErr == nil {
+			if node.Status == model.SegmentStatusPaused {
+				continue
+			}
+		}
+		e.dispatchWaitTicketWakeup(t)
+	}
+}
+
+func (e *Engine) resumePendingWaitTicketsForSegment(segmentID string) {
+	if e == nil || e.store == nil || !e.waitTicketMgr().isAutoResume() || e.isShuttingDown() {
+		return
+	}
+	segID := strings.TrimSpace(segmentID)
+	if segID == "" {
+		return
+	}
+	tickets, err := e.store.ListWaitTickets(model.WaitTicketFilter{
+		SegmentID: segID,
+		Statuses:  []model.WaitTicketStatus{model.WaitTicketStatusFulfilled, model.WaitTicketStatusTimedOut},
+	})
+	if err != nil || len(tickets) == 0 {
+		return
+	}
+	mgr := e.waitTicketMgr()
+	for _, t := range tickets {
+		if t.ResumeStatus != model.WaitResumePending || t.WakeupCount != 1 {
+			continue
+		}
+		mgr.setRetryNotBefore(t.TicketID, time.Time{})
+		e.dispatchWaitTicketWakeup(t)
+	}
 }
 
 func (e *Engine) checkDueWaitTickets(ctx context.Context, now time.Time) {
@@ -500,6 +596,18 @@ func (e *Engine) ResumeWaitTicket(ctx context.Context, ticketID string) (model.W
 		}, nil
 	}
 
+	// Verify caller context BEFORE claiming the ticket in bbolt so a cancelled or
+	// timed-out caller ctx never transitions pending_judgment/pending into in_progress
+	// or mistakenly marks the responsibility skipped.
+	if err := ctx.Err(); err != nil {
+		return model.WaitTicketResumeResult{Ticket: ticket}, err
+	}
+
+	prevResumeStatus := ticket.ResumeStatus
+	if prevResumeStatus != model.WaitResumePendingJudgment {
+		prevResumeStatus = model.WaitResumePending
+	}
+
 	// Atomically claim the single resume execution in bbolt (CAS).
 	claimedTicket, claimed, err := e.store.ClaimWaitTicketResumeAtomic(ticket.TicketID, ticket.WakeupID)
 	if err != nil {
@@ -513,14 +621,25 @@ func (e *Engine) ResumeWaitTicket(ctx context.Context, ticketID string) (model.W
 	}
 	ticket = claimedTicket
 
-	// Re-check shutdown vs cancel helper on error paths.
+	// Re-check shutdown, authoritative ticket/waiter cancellation, model unavailability,
+	// or transient/caller error on failure paths. Caller-side ctx cancellation NEVER
+	// drops responsibility (reverts to prevResumeStatus instead of skipped).
 	revertOrPark := func(runErr error) (model.WaitTicketResumeResult, error) {
 		if e.isShuttingDown() {
-			reverted, _ := e.store.RevertWaitTicketResumeToPendingAtomic(ticket.TicketID, false)
+			reverted, _ := e.store.RevertWaitTicketResumeAtomic(ticket.TicketID, prevResumeStatus)
 			return model.WaitTicketResumeResult{Ticket: reverted, SkippedReason: "engine_shutting_down"}, runErr
 		}
 		if latest, ok, _ := e.store.GetWaitTicket(ticket.TicketID); ok && (latest.Status == model.WaitTicketStatusCancelled || latest.ResumeStatus == model.WaitResumeSkipped) {
+			e.syncWaitTicketTaskCache(latest.TaskID)
 			return model.WaitTicketResumeResult{Ticket: latest, SkippedReason: "cancelled_during_resume"}, nil
+		}
+		if errors.Is(runErr, storage.ErrSegmentSealed) {
+			// Explicitly sealed without a rotated successor: stop retrying permanently.
+			if _, hasSucc, _ := e.store.FindRotatedSuccessorSegment(firstNonEmptyString(ticket.ResumeSegmentID, ticket.SegmentID)); !hasSucc {
+				skipped, _ := e.store.RevertWaitTicketResumeAtomic(ticket.TicketID, model.WaitResumeSkipped)
+				e.syncWaitTicketTaskCache(skipped.TaskID)
+				return model.WaitTicketResumeResult{Ticket: skipped, SkippedReason: "segment_sealed"}, nil
+			}
 		}
 		if isWaitModelUnavailableError(runErr) {
 			reasonCode := "model_unavailable"
@@ -543,21 +662,38 @@ func (e *Engine) ResumeWaitTicket(ctx context.Context, ticketID string) (model.W
 				ResumeMethod:          "pending_judgment",
 			}, nil
 		}
-		reverted, _ := e.store.RevertWaitTicketResumeToPendingAtomic(ticket.TicketID, errors.Is(runErr, context.Canceled))
+		// Transient failure or caller-ctx cancel: preserve responsibility by reverting
+		// to prevResumeStatus (pending / pending_judgment), NEVER permanently skipped.
+		reverted, _ := e.store.RevertWaitTicketResumeAtomic(ticket.TicketID, prevResumeStatus)
+		if !errors.Is(runErr, context.Canceled) && !errors.Is(runErr, context.DeadlineExceeded) {
+			e.waitTicketMgr().setRetryNotBefore(ticket.TicketID, e.now().Add(time.Second))
+		}
 		return model.WaitTicketResumeResult{Ticket: reverted}, runErr
 	}
 
 	// Acquire a background slot through P3-02 ConcurrencyManager.
 	// Per D146/D163, wait-ticket wakeups are non-human callbacks and NEVER preempt foreground.
 	cfg := e.getConfig()
-	targetSegID := strings.TrimSpace(ticket.SegmentID)
-	node, br, rErr := e.store.ResolveSegmentOrRef(targetSegID)
+	node, br, rotatedToSucc, rErr := e.resolveActiveWaitTargetSegmentWithFlag(ticket)
 	if rErr != nil {
 		return revertOrPark(rErr)
 	}
 	if node.Status == model.SegmentStatusCancelled {
-		reverted, _ := e.store.RevertWaitTicketResumeToPendingAtomic(ticket.TicketID, true)
-		return model.WaitTicketResumeResult{Ticket: reverted, SkippedReason: "segment_cancelled"}, nil
+		skipped, _ := e.store.RevertWaitTicketResumeAtomic(ticket.TicketID, model.WaitResumeSkipped)
+		e.syncWaitTicketTaskCache(skipped.TaskID)
+		return model.WaitTicketResumeResult{Ticket: skipped, SkippedReason: "segment_cancelled"}, nil
+	}
+	if node.Status == model.SegmentStatusSealed {
+		skipped, _ := e.store.RevertWaitTicketResumeAtomic(ticket.TicketID, model.WaitResumeSkipped)
+		e.syncWaitTicketTaskCache(skipped.TaskID)
+		return model.WaitTicketResumeResult{Ticket: skipped, SkippedReason: "segment_sealed"}, nil
+	}
+	if rotatedToSucc {
+		ticket.ResumeSegmentID = node.SegmentID
+		if ticket.ResumeMethod == "" {
+			ticket.ResumeMethod = "checkpoint_rotate"
+		}
+		_ = e.store.UpdateWaitTicketResumeTargetAtomic(ticket.TicketID, node.SegmentID, ticket.ResumeMethod)
 	}
 
 	harness := firstNonEmptyHarness(ticket.Harness, node.ActualHarness, node.Harness, cfg.Harness.Kind)
@@ -598,6 +734,9 @@ func (e *Engine) ResumeWaitTicket(ctx context.Context, ticketID string) (model.W
 	// on original segment -> core-checkpoint rotation fallback (V3-03, V2-64).
 	resumeSegID := node.SegmentID
 	resumeMethod := "live_segment"
+	if rotatedToSucc && ticket.ResumeMethod != "" {
+		resumeMethod = ticket.ResumeMethod
+	}
 
 	hasLiveSlot := false
 	e.slotsMu.RLock()
@@ -688,6 +827,7 @@ func (e *Engine) ResumeWaitTicket(ctx context.Context, ticketID string) (model.W
 	}
 
 	releaseReason = ReleaseReasonSuccess
+	e.waitTicketMgr().setRetryNotBefore(ticket.TicketID, time.Time{})
 	e.syncWaitTicketTaskCache(completed.TaskID)
 	e.emitStatusChanged()
 
@@ -950,6 +1090,28 @@ func (e *Engine) isShuttingDown() bool {
 		return true
 	}
 	return runCtx != nil && runCtx.Err() != nil
+}
+
+func (e *Engine) resolveActiveWaitTargetSegment(ticket model.WaitTicket) (model.SegmentNode, model.BranchRefState, error) {
+	node, br, _, err := e.resolveActiveWaitTargetSegmentWithFlag(ticket)
+	return node, br, err
+}
+
+func (e *Engine) resolveActiveWaitTargetSegmentWithFlag(ticket model.WaitTicket) (model.SegmentNode, model.BranchRefState, bool, error) {
+	targetSegID := firstNonEmptyString(ticket.ResumeSegmentID, ticket.SegmentID)
+	node, br, err := e.store.ResolveSegmentOrRef(targetSegID)
+	if err != nil {
+		return model.SegmentNode{}, model.BranchRefState{}, false, err
+	}
+	if node.Status == model.SegmentStatusSealed {
+		if succ, ok, sErr := e.store.FindRotatedSuccessorSegment(node.SegmentID); sErr == nil && ok {
+			if succBr, brOK, _ := e.store.GetBranch(succ.Ref); brOK {
+				br = succBr
+			}
+			return succ, br, true, nil
+		}
+	}
+	return node, br, false, nil
 }
 
 func (e *Engine) syncWaitTicketTaskCache(taskID string) {

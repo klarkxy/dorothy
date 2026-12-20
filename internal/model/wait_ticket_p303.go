@@ -54,7 +54,21 @@ const (
 	WaitTargetCustom        WaitTargetKind = "custom"
 )
 
-// NormalizeWaitTargetKind canonicalizes target kinds, defaulting empty values to external_check.
+const (
+	waitTargetKeyExplicitPrefix = "explicit:"
+	waitTargetKeyTypedPrefix    = "typed:"
+)
+
+func escapeWaitTargetKind(kind string) string {
+	s := strings.ToLower(strings.TrimSpace(kind))
+	s = strings.ReplaceAll(s, "%", "%25")
+	s = strings.ReplaceAll(s, ":", "%3A")
+	return s
+}
+
+// NormalizeWaitTargetKind canonicalizes target kinds, defaulting empty values to
+// external_check and escaping separator characters on custom kinds so distinct
+// (kind, ref) pairs cannot collide in CanonicalWaitTargetKey.
 func NormalizeWaitTargetKind(k WaitTargetKind) WaitTargetKind {
 	switch WaitTargetKind(strings.ToLower(strings.TrimSpace(string(k)))) {
 	case "", WaitTargetExternalCheck:
@@ -66,21 +80,26 @@ func NormalizeWaitTargetKind(k WaitTargetKind) WaitTargetKind {
 	case WaitTargetCustom:
 		return WaitTargetCustom
 	default:
-		return WaitTargetKind(strings.ToLower(strings.TrimSpace(string(k))))
+		return WaitTargetKind(escapeWaitTargetKind(string(k)))
 	}
 }
 
-// CanonicalWaitTargetKey constructs the stable correlation key used to pair
-// early results that arrive before wait registration completes.
+// CanonicalWaitTargetKey constructs an injective, idempotent correlation key
+// used to pair early results that arrive before wait registration completes.
+// Explicit keys use a separate namespace ("explicit:") from typed (kind, ref)
+// keys ("typed:<escaped-kind>:<ref>") so distinct wait targets never collide.
 func CanonicalWaitTargetKey(kind WaitTargetKind, targetRef, explicitKey string) string {
 	if k := strings.TrimSpace(explicitKey); k != "" {
-		return k
+		if strings.HasPrefix(k, waitTargetKeyExplicitPrefix) || strings.HasPrefix(k, waitTargetKeyTypedPrefix) {
+			return k
+		}
+		return waitTargetKeyExplicitPrefix + k
 	}
 	ref := strings.TrimSpace(targetRef)
 	if ref == "" {
 		return ""
 	}
-	return string(NormalizeWaitTargetKind(kind)) + ":" + ref
+	return waitTargetKeyTypedPrefix + escapeWaitTargetKind(string(NormalizeWaitTargetKind(kind))) + ":" + ref
 }
 
 // WaitOutcomeKind identifies the single authoritative winner of competition
