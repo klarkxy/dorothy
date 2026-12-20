@@ -454,6 +454,9 @@ func (s *CollabValidationSession) RunTimelineCollabTurn(ctx context.Context, req
 	}
 
 	afterObs := s.observer.Metrics()
+	// Derived invariant check (V4-03): any non-nil Timecode without ExactTimecodeVerified
+	// would represent an unverified / guessed timecode.
+	guessedTimecode := obsRes.Timecode != nil && !obsRes.ExactTimecodeVerified
 	return &TimelineCollabTurnResult{
 		RequestID:             frozen.RequestID,
 		Frozen:                frozen,
@@ -463,7 +466,7 @@ func (s *CollabValidationSession) RunTimelineCollabTurn(ctx context.Context, req
 		ApplyResult:           applyRes,
 		ExactTimecodeVerified: obsRes.ExactTimecodeVerified,
 		MotionAudioVerified:   obsRes.MotionAudioVerified,
-		GuessedTimecode:       false,
+		GuessedTimecode:       guessedTimecode,
 		VisualPositionOnly:    obsRes.VisualPositionOnly,
 		ScreenshotTaken:       obsRes.Screenshot != nil,
 		LimitationNote:        obsRes.LimitationNote,

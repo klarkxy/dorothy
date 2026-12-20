@@ -1166,3 +1166,191 @@ func TestP403_V403_ConcurrentInteractionsAndTimelineScopedWriteGuard(t *testing.
 		t.Fatalf("unexpected captures or polling during concurrent operations: %+v", tel)
 	}
 }
+
+// TestP403_V403_FrozenTargetNoLiveFallbackAndAnchorInvalidation verifies all
+// fail-closed anti-drift guarantees:
+//  1. Scrubbing playhead or switching clip after FreezeTargetForRequest NEVER drifts
+//     to the newly selected clip/playhead on ReadFrozenSegment or ObserveTimeline.
+//  2. TimecodeTool fails closed on un-refocused scrub drift or view/origin/object mismatch.
+//  3. Missing/malformed frozen anchors or selections fail closed (never falling back to live state).
+//  4. WritingSamplePage.InvalidateAnchor fails closed on both ReadFrozenSegment and ApplyProposal.
+func TestP403_V403_FrozenTargetNoLiveFallbackAndAnchorInvalidation(t *testing.T) {
+	session, _, proj := newP403TestSession(t)
+
+	writing, _, err := MountWritingSamplePage(session.Sidebar(), session.TSBridge(), proj, WritingSampleOptions{
+		Mode:               CollabModeWritable,
+		WriteCapability:    WriteCapScopedRevisionPatch,
+		EnableAppContext:   true,
+		AuthorizedForWrite: true,
+	})
+	if err != nil {
+		t.Fatalf("MountWritingSamplePage: %v", err)
+	}
+	session.AttachWriting(writing)
+
+	timeline, _, err := MountTimelineSamplePage(session.Sidebar(), session.TSBridge(), proj, TimelineSampleOptions{
+		Mode:               CollabModeWritable,
+		WriteCapability:    WriteCapScopedRevisionPatch,
+		EnableAppContext:   true,
+		EnableTimecodeTool: true,
+		AuthorizedForWrite: true,
+	})
+	if err != nil {
+		t.Fatalf("MountTimelineSamplePage: %v", err)
+	}
+	session.AttachTimeline(timeline, true)
+
+	// 1. Timeline scrub + clip switch AFTER FreezeTargetForRequest must preserve frozen clip-03 @ 19250ms (zero drift!).
+	if _, err := session.Sidebar().SwitchApp(timeline.AppID(), proj, false); err != nil {
+		t.Fatalf("SwitchApp timeline: %v", err)
+	}
+	if _, err := timeline.SelectClip("clip-03", 19250); err != nil {
+		t.Fatalf("SelectClip clip-03: %v", err)
+	}
+	timeline.FocusComposer()
+
+	tlRes, err := session.RunTimelineCollabTurn(context.Background(), TimelineCollabTurnRequest{
+		RequestID:             "req-p403-tl-no-scrub-drift",
+		MessageText:           "看看这个片段和前后镜头",
+		Agent:                 AgentCapabilities{SupportsVision: false},
+		IncludeVisualPosition: false,
+		ReadNeighborClips:     true,
+		AfterFreezeBeforeObserve: func() {
+			// Scrub and switch live selection to clip-01 AFTER freeze!
+			timeline.ScrubPlayhead(1500)
+			_, _ = timeline.SelectClip("clip-01", 1500)
+		},
+	})
+	if err != nil {
+		t.Fatalf("RunTimelineCollabTurn no-scrub-drift: %v", err)
+	}
+	if !tlRes.ExactTimecodeVerified || tlRes.ObserveResult.Timecode == nil ||
+		tlRes.ObserveResult.Timecode.ClipID != "clip-03" || tlRes.ObserveResult.Timecode.PlayheadMS != 19250 {
+		t.Fatalf("frozen timeline timecode drifted after scrub/clip switch: %+v", tlRes.ObserveResult)
+	}
+	if tlRes.NeighborSummary == nil || tlRes.NeighborSummary.SelectedClip.ClipID != "clip-03" ||
+		tlRes.NeighborSummary.PlayheadMS != 19250 ||
+		tlRes.NeighborSummary.PrevClip == nil || tlRes.NeighborSummary.PrevClip.ClipID != "clip-02" ||
+		tlRes.NeighborSummary.NextClip == nil || tlRes.NeighborSummary.NextClip.ClipID != "clip-04" {
+		t.Fatalf("frozen timeline neighbor summary drifted after scrub/clip switch: %+v", tlRes.NeighborSummary)
+	}
+
+	// 2. TimecodeTool fails closed on scrub drift and mismatched view/origin/object.
+	if _, err := timeline.SelectClip("clip-02", 11200); err != nil {
+		t.Fatalf("SelectClip clip-02: %v", err)
+	}
+	toolFn := timeline.TimecodeTool()
+	if _, err := toolFn(context.Background(), TimecodeQueryRequest{
+		ViewID:   "wrong-view",
+		Origin:   timeline.Origin(),
+		ObjectID: timeline.ProjectID(),
+	}); !errors.Is(err, ErrViewChannelRevoked) {
+		t.Fatalf("expected ErrViewChannelRevoked for wrong viewID, got %v", err)
+	}
+	if _, err := toolFn(context.Background(), TimecodeQueryRequest{
+		ViewID:   timeline.ViewID(),
+		Origin:   "https://evil.example",
+		ObjectID: timeline.ProjectID(),
+	}); !errors.Is(err, ErrViewOriginMismatch) {
+		t.Fatalf("expected ErrViewOriginMismatch for wrong origin, got %v", err)
+	}
+	// Scrubbing playhead without re-pinning selection must cause TimecodeTool to fail closed!
+	timeline.ScrubPlayhead(25000)
+	if _, err := toolFn(context.Background(), TimecodeQueryRequest{
+		ViewID:   timeline.ViewID(),
+		Origin:   timeline.Origin(),
+		ObjectID: timeline.ProjectID(),
+	}); !errors.Is(err, ErrTimelineTimecodeUnavailable) {
+		t.Fatalf("expected ErrTimelineTimecodeUnavailable on un-refocused scrub drift, got %v", err)
+	}
+
+	// 3. Empty/malformed frozen anchors and selections fail closed (zero live-state fallback).
+	if resp, err := writing.handleContextQuery(context.Background(), ContextQueryRequest{
+		Kind:      ContextQuerySelection,
+		Object:    "doc:essay-a",
+		Revision:  "15",
+		Selection: "",
+	}); err != nil || resp.Status != "stale" {
+		t.Fatalf("expected writing ContextQuerySelection with empty Selection to fail closed with stale, got %+v err=%v", resp, err)
+	}
+	if resp, err := writing.handleContextQuery(context.Background(), ContextQueryRequest{
+		Kind:      ContextQuerySelection,
+		Object:    "",
+		Revision:  "15",
+		Selection: "para-2",
+	}); err != nil || resp.Status != "stale" {
+		t.Fatalf("expected writing ContextQuerySelection with empty Object to fail closed with stale, got %+v err=%v", resp, err)
+	}
+	if rec, err := writing.ApplyScopedPatch(context.Background(), CollabPatchRequest{
+		ViewID:           writing.ViewID(),
+		NavEpoch:         writing.navEpoch,
+		Origin:           writing.Origin(),
+		ObjectID:         "doc:essay-a",
+		ExpectedRevision: "15",
+		AnchorID:         "",
+		ProposedText:     "不应回退到实时选区",
+	}); err != nil || rec.Applied || rec.ConflictReason != ConflictAnchorInvalidated {
+		t.Fatalf("expected writing ApplyScopedPatch with empty AnchorID to fail closed with ConflictAnchorInvalidated, got %+v err=%v", rec, err)
+	}
+
+	for _, badSel := range []string{"", "not-a-clip", `{"playhead_ms":1000}`} {
+		if resp, err := timeline.handleContextQuery(context.Background(), ContextQueryRequest{
+			Kind:      ContextQuerySelection,
+			Object:    timeline.ProjectID(),
+			Revision:  "3",
+			Selection: badSel,
+		}); err != nil || resp.Status != "stale" {
+			t.Fatalf("expected timeline ContextQuerySelection(%q) to fail closed with stale, got %+v err=%v", badSel, resp, err)
+		}
+		if rec, err := timeline.ApplyScopedPatch(context.Background(), CollabPatchRequest{
+			ViewID:           timeline.ViewID(),
+			NavEpoch:         timeline.navEpoch,
+			Origin:           timeline.Origin(),
+			ObjectID:         timeline.ProjectID(),
+			ExpectedRevision: "3",
+			AnchorID:         badSel,
+			ProposedText:     "不应回退到实时片段",
+		}); err != nil || rec.Applied || rec.ConflictReason != ConflictAnchorInvalidated {
+			t.Fatalf("expected timeline ApplyScopedPatch(%q) to fail closed with ConflictAnchorInvalidated, got %+v err=%v", badSel, rec, err)
+		}
+	}
+
+	// 4. WritingSamplePage.InvalidateAnchor fails closed on both ApplyProposal and ReadFrozenSegment, preserving draft.
+	if _, err := session.Sidebar().SwitchApp(writing.AppID(), proj, false); err != nil {
+		t.Fatalf("SwitchApp writing: %v", err)
+	}
+	origText, origRev, _ := writing.ParagraphText("doc:essay-a", "para-2")
+	if _, err := writing.SelectParagraphRange("para-2", 0, 0); err != nil {
+		t.Fatalf("SelectParagraphRange: %v", err)
+	}
+	writing.FocusComposer()
+
+	invApplyRes, err := session.RunWritingCollabTurn(context.Background(), WritingCollabTurnRequest{
+		RequestID:           "req-p403-anchor-invalidated",
+		MessageText:         "精简这一段",
+		RequestWriteBack:    true,
+		Target:              writing,
+		KeepFrozenAfterTurn: true,
+		AfterReadBeforeApply: func() {
+			writing.InvalidateAnchor("doc:essay-a")
+		},
+		ProposeFn: func(string) string { return "节点已失效后的写入尝试" },
+	})
+	if err != nil {
+		t.Fatalf("RunWritingCollabTurn anchor invalidated: %v", err)
+	}
+	defer session.AppContext().ReleaseRequest(invApplyRes.RequestID)
+
+	if invApplyRes.ApplyResult.Status != CollabStatusConflict || invApplyRes.ApplyResult.ConflictReason != ConflictAnchorInvalidated || !invApplyRes.ApplyResult.DraftPreserved {
+		t.Fatalf("expected ConflictAnchorInvalidated with DraftPreserved, got %+v", invApplyRes.ApplyResult)
+	}
+	if afterTxt, afterRev, _ := writing.ParagraphText("doc:essay-a", "para-2"); afterTxt != origText || afterRev != origRev {
+		t.Fatalf("draft mutated after anchor invalidation: text=%q rev=%s", afterTxt, afterRev)
+	}
+	if _, err := session.AppContext().ReadFrozenSegment(context.Background(), invApplyRes.RequestID, ReadSegmentOptions{
+		Caller:      ContextCallerMainTurn,
+		NeedExcerpt: true,
+	}); !errors.Is(err, ErrAppContextStale) {
+		t.Fatalf("expected ErrAppContextStale reading frozen segment after anchor invalidation, got %v", err)
+	}
+}
