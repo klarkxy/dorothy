@@ -90,11 +90,17 @@ func RenderKanbanDocument(cards []KanbanCard, selectedTaskID string, filterDraft
   .reason { font-size: 12px; margin-top: 6px; padding: 6px 8px; border-radius: 7px; background: %s; color: %s; }
   .actions { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 8px; }
   .kb-input { width: 100%%; box-sizing: border-box; margin-top: 7px; padding: 5px 8px; font: inherit; font-size: 12px; border-radius: 6px; border: 1px solid %s; background: transparent; color: inherit; }
+  .kb-feedback { display: none; margin: 0 0 10px 0; padding: 7px 10px; border-radius: 8px; font-size: 12px; border: 1px solid %s; background: %s; color: %s; }
+  .kb-feedback.visible { display: block; }
+  .kb-feedback.err { background: %s; color: %s; border-color: %s; }
+  .kb-detail { margin: 0 0 10px 0; padding: 8px 10px; border-radius: 8px; font: 11.5px/1.45 ui-monospace, SFMono-Regular, Consolas, monospace; border: 1px solid %s; background: %s; color: %s; white-space: pre-wrap; word-break: break-word; max-height: 220px; overflow: auto; }
   button.act { font: inherit; font-size: 11.5px; padding: 3px 9px; border-radius: 6px; border: 1px solid %s; background: transparent; color: inherit; cursor: pointer; }
   button.act:hover { border-color: %s; color: %s; }
 </style>
 </head>
 <body data-offline="true" data-view-id="%s" data-nav-epoch="%d" data-origin="%s">
+<div id="kb-feedback" class="kb-feedback" role="status" aria-live="polite"></div>
+<pre id="kb-detail" class="kb-detail" hidden></pre>
 <div id="doro-app-root">%s</div>
 <script>
 (function(){
@@ -111,6 +117,42 @@ func RenderKanbanDocument(cards []KanbanCard, selectedTaskID string, filterDraft
     takeover_segment: true,
     pause_segment: true
   };
+  var feedbackEl = document.getElementById('kb-feedback');
+  var detailEl = document.getElementById('kb-detail');
+  function showFeedback(text, isErr) {
+    if (!feedbackEl) return;
+    feedbackEl.textContent = text || '';
+    feedbackEl.className = text ? (isErr ? 'kb-feedback visible err' : 'kb-feedback visible') : 'kb-feedback';
+  }
+  function formatDetail(action, data) {
+    if (!data || typeof data !== 'object') return '';
+    if (action === 'inspect' && data.task) {
+      var lines = ['任务详情 · ' + (data.task.id || '') + ' (' + (data.task.status || '') + ' v' + (data.task.version || 0) + ')'];
+      if (data.task.title) lines.push('标题: ' + data.task.title);
+      if (data.task.progress_note) lines.push('进展: ' + data.task.progress_note);
+      if (data.task.failure_reason) lines.push('失败原因: ' + data.task.failure_reason);
+      var atts = Array.isArray(data.attempts) ? data.attempts : [];
+      lines.push('尝试记录: ' + atts.length + ' 次');
+      for (var i = 0; i < atts.length; i++) {
+        lines.push('  #' + (i + 1) + ' ' + (atts[i].attempt_id || '') + ' [' + (atts[i].status || '') + '] ' + (atts[i].harness || '') + '/' + (atts[i].model || ''));
+      }
+      var stale = Array.isArray(data.stale_receipts) ? data.stale_receipts : [];
+      if (stale.length) lines.push('已拒绝过期回执: ' + stale.length + ' 条');
+      return lines.join('\n');
+    }
+    if ((action === 'view_segment' || action === 'inspect_segment') && data.segment) {
+      var segLines = ['任务段 · ' + (data.segment.segment_id || '') + ' (' + (data.segment.status || '') + ', ctrl=' + (data.segment.controller || '') + ' v' + (data.segment.control_version || 0) + ')'];
+      if (data.handoff && data.handoff.summary) segLines.push('交接摘要: ' + data.handoff.summary);
+      var msgs = Array.isArray(data.messages) ? data.messages : [];
+      segLines.push('消息数: ' + msgs.length);
+      var start = msgs.length > 6 ? msgs.length - 6 : 0;
+      for (var m = start; m < msgs.length; m++) {
+        segLines.push('  [' + (msgs[m].speaker || '') + '] ' + (msgs[m].text || ''));
+      }
+      return segLines.join('\n');
+    }
+    return '';
+  }
   // In-place live refresh hook called by KanbanApp / SidebarManager so Core
   // events never wipe active card text input, focus, caret, or scrollY.
   window.__dorothySystemApplyUpdate = function(nextBodyHTML, nextBoot) {
@@ -167,6 +209,7 @@ func RenderKanbanDocument(cards []KanbanCard, selectedTaskID string, filterDraft
     if (window.mygo && typeof window.mygo.call === 'function') {
       return window.mygo.call('dorothyKanban.Dispatch', JSON.stringify(payload));
     }
+    return Promise.reject(new Error('kanban host bridge unavailable'));
   };
   document.addEventListener('click', function(ev) {
     var btn = ev.target && ev.target.closest ? ev.target.closest('button[data-kanban-action]') : null;
@@ -181,6 +224,7 @@ func RenderKanbanDocument(cards []KanbanCard, selectedTaskID string, filterDraft
         input.setAttribute('aria-invalid', 'true');
         input.focus();
       }
+      showFeedback('请先在卡片输入框中填写内容。', true);
       return;
     }
     var ds = document.body ? document.body.dataset : {};
@@ -193,15 +237,41 @@ func RenderKanbanDocument(cards []KanbanCard, selectedTaskID string, filterDraft
       expected_version: Number(btn.getAttribute('data-task-version') || '0') || undefined,
       expected_control_version: Number(btn.getAttribute('data-control-version') || '0') || undefined
     };
-    if (text && textConsumed[action]) {
+    var usedText = Boolean(text && textConsumed[action]);
+    if (usedText) {
       payload.text = text;
     }
-    var res = window.__dorothyKanbanDispatch(payload);
-    if (input && text && textConsumed[action]) {
-      input.value = '';
-      input.removeAttribute('aria-invalid');
-    }
-    return res;
+    btn.disabled = true;
+    Promise.resolve(window.__dorothyKanbanDispatch(payload)).then(function(raw) {
+      btn.disabled = false;
+      var parsed = raw;
+      if (typeof raw === 'string') {
+        try { parsed = JSON.parse(raw); } catch (e) { parsed = { ok: true, data: raw }; }
+      }
+      if (parsed && parsed.ok === false) {
+        showFeedback('操作未完成：' + (parsed.error || '请求被拒绝'), true);
+        return;
+      }
+      if (input && usedText) {
+        input.value = '';
+        input.removeAttribute('aria-invalid');
+      }
+      var data = parsed && typeof parsed === 'object' && ('data' in parsed) ? parsed.data : parsed;
+      var detail = formatDetail(action, data);
+      if (detailEl) {
+        if (detail) {
+          detailEl.textContent = detail;
+          detailEl.hidden = false;
+        } else if (action !== 'select') {
+          detailEl.hidden = true;
+        }
+      }
+      showFeedback('已完成操作：' + action + (taskId ? ' (' + taskId + ')' : ''), false);
+    }).catch(function(err) {
+      btn.disabled = false;
+      var msg = (err && err.message) ? err.message : String(err || '未知错误');
+      showFeedback('操作失败：' + msg, true);
+    });
   });
 })();
 </script>
@@ -219,6 +289,9 @@ func RenderKanbanDocument(cards []KanbanCard, selectedTaskID string, filterDraft
 		muted,
 		warnBg, warnFg,
 		border,
+		border, cardBg, fg,
+		dangerBg, dangerFg, dangerFg,
+		border, cardBg, fg,
 		border,
 		accent, accent,
 		html.EscapeString(viewID),

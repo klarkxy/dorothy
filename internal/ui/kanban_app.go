@@ -1235,22 +1235,9 @@ func (k *KanbanApp) syncFactsFromCore(ctx context.Context, pushDOM bool) ([]Kanb
 		}
 	}
 
-	// 3. Enrich each task with its ordered attempts, pending ops, and stale receipts via task.attempts.
-	attemptsByTask := make(map[string]model.TaskAttemptsResponse, len(allTasks))
-	for _, t := range allTasks {
-		attResp, err := k.invokeCoreAction(ctx, model.ActionInvokeRequest{
-			Action:    model.ActionTaskAttempts,
-			TargetID:  t.ID,
-			Workspace: t.Workspace,
-		})
-		if err == nil {
-			if decoded, dErr := decodeActionData[model.TaskAttemptsResponse](attResp.Data); dErr == nil {
-				attemptsByTask[t.ID] = decoded
-			}
-		}
-	}
-
-	// 4. Reconcile into stable TaskID-keyed projection respecting monotonic version fencing.
+	// 3. Reconcile into stable TaskID-keyed projection respecting monotonic version fencing.
+	// Full per-task attempt history (ActionTaskAttempts) is loaded lazily on-demand via
+	// InspectTask so initial render / SyncFromCore stays O(1) RPCs (no N+1 per task).
 	k.mu.Lock()
 	steerRaced := k.steerEpoch != startSteerEpoch
 	for _, br := range branchesMap {
@@ -1266,11 +1253,7 @@ func (k *KanbanApp) syncFactsFromCore(ctx context.Context, pushDOM bool) ([]Kanb
 			continue
 		}
 		seen[t.ID] = true
-		var detail *model.TaskAttemptsResponse
-		if d, ok := attemptsByTask[t.ID]; ok {
-			detail = &d
-		}
-		k.reconcileTaskLocked(t, detail)
+		k.reconcileTaskLocked(t, nil)
 	}
 	if k.workspace != "" {
 		for id, card := range k.cards {
@@ -2667,29 +2650,37 @@ func (k *KanbanApp) InspectTaskSegment(ctx context.Context, taskID string) (Kanb
 	}
 
 	k.mu.Lock()
-	k.mergeSegmentLocked(readResp.Segment)
-	if brState.Ref != "" {
-		k.mergeBranchLocked(brState)
+	segAccepted := true
+	if readResp.Segment.SegmentID != "" {
+		segAccepted = k.mergeSegmentLocked(readResp.Segment)
 	}
-	if card, ok := k.cards[taskID]; ok {
-		isBranchHead := brState.Ref != "" && (brState.HeadSegmentID == readResp.Segment.SegmentID || readResp.Segment.SegmentID == "")
-		if isBranchHead {
-			card.Controller = firstNonEmptyKanban(brState.Controller, readResp.Segment.Controller, card.Controller)
-			card.TakenOver = brState.TakenOver || readResp.Segment.TakenOver
-			if brState.ControlVersion > card.ControlVersion {
-				card.ControlVersion = brState.ControlVersion
+	brAccepted := false
+	if brState.Ref != "" {
+		brAccepted = k.mergeBranchLocked(brState)
+	}
+	if card, ok := k.cards[taskID]; ok && segAccepted {
+		if card.ActiveSegmentID == "" || readResp.Segment.SegmentID == "" || card.ActiveSegmentID == readResp.Segment.SegmentID {
+			isBranchHead := brAccepted && brState.Ref != "" && (brState.HeadSegmentID == card.ActiveSegmentID || card.ActiveSegmentID == "")
+			if isBranchHead {
+				if brState.ControlVersion >= card.ControlVersion || card.ControlVersion == 0 {
+					card.Controller = firstNonEmptyKanban(brState.Controller, readResp.Segment.Controller, card.Controller)
+					card.TakenOver = brState.TakenOver || readResp.Segment.TakenOver
+					if brState.ControlVersion > card.ControlVersion {
+						card.ControlVersion = brState.ControlVersion
+					}
+				}
+				if readResp.Segment.ControlVersion > card.ControlVersion {
+					card.ControlVersion = readResp.Segment.ControlVersion
+				}
+			} else if readResp.Segment.ControlVersion >= card.ControlVersion || card.ControlVersion == 0 {
+				card.Controller = firstNonEmptyKanban(readResp.Segment.Controller, card.Controller)
+				card.TakenOver = readResp.Segment.TakenOver
+				if readResp.Segment.ControlVersion > card.ControlVersion {
+					card.ControlVersion = readResp.Segment.ControlVersion
+				}
 			}
-			if readResp.Segment.ControlVersion > card.ControlVersion {
-				card.ControlVersion = readResp.Segment.ControlVersion
-			}
-		} else {
-			card.Controller = firstNonEmptyKanban(readResp.Segment.Controller, card.Controller)
-			card.TakenOver = readResp.Segment.TakenOver
-			if readResp.Segment.ControlVersion > 0 {
-				card.ControlVersion = readResp.Segment.ControlVersion
-			}
+			k.cards[taskID] = card
 		}
-		k.cards[taskID] = card
 	}
 	k.recordAuditLocked(KanbanEventStateSync, "inspect_segment_readonly", taskID, "kanban", true, segID)
 	k.mu.Unlock()
@@ -2750,20 +2741,22 @@ func (k *KanbanApp) SteerTaskSegment(
 	}
 
 	k.mu.Lock()
-	k.segments[out.Segment.SegmentID] = out.Segment
-	k.steerEpoch++
-	if interrupt {
-		k.steeringInterrupt[taskID] = true
-	}
-	if card, ok := k.cards[taskID]; ok {
-		card.PendingSteers = out.Segment.PendingSteers
-		card.SegmentStatus = out.Segment.Status
-		if interrupt && card.Status != "completed" && card.Status != "cancelled" && card.Status != "cancelling" {
-			card.SteeringInterrupt = true
-			card.DisplayPhase = KanbanPhaseSteeringInterrupt
-			card.StatusLabelZH = KanbanPhaseSteeringInterrupt.LabelZH()
+	segAccepted := k.mergeSegmentLocked(out.Segment)
+	if segAccepted {
+		k.steerEpoch++
+		if card, ok := k.cards[taskID]; ok && (card.ActiveSegmentID == "" || card.ActiveSegmentID == out.Segment.SegmentID) {
+			if interrupt {
+				k.steeringInterrupt[taskID] = true
+			}
+			card.PendingSteers = out.Segment.PendingSteers
+			card.SegmentStatus = out.Segment.Status
+			if interrupt && card.Status != "completed" && card.Status != "cancelled" && card.Status != "cancelling" {
+				card.SteeringInterrupt = true
+				card.DisplayPhase = KanbanPhaseSteeringInterrupt
+				card.StatusLabelZH = KanbanPhaseSteeringInterrupt.LabelZH()
+			}
+			k.cards[taskID] = card
 		}
-		k.cards[taskID] = card
 	}
 	k.metrics.ImmediateControlCount++
 	modeLabel := "soft"
@@ -2982,42 +2975,66 @@ func (k *KanbanApp) segmentStatusAction(ctx context.Context, taskID string, acti
 }
 
 func (k *KanbanApp) applySegmentControlLocked(taskID string, out model.SegmentControlResponse) {
+	segAccepted := true
 	if out.Segment.SegmentID != "" {
-		k.mergeSegmentLocked(out.Segment)
+		segAccepted = k.mergeSegmentLocked(out.Segment)
 	}
+	brAccepted := false
 	if out.Branch.Ref != "" {
-		k.mergeBranchLocked(out.Branch)
+		brAccepted = k.mergeBranchLocked(out.Branch)
 	}
 	if out.Task != nil {
 		k.reconcileTaskLocked(*out.Task, nil)
 	}
-	if card, ok := k.cards[taskID]; ok {
-		isBranchHead := out.Branch.Ref != "" && (out.Branch.HeadSegmentID == out.Segment.SegmentID || out.Segment.SegmentID == "")
-		if isBranchHead {
-			card.Controller = firstNonEmptyKanban(out.Branch.Controller, out.Segment.Controller, card.Controller)
-			card.TakenOver = out.Branch.TakenOver || out.Segment.TakenOver
-			if out.Branch.ControlVersion > card.ControlVersion {
-				card.ControlVersion = out.Branch.ControlVersion
-			}
-			if out.Segment.ControlVersion > card.ControlVersion {
-				card.ControlVersion = out.Segment.ControlVersion
-			}
-		} else {
-			card.Controller = firstNonEmptyKanban(out.Segment.Controller, card.Controller)
-			card.TakenOver = out.Segment.TakenOver
+	card, ok := k.cards[taskID]
+	if !ok {
+		return
+	}
+	// Never overwrite a newer card state from a rejected/stale segment response
+	// or from a response targeting an old segment after ActiveSegmentID moved.
+	if out.Segment.SegmentID != "" {
+		if !segAccepted {
+			return
+		}
+		if card.ActiveSegmentID != "" && card.ActiveSegmentID != out.Segment.SegmentID {
+			return
+		}
+		if out.Segment.ControlVersion > 0 && card.ControlVersion > 0 && out.Segment.ControlVersion < card.ControlVersion {
+			return
+		}
+	}
+	isBranchHead := brAccepted && out.Branch.Ref != "" && (out.Branch.HeadSegmentID == card.ActiveSegmentID || card.ActiveSegmentID == "")
+	if isBranchHead {
+		if out.Branch.ControlVersion > 0 && card.ControlVersion > 0 && out.Branch.ControlVersion < card.ControlVersion {
+			return
+		}
+		card.Controller = firstNonEmptyKanban(out.Branch.Controller, out.Segment.Controller, card.Controller)
+		card.TakenOver = out.Branch.TakenOver || out.Segment.TakenOver
+		if out.Branch.ControlVersion > card.ControlVersion {
+			card.ControlVersion = out.Branch.ControlVersion
+		}
+		if out.Segment.ControlVersion > card.ControlVersion {
+			card.ControlVersion = out.Segment.ControlVersion
+		}
+	} else {
+		card.Controller = firstNonEmptyKanban(out.Segment.Controller, card.Controller)
+		card.TakenOver = out.Segment.TakenOver
+		if out.Segment.ControlVersion > card.ControlVersion || card.ControlVersion == 0 {
 			if out.Segment.ControlVersion > 0 {
 				card.ControlVersion = out.Segment.ControlVersion
 			}
 		}
-		card.SegmentStatus = out.Segment.Status
-		card.SegmentActions = computeSegmentActions(model.ManagedTask{
-			ID:        card.TaskID,
-			Kind:      card.Kind,
-			SegmentID: card.ActiveSegmentID,
-			Status:    card.Status,
-		}, out.Segment, out.Segment.SegmentID != "", card.TakenOver)
-		k.cards[taskID] = card
 	}
+	if out.Segment.Status != "" {
+		card.SegmentStatus = out.Segment.Status
+	}
+	card.SegmentActions = computeSegmentActions(model.ManagedTask{
+		ID:        card.TaskID,
+		Kind:      card.Kind,
+		SegmentID: card.ActiveSegmentID,
+		Status:    card.Status,
+	}, out.Segment, out.Segment.SegmentID != "", card.TakenOver)
+	k.cards[taskID] = card
 }
 
 func (k *KanbanApp) resolveTaskSegment(taskID string) (string, string, error) {

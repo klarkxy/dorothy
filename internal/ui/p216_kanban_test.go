@@ -13,6 +13,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/egoist/mygo/ui"
+
 	"dorothy/internal/acpclient"
 	"dorothy/internal/core"
 	"dorothy/internal/model"
@@ -3122,4 +3124,311 @@ func (g *p216BlockingSegmentListGateway) InvokeAction(ctx context.Context, calle
 		}, nil
 	}
 	return g.inner.InvokeAction(ctx, caller, req)
+}
+
+type p216ActionCountingGateway struct {
+	inner  KanbanCoreGateway
+	mu     sync.Mutex
+	counts map[model.ActionName]int
+}
+
+func (g *p216ActionCountingGateway) InvokeAction(ctx context.Context, caller model.CallerIdentity, req model.ActionInvokeRequest) (model.ActionInvokeResponse, error) {
+	g.mu.Lock()
+	if g.counts == nil {
+		g.counts = make(map[model.ActionName]int)
+	}
+	g.counts[req.Action]++
+	g.mu.Unlock()
+	return g.inner.InvokeAction(ctx, caller, req)
+}
+
+func (g *p216ActionCountingGateway) count(action model.ActionName) int {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return g.counts[action]
+}
+
+// Regression suite covering all Codex Review findings on PR #75:
+//  1. Desktop composer submission (SubmitComposerDraft & real views.go Send button click via ui.NewTester)
+//     freezes the selected Kanban card reference at send time and routes explicit cancellation
+//     onto Core's immediate control path bypassing a busy model turn.
+//  2. kanban_view.go awaits async RPC Promises (.then/.catch), renders feedback & inspect/segment
+//     detail output, and clears input ONLY after resolved success (preserving draft on error).
+//  3. applySegmentControlLocked / InspectTaskSegment / SteerTaskSegment never overwrite newer
+//     card state from stale/rejected responses or responses whose segment no longer matches ActiveSegmentID.
+//  4. SyncFromCore avoids N+1 ActionTaskAttempts RPCs (lazy on-demand loading via InspectTask).
+func TestP216_CodexReviewRegressions(t *testing.T) {
+	ctx := context.Background()
+	dataDir := t.TempDir()
+	clk := newP216Clock(time.Date(2026, 12, 21, 0, 10, 0, 0, time.UTC))
+
+	// Block the model turn on promptGate so we prove desktop composer cancel bypasses the busy turn!
+	promptStarted := make(chan struct{}, 2)
+	promptGate := make(chan struct{})
+	acp := &p216BlockingACPFactory{
+		promptStart: promptStarted,
+		promptGate:  promptGate,
+	}
+	eng := startP216Engine(t, dataDir, clk, acp, time.Hour, func(cfg *model.AppConfig) {
+		yes := true
+		cfg.HarnessPolicies = map[string]model.HarnessPolicy{
+			string(model.HarnessClaude): {
+				HarnessID:              string(model.HarnessClaude),
+				Mode:                   model.PolicyModeAllowAll,
+				DefaultAllowAutonomous: true,
+				Models: map[string]model.ModelPermissionRule{
+					"claude-sonnet": {ModelID: "claude-sonnet", AllowUse: &yes, AllowAutonomous: &yes, PresentInCatalog: true},
+				},
+			},
+		}
+	})
+	defer func() {
+		close(promptGate)
+		_ = eng.Close()
+	}()
+
+	ws, _, err := eng.ResolveOrCreateWorkspace(model.WorkspaceResolveRequest{
+		WorkspaceID: "ws-codex-reg",
+		RootPath:    filepath.Join(dataDir, "repo-codex"),
+	})
+	if err != nil {
+		t.Fatalf("ResolveOrCreateWorkspace: %v", err)
+	}
+	t1 := p216CreateTask(t, eng, model.TaskCreateRequest{
+		ID:          "task-codex-1",
+		WorkspaceID: ws.ID,
+		BranchRef:   "task/codex-1",
+		Title:       "桌面发送框冻结引用与直接取消任务 1",
+		Harness:     model.HarnessClaude,
+		Model:       "claude-sonnet",
+	})
+	t2 := p216CreateTask(t, eng, model.TaskCreateRequest{
+		ID:          "task-codex-2",
+		WorkspaceID: ws.ID,
+		BranchRef:   "task/codex-2",
+		Title:       "桌面发送框切换后选中的任务 2",
+		Harness:     model.HarnessClaude,
+		Model:       "claude-sonnet",
+	})
+	t1Fork := p216ForkTaskSegment(t, eng, ws.ID, "task/codex-1", t1.ID, filepath.Join(dataDir, "wt-codex-1"), model.HarnessClaude, "claude-sonnet")
+	if _, _, aErr := eng.StartTaskAttempt(p216Owner(), t1.ID, model.TaskAttempt{
+		SegmentID: t1Fork.Segment.SegmentID,
+		BranchRef: t1Fork.Branch.Ref,
+		Harness:   model.HarnessClaude,
+		Model:     "claude-sonnet",
+	}, nil); aErr != nil {
+		t.Fatalf("StartTaskAttempt t1: %v", aErr)
+	}
+
+	// 4. Verify SyncFromCore avoids N+1 ActionTaskAttempts calls while InspectTask loads attempts lazily!
+	st := NewState(eng)
+	st.SetWebViewBackend(NewFakeWebViewBackend())
+	defer st.Shutdown()
+	countGW := &p216ActionCountingGateway{inner: &adaptedKanbanGateway{inner: eng}}
+	st.SetKanbanGateway(countGW)
+	if _, err := st.OpenSideApp(KanbanAppID); err != nil {
+		t.Fatalf("OpenSideApp(system-board): %v", err)
+	}
+	if got := countGW.count(model.ActionTaskAttempts); got != 0 {
+		t.Fatalf("SyncFromCore/Open must not make N+1 ActionTaskAttempts RPCs, got %d", got)
+	}
+	inspected, err := st.Kanban().InspectTask(ctx, t1.ID)
+	if err != nil || len(inspected.Attempts) == 0 {
+		t.Fatalf("InspectTask should lazily load attempt history, res=%+v err=%v", inspected, err)
+	}
+	if got := countGW.count(model.ActionTaskAttempts); got != 1 {
+		t.Fatalf("expected 1 on-demand ActionTaskAttempts call from InspectTask, got %d", got)
+	}
+
+	// 1a. Desktop composer question path (real views.go Send button click via ui.NewTester):
+	// freezes selected card ref & attaches lightweight tag without unrelated dump!
+	recBridge := newFakeBridge(eng.Snapshot())
+	stQuery := NewState(recBridge)
+	stQuery.SetWebViewBackend(NewFakeWebViewBackend())
+	stQuery.SetKanbanGateway(&adaptedKanbanGateway{inner: eng})
+	defer stQuery.Shutdown()
+	if _, err := stQuery.OpenSideApp(KanbanAppID); err != nil {
+		t.Fatalf("stQuery.OpenSideApp: %v", err)
+	}
+	if _, err := stQuery.Kanban().SelectCard(t1.ID); err != nil {
+		t.Fatalf("stQuery SelectCard t1: %v", err)
+	}
+	stQuery.SetChatDraft("这个任务现在进展如何？")
+	ttQuery := ui.NewTester(stQuery.Render, defaultWidth+sidePaneDefaultWidth, defaultHeight)
+	ttQuery.Frame()
+	if err := ttQuery.Click("发送"); err != nil {
+		t.Fatalf("click desktop Send button for Kanban query: %v", err)
+	}
+	ttQuery.Frame()
+	cmds := recBridge.Commands()
+	if len(cmds) != 1 || cmds[0].Kind != model.CmdSendMessage {
+		t.Fatalf("expected 1 CmdSendMessage from desktop Send button, got %+v", cmds)
+	}
+	if !strings.Contains(cmds[0].Text, "task_id="+t1.ID) || !strings.Contains(cmds[0].Text, "这个任务现在进展如何？") {
+		t.Fatalf("desktop Send button query did not attach frozen lightweight Kanban ref for %s: %q", t1.ID, cmds[0].Text)
+	}
+	if strings.Contains(cmds[0].Text, t2.Title) {
+		t.Fatalf("desktop Send button query leaked unrelated card payload: %q", cmds[0].Text)
+	}
+	if m := stQuery.Kanban().Metrics(); m.ReferenceOnlyQueries != 1 || m.TempRefsReleased != 1 {
+		t.Fatalf("expected desktop Send button query to record & release 1 reference-only ref, got %+v", m)
+	}
+
+	// 1b. Desktop composer direct cancel path (SubmitComposerDraft & real views.go Send button click)
+	// WHILE model turn is actively BLOCKED!
+	if _, err := st.Kanban().SelectCard(t1.ID); err != nil {
+		t.Fatalf("SelectCard t1: %v", err)
+	}
+	if err := eng.Send(model.Command{Kind: model.CmdSendMessage, Text: "阻塞中的长对话轮次"}); err != nil {
+		t.Fatalf("queue blocking chat turn: %v", err)
+	}
+	select {
+	case <-promptStarted:
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for blocked model turn")
+	}
+	wakesBefore := acp.prompts.Load()
+
+	// Cancel t1 via desktop SubmitComposerDraft while model turn is actively blocked -> immediate control path, 0 wakes!
+	cancelDone := make(chan error, 1)
+	go func() {
+		cmd, handled, cErr := st.SubmitComposerDraft("取消这个任务")
+		if !handled {
+			cancelDone <- errors.New("desktop SubmitComposerDraft did not handle direct cancel")
+			return
+		}
+		if cmd.Kind == model.CmdSendMessage {
+			cancelDone <- errors.New("desktop cancel erroneously queued CmdSendMessage behind busy model turn")
+			return
+		}
+		cancelDone <- cErr
+	}()
+	select {
+	case cErr := <-cancelDone:
+		if cErr != nil {
+			t.Fatalf("desktop direct cancel failed: %v", cErr)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("desktop direct cancel blocked on busy model turn!")
+	}
+	if acp.prompts.Load() != wakesBefore {
+		t.Fatalf("desktop direct cancel woke model: before=%d after=%d", wakesBefore, acp.prompts.Load())
+	}
+	c1After, _ := st.Kanban().Card(t1.ID)
+	if c1After.Status != "cancelled" {
+		t.Fatalf("expected t1 cancelled via desktop SubmitComposerDraft, got %+v", c1After)
+	}
+
+	// Cancel t2 via REAL desktop views.go Send button click while model turn is STILL blocked!
+	if _, err := st.Kanban().SelectCard(t2.ID); err != nil {
+		t.Fatalf("SelectCard t2: %v", err)
+	}
+	st.SetChatDraft("cancel this task")
+	ttCancel := ui.NewTester(st.Render, defaultWidth+sidePaneDefaultWidth, defaultHeight)
+	ttCancel.Frame()
+	if err := ttCancel.Click("发送"); err != nil {
+		if err2 := ttCancel.Click("排队发送"); err2 != nil {
+			t.Fatalf("click desktop Send button for direct cancel: %v / %v", err, err2)
+		}
+	}
+	ttCancel.Frame()
+	p216WaitUntil(t, 2*time.Second, func() bool {
+		c2, ok := st.Kanban().Card(t2.ID)
+		return ok && c2.Status == "cancelled"
+	}, "desktop Send button direct cancel of t2 while model turn is blocked")
+	if acp.prompts.Load() != wakesBefore {
+		t.Fatalf("desktop Send button direct cancel woke model: before=%d after=%d", wakesBefore, acp.prompts.Load())
+	}
+
+	// 2. Verify kanban_view.go async Promise handling, feedback/detail elements, and post-success input clearing!
+	htmlDoc := st.Kanban().RenderHTML(false)
+	for _, want := range []string{
+		`id="kb-feedback"`,
+		`id="kb-detail"`,
+		`Promise.resolve(window.__dorothyKanbanDispatch(payload)).then(`,
+		`).catch(function(err)`,
+		`formatDetail(action, data)`,
+		`parsed && parsed.ok === false`,
+	} {
+		if !strings.Contains(htmlDoc, want) {
+			t.Fatalf("kanban_view HTML missing async feedback/error handling marker %q", want)
+		}
+	}
+	thenIdx := strings.Index(htmlDoc, `Promise.resolve(window.__dorothyKanbanDispatch(payload)).then(`)
+	okFalseIdx := strings.Index(htmlDoc, `parsed && parsed.ok === false`)
+	clearIdx := strings.Index(htmlDoc, `input.value = '';`)
+	if thenIdx < 0 || okFalseIdx < thenIdx || clearIdx < okFalseIdx {
+		t.Fatalf("input.value must only be cleared inside resolved .then() AFTER parsed.ok===false check (then=%d okFalse=%d clear=%d)", thenIdx, okFalseIdx, clearIdx)
+	}
+
+	// 3. Stale/rejected segment-control response & moved ActiveSegmentID MUST NOT overwrite newer card state!
+	segTask := model.ManagedTask{
+		ID:        "task-codex-seg-stale",
+		Workspace: ws.ID,
+		BranchRef: "task/codex-seg-stale",
+		SegmentID: "seg-codex-v1",
+		Title:     "过期段响应不覆盖新状态验证",
+		Status:    "in_progress",
+		Version:   2,
+		CreatedAt: clk.Now().UTC(),
+		UpdatedAt: clk.Now().UTC(),
+	}
+	st.Kanban().ApplyEvent(model.Event{Kind: model.EventTaskChanged, Task: &segTask})
+	st.Kanban().ApplyEvent(model.Event{
+		Kind: model.EventSegmentControlChanged,
+		Segment: &model.SegmentNode{
+			SegmentID:      "seg-codex-v1",
+			Ref:            "task/codex-seg-stale",
+			TaskID:         segTask.ID,
+			WorkspaceID:    ws.ID,
+			Status:         model.SegmentStatusActive,
+			Controller:     "master:owner",
+			TakenOver:      true,
+			ControlVersion: 5,
+		},
+	})
+	st.Kanban().mu.Lock()
+	st.Kanban().applySegmentControlLocked(segTask.ID, model.SegmentControlResponse{
+		Segment: model.SegmentNode{
+			SegmentID:      "seg-codex-v1",
+			Ref:            "task/codex-seg-stale",
+			Status:         model.SegmentStatusPaused,
+			Controller:     "dot",
+			TakenOver:      false,
+			ControlVersion: 2, // strictly older than v5!
+		},
+		Branch: model.BranchRefState{
+			Ref:            "task/codex-seg-stale",
+			HeadSegmentID:  "seg-codex-v1",
+			Controller:     "dot",
+			TakenOver:      false,
+			ControlVersion: 2,
+		},
+	})
+	st.Kanban().mu.Unlock()
+	scAfterStale, _ := st.Kanban().Card(segTask.ID)
+	if !scAfterStale.TakenOver || scAfterStale.Controller != "master:owner" || scAfterStale.ControlVersion != 5 || scAfterStale.SegmentStatus != model.SegmentStatusActive {
+		t.Fatalf("stale segment-control response overwrote newer v5 card state: %+v", scAfterStale)
+	}
+
+	movedTask := segTask
+	movedTask.SegmentID = "seg-codex-v2"
+	movedTask.Version = 3
+	st.Kanban().ApplyEvent(model.Event{Kind: model.EventTaskChanged, Task: &movedTask})
+	st.Kanban().mu.Lock()
+	st.Kanban().applySegmentControlLocked(segTask.ID, model.SegmentControlResponse{
+		Segment: model.SegmentNode{
+			SegmentID:      "seg-codex-v1", // OLD segment!
+			Ref:            "task/codex-seg-stale",
+			Status:         model.SegmentStatusCancelled,
+			Controller:     "old-controller",
+			TakenOver:      true,
+			ControlVersion: 99,
+		},
+	})
+	st.Kanban().mu.Unlock()
+	scAfterMoved, _ := st.Kanban().Card(segTask.ID)
+	if scAfterMoved.ActiveSegmentID != "seg-codex-v2" || scAfterMoved.Controller == "old-controller" || scAfterMoved.SegmentStatus == model.SegmentStatusCancelled {
+		t.Fatalf("late response for old segment polluted card after ActiveSegmentID moved: %+v", scAfterMoved)
+	}
 }

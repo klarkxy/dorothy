@@ -1697,22 +1697,169 @@ func (s *State) Attachments() []ComposerAttachment {
 	return out
 }
 
-// SubmitComposerDraft submits the current composer draft (and any staged attachments
-// or side-view quotes) through the single master CmdSendMessage path (V2-25).
-func (s *State) SubmitComposerDraft(text string) (model.Command, bool, error) {
-	s.mu.Lock()
-	cmd, ok := s.takeMessageLocked(text)
-	bridge := s.bridge
-	s.mu.Unlock()
-	if !ok {
-		return model.Command{}, false, nil
+type desktopComposerPlan struct {
+	cmd          model.Command
+	hasCmd       bool
+	directCancel bool
+	kanban       *KanbanApp
+	frozenRef    *KanbanTaskRef
+	cancelReason string
+}
+
+func isKanbanDirectCancelIntent(text string) bool {
+	norm := strings.ToLower(strings.TrimSpace(text))
+	if norm == "" {
+		return false
 	}
-	if bridge != nil {
-		if err := bridge.Send(cmd); err != nil {
-			return cmd, false, err
+	norm = strings.TrimRight(norm, "。.!！?？")
+	switch norm {
+	case "取消", "取消任务", "取消这个任务", "取消当前任务", "取消选中任务", "取消该任务", "取消它",
+		"停止这个任务", "停止当前任务", "终止这个任务", "终止当前任务",
+		"cancel", "cancel task", "cancel this task", "cancel selected task", "cancel current task", "cancel it":
+		return true
+	}
+	for _, prefix := range []string{
+		"取消这个任务", "取消当前任务", "取消选中任务", "取消该任务",
+		"cancel this task", "cancel selected task", "cancel current task",
+	} {
+		if strings.HasPrefix(norm, prefix) {
+			return true
 		}
 	}
-	return cmd, true, nil
+	return false
+}
+
+// prepareDesktopSubmit freezes any active Kanban card selection at submit time
+// (V2-20, V2-23) and routes explicit cancellation of the selected Kanban task
+// onto Core's immediate control path (V2-16) instead of queueing behind a busy
+// model turn. Must be called without holding s.mu.
+func (s *State) prepareDesktopSubmit(text string) desktopComposerPlan {
+	trimmed := strings.TrimSpace(text)
+
+	s.mu.Lock()
+	if s.activeOverlay != OverlayNone {
+		s.mu.Unlock()
+		return desktopComposerPlan{}
+	}
+	kb := s.kanban
+	sb := s.sidebar
+	hasAttachments := len(s.attachments) > 0
+	reqID := fmt.Sprintf("desktop-submit-%d", s.now().UnixNano())
+	s.mu.Unlock()
+
+	var (
+		kanbanRefTag string
+		frozenCancel *KanbanTaskRef
+	)
+	if kb != nil && sb != nil && trimmed != "" {
+		sbSnap := sb.Snapshot()
+		if sbSnap.ActiveAppID == kb.AppID() && kb.SelectedTaskID() != "" {
+			if !hasAttachments && sbSnap.PendingDraftQuote == nil && isKanbanDirectCancelIntent(trimmed) {
+				if ref, err := kb.FreezeSelectedTaskRef(reqID); err == nil && ref != nil {
+					frozenCancel = ref
+				}
+			} else if sbSnap.PendingDraftQuote == nil {
+				if ref, err := kb.FreezeSelectedTaskRef(reqID); err == nil && ref != nil {
+					if qCtx, qErr := kb.ResolveQueryRef(ref.RequestID); qErr == nil && qCtx.Ref != nil {
+						kanbanRefTag = qCtx.Ref.LightweightSummary()
+					}
+					kb.ReleaseQueryRef(ref.RequestID)
+				}
+			}
+		}
+	}
+
+	if frozenCancel != nil {
+		s.mu.Lock()
+		if s.activeOverlay != OverlayNone {
+			s.mu.Unlock()
+			kb.ReleaseQueryRef(frozenCancel.RequestID)
+			return desktopComposerPlan{}
+		}
+		s.chatInput = ""
+		s.dismissedWelcome = true
+		s.mu.Unlock()
+		return desktopComposerPlan{
+			directCancel: true,
+			kanban:       kb,
+			frozenRef:    frozenCancel,
+			cancelReason: trimmed,
+		}
+	}
+
+	s.mu.Lock()
+	cmd, ok := s.takeMessageLocked(text)
+	s.mu.Unlock()
+	if !ok {
+		return desktopComposerPlan{}
+	}
+	if kanbanRefTag != "" {
+		if strings.TrimSpace(cmd.Text) != "" {
+			cmd.Text = kanbanRefTag + "\n\n" + cmd.Text
+		} else {
+			cmd.Text = kanbanRefTag
+		}
+	}
+	return desktopComposerPlan{
+		cmd:    cmd,
+		hasCmd: true,
+	}
+}
+
+func (s *State) executeDesktopSubmit(text string, asyncCancel bool) bool {
+	plan := s.prepareDesktopSubmit(text)
+	if plan.directCancel && plan.kanban != nil && plan.frozenRef != nil {
+		runCancel := func() {
+			defer plan.kanban.ReleaseQueryRef(plan.frozenRef.RequestID)
+			if _, err := plan.kanban.CancelTaskFromChat(context.Background(), plan.frozenRef, plan.cancelReason); err != nil {
+				s.mu.Lock()
+				s.errorBanner = err.Error()
+				ctrl := s.windowControls
+				s.mu.Unlock()
+				if ctrl != nil && ctrl.Invalidate != nil {
+					ctrl.Invalidate()
+				}
+			}
+		}
+		if asyncCancel {
+			go runCancel()
+		} else {
+			runCancel()
+		}
+		return true
+	}
+	if plan.hasCmd {
+		s.sendCommands([]model.Command{plan.cmd})
+		return true
+	}
+	return false
+}
+
+// SubmitComposerDraft submits the current composer draft (and any staged attachments,
+// side-view quotes, or active Kanban selected-card reference) through the desktop
+// submission path. Direct cancellation of a selected Kanban task executes immediately
+// on Core's managed control path without queueing behind a busy model turn (V2-16, V2-20, V2-23).
+func (s *State) SubmitComposerDraft(text string) (model.Command, bool, error) {
+	plan := s.prepareDesktopSubmit(text)
+	if plan.directCancel && plan.kanban != nil && plan.frozenRef != nil {
+		defer plan.kanban.ReleaseQueryRef(plan.frozenRef.RequestID)
+		if _, err := plan.kanban.CancelTaskFromChat(context.Background(), plan.frozenRef, plan.cancelReason); err != nil {
+			return model.Command{}, true, err
+		}
+		return model.Command{}, true, nil
+	}
+	if !plan.hasCmd {
+		return model.Command{}, false, nil
+	}
+	s.mu.Lock()
+	bridge := s.bridge
+	s.mu.Unlock()
+	if bridge != nil {
+		if err := bridge.Send(plan.cmd); err != nil {
+			return plan.cmd, false, err
+		}
+	}
+	return plan.cmd, true, nil
 }
 
 func (s *State) removeAttachmentLocked(path string) {
