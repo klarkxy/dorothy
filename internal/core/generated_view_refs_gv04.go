@@ -963,22 +963,29 @@ func (e *Engine) AcceptPresentationRevisionProposal(
 			return AcceptPresentationProposalResult{}, fErr
 		}
 	}
-	if req.ExpectedControlVersion != nil {
-		segID := strings.TrimSpace(req.ViewerSegmentID)
-		if segID == "" {
-			segID = prop.SourceKey.SegmentID
-		}
-		if err := e.verifySegmentControlMatch(caller, segID, *req.ExpectedControlVersion); err != nil {
-			return AcceptPresentationProposalResult{}, err
-		}
-	}
-
 	acceptedBy := caller.SourceLabel()
 	if cid := strings.TrimSpace(req.ClientID); cid != "" {
 		acceptedBy = cid
 	}
-	rev, ptr, updatedProp, err := e.store.AcceptGeneratedViewRevisionProposalAtomic(prop.ProposalID, req.ExpectedPointerVersion, acceptedBy)
+	controlSegID := strings.TrimSpace(req.ViewerSegmentID)
+	if controlSegID == "" {
+		controlSegID = prop.SourceKey.SegmentID
+	}
+	rev, ptr, updatedProp, err := e.store.AcceptGeneratedViewRevisionProposalAtomic(
+		prop.ProposalID,
+		req.ExpectedPointerVersion,
+		acceptedBy,
+		controlSegID,
+		req.ExpectedControlVersion,
+		e.callerIsMaster(caller),
+	)
 	if err != nil {
+		if errors.Is(err, storage.ErrSegmentSealed) {
+			return AcceptPresentationProposalResult{}, fmt.Errorf("%w: %v", ErrViewRefSegmentSealed, err)
+		}
+		if errors.Is(err, storage.ErrControlConflict) || errors.Is(err, storage.ErrTakeoverActive) {
+			return AcceptPresentationProposalResult{}, fmt.Errorf("%w: %v", ErrViewRefControlConflict, err)
+		}
 		var vc *storage.VersionConflictError
 		if errors.As(err, &vc) {
 			return AcceptPresentationProposalResult{
@@ -1050,19 +1057,25 @@ func (e *Engine) RollbackPresentationRevision(
 	if err := e.verifyNotRevoked(caller, caller.GrantID, ptrBefore.DefinitionID, ptrBefore.ActiveSnapshotID, "", ptrBefore.SourceKey.WorkspaceID); err != nil {
 		return model.GeneratedViewActivePointer{}, err
 	}
-	if req.ExpectedControlVersion != nil {
-		segID := strings.TrimSpace(req.ViewerSegmentID)
-		if segID == "" {
-			segID = ptrBefore.SourceKey.SegmentID
-		}
-		if err := e.verifySegmentControlMatch(caller, segID, *req.ExpectedControlVersion); err != nil {
-			return model.GeneratedViewActivePointer{}, err
-		}
+	controlSegID := strings.TrimSpace(req.ViewerSegmentID)
+	if controlSegID == "" {
+		controlSegID = ptrBefore.SourceKey.SegmentID
 	}
-
-	exp := req.ExpectedPointerVersion
-	ptr, err := e.store.SwitchActivePresentationRevision(req.DefinitionID, &exp, req.TargetRevision)
+	ptr, err := e.store.SwitchActivePresentationRevisionWithControlAtomic(
+		req.DefinitionID,
+		req.ExpectedPointerVersion,
+		req.TargetRevision,
+		controlSegID,
+		req.ExpectedControlVersion,
+		e.callerIsMaster(caller),
+	)
 	if err != nil {
+		if errors.Is(err, storage.ErrSegmentSealed) {
+			return model.GeneratedViewActivePointer{}, fmt.Errorf("%w: %v", ErrViewRefSegmentSealed, err)
+		}
+		if errors.Is(err, storage.ErrControlConflict) || errors.Is(err, storage.ErrTakeoverActive) {
+			return model.GeneratedViewActivePointer{}, fmt.Errorf("%w: %v", ErrViewRefControlConflict, err)
+		}
 		var vc *storage.VersionConflictError
 		if errors.As(err, &vc) {
 			return model.GeneratedViewActivePointer{}, fmt.Errorf("%w: %v", ErrPresentationVersionConflict, err)
@@ -1497,7 +1510,7 @@ func (e *Engine) isScopedGrantRevoked(grantID string) bool {
 
 func snapshotContainsObjectID(snap model.GeneratedViewResultSnapshot, objectID string) bool {
 	if len(snap.Objects) == 0 && len(snap.ProjectedRows) == 0 {
-		return true
+		return false
 	}
 	for _, obj := range snap.Objects {
 		if obj.ObjectID == objectID {
@@ -1520,7 +1533,7 @@ func filterSnapshotRowsForObjectRef(snap model.GeneratedViewResultSnapshot, obj 
 	for _, row := range snap.ProjectedRows {
 		if obj != nil && obj.ObjectID != "" {
 			idVal, hasID := row["id"]
-			if hasID && idVal.Kind == model.ProjectedValString && idVal.Str != obj.ObjectID {
+			if !hasID || idVal.Kind != model.ProjectedValString || idVal.Str != obj.ObjectID {
 				continue
 			}
 		}

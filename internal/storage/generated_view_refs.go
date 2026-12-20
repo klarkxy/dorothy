@@ -303,8 +303,12 @@ func (s *Store) ListGeneratedViewRevisionProposals(defID string) ([]model.Genera
 	return out, err
 }
 
-// AcceptGeneratedViewRevisionProposalAtomic atomically verifies expectedPointerVersion
-// against the view's ActivePointer inside a single bbolt write transaction:
+// AcceptGeneratedViewRevisionProposalAtomic atomically verifies optional
+// segment control version and expectedPointerVersion against the view's
+// ActivePointer inside a single bbolt write transaction:
+//   - If expectedControlVersion is provided, verifies the target segment is
+//     non-terminal, not taken over by another controller, and matches the
+//     expected ControlVersion inside the same transaction (zero TOCTOU).
 //   - If expectedPointerVersion matches: appends a new immutable presentation revision,
 //     advances ActivePointer.ActivePresentationRev and PointerVersion, marks the proposal
 //     accepted, and NEVER mutates any factual snapshot or historical message binding.
@@ -315,6 +319,9 @@ func (s *Store) AcceptGeneratedViewRevisionProposalAtomic(
 	proposalID string,
 	expectedPointerVersion int64,
 	acceptedBy string,
+	controlSegID string,
+	expectedControlVersion *int64,
+	callerIsMaster bool,
 ) (model.GeneratedViewDefinitionRevision, model.GeneratedViewActivePointer, model.GeneratedViewRevisionProposal, error) {
 	if s == nil || s.db == nil {
 		return model.GeneratedViewDefinitionRevision{}, model.GeneratedViewActivePointer{}, model.GeneratedViewRevisionProposal{}, errors.New("storage: store is closed")
@@ -351,6 +358,16 @@ func (s *Store) AcceptGeneratedViewRevisionProposalAtomic(
 		}
 		if prop.Diff.RequiresRebind {
 			return fmt.Errorf("%w: proposal %q requires query rebind confirmation", ErrControlConflict, proposalID)
+		}
+
+		if expectedControlVersion != nil {
+			segToCheck := strings.TrimSpace(controlSegID)
+			if segToCheck == "" {
+				segToCheck = prop.SourceKey.SegmentID
+			}
+			if ctrlErr := verifySegmentControlInTx(tx, segToCheck, *expectedControlVersion, callerIsMaster); ctrlErr != nil {
+				return ctrlErr
+			}
 		}
 
 		ptr, ok, err := getJSON[model.GeneratedViewActivePointer](bPointers, []byte(prop.DefinitionID))
@@ -454,6 +471,90 @@ func (s *Store) AcceptGeneratedViewRevisionProposalAtomic(
 		return outRev, outPtr, outProp, conflictErr
 	}
 	return outRev, outPtr, outProp, nil
+}
+
+// SwitchActivePresentationRevisionWithControlAtomic atomically verifies optional
+// segment control version and expectedPointerVersion before switching
+// ActivePointer.ActivePresentationRev inside a single bbolt write transaction.
+func (s *Store) SwitchActivePresentationRevisionWithControlAtomic(
+	defID string,
+	expectedPointerVersion int64,
+	targetRev int64,
+	controlSegID string,
+	expectedControlVersion *int64,
+	callerIsMaster bool,
+) (model.GeneratedViewActivePointer, error) {
+	if s == nil || s.db == nil {
+		return model.GeneratedViewActivePointer{}, errors.New("storage: store is closed")
+	}
+	defID = strings.TrimSpace(defID)
+	if defID == "" || targetRev < 1 || expectedPointerVersion < 1 {
+		return model.GeneratedViewActivePointer{}, fmt.Errorf("%w: invalid definition_id, target_rev, or expected_pointer_version", ErrInvalidGeneratedView)
+	}
+	var outPtr model.GeneratedViewActivePointer
+	err := s.db.Update(func(tx *bbolt.Tx) error {
+		bDefs := tx.Bucket(bucketGeneratedViewDefs)
+		bPointers := tx.Bucket(bucketGeneratedViewPointers)
+		if bDefs == nil || bPointers == nil {
+			return errors.New("storage: generated view buckets missing")
+		}
+		ptr, ok, err := getJSON[model.GeneratedViewActivePointer](bPointers, []byte(defID))
+		if err != nil {
+			return err
+		}
+		if !ok {
+			return ErrNotFound
+		}
+		if expectedControlVersion != nil {
+			segToCheck := strings.TrimSpace(controlSegID)
+			if segToCheck == "" {
+				segToCheck = ptr.SourceKey.SegmentID
+			}
+			if ctrlErr := verifySegmentControlInTx(tx, segToCheck, *expectedControlVersion, callerIsMaster); ctrlErr != nil {
+				return ctrlErr
+			}
+		}
+		if ptr.PointerVersion != expectedPointerVersion {
+			return &VersionConflictError{
+				Object:          "generated_view",
+				TargetID:        defID,
+				ExpectedVersion: expectedPointerVersion,
+				CurrentVersion:  ptr.PointerVersion,
+				Current:         ptr,
+			}
+		}
+		if bDefs.Get(defRevKey(defID, targetRev)) == nil {
+			return ErrNotFound
+		}
+		ptr.ActivePresentationRev = targetRev
+		ptr.PointerVersion++
+		ptr.UpdatedAt = s.now()
+		if err := putJSON(bPointers, []byte(defID), ptr); err != nil {
+			return err
+		}
+		outPtr = ptr
+		return nil
+	})
+	return outPtr, err
+}
+
+func verifySegmentControlInTx(tx *bbolt.Tx, segmentID string, expectedControlVersion int64, callerIsMaster bool) error {
+	node, br, err := resolveSegmentOrRefTx(tx, segmentID)
+	if err != nil {
+		return err
+	}
+	if node.IsTerminal() {
+		return ErrSegmentSealed
+	}
+	curVer := effectiveControlVersionForSegment(br, node)
+	if expectedControlVersion > 0 && curVer != expectedControlVersion {
+		return fmt.Errorf("%w: segment %q control version drifted (expected v%d, current v%d)", ErrControlConflict, node.SegmentID, expectedControlVersion, curVer)
+	}
+	takenOver, takenBy := isSegmentTakenOver(br, node)
+	if takenOver && !callerIsMaster {
+		return fmt.Errorf("%w: segment %q is taken over by %s", ErrTakeoverActive, node.SegmentID, takenBy)
+	}
+	return nil
 }
 
 // RejectGeneratedViewRevisionProposalAtomic marks a pending proposal as rejected.
@@ -779,19 +880,19 @@ func computeReachabilityFromNodeTx(bs *bbolt.Bucket, startNode model.SegmentNode
 			continue
 		}
 
-		// 1. Traverse causal parent edge respecting ForkFromMsgID boundary.
+		// 1. Traverse causal parent edge respecting ForkFromMsgID boundary (fail closed).
+		// Only a ForkTriggerRotate successor of a sealed predecessor inherits unbounded
+		// parent visibility without a ForkFromMsgID anchor; all other forks must positively
+		// anchor a message in parentID or remain capped at 0 so a merged/child branch can
+		// never widen a bounded ancestor back to unbounded visibility.
 		if parentID := strings.TrimSpace(node.ParentSegmentID); parentID != "" {
 			if pNode, pOK, pErr := getJSON[model.SegmentNode](bs, []byte(parentID)); pErr == nil && pOK {
 				if pNode.Role != model.SegmentRoleDream && pNode.Status != model.SegmentStatusCancelled {
-					parentLimit := SegmentReachUnbounded
+					parentLimit := 0
 					if forkSeg, forkSeq, parsed := parseSegMsgID(node.ForkFromMsgID); parsed && forkSeg == parentID {
 						parentLimit = forkSeq
-					} else if strings.TrimSpace(node.ForkFromMsgID) == "" &&
-						(node.ForkTrigger == model.ForkTriggerActive || node.ForkTrigger == model.ForkTriggerPassivePreempt) &&
-						pNode.Status != model.SegmentStatusSealed {
-						// Active/preemptive fork from an unsealed parent with 0 messages at fork time
-						// must not gain visibility into messages appended to the parent afterward.
-						parentLimit = 0
+					} else if node.ForkTrigger == model.ForkTriggerRotate && pNode.Status == model.SegmentStatusSealed {
+						parentLimit = SegmentReachUnbounded
 					}
 					enqueue(parentID, parentLimit)
 				}
@@ -812,9 +913,11 @@ func computeReachabilityFromNodeTx(bs *bbolt.Bucket, startNode model.SegmentNode
 				continue
 			}
 			// If cur.segID is itself capped at cur.limit by a downstream fork anchor,
-			// any hot-merge written to cur.segID AFTER cur.limit is unreachable!
+			// fail closed: ONLY traverse a merged branch when MergedInto positively proves
+			// it was merged into cur.segID at or before cur.limit!
 			if cur.limit < SegmentReachUnbounded {
-				if mergeSeg, mergeSeq, parsed := parseSegMsgID(mNode.MergedInto); parsed && mergeSeg == cur.segID && mergeSeq > cur.limit {
+				mergeSeg, mergeSeq, parsed := parseSegMsgID(mNode.MergedInto)
+				if !parsed || mergeSeg != cur.segID || mergeSeq > cur.limit {
 					continue
 				}
 			}
