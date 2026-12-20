@@ -8,7 +8,7 @@
 | 1 | [p1-single-bot/](p1-single-bot/) | 第一个里程碑：单个 bot 的形态，包括主动性 | 已完成（原型验收通过） |
 | 2 | [p2-app-runtime/](p2-app-runtime/) | Dorothy Runtime（桃乐丝运行时）。单 Core、段拓扑与按段历史、`doro` 权限、反射与 App。[开发顺序](p2-app-runtime/delivery.md)（D70–D144、D159–D165，旧稿 D48–D69 已废止） | 开发期验收通过（实机待实测，见 [acceptance.md](p2-app-runtime/acceptance.md)） |
 | 3 | [p3-local-tasks/](p3-local-tasks/) | ACP 分叉委派、并发、挂起、工作副本与分层验收（D145–D148） | 开发期验收通过（实机待实测，见 [acceptance.md](p3-local-tasks/acceptance.md)） |
-| 4 | [p4-workbench/](p4-workbench/) | 产物审阅、外部等待、协作编辑、浏览器与桌面交付（D149–D152） | 实施中 |
+| 4 | [p4-workbench/](p4-workbench/) | 产物审阅、外部等待、协作编辑、浏览器与桌面交付（D149–D152） | 开发期验收通过（实机待实测，见 [acceptance.md](p4-workbench/acceptance.md)） |
 
 ## 从原型到日常使用
 
