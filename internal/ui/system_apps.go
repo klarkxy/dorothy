@@ -172,6 +172,7 @@ func BuiltinSystemAppSpecs() []SystemAppSpec {
 				model.ActionReflexRevoke,
 				model.ActionReflexRuns,
 				model.ActionReflexCandidateList,
+				model.ActionViewReflexDiscover,
 			},
 			ViewActions: map[ViewAction]bool{
 				ViewActionReadSnapshot: true,

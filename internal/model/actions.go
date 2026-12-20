@@ -152,6 +152,10 @@ const (
 	ActionViewPinReorder           ActionName = "view.pin.reorder"
 	ActionViewPinReopen            ActionName = "view.pin.reopen"
 	ActionViewPinCleanup           ActionName = "view.pin.cleanup"
+	ActionViewReflexPropose        ActionName = "view.reflex.propose"
+	ActionViewReflexEnable         ActionName = "view.reflex.enable"
+	ActionViewReflexReject         ActionName = "view.reflex.reject"
+	ActionViewReflexDiscover       ActionName = "view.reflex.discover"
 )
 
 type RetryClass string
@@ -297,6 +301,10 @@ var builtinActions = []ActionSpec{
 	{Name: ActionViewPinReorder, Object: "view_pin", Summary: "Reorder pinned Generated View entries within one workspace", CLIUsage: "doro view pin reorder --workspace <ws> (--json-stdin | --file <path>)", HTTPMethod: "POST", HTTPPath: "/v1/views/pins/reorder", Mutating: true, Composable: false, Retry: RetryIdempotentWrite},
 	{Name: ActionViewPinReopen, Object: "view_pin", Summary: "Reopen a pinned Generated View from its saved immutable snapshot with zero queries or model turns", CLIUsage: "doro view pin reopen --workspace <ws> --pin <pin-id>", HTTPMethod: "GET", HTTPPath: "/v1/views/pins/{id}/reopen", Mutating: false, Composable: true, Retry: RetryIdempotentRead},
 	{Name: ActionViewPinCleanup, Object: "view_pin", Summary: "Clean unreferenced orphan Generated View revisions and snapshots while protecting history and pinned refs", CLIUsage: "doro view pin cleanup [--workspace <ws>]", HTTPMethod: "POST", HTTPPath: "/v1/views/pins/cleanup", Mutating: true, Composable: false, Retry: RetryIdempotentWrite},
+	{Name: ActionViewReflexPropose, Object: "view_reflex", Summary: "Extract replayable read-only task query steps from a verified view/query into an isolated ReflexCandidate with review diff", CLIUsage: "doro view reflex propose (--json-stdin | --file <path>)", HTTPMethod: "POST", HTTPPath: "/v1/views/reflex/propose", Mutating: true, Composable: false, Retry: RetryNonIdempotent},
+	{Name: ActionViewReflexEnable, Object: "view_reflex", Summary: "Enable a reviewed Generated View reflex candidate after verifying candidate digest and independent owner authorization", CLIUsage: "doro view reflex enable (--json-stdin | --file <path>)", HTTPMethod: "POST", HTTPPath: "/v1/views/reflex/enable", Mutating: true, Composable: false, Retry: RetryNonIdempotent},
+	{Name: ActionViewReflexReject, Object: "view_reflex", Summary: "Decline a proposed Generated View reflex candidate with zero notifications, writes, or dedup consumption", CLIUsage: "doro view reflex reject (--json-stdin | --file <path>)", HTTPMethod: "POST", HTTPPath: "/v1/views/reflex/reject", Mutating: true, Composable: false, Retry: RetryIdempotentWrite},
+	{Name: ActionViewReflexDiscover, Object: "view_reflex", Summary: "Discover persistent reflex rules (including unpinned/orphan-entry rules) with non-granting pin links and read-only latest runs", CLIUsage: "doro view reflex discover [--workspace <ws>] [--def <def-id>]", HTTPMethod: "GET", HTTPPath: "/v1/views/reflex/discover", Mutating: false, Composable: true, Retry: RetryIdempotentRead, ResultLimit: 200},
 }
 
 func BuiltinActionSpecs() []ActionSpec {
@@ -420,6 +428,7 @@ func DefaultSegmentScope(role SegmentRole, workspace, taskID string) SegmentScop
 				ActionWorkflowDisconnect, ActionWorkflowVerify, ActionWorkflowTakeover, ActionWorkflowCancel,
 				ActionViewBind, ActionViewRefresh,
 				ActionViewPinList, ActionViewPinReopen,
+				ActionViewReflexPropose, ActionViewReflexDiscover,
 			},
 		}
 	case SegmentRoleBranch:
