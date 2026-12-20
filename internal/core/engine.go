@@ -992,6 +992,18 @@ func (e *Engine) applyConfigUpdateWithMeta(
 	changedFields []string,
 	rolledBackTo int64,
 ) error {
+	return e.applyConfigUpdateWithOp(next, source, effective, reason, "", changedFields, rolledBackTo)
+}
+
+func (e *Engine) applyConfigUpdateWithOp(
+	next model.AppConfig,
+	source string,
+	effective string,
+	reason string,
+	opID string,
+	changedFields []string,
+	rolledBackTo int64,
+) error {
 	oldCfg := e.getConfig()
 	next = model.RestoreRedactedSecrets(next, oldCfg)
 
@@ -1108,6 +1120,7 @@ func (e *Engine) applyConfigUpdateWithMeta(
 			ChangedFields: slices.Clone(changedFields),
 			Effective:     effective,
 			Source:        source,
+			OpID:          strings.TrimSpace(opID),
 			Reason:        reason,
 		},
 	})

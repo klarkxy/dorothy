@@ -202,12 +202,7 @@ func NewBrowserAppCoordinator(opts BrowserAppOptions) (*BrowserAppCoordinator, e
 }
 
 func isBuiltinSystemAppID(appID string) bool {
-	for _, sys := range BuiltinSampleApps() {
-		if sys.AppID == appID {
-			return true
-		}
-	}
-	return false
+	return IsBuiltinSystemAppID(appID)
 }
 
 func (c *BrowserAppCoordinator) handleSidebarLifecycle(event, viewID, appID string) {

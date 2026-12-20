@@ -426,6 +426,48 @@ func (b *RemoteBridge) Subscribe() (<-chan model.Event, func()) {
 	}
 }
 
+// InvokeAction submits a unified managed doro action over localhost HTTP IPC
+// (POST /v1/actions/invoke), satisfying ActionBridge for multi-client desktop
+// System WebView Apps (D81, D102, V2-15, V2-42, V2-72).
+func (b *RemoteBridge) InvokeAction(ctx context.Context, _ model.CallerIdentity, req model.ActionInvokeRequest) (model.ActionInvokeResponse, error) {
+	if ctx == nil {
+		ctx = b.ctx
+	}
+	if req.ClientID == "" {
+		req.ClientID = b.ClientID()
+	}
+	if req.RequestID == "" {
+		if strings.TrimSpace(req.ID) != "" {
+			req.RequestID = strings.TrimSpace(req.ID)
+		} else {
+			seq := b.reqSeq.Add(1)
+			req.RequestID = fmt.Sprintf("%s-act-%d", req.ClientID, seq)
+		}
+	}
+	if req.Workspace == "" && strings.TrimSpace(b.opts.WorkspaceID) != "" {
+		req.Workspace = strings.TrimSpace(b.opts.WorkspaceID)
+	}
+	headers := map[string]string{
+		"X-Doro-Client-ID":  req.ClientID,
+		"X-Doro-Request-ID": req.RequestID,
+	}
+	if req.Workspace != "" {
+		headers["X-Doro-Workspace"] = req.Workspace
+	}
+	if req.ExpectedVersion != nil {
+		headers["X-Doro-Expected-Version"] = strconv.FormatInt(*req.ExpectedVersion, 10)
+	}
+	raw, err := b.doJSON(ctx, http.MethodPost, "/v1/actions/invoke", req, headers)
+	if err != nil {
+		return model.ActionInvokeResponse{}, err
+	}
+	var out model.ActionInvokeResponse
+	if err := json.Unmarshal(raw, &out); err != nil {
+		return model.ActionInvokeResponse{}, err
+	}
+	return out, nil
+}
+
 // ReplaySince explicitly queries Core's cursor replay endpoint GET /v1/events.
 func (b *RemoteBridge) ReplaySince(ctx context.Context, afterSeq uint64) (model.EventReplayResponse, error) {
 	if ctx == nil {
