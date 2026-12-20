@@ -1,0 +1,139 @@
+package ui
+
+import (
+	"strings"
+
+	"github.com/egoist/mygo/ui"
+)
+
+// uiTopBarShell renders a shared 48px (TopBarHeight) continuous header baseline
+// used across the 3-zone desktop workbench.
+func uiTopBarShell(c *ui.Context, key string, colors palette, content func()) ui.Element {
+	row := ui.Row(c.Key(key)).
+		FillWidth().
+		Height(TopBarHeight).
+		Background(colors.Surface).
+		BorderWidth(0, 0, 1, 0).
+		BorderColor(colors.Line).
+		PaddingX(WorkbenchSpaceMD).
+		Gap(WorkbenchSpaceSM).
+		AlignItems(ui.Center).
+		Shrink(0)
+	if content != nil {
+		row.Children(content)
+	}
+	return row
+}
+
+// uiTrustDomainBadge renders a rounded-full 3-tier trust badge aligned with
+// DESIGN.md (System App emerald, MCP App rose-purple, External Sandbox warm amber).
+func uiTrustDomainBadge(c *ui.Context, domain WorkbenchTrustDomain, detail string, colors palette) ui.Element {
+	tok := trustDomainTokensForPalette(domain, colors)
+	text := TrustDomainBadgeText(domain, detail)
+	pill := ui.Row(c).
+		Padding(2, WorkbenchSpaceSM).
+		Gap(WorkbenchSpaceXS).
+		AlignItems(ui.Center).
+		Radius(WorkbenchRadiusFull).
+		Background(tok.Background).
+		Role(ui.RoleStatus).
+		Label(text).
+		Shrink(0)
+	if tok.Border.A > 0 {
+		pill.Border(1, tok.Border)
+	}
+	pill.Children(func() {
+		ui.Text(c, text).
+			FontSize(11).
+			FontWeight(500).
+			TextColor(tok.Foreground).
+			NoWrap()
+	})
+	return pill
+}
+
+// uiSelectionReferencedBadge renders the canonical bidirectional selection chip
+// ("已引用" or "已引用 <refLabel>") using the soft-accent / on-soft-accent pair.
+func uiSelectionReferencedBadge(c *ui.Context, refLabel string, colors palette) ui.Element {
+	tok := selectionAccentTokensForPalette(colors)
+	text := "已引用"
+	if trimmed := strings.TrimSpace(refLabel); trimmed != "" {
+		text = "已引用 " + trimmed
+	}
+	return ui.Row(c).
+		Padding(2, WorkbenchSpaceSM).
+		AlignItems(ui.Center).
+		Radius(WorkbenchRadiusFull).
+		Background(tok.BadgeBg).
+		Role(ui.RoleStatus).
+		Label(text).
+		Shrink(0).
+		Children(func() {
+			ui.Text(c, text).
+				FontSize(11).
+				FontWeight(500).
+				TextColor(tok.BadgeFg).
+				NoWrap()
+		})
+}
+
+// uiSelectionAccentRow wraps content with the continuous 3px rose/sakura-plum
+// left accent bar and soft-accent background marking a locked selection.
+func uiSelectionAccentRow(c *ui.Context, key string, colors palette, content func()) ui.Element {
+	tok := selectionAccentTokensForPalette(colors)
+	row := ui.Row(c.Key(key)).
+		FillWidth().
+		Background(tok.Highlight).
+		BorderWidth(0, 0, 0, tok.BarWidth).
+		BorderColor(tok.BarColor).
+		Radius(WorkbenchRadiusSM).
+		Padding(WorkbenchSpaceXS, WorkbenchSpaceSM).
+		AlignItems(ui.Center)
+	if content != nil {
+		row.Children(content)
+	}
+	return row
+}
+
+// uiOfflineStatusBanner renders the calm warm-amber offline Life Loop banner
+// (D97 / screen 08) without panic red styling.
+func uiOfflineStatusBanner(c *ui.Context, key, message, badgeText string, colors palette) ui.Element {
+	tok := offlineResilienceTokensForPalette(colors)
+	card := ui.Column(c.Key(key)).
+		FillWidth().
+		Background(tok.BannerBg).
+		Border(1, tok.BannerBorder).
+		Radius(WorkbenchRadiusMD).
+		Padding(WorkbenchSpaceSM, WorkbenchSpaceMD).
+		Gap(WorkbenchSpaceXS).
+		Role(ui.RoleStatus).
+		Label(strings.TrimSpace(message))
+	card.Children(func() {
+		ui.Row(c).FillWidth().AlignItems(ui.Start).Gap(WorkbenchSpaceSM).Children(func() {
+			uiDot(c, tok.Dot, 8)
+			ui.Text(c, message).
+				FontSize(12.5).
+				LineHeight(1.5).
+				TextColor(tok.Text).
+				Grow(1)
+		})
+		if trimmedBadge := strings.TrimSpace(badgeText); trimmedBadge != "" {
+			ui.Row(c).FillWidth().Justify(ui.End).Children(func() {
+				ui.Row(c).
+					Padding(2, WorkbenchSpaceSM).
+					Radius(WorkbenchRadiusFull).
+					Background(tok.ChipBg).
+					Border(1, tok.ChipBorder).
+					Shrink(0).
+					Children(func() {
+						ui.Text(c, trimmedBadge).
+							FontSize(11).
+							FontWeight(500).
+							TextColor(tok.Text).
+							NoWrap()
+					})
+			})
+		}
+	})
+	return card
+}
