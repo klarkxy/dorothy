@@ -104,6 +104,24 @@ func (e *Engine) TriggerDream(ctx context.Context, force bool) (model.DreamTrigg
 		}, nil
 	}
 
+	// P3-02 (D146, V3-02): Coordinate dream passes through the unified concurrency manager
+	// so dream defers cleanly under foreground/background load without advancing its cursor.
+	dreamLease, dreamLeaseErr := e.Concurrency().TryAcquireDreamSlot(ctx, cfg.Harness.Kind, "dream")
+	if dreamLeaseErr != nil {
+		if errors.Is(dreamLeaseErr, ErrDreamDeferred) {
+			return model.DreamTriggerResponse{
+				Triggered:     false,
+				SkippedReason: "dream_deferred_under_load",
+				State:         dreamState,
+			}, nil
+		}
+		return model.DreamTriggerResponse{}, dreamLeaseErr
+	}
+	dreamReleaseReason := ReleaseReasonError
+	defer func() {
+		dreamLease.Release(dreamReleaseReason)
+	}()
+
 	dreamEpoch := e.driverEpoch.Load()
 	baseVersion := dreamState.CognitionStoreVersion
 	lastMsgID := msgs[len(msgs)-1].ID
@@ -176,6 +194,8 @@ func (e *Engine) TriggerDream(ctx context.Context, force bool) (model.DreamTrigg
 	}); err != nil {
 		return recordFailure(fmt.Errorf("core: start dream acp runner: %w", err))
 	}
+	e.Concurrency().SetActiveDreamRunner(runner, cfg.Harness.Kind)
+	defer e.Concurrency().SetActiveDreamRunner(nil, "")
 
 	sessionID, err := runner.NewSession(dreamCtx, dreamDir, cfg.Harness.Model, cfg.Harness.Effort)
 	if err != nil {
@@ -222,6 +242,11 @@ func (e *Engine) TriggerDream(ctx context.Context, force bool) (model.DreamTrigg
 			output.WriteString(ev.Text)
 		}
 	}); err != nil {
+		if errors.Is(err, context.Canceled) || dreamCtx.Err() != nil {
+			dreamReleaseReason = ReleaseReasonCancelled
+		} else if !runner.Alive() {
+			dreamReleaseReason = ReleaseReasonProcessExit
+		}
 		return recordFailure(fmt.Errorf("core: dream prompt failed: %w", err))
 	}
 
@@ -266,6 +291,7 @@ func (e *Engine) TriggerDream(ctx context.Context, force bool) (model.DreamTrigg
 		e.emitStatusChanged()
 	}
 
+	dreamReleaseReason = ReleaseReasonSuccess
 	return model.DreamTriggerResponse{
 		Triggered: true,
 		Result:    &res,
