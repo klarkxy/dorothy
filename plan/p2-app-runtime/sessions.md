@@ -1,6 +1,6 @@
 # 段拓扑、分支引用与作用域
 
-[阶段 2 总览](README.md) · [Core Loop](runtime.md) · [工作空间](workspaces.md) · [模型权限](handoff.md) · [换段、分叉与合入](segments.md) · [验收](validation.md)
+[阶段 2 总览](README.md) · [Life Loop](runtime.md) · [工作空间](workspaces.md) · [模型权限](handoff.md) · [换段、分叉与合入](segments.md) · [验收](validation.md)
 
 **取消独立的「子会话」与多层会话容器，所有推理上下文直接就是「段（Segment）」。** 按 [D159、D163–D165](../README.md#当前范围与验收决定)，系统不设隐藏的纯摘要分发主会话，主线对话、项目长期讨论、主被动后台分叉与做梦共用同一套段节点与运行流程，仅通过**分支引用（Ref）**和段头的**作用域参数（Scope）**区分归属、权限、资源与结果去向。Core 维护唯一主线引用 `main`、活跃段调度与有效权限。关闭客户端不改变分支引用或任务归属。
 

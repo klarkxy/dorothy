@@ -391,16 +391,22 @@ func (a *AuthRegistry) AuthorizeAction(
 		return nil
 
 	case model.CallerLocalCLI:
-		// In standalone mode, global config writes, master message withdrawals, and capability registry mutations require the out-of-band DORO_OWNER_TOKEN.
-		if a.standalone && (spec.Name == model.ActionConfigSet ||
-			spec.Name == model.ActionMessageWithdraw ||
-			spec.Name == model.ActionAppRegister ||
-			spec.Name == model.ActionAppRemove ||
-			spec.Name == model.ActionAppRevoke) {
-			return &AuthError{
-				Status:  http.StatusForbidden,
-				Code:    "owner_capability_required",
-				Message: fmt.Sprintf("%s in standalone mode requires DORO_OWNER_TOKEN", spec.Name),
+		// In standalone mode, global config writes, master message withdrawals, segment
+		// takeover/release, persistent reflex rule/grant mutations, and capability registry
+		// mutations require the out-of-band DORO_OWNER_TOKEN.
+		if a.standalone {
+			switch spec.Name {
+			case model.ActionConfigSet, model.ActionMessageWithdraw,
+				model.ActionSegmentTakeover, model.ActionSegmentRelease,
+				model.ActionReflexSave, model.ActionReflexEnable, model.ActionReflexUpdate,
+				model.ActionReflexPause, model.ActionReflexResume, model.ActionReflexRollback,
+				model.ActionReflexRevoke, model.ActionReflexGrantManage,
+				model.ActionAppRegister, model.ActionAppRemove, model.ActionAppRevoke:
+				return &AuthError{
+					Status:  http.StatusForbidden,
+					Code:    "owner_capability_required",
+					Message: fmt.Sprintf("%s in standalone mode requires DORO_OWNER_TOKEN", spec.Name),
+				}
 			}
 		}
 		if spec.Name == model.ActionDreamCandidate {
@@ -414,6 +420,20 @@ func (a *AuthRegistry) AuthorizeAction(
 
 	case model.CallerSegmentAttempt:
 		scope := caller.Scope
+		if spec.Name == model.ActionSegmentTakeover || spec.Name == model.ActionSegmentRelease {
+			return &AuthError{
+				Status:  http.StatusForbidden,
+				Code:    "takeover_owner_only",
+				Message: fmt.Sprintf("%s is restricted to master clients", spec.Name),
+			}
+		}
+		if spec.Name == model.ActionSegmentFork && !scope.AllowFork {
+			return &AuthError{
+				Status:  http.StatusForbidden,
+				Code:    "fork_forbidden",
+				Message: fmt.Sprintf("%s segment %q is not authorized to fork child segments", scope.Role, caller.SegmentID),
+			}
+		}
 		if spec.Name == model.ActionConfigSet && !scope.AllowConfigWrite {
 			return &AuthError{
 				Status:  http.StatusForbidden,

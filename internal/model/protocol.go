@@ -90,12 +90,17 @@ const (
 	EventMemoryChanged          EventKind = "memory_changed"
 	EventReminderChanged        EventKind = "reminder_changed"
 	EventReminderNotification   EventKind = "reminder_notification"
+	EventReflexRuleChanged      EventKind = "reflex_rule_changed"
+	EventReflexNotification     EventKind = "reflex_notification"
 	EventConfigChanged          EventKind = "config_changed"
 	EventAgentsUpdated          EventKind = "agents_updated"
 	EventBranchHeadChanged      EventKind = "branch_head_changed"
 	EventWorkspaceChanged       EventKind = "workspace_changed"
 	EventTaskChanged            EventKind = "task_changed"
 	EventNotificationPending    EventKind = "notification_pending"
+	EventSegmentChanged         EventKind = "segment_changed"
+	EventSegmentControlChanged  EventKind = "segment_control_changed"
+	EventSegmentSteered         EventKind = "segment_steered"
 	EventCapabilityChanged      EventKind = "capability_changed"
 	EventCapabilityNotification EventKind = "capability_notification"
 	EventError                  EventKind = "error"
@@ -117,11 +122,15 @@ type Event struct {
 	Status              *RuntimeStatus          `json:"status,omitempty"`
 	Reminder            *Reminder               `json:"reminder,omitempty"`
 	Trigger             *ReminderTrigger        `json:"trigger,omitempty"`
+	ReflexRule          *ReflexRule             `json:"reflex_rule,omitempty"`
+	ReflexRun           *ReflexRuleRun          `json:"reflex_run,omitempty"`
 	Config              *AppConfig              `json:"config,omitempty"`
 	Agents              []DiscoveredAgent       `json:"agents,omitempty"`
 	BranchChange        *BranchHeadChange       `json:"branch_change,omitempty"`
 	Workspace           *Workspace              `json:"workspace,omitempty"`
 	Task                *ManagedTask            `json:"task,omitempty"`
+	Segment             *SegmentNode            `json:"segment,omitempty"`
+	Steer               *SteerEntry             `json:"steer,omitempty"`
 	PendingNotification *PendingNotification    `json:"pending_notification,omitempty"`
 	Capability          *CapabilityEventPayload `json:"capability,omitempty"`
 	Error               string                  `json:"error,omitempty"`

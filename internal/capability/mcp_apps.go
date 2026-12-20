@@ -163,6 +163,28 @@ func (m *Manager) ReadMCPAppResource(ctx context.Context, connName, resourceURI 
 		}
 	}
 	cfg := cloneConnectionConfig(mc.cfg)
+	// Reject resource reads when every operation advertising normURI (or all
+	// registered operations on the connection) has been revoked or disabled.
+	var matchedOps, activeMatchedOps, activeAnyOps int
+	var revokedReason string
+	for _, op := range cfg.Operations {
+		opActive := !op.Revoked && op.Exposure != model.ExposureDisabled
+		if opActive {
+			activeAnyOps++
+		}
+		toolName := strings.TrimSpace(op.ToolName)
+		if toolName == "" {
+			toolName = op.Name
+		}
+		if info, hasTool := mc.discoveredTools[toolName]; hasTool && info.meta.UIResourceURI == normURI {
+			matchedOps++
+			if opActive {
+				activeMatchedOps++
+			} else if revokedReason == "" {
+				revokedReason = strings.TrimSpace(op.RevokedReason)
+			}
+		}
+	}
 	m.mu.RUnlock()
 
 	if cfg.Kind != model.CapabilityKindMCP {
@@ -177,6 +199,17 @@ func (m *Manager) ReadMCPAppResource(ctx context.Context, connName, resourceURI 
 			Status:  http.StatusServiceUnavailable,
 			Code:    "capability_disabled",
 			Message: fmt.Sprintf("capability connection %q is disabled", cKey),
+		}
+	}
+	if (matchedOps > 0 && activeMatchedOps == 0) || (len(cfg.Operations) > 0 && activeAnyOps == 0) {
+		msg := fmt.Sprintf("mcp app resource %s on connection %q is revoked or disabled", normURI, cKey)
+		if revokedReason != "" {
+			msg = fmt.Sprintf("%s: %s", msg, revokedReason)
+		}
+		return model.MCPAppResource{}, &Error{
+			Status:  http.StatusForbidden,
+			Code:    "action_revoked",
+			Message: msg,
 		}
 	}
 

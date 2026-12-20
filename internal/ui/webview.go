@@ -269,6 +269,7 @@ type ViewActionResult struct {
 	Action          ViewAction
 	ViewID          string
 	NavEpoch        uint64
+	ChannelToken    string
 	WokeAgent       bool
 	Snapshot        *ViewSnapshotProjection
 	DraftAttached   bool
@@ -736,13 +737,14 @@ func (u UnavailableWebViewBackend) Create(WebViewCreateOptions) (WebViewInstance
 // FakeWebViewBackend is a deterministic in-memory WebView host adapter used in
 // automated tests and offline rendering verification (D158).
 type FakeWebViewBackend struct {
-	mu           sync.Mutex
-	available    bool
-	unavailMsg   string
-	failCreate   error
-	created      []*FakeWebViewInstance
-	createCalls  int
-	destroyCalls int
+	mu              sync.Mutex
+	available       bool
+	unavailMsg      string
+	failCreate      error
+	asyncFinishLoad bool
+	created         []*FakeWebViewInstance
+	createCalls     int
+	destroyCalls    int
 }
 
 // NewFakeWebViewBackend constructs an available simulated WebView host adapter.
@@ -763,6 +765,14 @@ func (f *FakeWebViewBackend) SetFailCreate(err error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.failCreate = err
+}
+
+// SetAsyncFinishLoad controls whether Create defers OnDidFinishLoad (mimicking
+// real async native WebView2/WKWebView/WebKitGTK mounting).
+func (f *FakeWebViewBackend) SetAsyncFinishLoad(async bool) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.asyncFinishLoad = async
 }
 
 func (f *FakeWebViewBackend) Available() bool {
@@ -799,6 +809,7 @@ func (f *FakeWebViewBackend) Create(opts WebViewCreateOptions) (WebViewInstance,
 		return nil, err
 	}
 	f.createCalls++
+	asyncFinish := f.asyncFinishLoad
 	zoom := opts.ZoomFactor
 	if zoom <= 0 {
 		zoom = 1.0
@@ -822,7 +833,7 @@ func (f *FakeWebViewBackend) Create(opts WebViewCreateOptions) (WebViewInstance,
 	f.created = append(f.created, inst)
 	f.mu.Unlock()
 
-	if inst.finishCb != nil {
+	if !asyncFinish && inst.finishCb != nil {
 		inst.finishCb()
 	}
 	return inst, nil
@@ -913,6 +924,12 @@ func (fi *FakeWebViewInstance) LoadURL(rawURL string) error {
 }
 
 func (fi *FakeWebViewInstance) LoadHTML(markup, baseURL string) error {
+	asyncFinish := false
+	if fi.backend != nil {
+		fi.backend.mu.Lock()
+		asyncFinish = fi.backend.asyncFinishLoad
+		fi.backend.mu.Unlock()
+	}
 	fi.mu.Lock()
 	if fi.destroyed {
 		fi.mu.Unlock()
@@ -924,7 +941,7 @@ func (fi *FakeWebViewInstance) LoadHTML(markup, baseURL string) error {
 	}
 	finish := fi.finishCb
 	fi.mu.Unlock()
-	if finish != nil {
+	if !asyncFinish && finish != nil {
 		finish()
 	}
 	return nil
@@ -1107,15 +1124,57 @@ func (fi *FakeWebViewInstance) SimulateRenderCrash(reason string) {
 	}
 }
 
+// TriggerFinishLoad fires OnDidFinishLoad explicitly for async mount tests.
+func (fi *FakeWebViewInstance) TriggerFinishLoad() {
+	fi.mu.Lock()
+	if fi.destroyed {
+		fi.mu.Unlock()
+		return
+	}
+	cb := fi.finishCb
+	fi.mu.Unlock()
+	if cb != nil {
+		cb()
+	}
+}
+
+// CheckWillNavigate invokes OnWillNavigate directly to test preflight rules.
+func (fi *FakeWebViewInstance) CheckWillNavigate(targetURL string) bool {
+	fi.mu.Lock()
+	if fi.destroyed {
+		fi.mu.Unlock()
+		return false
+	}
+	cb := fi.willNavCb
+	fi.mu.Unlock()
+	if cb == nil {
+		return true
+	}
+	return cb(targetURL)
+}
+
 // --- Built-in P2-14 local sample HTML pages (offline, zero network deps) ---
 
 // RenderSampleHTML renders a self-contained offline HTML document for one of
 // Dorothy's P2-14 sample pages. It strictly consumes ViewSnapshotProjection so
 // no IPC tokens, paths, or credentials ever enter the WebView DOM.
 func RenderSampleHTML(appID string, proj ViewSnapshotProjection, dark bool) string {
+	return RenderSideAppHTML(SideAppDescriptor{AppID: appID}, proj, dark)
+}
+
+// RenderSideAppHTML renders self-contained offline HTML for a SideAppDescriptor,
+// including Title and DetailSummary for read-only detail views so live native
+// WebViews match offline simulated previews.
+func RenderSideAppHTML(desc SideAppDescriptor, proj ViewSnapshotProjection, dark bool) string {
+	appID := desc.AppID
 	bg, fg, card, muted, accent := "#FAF7F4", "#2B2127", "#FFFFFF", "#5D4E57", "#A83862"
 	if dark {
 		bg, fg, card, muted, accent = "#161317", "#F1E9ED", "#1F1A20", "#C2B3BC", "#E58AAA"
+	}
+
+	pageTitle := strings.TrimSpace(desc.Title)
+	if pageTitle == "" {
+		pageTitle = appID
 	}
 
 	var body strings.Builder
@@ -1164,8 +1223,14 @@ func RenderSampleHTML(appID string, proj ViewSnapshotProjection, dark bool) stri
 	default:
 		fmt.Fprintf(&body,
 			`<h1>%s</h1><p class="muted">只读详情视图（打开历史卡片不重放已执行写操作）。</p>`,
-			html.EscapeString(appID),
+			html.EscapeString(pageTitle),
 		)
+		if summary := strings.TrimSpace(desc.DetailSummary); summary != "" {
+			fmt.Fprintf(&body,
+				`<div class="card"><pre style="white-space:pre-wrap;margin:0;font:inherit">%s</pre></div>`,
+				html.EscapeString(summary),
+			)
+		}
 	}
 
 	return fmt.Sprintf(`<!DOCTYPE html>
@@ -1184,7 +1249,7 @@ func RenderSampleHTML(appID string, proj ViewSnapshotProjection, dark bool) stri
 </head>
 <body>%s</body>
 </html>`,
-		html.EscapeString(appID), bg, fg, muted, card, accent, body.String(),
+		html.EscapeString(pageTitle), bg, fg, muted, card, accent, body.String(),
 	)
 }
 

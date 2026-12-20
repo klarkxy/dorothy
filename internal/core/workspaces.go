@@ -275,6 +275,24 @@ func translateStorageError(err error) *ActionExecError {
 	if errors.Is(err, storage.ErrRequestIDConflict) {
 		return &ActionExecError{Status: http.StatusConflict, Code: "request_id_conflict", Message: err.Error()}
 	}
+	if errors.Is(err, storage.ErrSegmentSealed) {
+		return &ActionExecError{Status: http.StatusConflict, Code: "segment_sealed", Message: err.Error()}
+	}
+	if errors.Is(err, storage.ErrSegmentNotSealed) {
+		return &ActionExecError{Status: http.StatusConflict, Code: "segment_not_sealed", Message: err.Error()}
+	}
+	if errors.Is(err, storage.ErrTakeoverActive) {
+		return &ActionExecError{Status: http.StatusConflict, Code: "takeover_active", Message: err.Error()}
+	}
+	if errors.Is(err, storage.ErrControlConflict) {
+		return &ActionExecError{Status: http.StatusConflict, Code: "control_conflict", Message: err.Error()}
+	}
+	if errors.Is(err, storage.ErrPendingSteers) {
+		return &ActionExecError{Status: http.StatusConflict, Code: "pending_steers_unconsumed", Message: err.Error()}
+	}
+	if errors.Is(err, storage.ErrDreamReadOnly) {
+		return &ActionExecError{Status: http.StatusForbidden, Code: "dream_readonly", Message: err.Error()}
+	}
 	return &ActionExecError{Status: http.StatusInternalServerError, Code: "storage_error", Message: err.Error()}
 }
 
@@ -389,9 +407,6 @@ func (e *Engine) registerWorkspaceAndTaskRoutes(mux *http.ServeMux) {
 		e.invokeHTTPAction(w, r, caller, model.ActionBranchAdvance, "", raw, http.StatusOK, true)
 	}))
 
-	mux.HandleFunc("GET /v1/tasks", e.withCallerAuth(func(w http.ResponseWriter, r *http.Request, caller model.CallerIdentity) {
-		e.invokeHTTPAction(w, r, caller, model.ActionTaskList, "", nil, http.StatusOK, true)
-	}))
 	mux.HandleFunc("POST /v1/tasks", e.withCallerAuth(func(w http.ResponseWriter, r *http.Request, caller model.CallerIdentity) {
 		raw, err := readRawIPCBody(r, true)
 		if err != nil {

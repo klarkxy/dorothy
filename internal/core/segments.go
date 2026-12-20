@@ -1,0 +1,1389 @@
+package core
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"net/http"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+	"sync"
+	"unicode/utf8"
+
+	"dorothy/internal/acpclient"
+	"dorothy/internal/model"
+	"dorothy/internal/persona"
+	"dorothy/internal/storage"
+)
+
+// segmentSlot isolates live ACP runner state, cancellation, and turn phase for one
+// active segment node so pausing, cancelling, sealing, or interrupting any segment
+// never blocks other active segments or Core scheduling (D159, V2-60).
+type segmentSlot struct {
+	mu           sync.Mutex // serializes ACP turns within this segment only
+	ctrlMu       sync.Mutex // serializes fast bbolt + Markdown control/write transitions on this segment
+	stateMu      sync.RWMutex
+	segmentID    string
+	acpClient    acpclient.SessionRunner
+	acpSessionID string
+	attemptID    string
+	attemptToken string
+	turnPhase    model.TurnPhase
+	inFlight     bool
+	turnCancel   context.CancelFunc
+	activeTools  []string
+}
+
+func (e *Engine) getOrCreateSlot(segmentID string) *segmentSlot {
+	segID := strings.TrimSpace(segmentID)
+	e.slotsMu.RLock()
+	slot, ok := e.slots[segID]
+	e.slotsMu.RUnlock()
+	if ok {
+		return slot
+	}
+	e.slotsMu.Lock()
+	defer e.slotsMu.Unlock()
+	if existing, exists := e.slots[segID]; exists {
+		return existing
+	}
+	slot = &segmentSlot{
+		segmentID: segID,
+		turnPhase: model.TurnPhaseIdle,
+	}
+	e.slots[segID] = slot
+	return slot
+}
+
+func (e *Engine) getSegmentTurnPhase(segmentID string) model.TurnPhase {
+	e.slotsMu.RLock()
+	slot, ok := e.slots[strings.TrimSpace(segmentID)]
+	e.slotsMu.RUnlock()
+	if !ok {
+		// Fall back to main foreground engine turn phase if this segment is the active main segment.
+		if e.currentSegmentID() == strings.TrimSpace(segmentID) {
+			e.turnMu.RLock()
+			phase := e.turnPhase
+			e.turnMu.RUnlock()
+			if phase != "" {
+				return phase
+			}
+		}
+		return model.TurnPhaseIdle
+	}
+	slot.stateMu.RLock()
+	phase := slot.turnPhase
+	slot.stateMu.RUnlock()
+	if phase == "" {
+		return model.TurnPhaseIdle
+	}
+	return phase
+}
+
+// cancelSegmentSlotTurn cancels any in-flight ACP prompt on segmentID without
+// blocking on the segment's turn mutex, returning whether a turn was active and
+// any in-flight tool names requiring side-effect verification (D164, V2-61).
+func (e *Engine) cancelSegmentSlotTurn(segmentID string) (bool, []string) {
+	e.slotsMu.RLock()
+	slot, ok := e.slots[strings.TrimSpace(segmentID)]
+	e.slotsMu.RUnlock()
+	if !ok {
+		return false, nil
+	}
+	slot.stateMu.RLock()
+	inFlight := slot.inFlight
+	cancel := slot.turnCancel
+	client := slot.acpClient
+	sessID := slot.acpSessionID
+	tools := slices.Clone(slot.activeTools)
+	slot.stateMu.RUnlock()
+
+	if !inFlight {
+		return false, tools
+	}
+	if cancel != nil {
+		cancel()
+	}
+	if client != nil && strings.TrimSpace(sessID) != "" {
+		go func(c acpclient.SessionRunner, sid string) {
+			cCtx, cCancel := context.WithTimeout(context.Background(), cancelCallTimeout)
+			defer cCancel()
+			_ = c.Cancel(cCtx, sid)
+		}(client, sessID)
+	}
+	return true, tools
+}
+
+func (e *Engine) closeSegmentSlot(segmentID string) error {
+	segID := strings.TrimSpace(segmentID)
+	e.slotsMu.Lock()
+	slot, ok := e.slots[segID]
+	if ok {
+		delete(e.slots, segID)
+	}
+	e.slotsMu.Unlock()
+	if !ok || slot == nil {
+		return nil
+	}
+
+	slot.stateMu.Lock()
+	cancel := slot.turnCancel
+	client := slot.acpClient
+	slot.acpClient = nil
+	slot.acpSessionID = ""
+	slot.inFlight = false
+	slot.turnPhase = model.TurnPhaseIdle
+	slot.turnCancel = nil
+	slot.stateMu.Unlock()
+
+	if cancel != nil {
+		cancel()
+	}
+	if client != nil {
+		return client.Close()
+	}
+	return nil
+}
+
+func (e *Engine) closeAllSegmentSlots() error {
+	e.slotsMu.Lock()
+	slots := make([]*segmentSlot, 0, len(e.slots))
+	for id, sl := range e.slots {
+		slots = append(slots, sl)
+		delete(e.slots, id)
+	}
+	e.slotsMu.Unlock()
+
+	var firstErr error
+	for _, sl := range slots {
+		if sl == nil {
+			continue
+		}
+		sl.stateMu.Lock()
+		cancel := sl.turnCancel
+		client := sl.acpClient
+		sl.acpClient = nil
+		sl.acpSessionID = ""
+		sl.inFlight = false
+		sl.turnPhase = model.TurnPhaseIdle
+		sl.turnCancel = nil
+		sl.stateMu.Unlock()
+
+		if cancel != nil {
+			cancel()
+		}
+		if client != nil {
+			if err := client.Close(); err != nil && firstErr == nil {
+				firstErr = err
+			}
+		}
+	}
+	return firstErr
+}
+
+// SegmentACPSessionID returns the live isolated ACP session ID bound to segmentID (if active).
+func (e *Engine) SegmentACPSessionID(segmentID string) string {
+	e.slotsMu.RLock()
+	slot, ok := e.slots[strings.TrimSpace(segmentID)]
+	e.slotsMu.RUnlock()
+	if !ok {
+		return ""
+	}
+	slot.stateMu.RLock()
+	defer slot.stateMu.RUnlock()
+	return slot.acpSessionID
+}
+
+// ExecuteSegmentTurn executes a single prompt turn on any active segment (main, branch/*,
+// task/*, or dream) through the unified Segment DAG lifecycle with its own isolated ACP
+// session ID, attempt credential, and per-segment Markdown log (D159, V2-60).
+func (e *Engine) ExecuteSegmentTurn(ctx context.Context, segmentID, prompt string) (model.HistoryMessage, error) {
+	if err := e.ensureRunning(); err != nil {
+		return model.HistoryMessage{}, err
+	}
+	if e.standalone {
+		return model.HistoryMessage{}, ErrStandaloneInference
+	}
+	segID := strings.TrimSpace(segmentID)
+	if segID == "" {
+		return model.HistoryMessage{}, errors.New("core: segment_id is required")
+	}
+
+	node, br, err := e.store.ResolveSegmentOrRef(segID)
+	if err != nil {
+		return model.HistoryMessage{}, err
+	}
+	if node.IsTerminal() {
+		return model.HistoryMessage{}, storage.ErrSegmentSealed
+	}
+	if node.Status == model.SegmentStatusPaused {
+		return model.HistoryMessage{}, fmt.Errorf("%w: segment %q is paused", storage.ErrControlConflict, node.SegmentID)
+	}
+
+	slot := e.getOrCreateSlot(node.SegmentID)
+	slot.mu.Lock()
+	defer slot.mu.Unlock()
+
+	// Re-verify live status after acquiring the per-segment turn lock.
+	node, br, err = e.store.ResolveSegmentOrRef(node.SegmentID)
+	if err != nil {
+		return model.HistoryMessage{}, err
+	}
+	if node.IsTerminal() {
+		return model.HistoryMessage{}, storage.ErrSegmentSealed
+	}
+	if node.Status == model.SegmentStatusPaused {
+		return model.HistoryMessage{}, fmt.Errorf("%w: segment %q is paused", storage.ErrControlConflict, node.SegmentID)
+	}
+
+	cfg := e.getConfig()
+	cwd := strings.TrimSpace(node.WorkspaceDir)
+	if cwd == "" {
+		cwd = cfg.WorkspaceDir
+	}
+	if node.Role == model.SegmentRoleDream {
+		cwd = filepath.Join(cfg.DataDir, "dream-workspace")
+		if err := os.MkdirAll(cwd, 0o755); err != nil {
+			return model.HistoryMessage{}, fmt.Errorf("core: create dream workspace: %w", err)
+		}
+	}
+
+	harnessCfg := cfg.Harness
+	if node.Harness != "" {
+		harnessCfg.Kind = node.Harness
+	}
+	if node.Model != "" {
+		harnessCfg.Model = node.Model
+	}
+
+	slot.stateMu.RLock()
+	client := slot.acpClient
+	sessID := slot.acpSessionID
+	slot.stateMu.RUnlock()
+
+	if client == nil || !client.Alive() || strings.TrimSpace(sessID) == "" {
+		ipc := e.IPCInfo()
+		var doroAddr, doroToken, doroBinDir string
+		if node.Role != model.SegmentRoleDream {
+			doroAddr = ipc.Addr
+			doroBinDir = e.doroBinDir
+			if e.auth != nil {
+				grant, gErr := e.auth.IssueSegmentAttempt(node.SegmentID, "", node.Scope)
+				if gErr != nil {
+					return model.HistoryMessage{}, gErr
+				}
+				doroToken = grant.Token
+				slot.stateMu.Lock()
+				slot.attemptID = grant.AttemptID
+				slot.attemptToken = grant.Token
+				slot.stateMu.Unlock()
+			}
+		}
+
+		newClient := e.newACPClient()
+		if err := newClient.Start(ctx, acpclient.StartOptions{
+			CWD:            cwd,
+			Config:         harnessCfg,
+			CustomAgents:   cfg.CustomAgents,
+			DoroAddr:       doroAddr,
+			DoroToken:      doroToken,
+			DoroBinDir:     doroBinDir,
+			DoroRestricted: true,
+		}); err != nil {
+			_ = newClient.Close()
+			return model.HistoryMessage{}, fmt.Errorf("%w: %v", ErrDriverUnavailable, err)
+		}
+		newSessID, sErr := newClient.NewSession(ctx, cwd, harnessCfg.Model, harnessCfg.Effort)
+		if sErr != nil {
+			_ = newClient.Close()
+			return model.HistoryMessage{}, sErr
+		}
+
+		slot.stateMu.Lock()
+		slot.acpClient = newClient
+		slot.acpSessionID = newSessID
+		slot.stateMu.Unlock()
+		client = newClient
+		sessID = newSessID
+
+		saved, sErr := e.store.SetSegmentACPSessionAtomic(node.SegmentID, newSessID)
+		if sErr != nil {
+			_ = e.closeSegmentSlot(node.SegmentID)
+			return model.HistoryMessage{}, sErr
+		}
+		node = saved
+	}
+
+	turnCtx, turnCancel := context.WithCancel(ctx)
+	slot.stateMu.Lock()
+	slot.inFlight = true
+	slot.turnPhase = model.TurnPhaseStreamingDebounce
+	slot.turnCancel = turnCancel
+	slot.activeTools = nil
+	slot.stateMu.Unlock()
+
+	defer func() {
+		turnCancel()
+		slot.stateMu.Lock()
+		slot.inFlight = false
+		slot.turnPhase = model.TurnPhaseIdle
+		slot.turnCancel = nil
+		slot.activeTools = nil
+		slot.stateMu.Unlock()
+	}()
+
+	var replyBuf strings.Builder
+	var replyRunes int
+	var toolsRun []string
+
+	// Re-read latest SteerQueue immediately before prompt dispatch and capture the exact
+	// steer IDs injected into effectivePrompt so any steer arriving mid-turn remains pending (D164).
+	if freshNode, okFresh, fErr := e.store.GetSegmentNode(node.SegmentID); fErr == nil && okFresh {
+		node = freshNode
+	}
+	var pendingSteerLines []string
+	var injectedSteerIDs []string
+	for _, st := range node.SteerQueue {
+		if st.Status == model.SteerStatusPending {
+			pendingSteerLines = append(pendingSteerLines, fmt.Sprintf("[%s steer %s]: %s", st.Mode, st.ID, st.Text))
+			injectedSteerIDs = append(injectedSteerIDs, st.ID)
+		}
+	}
+	effectivePrompt := prompt
+	if len(pendingSteerLines) > 0 {
+		effectivePrompt = strings.Join(pendingSteerLines, "\n") + "\n\n" + prompt
+	}
+
+	_, promptErr := client.Prompt(turnCtx, sessID, effectivePrompt, func(ev model.TurnEvent) {
+		evCopy := ev
+		nowUTC := e.now().UTC()
+		switch ev.Type {
+		case model.TurnEventTextDelta:
+			replyBuf.WriteString(ev.Text)
+			replyRunes += utf8.RuneCountInString(ev.Text)
+			if replyRunes >= turnDebounceRuneThreshold {
+				slot.stateMu.Lock()
+				if slot.turnPhase == model.TurnPhaseStreamingDebounce {
+					slot.turnPhase = model.TurnPhaseConstructing
+				}
+				slot.stateMu.Unlock()
+			}
+			e.broadcast(model.Event{
+				Kind:        model.EventTurnDelta,
+				Timestamp:   nowUTC,
+				BranchRef:   br.Ref,
+				SegmentID:   node.SegmentID,
+				WorkspaceID: node.WorkspaceID,
+				Turn:        &evCopy,
+			})
+		case model.TurnEventToolStart, model.TurnEventToolUpdate, model.TurnEventPermissionAutoAllowed:
+			label := strings.TrimSpace(ev.ToolTitle)
+			if label == "" {
+				label = strings.TrimSpace(ev.ToolKind)
+			}
+			slot.stateMu.Lock()
+			if slot.turnPhase == model.TurnPhaseStreamingDebounce {
+				slot.turnPhase = model.TurnPhaseConstructing
+			}
+			if label != "" && !slices.Contains(slot.activeTools, label) {
+				slot.activeTools = append(slot.activeTools, label)
+			}
+			slot.stateMu.Unlock()
+			if label != "" && !slices.Contains(toolsRun, label) {
+				toolsRun = append(toolsRun, label)
+			}
+			e.broadcast(model.Event{
+				Kind:        model.EventTurnTool,
+				Timestamp:   nowUTC,
+				BranchRef:   br.Ref,
+				SegmentID:   node.SegmentID,
+				WorkspaceID: node.WorkspaceID,
+				Turn:        &evCopy,
+			})
+		}
+	})
+	if promptErr != nil {
+		return model.HistoryMessage{}, promptErr
+	}
+
+	replyText := strings.TrimSpace(replyBuf.String())
+	if replyText == "" {
+		replyText = "(empty reply)"
+	}
+
+	// Re-check terminal status before appending to avoid late output overwriting a sealed/cancelled segment.
+	latestNode, _, lErr := e.store.ResolveSegmentOrRef(node.SegmentID)
+	if lErr != nil {
+		return model.HistoryMessage{}, lErr
+	}
+	if latestNode.IsTerminal() {
+		return model.HistoryMessage{}, storage.ErrSegmentSealed
+	}
+
+	msg, err := e.segDocs.AppendSegmentMessage(latestNode, model.HistoryMessage{
+		Speaker:       model.SpeakerDot,
+		Text:          replyText,
+		SegmentID:     latestNode.SegmentID,
+		ResultSummary: formatToolSummary(toolsRun),
+	})
+	if err != nil {
+		return model.HistoryMessage{}, err
+	}
+	if latestNode.WorkspaceID != "" {
+		e.TagMessageWorkspace(msg.ID, latestNode.WorkspaceID)
+	}
+	tokens := persona.EstimateTokens(effectivePrompt) + persona.EstimateTokens(replyText)
+	if _, uErr := e.store.RecordSegmentMessageMetaAtomic(latestNode.SegmentID, msg.ID, true, tokens, ""); uErr != nil {
+		return msg, uErr
+	}
+	if len(injectedSteerIDs) > 0 {
+		if _, _, cErr := e.store.ConsumeSegmentSteerIDsAtomic(latestNode.SegmentID, injectedSteerIDs); cErr != nil {
+			return msg, cErr
+		}
+	}
+
+	e.broadcast(model.Event{
+		Kind:        model.EventMessageAdded,
+		Timestamp:   e.now().UTC(),
+		BranchRef:   br.Ref,
+		SegmentID:   latestNode.SegmentID,
+		WorkspaceID: latestNode.WorkspaceID,
+		Message:     &msg,
+	})
+	return msg, nil
+}
+
+// RunDreamOnSealedSegments executes a D162 read-only dream pass exclusively over
+// main-reachable, sealed, and not-yet-dreamed segments, isolating concurrent active
+// segments and unmerged/abandoned task forks. Dream cursor advances ONLY on success (V2-60).
+func (e *Engine) RunDreamOnSealedSegments(ctx context.Context) (model.DreamTriggerResponse, model.SegmentNode, error) {
+	if e.standalone {
+		return model.DreamTriggerResponse{}, model.SegmentNode{}, ErrStandaloneInference
+	}
+	if err := e.ensureRunning(); err != nil {
+		return model.DreamTriggerResponse{}, model.SegmentNode{}, err
+	}
+
+	e.dreamMu.Lock()
+	defer e.dreamMu.Unlock()
+
+	dreamState, err := e.store.GetDreamState()
+	if err != nil {
+		return model.DreamTriggerResponse{}, model.SegmentNode{}, err
+	}
+	reachable, err := e.store.MainReachableSealedSegments()
+	if err != nil {
+		return model.DreamTriggerResponse{}, model.SegmentNode{}, err
+	}
+
+	pendingSegs := make([]model.SegmentNode, 0, len(reachable))
+	pendingSegIDs := make([]string, 0, len(reachable))
+	var batchMsgs []model.HistoryMessage
+	for _, seg := range reachable {
+		if slices.Contains(dreamState.DreamedSegmentIDs, seg.SegmentID) {
+			continue
+		}
+		_, msgs, _, rErr := e.segDocs.ReadSegmentDoc(seg.SegmentID)
+		if rErr != nil {
+			continue
+		}
+		pendingSegs = append(pendingSegs, seg)
+		pendingSegIDs = append(pendingSegIDs, seg.SegmentID)
+		batchMsgs = append(batchMsgs, msgs...)
+	}
+
+	if len(pendingSegs) == 0 || len(batchMsgs) == 0 {
+		return model.DreamTriggerResponse{
+			Triggered:     false,
+			SkippedReason: "no_sealed_segments",
+			State:         dreamState,
+		}, model.SegmentNode{}, nil
+	}
+
+	cfg := e.getConfig()
+	now := e.now().UTC()
+	baseVersion := dreamState.CognitionStoreVersion
+	lastMsgID := batchMsgs[len(batchMsgs)-1].ID
+
+	// Create a read-only dream segment node on refs/dream.
+	dreamNode, _, err := e.store.CreateForkSegment(model.SegmentNode{
+		Ref:          "dream",
+		Role:         model.SegmentRoleDream,
+		Status:       model.SegmentStatusActive,
+		ForkTrigger:  model.ForkTriggerDream,
+		Harness:      cfg.Harness.Kind,
+		Model:        cfg.Harness.Model,
+		Controller:   "core",
+		Scope:        model.DefaultSegmentScope(model.SegmentRoleDream, "", ""),
+		WorkspaceDir: filepath.Join(cfg.DataDir, "dream-workspace"),
+	}, "main", true)
+	if err != nil {
+		return model.DreamTriggerResponse{}, model.SegmentNode{}, err
+	}
+	_, _ = e.segDocs.EnsureSegmentFile(dreamNode)
+
+	agreements, _ := e.store.ListAgreements(false)
+	cognitions, _ := e.store.ListCognitions(false)
+	prompt := persona.BuildDreamPrompt(persona.DreamInput{
+		LastDreamAt:     dreamState.LastDreamAt,
+		Agreements:      agreements,
+		Cognitions:      cognitions,
+		HistoryMessages: batchMsgs,
+	})
+
+	replyMsg, runErr := e.ExecuteSegmentTurn(ctx, dreamNode.SegmentID, prompt)
+	defer func() {
+		_ = e.closeSegmentSlot(dreamNode.SegmentID)
+	}()
+
+	sealDream := func(summary string) {
+		handoff := model.SegmentHandoff{
+			SegmentID: dreamNode.SegmentID,
+			Source:    "core-checkpoint",
+			Summary:   summary,
+			CreatedAt: e.now().UTC(),
+		}
+		if sealed, _, sErr := e.store.SealSegmentAtomic(dreamNode.SegmentID, nil, handoff, true); sErr == nil {
+			dreamNode = sealed
+			_, _ = e.segDocs.WriteSegmentHandoffAndSeal(sealed, handoff)
+		}
+		if e.auth != nil {
+			e.auth.SealSegment(dreamNode.SegmentID)
+		}
+	}
+
+	if runErr != nil {
+		sealDream(fmt.Sprintf("dream failed: %v", runErr))
+		if latest, lErr := e.store.GetDreamState(); lErr == nil {
+			latest.LastFailureAt = now
+			_ = e.store.SaveDreamState(latest)
+		}
+		return model.DreamTriggerResponse{}, dreamNode, runErr
+	}
+
+	res, parseErr := persona.ParseDreamResult(replyMsg.Text)
+	if parseErr != nil {
+		sealDream(fmt.Sprintf("dream parse failed: %v", parseErr))
+		return model.DreamTriggerResponse{}, dreamNode, parseErr
+	}
+
+	changed, updatedState, applyErr := e.store.ApplyDreamOpsForSegments(baseVersion, res, pendingSegIDs, lastMsgID, now)
+	if applyErr != nil {
+		sealDream(fmt.Sprintf("dream conflict/error: %v", applyErr))
+		if errors.Is(applyErr, storage.ErrVersionConflict) {
+			return model.DreamTriggerResponse{
+				Triggered:     true,
+				SkippedReason: "version_conflict",
+				Result:        &res,
+				State:         updatedState,
+			}, dreamNode, nil
+		}
+		return model.DreamTriggerResponse{}, dreamNode, applyErr
+	}
+
+	sealDream(fmt.Sprintf("dream processed %d sealed main-reachable segment(s): %s", len(pendingSegIDs), strings.Join(pendingSegIDs, ", ")))
+	if changed || strings.TrimSpace(res.AgreementNotes) != "" {
+		e.emitMemoryChanged()
+		e.emitStatusChanged()
+	}
+
+	return model.DreamTriggerResponse{
+		Triggered: true,
+		Result:    &res,
+		State:     updatedState,
+	}, dreamNode, nil
+}
+
+// --- Unified Segment DAG Action Dispatcher (D159–D164, V2-48, V2-60, V2-61, V2-69, V2-70) ---
+
+func (e *Engine) executeSegmentAction(
+	ctx context.Context,
+	caller model.CallerIdentity,
+	req model.ActionInvokeRequest,
+	targetID string,
+	targetWS string,
+) (model.ActionInvokeResponse, *ActionExecError) {
+	source := caller.SourceLabel()
+
+	switch req.Action {
+	case model.ActionSegmentList:
+		res, execErr := e.ListSegmentsForCaller(caller, false)
+		if execErr != nil {
+			return model.ActionInvokeResponse{}, execErr
+		}
+		return model.ActionInvokeResponse{ID: req.ID, Action: req.Action, Source: source, Data: res}, nil
+
+	case model.ActionSegmentTree:
+		res, execErr := e.ListSegmentsForCaller(caller, true)
+		if execErr != nil {
+			return model.ActionInvokeResponse{}, execErr
+		}
+		return model.ActionInvokeResponse{ID: req.ID, Action: req.Action, Source: source, Data: res}, nil
+
+	case model.ActionSegmentRead:
+		var p struct {
+			SegmentID string `json:"segment_id"`
+			BranchRef string `json:"branch_ref"`
+		}
+		_ = decodeRawParams(req.Params, &p, false)
+		bodyRef := firstNonEmptySegRef(p.SegmentID, p.BranchRef)
+		idOrRef, bindErr := e.verifySegmentActionTarget(caller, targetID, bodyRef, "main")
+		if bindErr != nil {
+			return model.ActionInvokeResponse{}, bindErr
+		}
+		view, execErr := e.ViewSegment(caller, idOrRef)
+		if execErr != nil {
+			return model.ActionInvokeResponse{}, execErr
+		}
+		return model.ActionInvokeResponse{ID: req.ID, Action: req.Action, Source: source, Data: view}, nil
+
+	case model.ActionSegmentFork:
+		var in model.SegmentForkRequest
+		if err := decodeRawParams(req.Params, &in, false); err != nil {
+			return model.ActionInvokeResponse{}, err
+		}
+		if in.WorkspaceID == "" && targetWS != "" {
+			in.WorkspaceID = targetWS
+		}
+		res, _, execErr := e.ForkSegmentWithGrant(ctx, caller, in)
+		if execErr != nil {
+			return model.ActionInvokeResponse{}, execErr
+		}
+		return model.ActionInvokeResponse{ID: req.ID, Action: req.Action, Source: source, Changed: true, Data: res}, nil
+
+	case model.ActionSegmentMessage:
+		var in model.SegmentMessageRequest
+		if err := decodeRawParams(req.Params, &in, true); err != nil {
+			return model.ActionInvokeResponse{}, err
+		}
+		bodyRef := firstNonEmptySegRef(in.SegmentID, in.BranchRef)
+		resolved, bindErr := e.verifySegmentActionTarget(caller, targetID, bodyRef, "main")
+		if bindErr != nil {
+			return model.ActionInvokeResponse{}, bindErr
+		}
+		if in.SegmentID == "" && in.BranchRef == "" {
+			in.SegmentID = resolved
+		}
+		if in.ExpectedVersion == nil && req.ExpectedVersion != nil {
+			v := *req.ExpectedVersion
+			in.ExpectedVersion = &v
+		}
+		res, execErr := e.SendSegmentMessage(ctx, caller, in)
+		if execErr != nil {
+			return model.ActionInvokeResponse{}, execErr
+		}
+		return model.ActionInvokeResponse{ID: req.ID, Action: req.Action, Source: source, Changed: true, Data: res}, nil
+
+	case model.ActionSegmentSteer:
+		var in model.SegmentSteerRequest
+		if err := decodeRawParams(req.Params, &in, true); err != nil {
+			return model.ActionInvokeResponse{}, err
+		}
+		bodyRef := firstNonEmptySegRef(in.TargetSegmentID, in.TargetRef)
+		resolved, bindErr := e.verifySegmentActionTarget(caller, targetID, bodyRef, "")
+		if bindErr != nil {
+			return model.ActionInvokeResponse{}, bindErr
+		}
+		if in.TargetSegmentID == "" && in.TargetRef == "" {
+			in.TargetSegmentID = resolved
+		}
+		if in.ExpectedVersion == nil && req.ExpectedVersion != nil {
+			v := *req.ExpectedVersion
+			in.ExpectedVersion = &v
+		}
+		res, execErr := e.SteerSegment(ctx, caller, in)
+		if execErr != nil {
+			return model.ActionInvokeResponse{}, execErr
+		}
+		return model.ActionInvokeResponse{ID: req.ID, Action: req.Action, Source: source, Changed: true, Data: res}, nil
+
+	case model.ActionSegmentTakeover:
+		var in model.SegmentControlRequest
+		if err := decodeRawParams(req.Params, &in, false); err != nil {
+			return model.ActionInvokeResponse{}, err
+		}
+		bodyRef := firstNonEmptySegRef(in.SegmentID, in.BranchRef)
+		resolved, bindErr := e.verifySegmentActionTarget(caller, targetID, bodyRef, "")
+		if bindErr != nil {
+			return model.ActionInvokeResponse{}, bindErr
+		}
+		if in.SegmentID == "" && in.BranchRef == "" {
+			in.SegmentID = resolved
+		}
+		if in.ExpectedVersion == nil && req.ExpectedVersion != nil {
+			v := *req.ExpectedVersion
+			in.ExpectedVersion = &v
+		}
+		if in.Controller == "" && strings.TrimSpace(req.ClientID) != "" {
+			in.Controller = "master:" + strings.TrimSpace(req.ClientID)
+		}
+		res, execErr := e.TakeoverSegment(caller, in)
+		if execErr != nil {
+			return model.ActionInvokeResponse{}, execErr
+		}
+		return model.ActionInvokeResponse{ID: req.ID, Action: req.Action, Source: source, Changed: true, Data: res}, nil
+
+	case model.ActionSegmentRelease:
+		var in model.SegmentControlRequest
+		if err := decodeRawParams(req.Params, &in, false); err != nil {
+			return model.ActionInvokeResponse{}, err
+		}
+		bodyRef := firstNonEmptySegRef(in.SegmentID, in.BranchRef)
+		resolved, bindErr := e.verifySegmentActionTarget(caller, targetID, bodyRef, "")
+		if bindErr != nil {
+			return model.ActionInvokeResponse{}, bindErr
+		}
+		if in.SegmentID == "" && in.BranchRef == "" {
+			in.SegmentID = resolved
+		}
+		if in.ExpectedVersion == nil && req.ExpectedVersion != nil {
+			v := *req.ExpectedVersion
+			in.ExpectedVersion = &v
+		}
+		res, execErr := e.ReleaseSegment(caller, in)
+		if execErr != nil {
+			return model.ActionInvokeResponse{}, execErr
+		}
+		return model.ActionInvokeResponse{ID: req.ID, Action: req.Action, Source: source, Changed: true, Data: res}, nil
+
+	case model.ActionSegmentPause:
+		var in model.SegmentControlRequest
+		if err := decodeRawParams(req.Params, &in, false); err != nil {
+			return model.ActionInvokeResponse{}, err
+		}
+		bodyRef := firstNonEmptySegRef(in.SegmentID, in.BranchRef)
+		resolved, bindErr := e.verifySegmentActionTarget(caller, targetID, bodyRef, "")
+		if bindErr != nil {
+			return model.ActionInvokeResponse{}, bindErr
+		}
+		if in.SegmentID == "" && in.BranchRef == "" {
+			in.SegmentID = resolved
+		}
+		if in.ExpectedVersion == nil && req.ExpectedVersion != nil {
+			v := *req.ExpectedVersion
+			in.ExpectedVersion = &v
+		}
+		res, execErr := e.PauseSegment(caller, in)
+		if execErr != nil {
+			return model.ActionInvokeResponse{}, execErr
+		}
+		return model.ActionInvokeResponse{ID: req.ID, Action: req.Action, Source: source, Changed: true, Data: res}, nil
+
+	case model.ActionSegmentResume:
+		var in model.SegmentControlRequest
+		if err := decodeRawParams(req.Params, &in, false); err != nil {
+			return model.ActionInvokeResponse{}, err
+		}
+		bodyRef := firstNonEmptySegRef(in.SegmentID, in.BranchRef)
+		resolved, bindErr := e.verifySegmentActionTarget(caller, targetID, bodyRef, "")
+		if bindErr != nil {
+			return model.ActionInvokeResponse{}, bindErr
+		}
+		if in.SegmentID == "" && in.BranchRef == "" {
+			in.SegmentID = resolved
+		}
+		if in.ExpectedVersion == nil && req.ExpectedVersion != nil {
+			v := *req.ExpectedVersion
+			in.ExpectedVersion = &v
+		}
+		res, execErr := e.ResumeSegment(caller, in)
+		if execErr != nil {
+			return model.ActionInvokeResponse{}, execErr
+		}
+		return model.ActionInvokeResponse{ID: req.ID, Action: req.Action, Source: source, Changed: true, Data: res}, nil
+
+	case model.ActionSegmentCancel:
+		var in model.SegmentControlRequest
+		if err := decodeRawParams(req.Params, &in, false); err != nil {
+			return model.ActionInvokeResponse{}, err
+		}
+		bodyRef := firstNonEmptySegRef(in.SegmentID, in.BranchRef)
+		resolved, bindErr := e.verifySegmentActionTarget(caller, targetID, bodyRef, "")
+		if bindErr != nil {
+			return model.ActionInvokeResponse{}, bindErr
+		}
+		if in.SegmentID == "" && in.BranchRef == "" {
+			in.SegmentID = resolved
+		}
+		if in.ExpectedVersion == nil && req.ExpectedVersion != nil {
+			v := *req.ExpectedVersion
+			in.ExpectedVersion = &v
+		}
+		res, execErr := e.CancelSegment(caller, in)
+		if execErr != nil {
+			return model.ActionInvokeResponse{}, execErr
+		}
+		return model.ActionInvokeResponse{ID: req.ID, Action: req.Action, Source: source, Changed: true, Data: res}, nil
+
+	case model.ActionSegmentSeal:
+		var in model.SegmentSealRequest
+		if err := decodeRawParams(req.Params, &in, false); err != nil {
+			return model.ActionInvokeResponse{}, err
+		}
+		resolved, bindErr := e.verifySegmentActionTarget(caller, targetID, in.SegmentID, "")
+		if bindErr != nil {
+			return model.ActionInvokeResponse{}, bindErr
+		}
+		if in.SegmentID == "" {
+			in.SegmentID = resolved
+		}
+		if in.ExpectedVersion == nil && req.ExpectedVersion != nil {
+			v := *req.ExpectedVersion
+			in.ExpectedVersion = &v
+		}
+		res, execErr := e.SealSegment(caller, in)
+		if execErr != nil {
+			return model.ActionInvokeResponse{}, execErr
+		}
+		return model.ActionInvokeResponse{ID: req.ID, Action: req.Action, Source: source, Changed: true, Data: res}, nil
+
+	case model.ActionSegmentMerge:
+		var in model.SegmentMergeRequest
+		if err := decodeRawParams(req.Params, &in, false); err != nil {
+			return model.ActionInvokeResponse{}, err
+		}
+		resolvedSrc, bindErr := e.verifySegmentActionTarget(caller, targetID, in.SourceSegmentID, "")
+		if bindErr != nil {
+			return model.ActionInvokeResponse{}, bindErr
+		}
+		if in.SourceSegmentID == "" {
+			in.SourceSegmentID = resolvedSrc
+		}
+		// Always verify effective TargetRef (defaulting to "main") against AllowedObjects.
+		if _, dstErr := e.verifySegmentActionTarget(caller, "", in.TargetRef, "main"); dstErr != nil {
+			return model.ActionInvokeResponse{}, dstErr
+		}
+		if in.ExpectedVersion == nil && req.ExpectedVersion != nil {
+			v := *req.ExpectedVersion
+			in.ExpectedVersion = &v
+		}
+		res, execErr := e.MergeSegment(caller, in)
+		if execErr != nil {
+			return model.ActionInvokeResponse{}, execErr
+		}
+		return model.ActionInvokeResponse{ID: req.ID, Action: req.Action, Source: source, Changed: true, Data: res}, nil
+
+	default:
+		return model.ActionInvokeResponse{}, &ActionExecError{Status: http.StatusBadRequest, Code: "unknown_action", Message: string(req.Action)}
+	}
+}
+
+func firstNonEmptySegRef(a, b string) string {
+	if s := strings.TrimSpace(a); s != "" {
+		return s
+	}
+	return strings.TrimSpace(b)
+}
+
+// verifySegmentActionTarget prevents AllowedObjects bypass on segment.* actions:
+// 1. Rejects mismatched top-level targetID vs JSON body segment/branch identifier.
+// 2. Re-verifies caller.AllowedObjects against the resolved canonical SegmentID and branch Ref.
+func (e *Engine) verifySegmentActionTarget(caller model.CallerIdentity, topTargetID, bodyTarget, fallback string) (string, *ActionExecError) {
+	top := strings.TrimSpace(topTargetID)
+	body := strings.TrimSpace(bodyTarget)
+	if top != "" && body != "" && top != body {
+		return "", &ActionExecError{
+			Status:  http.StatusBadRequest,
+			Code:    "target_mismatch",
+			Message: fmt.Sprintf("request target_id %q does not match body target %q", top, body),
+		}
+	}
+	effective := body
+	if effective == "" {
+		effective = top
+	}
+	if effective == "" {
+		effective = fallback
+	}
+	if (caller.Kind == model.CallerAppView || caller.Kind == model.CallerReflexRule) && len(caller.AllowedObjects) > 0 && effective != "" {
+		node, br, err := e.store.ResolveSegmentOrRef(effective)
+		if err != nil {
+			return "", translateStorageError(err)
+		}
+		allowed := slices.Contains(caller.AllowedObjects, effective) ||
+			slices.Contains(caller.AllowedObjects, node.SegmentID) ||
+			(br.Ref != "" && slices.Contains(caller.AllowedObjects, br.Ref))
+		if !allowed {
+			return "", &ActionExecError{
+				Status:  http.StatusForbidden,
+				Code:    "target_out_of_scope",
+				Message: fmt.Sprintf("segment target %q (%s) is not in %s allowed objects", effective, node.SegmentID, caller.SourceLabel()),
+			}
+		}
+	}
+	return effective, nil
+}
+
+// ListSegmentsForCaller lists branch refs and SegmentNodes visible to caller's scope (V2-69).
+func (e *Engine) ListSegmentsForCaller(caller model.CallerIdentity, includeTree bool) (model.SegmentListResponse, *ActionExecError) {
+	branches, err := e.store.ListBranches()
+	if err != nil {
+		return model.SegmentListResponse{}, translateStorageError(err)
+	}
+	segments, err := e.store.ListSegmentNodes()
+	if err != nil {
+		return model.SegmentListResponse{}, translateStorageError(err)
+	}
+
+	var mainSealedSet map[string]bool
+	if caller.Kind == model.CallerSegmentAttempt && caller.Scope.Role == model.SegmentRoleDream {
+		reachable, rErr := e.store.MainReachableSealedSegments()
+		if rErr != nil {
+			return model.SegmentListResponse{}, translateStorageError(rErr)
+		}
+		mainSealedSet = make(map[string]bool, len(reachable))
+		for _, s := range reachable {
+			mainSealedSet[s.SegmentID] = true
+		}
+	}
+
+	visBranches := make([]model.BranchRefState, 0, len(branches))
+	for _, br := range branches {
+		if caller.Kind == model.CallerSegmentAttempt && caller.Scope.Role == model.SegmentRoleDream {
+			if br.Ref != "main" && br.Ref != "dream" {
+				continue
+			}
+			visBranches = append(visBranches, br)
+			continue
+		}
+		if !e.callerAllowsWorkspace(caller, br.WorkspaceID) {
+			continue
+		}
+		visBranches = append(visBranches, br)
+	}
+
+	visSegments := make([]model.SegmentNode, 0, len(segments))
+	for _, seg := range segments {
+		if !e.callerCanReadSegment(caller, seg, mainSealedSet) {
+			continue
+		}
+		visSegments = append(visSegments, seg)
+	}
+
+	resp := model.SegmentListResponse{
+		Branches: visBranches,
+		Segments: visSegments,
+	}
+	if includeTree {
+		resp.Tree = buildSegmentTree(visSegments)
+	}
+	return resp, nil
+}
+
+// ViewSegment returns a read-only snapshot of a segment's metadata, branch ref,
+// Markdown messages, and sealed handoff WITHOUT modifying controller or version (V2-61).
+func (e *Engine) ViewSegment(caller model.CallerIdentity, idOrRef string) (model.SegmentViewResponse, *ActionExecError) {
+	node, br, err := e.store.ResolveSegmentOrRef(idOrRef)
+	if err != nil {
+		return model.SegmentViewResponse{}, translateStorageError(err)
+	}
+
+	var mainSealedSet map[string]bool
+	if caller.Kind == model.CallerSegmentAttempt && caller.Scope.Role == model.SegmentRoleDream {
+		reachable, rErr := e.store.MainReachableSealedSegments()
+		if rErr != nil {
+			return model.SegmentViewResponse{}, translateStorageError(rErr)
+		}
+		mainSealedSet = make(map[string]bool, len(reachable))
+		for _, s := range reachable {
+			mainSealedSet[s.SegmentID] = true
+		}
+	}
+
+	if !e.callerCanReadSegment(caller, node, mainSealedSet) {
+		return model.SegmentViewResponse{}, &ActionExecError{
+			Status:  http.StatusForbidden,
+			Code:    "segment_out_of_scope",
+			Message: fmt.Sprintf("caller %q is not authorized to read segment %q", caller.SourceLabel(), node.SegmentID),
+		}
+	}
+
+	msgs := []model.HistoryMessage{}
+	handoff := node.Handoff
+	if e.segDocs != nil {
+		if _, docMsgs, docHandoff, rErr := e.segDocs.ReadSegmentDoc(node.SegmentID); rErr == nil {
+			if docMsgs != nil {
+				msgs = docMsgs
+			}
+			if handoff == nil && docHandoff != nil {
+				handoff = docHandoff
+			}
+		}
+	}
+	brCopy := br
+	return model.SegmentViewResponse{
+		Segment:  node,
+		Branch:   &brCopy,
+		Messages: msgs,
+		Handoff:  handoff,
+	}, nil
+}
+
+// ForkSegmentWithGrant forks a derived segment with strictly monotonic-narrowed scope
+// and issues an initial short-lived attempt credential bound to (segment_id, attempt_id, scope).
+// Active task/branch forks never move refs/heads/main (D159, D163, V2-48, V2-69, V2-70).
+func (e *Engine) ForkSegmentWithGrant(
+	ctx context.Context,
+	caller model.CallerIdentity,
+	req model.SegmentForkRequest,
+) (model.SegmentForkResponse, SegmentAttemptGrant, *ActionExecError) {
+	parentRefOrID := strings.TrimSpace(req.ParentSegmentID)
+	if parentRefOrID == "" {
+		if caller.Kind == model.CallerSegmentAttempt && caller.SegmentID != "" {
+			parentRefOrID = caller.SegmentID
+		} else {
+			parentRefOrID = "main"
+		}
+	}
+
+	parentNode, parentBr, err := e.store.ResolveSegmentOrRef(parentRefOrID)
+	if err != nil {
+		return model.SegmentForkResponse{}, SegmentAttemptGrant{}, translateStorageError(err)
+	}
+	if parentNode.Role == model.SegmentRoleDream || parentBr.ReadOnly {
+		return model.SegmentForkResponse{}, SegmentAttemptGrant{}, &ActionExecError{
+			Status:  http.StatusForbidden,
+			Code:    "dream_readonly",
+			Message: "cannot fork from read-only dream segment",
+		}
+	}
+	isMaster := caller.Kind == model.CallerOwnerClient || (!e.standalone && caller.Kind == model.CallerLocalCLI)
+	parentTakenOver, _ := segmentTakenOverState(parentBr, parentNode)
+	if parentTakenOver && !isMaster {
+		return model.SegmentForkResponse{}, SegmentAttemptGrant{}, &ActionExecError{
+			Status:  http.StatusConflict,
+			Code:    "takeover_active",
+			Message: fmt.Sprintf("parent branch %q is taken over by master; automatic fork is paused", parentBr.Ref),
+		}
+	}
+
+	// Determine effective parent scope ceiling: intersect parent node scope with caller scope
+	// so a restricted segment attempt or view/reflex can NEVER escalate by referencing main (V2-69).
+	effectiveParentScope := parentNode.Scope
+	if effectiveParentScope.Role == "" {
+		effectiveParentScope = model.DefaultSegmentScope(parentNode.Role, parentNode.WorkspaceID, parentNode.TaskID)
+	}
+	switch caller.Kind {
+	case model.CallerSegmentAttempt:
+		if !caller.Scope.AllowFork {
+			return model.SegmentForkResponse{}, SegmentAttemptGrant{}, &ActionExecError{
+				Status:  http.StatusForbidden,
+				Code:    "fork_forbidden",
+				Message: fmt.Sprintf("segment %q is not permitted to fork child segments", caller.SegmentID),
+			}
+		}
+		if caller.Scope.IsProjectRestricted() && parentNode.WorkspaceID != "" && !caller.Scope.AllowsProject(parentNode.WorkspaceID) {
+			return model.SegmentForkResponse{}, SegmentAttemptGrant{}, &ActionExecError{
+				Status:  http.StatusForbidden,
+				Code:    "workspace_out_of_scope",
+				Message: fmt.Sprintf("parent segment %q workspace %q is outside caller scope", parentNode.SegmentID, parentNode.WorkspaceID),
+			}
+		}
+		effectiveParentScope = model.AttenuateSegmentScope(caller.Scope, effectiveParentScope, caller.SegmentID)
+		if model.SegmentRoleRank(effectiveParentScope.Role) > model.SegmentRoleRank(caller.Scope.Role) {
+			effectiveParentScope.Role = caller.Scope.Role
+		}
+	case model.CallerAppView, model.CallerReflexRule:
+		if ws := strings.TrimSpace(caller.Workspace); ws != "" {
+			if !e.callerAllowsWorkspace(caller, parentNode.WorkspaceID) {
+				return model.SegmentForkResponse{}, SegmentAttemptGrant{}, &ActionExecError{
+					Status:  http.StatusForbidden,
+					Code:    "workspace_out_of_scope",
+					Message: fmt.Sprintf("parent segment %q workspace %q is outside caller workspace %q", parentNode.SegmentID, parentNode.WorkspaceID, ws),
+				}
+			}
+			callerCeiling := model.DefaultSegmentScope(model.SegmentRoleBranch, ws, "")
+			effectiveParentScope = model.AttenuateSegmentScope(callerCeiling, effectiveParentScope, parentNode.SegmentID)
+		}
+	}
+
+	// Determine target role & reject role escalation (active forks may never mint main or dream,
+	// nor exceed the effective parent role rank) (D159, V2-69).
+	role := req.Role
+	if role == "" {
+		if strings.TrimSpace(req.TaskID) != "" {
+			role = model.SegmentRoleTask
+		} else if strings.TrimSpace(req.BranchRef) != "" {
+			role = model.InferSegmentRole(req.BranchRef)
+		} else {
+			role = model.SegmentRoleTask
+		}
+	}
+	if role == model.SegmentRoleDream {
+		return model.SegmentForkResponse{}, SegmentAttemptGrant{}, &ActionExecError{
+			Status:  http.StatusForbidden,
+			Code:    "dream_readonly",
+			Message: "dream segments are managed exclusively by Core scheduler",
+		}
+	}
+	if role == model.SegmentRoleMain {
+		return model.SegmentForkResponse{}, SegmentAttemptGrant{}, &ActionExecError{
+			Status:  http.StatusForbidden,
+			Code:    "role_escalation_forbidden",
+			Message: "active fork cannot create a main-role segment; use branch or task role",
+		}
+	}
+	if caller.Kind == model.CallerSegmentAttempt && model.SegmentRoleRank(role) > model.SegmentRoleRank(effectiveParentScope.Role) {
+		return model.SegmentForkResponse{}, SegmentAttemptGrant{}, &ActionExecError{
+			Status:  http.StatusForbidden,
+			Code:    "role_escalation_forbidden",
+			Message: fmt.Sprintf("%s segment cannot fork higher-privilege %s segment", effectiveParentScope.Role, role),
+		}
+	}
+
+	wsID := strings.TrimSpace(req.WorkspaceID)
+	wsDir := strings.TrimSpace(req.WorkspaceDir)
+	taskID := strings.TrimSpace(req.TaskID)
+	isOwnUnboundTask := false
+
+	// Always load and authorize req.TaskID whenever provided so a caller can never hijack
+	// another workspace's or another task's binding by supplying a matching req.WorkspaceID!
+	if taskID != "" {
+		if caller.Kind == model.CallerSegmentAttempt && caller.Scope.TaskID != "" && taskID != caller.Scope.TaskID {
+			return model.SegmentForkResponse{}, SegmentAttemptGrant{}, &ActionExecError{
+				Status:  http.StatusForbidden,
+				Code:    "task_out_of_scope",
+				Message: fmt.Sprintf("caller bound to task %q cannot fork for task %q", caller.Scope.TaskID, taskID),
+			}
+		}
+		task, found, tErr := e.loadTaskAuthoritative(taskID)
+		if tErr != nil {
+			return model.SegmentForkResponse{}, SegmentAttemptGrant{}, translateStorageError(tErr)
+		}
+		if found {
+			isOwnUnboundTask = caller.Kind == model.CallerSegmentAttempt && caller.Scope.TaskID != "" && caller.Scope.TaskID == taskID && strings.TrimSpace(task.Workspace) == "" && strings.TrimSpace(parentNode.WorkspaceID) == ""
+			if !isOwnUnboundTask && !e.callerAllowsWorkspace(caller, task.Workspace) {
+				return model.SegmentForkResponse{}, SegmentAttemptGrant{}, &ActionExecError{
+					Status:  http.StatusForbidden,
+					Code:    "workspace_out_of_scope",
+					Message: fmt.Sprintf("task %q belongs to workspace %q outside caller scope", taskID, task.Workspace),
+				}
+			}
+			if wsID != "" && task.Workspace != "" && wsID != task.Workspace {
+				return model.SegmentForkResponse{}, SegmentAttemptGrant{}, &ActionExecError{
+					Status:  http.StatusForbidden,
+					Code:    "workspace_out_of_scope",
+					Message: fmt.Sprintf("task %q belongs to workspace %q, not %q", taskID, task.Workspace, wsID),
+				}
+			}
+			if wsID == "" && task.Workspace != "" {
+				wsID = task.Workspace
+			}
+			if wsDir == "" && task.WorktreePath != "" {
+				wsDir = task.WorktreePath
+			}
+		}
+	}
+
+	if wsID == "" {
+		wsID = strings.TrimSpace(parentNode.WorkspaceID)
+	}
+	if wsID == "" {
+		wsID = strings.TrimSpace(caller.Workspace)
+	}
+	if wsDir == "" && wsID != "" {
+		if ws, found, wErr := e.store.GetWorkspace(wsID); wErr == nil && found {
+			wsDir = ws.RootPath
+		}
+	}
+	if wsDir == "" {
+		wsDir = parentNode.WorkspaceDir
+	}
+
+	// Enforce workspace boundaries for BOTH segment attempts and non-segment restricted callers (V2-69).
+	if !(isOwnUnboundTask && wsID == "") && !e.callerAllowsWorkspace(caller, wsID) {
+		return model.SegmentForkResponse{}, SegmentAttemptGrant{}, &ActionExecError{
+			Status:  http.StatusForbidden,
+			Code:    "workspace_out_of_scope",
+			Message: fmt.Sprintf("cannot fork into workspace %q outside caller scope", wsID),
+		}
+	}
+	if !(isOwnUnboundTask && wsID == "") && effectiveParentScope.IsProjectRestricted() && !effectiveParentScope.AllowsProject(wsID) {
+		return model.SegmentForkResponse{}, SegmentAttemptGrant{}, &ActionExecError{
+			Status:  http.StatusForbidden,
+			Code:    "workspace_out_of_scope",
+			Message: fmt.Sprintf("cannot fork into workspace %q outside parent scope %v", wsID, effectiveParentScope.AllowedProjects),
+		}
+	}
+
+	delegateFork := req.AllowFork != nil && *req.AllowFork
+	childScope := model.NarrowChildScope(
+		effectiveParentScope,
+		parentNode.SegmentID,
+		role,
+		wsID,
+		taskID,
+		req.RequestedScope,
+		delegateFork,
+	)
+
+	// Build target ref. Active fork NEVER moves refs/heads/main and NEVER hijacks an existing
+	// unauthorized or master-taken-over branch ref!
+	targetRef := strings.TrimSpace(req.BranchRef)
+	if targetRef != "" {
+		targetRef = model.NormalizeBranchRef(targetRef)
+		if targetRef == "main" {
+			return model.SegmentForkResponse{}, SegmentAttemptGrant{}, &ActionExecError{
+				Status:  http.StatusConflict,
+				Code:    "active_fork_cannot_replace_main",
+				Message: "active fork cannot replace foreground refs/heads/main; use branch/* or task/* ref",
+			}
+		}
+		if targetRef == "dream" {
+			return model.SegmentForkResponse{}, SegmentAttemptGrant{}, &ActionExecError{
+				Status:  http.StatusForbidden,
+				Code:    "dream_readonly",
+				Message: "cannot fork onto read-only refs/dream",
+			}
+		}
+		if existingBr, exists, bErr := e.store.GetBranch(targetRef); bErr == nil && exists {
+			if existingBr.ReadOnly {
+				return model.SegmentForkResponse{}, SegmentAttemptGrant{}, &ActionExecError{
+					Status:  http.StatusForbidden,
+					Code:    "dream_readonly",
+					Message: fmt.Sprintf("branch %q is read-only", targetRef),
+				}
+			}
+			if existingBr.TakenOver && !isMaster {
+				return model.SegmentForkResponse{}, SegmentAttemptGrant{}, &ActionExecError{
+					Status:  http.StatusConflict,
+					Code:    "takeover_active",
+					Message: fmt.Sprintf("branch %q is currently taken over by master and cannot be overwritten by fork", targetRef),
+				}
+			}
+			if !e.callerAllowsWorkspace(caller, existingBr.WorkspaceID) {
+				return model.SegmentForkResponse{}, SegmentAttemptGrant{}, &ActionExecError{
+					Status:  http.StatusForbidden,
+					Code:    "workspace_out_of_scope",
+					Message: fmt.Sprintf("existing branch %q workspace %q is outside caller scope", targetRef, existingBr.WorkspaceID),
+				}
+			}
+			if existingBr.HeadSegmentID != "" {
+				if existingHead, okHead, hErr := e.store.GetSegmentNode(existingBr.HeadSegmentID); hErr == nil && okHead {
+					if mutErr := e.callerCanMutateSegment(caller, existingHead, existingBr); mutErr != nil {
+						return model.SegmentForkResponse{}, SegmentAttemptGrant{}, mutErr
+					}
+				}
+			}
+		}
+	}
+
+	cfg := e.getConfig()
+	harness := req.Harness
+	if harness == "" {
+		harness = parentNode.Harness
+	}
+	if harness == "" {
+		harness = cfg.Harness.Kind
+	}
+	modelName := strings.TrimSpace(req.Model)
+	if modelName == "" {
+		modelName = parentNode.Model
+	}
+	if modelName == "" {
+		modelName = cfg.Harness.Model
+	}
+
+	forkFromMsg := strings.TrimSpace(req.ForkFromMsgID)
+	if forkFromMsg == "" {
+		forkFromMsg = parentNode.LastMessageID
+	}
+	anchorMaster := strings.TrimSpace(req.AnchorMasterMsgID)
+	if anchorMaster == "" {
+		anchorMaster = forkFromMsg
+	}
+
+	trigger := req.ForkTrigger
+	if trigger == "" {
+		trigger = model.ForkTriggerActive
+	}
+
+	newNode := model.SegmentNode{
+		Ref:               targetRef,
+		Role:              role,
+		Status:            model.SegmentStatusActive,
+		ForkTrigger:       trigger,
+		ParentSegmentID:   parentNode.SegmentID,
+		ForkFromMsgID:     forkFromMsg,
+		AnchorMasterMsgID: anchorMaster,
+		Harness:           harness,
+		Model:             modelName,
+		WorkspaceID:       wsID,
+		WorkspaceDir:      wsDir,
+		TaskID:            strings.TrimSpace(req.TaskID),
+		Controller:        "dot",
+		ControlVersion:    1,
+		Background:        role == model.SegmentRoleTask,
+		Scope:             childScope,
+	}
+
+	createdNode, createdBranch, err := e.store.CreateForkSegment(newNode, parentBr.Ref, false)
+	if err != nil {
+		return model.SegmentForkResponse{}, SegmentAttemptGrant{}, translateStorageError(err)
+	}
+
+	if e.segDocs != nil {
+		if path, docErr := e.segDocs.EnsureSegmentFile(createdNode); docErr == nil && path != "" {
+			if saved, sErr := e.store.SetSegmentMarkdownPathAtomic(createdNode.SegmentID, path); sErr == nil {
+				createdNode = saved
+			}
+		}
+		if brief := strings.TrimSpace(req.Brief); brief != "" {
+			if briefMsg, aErr := e.segDocs.AppendSegmentMessage(createdNode, model.HistoryMessage{
+				Speaker:           model.SpeakerForkBrief,
+				Text:              brief,
+				SegmentID:         createdNode.SegmentID,
+				AnchorMasterMsgID: anchorMaster,
+				SourceSegmentID:   parentNode.SegmentID,
+			}); aErr == nil {
+				if updated, uErr := e.store.RecordSegmentMessageMetaAtomic(createdNode.SegmentID, briefMsg.ID, false, 0, ""); uErr == nil {
+					createdNode = updated
+				}
+				if createdNode.WorkspaceID != "" {
+					e.TagMessageWorkspace(briefMsg.ID, createdNode.WorkspaceID)
+				}
+			}
+		}
+	}
+
+	// Bind ManagedTask to the newly forked segment & branch if TaskID is set.
+	if createdNode.TaskID != "" {
+		if updatedTask, tErr := e.store.UpdateTaskWithVersion(createdNode.TaskID, nil, caller.SourceLabel(), func(t *model.ManagedTask) error {
+			t.SegmentID = createdNode.SegmentID
+			t.BranchRef = createdBranch.Ref
+			if t.Workspace == "" && createdNode.WorkspaceID != "" {
+				t.Workspace = createdNode.WorkspaceID
+			}
+			return nil
+		}); tErr == nil {
+			e.syncTaskCache(updatedTask)
+		}
+	}
+
+	var grant SegmentAttemptGrant
+	if e.auth != nil {
+		if g, gErr := e.auth.IssueSegmentAttempt(createdNode.SegmentID, "", createdNode.Scope); gErr == nil {
+			grant = g
+		}
+	}
+
+	nodeCopy := createdNode
+	e.broadcast(model.Event{
+		Kind:        model.EventSegmentChanged,
+		Timestamp:   e.now().UTC(),
+		BranchRef:   createdBranch.Ref,
+		SegmentID:   createdNode.SegmentID,
+		RefVersion:  createdBranch.RefVersion,
+		WorkspaceID: createdNode.WorkspaceID,
+		Segment:     &nodeCopy,
+	})
+
+	return model.SegmentForkResponse{
+		Segment:   createdNode,
+		Branch:    createdBranch,
+		AttemptID: grant.AttemptID,
+		Scope:     createdNode.Scope,
+	}, grant, nil
+}
