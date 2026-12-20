@@ -108,6 +108,9 @@ var (
 	bucketNotifications    = []byte("notifications")
 	bucketCapabilities     = []byte("capabilities")
 	bucketCapabilityWaits  = []byte("capability_waits")
+	bucketWaitTickets      = []byte("wait_tickets")
+	bucketWaitEarlyReceipts = []byte("wait_early_receipts")
+	bucketWaitJudgments    = []byte("wait_judgments")
 
 	keySeqAgreement       = []byte("seq:agreement")
 	keySeqCognition       = []byte("seq:cognition")
@@ -124,6 +127,10 @@ var (
 	keySeqReflexRule      = []byte("seq:reflex_rule")
 	keySeqReflexRuleRun   = []byte("seq:reflex_rule_run")
 	keySeqReflexJudgment  = []byte("seq:reflex_judgment")
+	keySeqWaitTicket      = []byte("seq:wait_ticket")
+	keySeqWaitReceipt     = []byte("seq:wait_receipt")
+	keySeqWaitJudgment    = []byte("seq:wait_judgment")
+	keyWaitTicketCounters = []byte("wait_ticket:counters")
 	keyAgreementVer       = []byte("ver:agreement")
 
 	keySegmentCurrent = []byte("current")
@@ -155,6 +162,9 @@ var allBuckets = [][]byte{
 	bucketNotifications,
 	bucketCapabilities,
 	bucketCapabilityWaits,
+	bucketWaitTickets,
+	bucketWaitEarlyReceipts,
+	bucketWaitJudgments,
 }
 
 // Store wraps a single-file bbolt database for Dorothy's structured state,

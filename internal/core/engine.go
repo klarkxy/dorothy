@@ -137,6 +137,10 @@ type Engine struct {
 	// capacity, per-harness concurrency caps, and idle process residency (D146, V3-02).
 	concurrency *ConcurrencyManager
 
+	// waitTickets coordinates P3-03 durable wait tickets, slot yielding, and
+	// exactly-once ticket resumption (Issue #28, V3-03, D146).
+	waitTickets *WaitTicketManager
+
 	// acpMu serializes main-session ACP lifecycle and prompt execution.
 	acpMu          sync.Mutex
 	acpClient      acpclient.SessionRunner
@@ -314,6 +318,7 @@ func NewEngine(opts EngineOptions) (*Engine, error) {
 		clientStreams:            make(map[string]int),
 		slots:                    make(map[string]*segmentSlot),
 		concurrency:              newConcurrencyManager(DefaultConcurrencyConfig(), nowFn),
+		waitTickets:              newWaitTicketManager(),
 		reflexReqLocks:           make(map[string]*reflexRequestLock),
 		reflexWriteVerifier:      opts.ReflexWriteVerifier,
 		reflexAfterMutateHook:    opts.ReflexAfterMutateHook,
@@ -493,10 +498,11 @@ func (e *Engine) startLifeLoop(ctx context.Context, store *storage.Store) error 
 
 	e.initConfigRevisions()
 
-	// Immediately reconcile interrupted reminder triggers and persistent reflex rules
-	// and recover any due items missed during downtime according to their MissedPolicy (V2-35, V2-77).
+	// Immediately reconcile interrupted reminder triggers, persistent reflex rules,
+	// and P3-03 durable wait tickets across restarts (V2-35, V2-77, V3-03).
 	e.checkDueReminders(runCtx, e.now())
 	e.checkDueReflexRules(runCtx, e.now())
+	_, _ = e.ReconcileWaitTicketsOnStartup(runCtx)
 	if !e.standalone {
 		// Discover ACP and wake both control and turn queues only in desktop/runtime mode.
 		e.emitAgentsUpdated(e.refreshAgents())
@@ -535,6 +541,9 @@ func (e *Engine) Close() error {
 	if runCancel != nil {
 		runCancel()
 	}
+	if e.waitTickets != nil {
+		e.waitTickets.Close()
+	}
 	if e.concurrency != nil {
 		e.concurrency.Close()
 	}
@@ -557,6 +566,9 @@ func (e *Engine) Close() error {
 
 	if wasStarted {
 		e.wg.Wait()
+	}
+	if e.waitTickets != nil {
+		e.waitTickets.Wait()
 	}
 
 	e.acpMu.Lock()

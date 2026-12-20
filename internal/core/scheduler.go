@@ -37,6 +37,7 @@ func (e *Engine) runSchedulerTick(ctx context.Context) {
 	now := e.now()
 	e.checkDueReminders(ctx, now)
 	e.checkDueReflexRules(ctx, now)
+	e.checkDueWaitTickets(ctx, now)
 	if e.caps != nil {
 		e.caps.ProcessDueWaitPolls(ctx, now)
 	}
