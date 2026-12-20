@@ -117,6 +117,9 @@ func (p PRBackoffPolicy) Normalize() PRBackoffPolicy {
 	out := p
 	if out.BaseDelayMS <= 0 {
 		out.BaseDelayMS = 5000
+		if out.MaxDelayMS > 0 && out.MaxDelayMS < out.BaseDelayMS {
+			out.BaseDelayMS = out.MaxDelayMS
+		}
 	}
 	if out.Factor < 1.0 {
 		out.Factor = 2.0
