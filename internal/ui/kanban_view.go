@@ -119,6 +119,28 @@ func RenderKanbanDocument(cards []KanbanCard, selectedTaskID string, filterDraft
   };
   var feedbackEl = document.getElementById('kb-feedback');
   var detailEl = document.getElementById('kb-detail');
+  var inFlight = {};
+  function requestKey(taskId, action) {
+    return (taskId || '') + ':' + (action || '');
+  }
+  function findCardInput(scope, taskId) {
+    if (!scope || !taskId) return null;
+    var nodes = scope.querySelectorAll('input[data-kanban-input]');
+    for (var i = 0; i < nodes.length; i++) {
+      if (nodes[i].getAttribute('data-kanban-input') === taskId) {
+        return nodes[i];
+      }
+    }
+    return null;
+  }
+  function applyInFlightButtons(scope) {
+    if (!scope) return;
+    var btns = scope.querySelectorAll('button[data-kanban-action]');
+    for (var i = 0; i < btns.length; i++) {
+      var k = requestKey(btns[i].getAttribute('data-task-id'), btns[i].getAttribute('data-kanban-action'));
+      btns[i].disabled = Boolean(inFlight[k]);
+    }
+  }
   function showFeedback(text, isErr) {
     if (!feedbackEl) return;
     feedbackEl.textContent = text || '';
@@ -154,7 +176,7 @@ func RenderKanbanDocument(cards []KanbanCard, selectedTaskID string, filterDraft
     return '';
   }
   // In-place live refresh hook called by KanbanApp / SidebarManager so Core
-  // events never wipe active card text input, focus, caret, or scrollY.
+  // events never wipe active card text input, focus, caret, scrollY, or in-flight button locks.
   window.__dorothySystemApplyUpdate = function(nextBodyHTML, nextBoot) {
     var root = document.getElementById('doro-app-root');
     if (!root) return false;
@@ -199,6 +221,7 @@ func RenderKanbanDocument(cards []KanbanCard, selectedTaskID string, filterDraft
         }
       }
     }
+    applyInFlightButtons(root);
     try { window.scrollTo(0, savedScrollY); } catch (e) {}
     return true;
   };
@@ -216,6 +239,8 @@ func RenderKanbanDocument(cards []KanbanCard, selectedTaskID string, filterDraft
     if (!btn) return;
     var action = btn.getAttribute('data-kanban-action') || '';
     var taskId = btn.getAttribute('data-task-id') || '';
+    var reqKey = requestKey(taskId, action);
+    if (inFlight[reqKey]) return;
     var card = btn.closest ? btn.closest('article.card') : null;
     var input = card ? card.querySelector('input[data-kanban-input]') : null;
     var text = input ? (input.value || '').trim() : '';
@@ -241,9 +266,12 @@ func RenderKanbanDocument(cards []KanbanCard, selectedTaskID string, filterDraft
     if (usedText) {
       payload.text = text;
     }
-    btn.disabled = true;
+    inFlight[reqKey] = true;
+    applyInFlightButtons(document.getElementById('doro-app-root') || document);
     Promise.resolve(window.__dorothyKanbanDispatch(payload)).then(function(raw) {
-      btn.disabled = false;
+      delete inFlight[reqKey];
+      var root = document.getElementById('doro-app-root') || document;
+      applyInFlightButtons(root);
       var parsed = raw;
       if (typeof raw === 'string') {
         try { parsed = JSON.parse(raw); } catch (e) { parsed = { ok: true, data: raw }; }
@@ -252,9 +280,12 @@ func RenderKanbanDocument(cards []KanbanCard, selectedTaskID string, filterDraft
         showFeedback('操作未完成：' + (parsed.error || '请求被拒绝'), true);
         return;
       }
-      if (input && usedText) {
-        input.value = '';
-        input.removeAttribute('aria-invalid');
+      if (usedText) {
+        var liveInput = findCardInput(root, taskId) || input;
+        if (liveInput && (liveInput.value || '').trim() === text) {
+          liveInput.value = '';
+          liveInput.removeAttribute('aria-invalid');
+        }
       }
       var data = parsed && typeof parsed === 'object' && ('data' in parsed) ? parsed.data : parsed;
       var detail = formatDetail(action, data);
@@ -268,7 +299,8 @@ func RenderKanbanDocument(cards []KanbanCard, selectedTaskID string, filterDraft
       }
       showFeedback('已完成操作：' + action + (taskId ? ' (' + taskId + ')' : ''), false);
     }).catch(function(err) {
-      btn.disabled = false;
+      delete inFlight[reqKey];
+      applyInFlightButtons(document.getElementById('doro-app-root') || document);
       var msg = (err && err.message) ? err.message : String(err || '未知错误');
       showFeedback('操作失败：' + msg, true);
     });

@@ -145,7 +145,7 @@ func (r *p216BlockingACPRunner) NewSession(context.Context, string, string, stri
 	if r.factory.disableAll.Load() {
 		return "", errors.New("all models disabled")
 	}
-	return "acp-p216-sess", nil
+	return fmt.Sprintf("acp-p216-sess-%d", r.factory.starts.Add(1)), nil
 }
 
 func (r *p216BlockingACPRunner) RestoreSession(context.Context, string, string, string, string) (string, error) {
@@ -2783,13 +2783,17 @@ func TestP216_MargoIntegrationRegressions(t *testing.T) {
 		t.Fatalf("completed task kept stale AvailableActions: %+v", compCard.AvailableActions)
 	}
 
-	// 6. [medium] Sticky steeringInterrupt clears on EventMessageAdded(SpeakerDot) AND on SyncFromCore(PendingSteers==0)!
+	// 6. [medium] Sticky steeringInterrupt clears on EventMessageAdded(SpeakerDot) (reconciling authoritative Core PendingSteers==0) AND on SyncFromCore(PendingSteers==0)!
 	if _, err := st.Kanban().SteerTaskSegment(ctx, task.ID, "转向先修复单测", true, nil); err != nil {
 		t.Fatalf("SteerTaskSegment interrupt #1: %v", err)
 	}
 	cSteer1, _ := st.Kanban().Card(task.ID)
 	if cSteer1.DisplayPhase != KanbanPhaseSteeringInterrupt {
 		t.Fatalf("expected steering_interrupt, got %+v", cSteer1)
+	}
+	// Core consumes queued steers before Dot emits its reply.
+	if _, _, err := eng.ConsumeSegmentSteers(fork.Segment.SegmentID); err != nil {
+		t.Fatalf("ConsumeSegmentSteers before Dot reply: %v", err)
 	}
 	st.ApplyEvent(model.Event{
 		Kind: model.EventMessageAdded,
@@ -2802,15 +2806,12 @@ func TestP216_MargoIntegrationRegressions(t *testing.T) {
 	})
 	cSteerClearedByMsg, _ := st.Kanban().Card(task.ID)
 	if cSteerClearedByMsg.SteeringInterrupt || cSteerClearedByMsg.DisplayPhase != KanbanPhaseInProgress {
-		t.Fatalf("expected EventMessageAdded(SpeakerDot) to clear steering_interrupt -> in_progress, got %+v", cSteerClearedByMsg)
+		t.Fatalf("expected EventMessageAdded(SpeakerDot) to clear steering_interrupt -> in_progress via authoritative segment.read, got %+v", cSteerClearedByMsg)
 	}
 	// Trigger again and verify SyncFromCore with PendingSteers==0 clears it too.
 	st.Kanban().mu.Lock()
 	st.Kanban().steeringInterrupt[task.ID] = true
 	st.Kanban().mu.Unlock()
-	if _, _, err := eng.ConsumeSegmentSteers(fork.Segment.SegmentID); err != nil {
-		t.Fatalf("ConsumeSegmentSteers: %v", err)
-	}
 	if _, err := st.Kanban().SyncFromCore(ctx); err != nil {
 		t.Fatalf("SyncFromCore after steer consumed: %v", err)
 	}
@@ -2936,8 +2937,8 @@ func TestP216_MargoIntegrationRegressions(t *testing.T) {
 		t.Fatalf("report must set ProgressNote only and leave Evidence empty when Reason is empty: %+v", repMT)
 	}
 	latestHTML := st.Kanban().RenderHTML(true)
-	if !strings.Contains(latestHTML, `input.value = ''`) || !strings.Contains(latestHTML, `textConsumed[action]`) {
-		t.Fatalf("Kanban HTML script missing input clear after submit or textConsumed action gating")
+	if !strings.Contains(latestHTML, `liveInput.value = ''`) || !strings.Contains(latestHTML, `textConsumed[action]`) {
+		t.Fatalf("Kanban HTML script missing live input clear after submit or textConsumed action gating")
 	}
 	if !strings.Contains(latestHTML, `newInputs[k].getAttribute('data-kanban-input') === activeTaskId`) {
 		t.Fatalf("Kanban HTML script should match activeTaskId by attribute equality without CSS selector escaping")
@@ -3273,6 +3274,18 @@ func TestP216_CodexReviewRegressions(t *testing.T) {
 	if m := stQuery.Kanban().Metrics(); m.ReferenceOnlyQueries != 1 || m.TempRefsReleased != 1 {
 		t.Fatalf("expected desktop Send button query to record & release 1 reference-only ref, got %+v", m)
 	}
+	// Codex Round 2 #1: Questions containing cancel prefixes ("取消这个任务会影响什么？" / "cancel this task?")
+	// MUST route through normal chat CmdSendMessage with frozen ref, NEVER cancelling the task!
+	for _, qText := range []string{"取消这个任务会影响什么？", "cancel this task?"} {
+		qCmd, qSent, qErr := stQuery.SubmitComposerDraft(qText)
+		if qErr != nil || !qSent || qCmd.Kind != model.CmdSendMessage || !strings.Contains(qCmd.Text, "task_id="+t1.ID) {
+			t.Fatalf("question %q must route through normal CmdSendMessage with Kanban ref (not direct cancel), got cmd=%+v sent=%v err=%v", qText, qCmd, qSent, qErr)
+		}
+		cCheck, _ := stQuery.Kanban().Card(t1.ID)
+		if cCheck.Status == "cancelled" {
+			t.Fatalf("question %q erroneously cancelled task %s!", qText, t1.ID)
+		}
+	}
 
 	// 1b. Desktop composer direct cancel path (SubmitComposerDraft & real views.go Send button click)
 	// WHILE model turn is actively BLOCKED!
@@ -3340,25 +3353,29 @@ func TestP216_CodexReviewRegressions(t *testing.T) {
 		t.Fatalf("desktop Send button direct cancel woke model: before=%d after=%d", wakesBefore, acp.prompts.Load())
 	}
 
-	// 2. Verify kanban_view.go async Promise handling, feedback/detail elements, and post-success input clearing!
+	// 2. Verify kanban_view.go async Promise handling, feedback/detail elements, live DOM re-query + inFlight lock across re-renders!
 	htmlDoc := st.Kanban().RenderHTML(false)
 	for _, want := range []string{
 		`id="kb-feedback"`,
 		`id="kb-detail"`,
+		`var inFlight = {};`,
+		`applyInFlightButtons(root);`,
+		`findCardInput(root, taskId)`,
+		`(liveInput.value || '').trim() === text`,
 		`Promise.resolve(window.__dorothyKanbanDispatch(payload)).then(`,
 		`).catch(function(err)`,
 		`formatDetail(action, data)`,
 		`parsed && parsed.ok === false`,
 	} {
 		if !strings.Contains(htmlDoc, want) {
-			t.Fatalf("kanban_view HTML missing async feedback/error handling marker %q", want)
+			t.Fatalf("kanban_view HTML missing async feedback/in-flight/live-input marker %q", want)
 		}
 	}
 	thenIdx := strings.Index(htmlDoc, `Promise.resolve(window.__dorothyKanbanDispatch(payload)).then(`)
 	okFalseIdx := strings.Index(htmlDoc, `parsed && parsed.ok === false`)
-	clearIdx := strings.Index(htmlDoc, `input.value = '';`)
+	clearIdx := strings.Index(htmlDoc, `liveInput.value = '';`)
 	if thenIdx < 0 || okFalseIdx < thenIdx || clearIdx < okFalseIdx {
-		t.Fatalf("input.value must only be cleared inside resolved .then() AFTER parsed.ok===false check (then=%d okFalse=%d clear=%d)", thenIdx, okFalseIdx, clearIdx)
+		t.Fatalf("liveInput.value must only be cleared inside resolved .then() AFTER parsed.ok===false check (then=%d okFalse=%d clear=%d)", thenIdx, okFalseIdx, clearIdx)
 	}
 
 	// 3. Stale/rejected segment-control response & moved ActiveSegmentID MUST NOT overwrite newer card state!
@@ -3478,58 +3495,114 @@ func TestP216_CodexReviewRegressions(t *testing.T) {
 		t.Fatalf("expected 1 failed bootstrap attempt recording LastSyncError without looping, calls=%d err=%q", errCountGW.calls.Load(), stMissing.Kanban().LastSyncError())
 	}
 
-	// 6. Gemini App Round 4 #2: EventMessageAdded(SpeakerDot) must NOT clear steeringInterrupt while PendingSteers > 1!
-	multiSteerTask := model.ManagedTask{
-		ID:        "task-gemini-multi-steer",
-		Workspace: ws.ID,
-		SegmentID: "seg-multi-steer-1",
-		Title:     "连续两次打断转向状态保留验证",
-		Status:    "in_progress",
-		Version:   1,
-		CreatedAt: clk.Now().UTC(),
-		UpdatedAt: clk.Now().UTC(),
+	// 6. Codex Round 2 #3 & Gemini Round 4 #2: EventMessageAdded(SpeakerDot) reconciles authoritative Core
+	// segment.read PendingSteers (never guessing -1 per reply):
+	//   - Case A: Core consumes TWO queued steers in ONE turn -> single Dot reply clears steeringInterrupt!
+	//   - Case B: New steer queued mid-turn -> Dot reply sees Core PendingSteers==1 -> KEEPS steeringInterrupt!
+	//   - Case C: Stale equal-version SteerTaskSegment response raced by newer event does NOT overwrite newer PendingSteers!
+	realSteerTask := p216CreateTask(t, eng, model.TaskCreateRequest{
+		ID:          "task-codex-real-steer",
+		WorkspaceID: ws.ID,
+		BranchRef:   "task/codex-real-steer",
+		Title:       "Core 权威转向队列同步验证",
+		Harness:     model.HarnessClaude,
+		Model:       "claude-sonnet",
+	})
+	realSteerFork := p216ForkTaskSegment(t, eng, ws.ID, "task/codex-real-steer", realSteerTask.ID, filepath.Join(dataDir, "wt-real-steer"), model.HarnessClaude, "claude-sonnet")
+	if _, _, aErr := eng.StartTaskAttempt(p216Owner(), realSteerTask.ID, model.TaskAttempt{
+		SegmentID: realSteerFork.Segment.SegmentID,
+		BranchRef: realSteerFork.Branch.Ref,
+		Harness:   model.HarnessClaude,
+		Model:     "claude-sonnet",
+	}, nil); aErr != nil {
+		t.Fatalf("StartTaskAttempt realSteerTask: %v", aErr)
 	}
-	st.Kanban().ApplyEvent(model.Event{Kind: model.EventTaskChanged, Task: &multiSteerTask})
+	if _, err := st.Kanban().SyncFromCore(ctx); err != nil {
+		t.Fatalf("SyncFromCore realSteerTask: %v", err)
+	}
+	// Queue TWO steers in Core -> PendingSteers == 2.
+	if _, err := st.Kanban().SteerTaskSegment(ctx, realSteerTask.ID, "转向 1", true, nil); err != nil {
+		t.Fatalf("SteerTaskSegment #1: %v", err)
+	}
+	if _, err := st.Kanban().SteerTaskSegment(ctx, realSteerTask.ID, "转向 2", true, nil); err != nil {
+		t.Fatalf("SteerTaskSegment #2: %v", err)
+	}
+	// Case A: Core consumes BOTH steers in 1 turn -> PendingSteers becomes 0 -> single Dot reply clears steeringInterrupt!
+	if _, _, err := eng.ConsumeSegmentSteers(realSteerFork.Segment.SegmentID); err != nil {
+		t.Fatalf("ConsumeSegmentSteers batch: %v", err)
+	}
 	st.Kanban().ApplyEvent(model.Event{
-		Kind: model.EventSegmentSteered,
+		Kind: model.EventMessageAdded,
+		Message: &model.HistoryMessage{
+			ID:        "msg-dot-batch-1",
+			SegmentID: realSteerFork.Segment.SegmentID,
+			Speaker:   model.SpeakerDot,
+			Text:      "一轮内已合并处理全部 2 条转向。",
+		},
+	})
+	msBatch, _ := st.Kanban().Card(realSteerTask.ID)
+	if msBatch.SteeringInterrupt || msBatch.DisplayPhase != KanbanPhaseInProgress || msBatch.PendingSteers != 0 {
+		t.Fatalf("single Dot reply after Core consumed both steers must clear steeringInterrupt via segment.read: %+v", msBatch)
+	}
+	// Case B: Queue steer #3, then mid-turn steer #4 arrives AFTER consume -> Core PendingSteers == 1 -> Dot reply MUST KEEP steeringInterrupt!
+	if _, err := st.Kanban().SteerTaskSegment(ctx, realSteerTask.ID, "转向 3", true, nil); err != nil {
+		t.Fatalf("SteerTaskSegment #3: %v", err)
+	}
+	if _, _, err := eng.ConsumeSegmentSteers(realSteerFork.Segment.SegmentID); err != nil {
+		t.Fatalf("ConsumeSegmentSteers #3: %v", err)
+	}
+	if _, err := st.Kanban().SteerTaskSegment(ctx, realSteerTask.ID, "轮中追加转向 4", true, nil); err != nil {
+		t.Fatalf("SteerTaskSegment #4 mid-turn: %v", err)
+	}
+	st.Kanban().ApplyEvent(model.Event{
+		Kind: model.EventMessageAdded,
+		Message: &model.HistoryMessage{
+			ID:        "msg-dot-midturn-1",
+			SegmentID: realSteerFork.Segment.SegmentID,
+			Speaker:   model.SpeakerDot,
+			Text:      "已处理转向 3，转向 4 仍在队列中。",
+		},
+	})
+	msMid, _ := st.Kanban().Card(realSteerTask.ID)
+	if !msMid.SteeringInterrupt || msMid.DisplayPhase != KanbanPhaseSteeringInterrupt || msMid.PendingSteers != 1 {
+		t.Fatalf("Dot reply while mid-turn steer remains queued in Core must KEEP steeringInterrupt (PendingSteers=1), got %+v", msMid)
+	}
+	// Case C: Stale SteerTaskSegment response raced by newer consume event at equal ControlVersion must NOT clobber PendingSteers==0!
+	steerRespStarted := make(chan struct{}, 1)
+	steerRespRelease := make(chan struct{})
+	st.SetKanbanGateway(&p216BlockingSteerGateway{
+		inner:   &adaptedKanbanGateway{inner: eng},
+		started: steerRespStarted,
+		release: steerRespRelease,
+	})
+	steerErrCh := make(chan error, 1)
+	go func() {
+		_, sErr := st.Kanban().SteerTaskSegment(ctx, realSteerTask.ID, "并发过期转向响应", true, nil)
+		steerErrCh <- sErr
+	}()
+	<-steerRespStarted
+	// While SteerTaskSegment response is returning, a newer EventSegmentChanged reports PendingSteers==0 at equal ControlVersion!
+	st.Kanban().ApplyEvent(model.Event{
+		Kind: model.EventSegmentChanged,
 		Segment: &model.SegmentNode{
-			SegmentID:      "seg-multi-steer-1",
-			TaskID:         multiSteerTask.ID,
+			SegmentID:      realSteerFork.Segment.SegmentID,
+			Ref:            realSteerFork.Branch.Ref,
+			TaskID:         realSteerTask.ID,
 			WorkspaceID:    ws.ID,
 			Status:         model.SegmentStatusActive,
 			ControlVersion: 1,
-			PendingSteers:  2, // 2 queued steers!
-		},
-		Steer: &model.SteerEntry{Mode: model.SteerModeInterrupt},
-	})
-	// First Dot reply consumes only 1 steer -> PendingSteers becomes 1 -> MUST stay KanbanPhaseSteeringInterrupt!
-	st.Kanban().ApplyEvent(model.Event{
-		Kind: model.EventMessageAdded,
-		Message: &model.HistoryMessage{
-			ID:        "msg-dot-multi-1",
-			SegmentID: "seg-multi-steer-1",
-			Speaker:   model.SpeakerDot,
-			Text:      "已处理第一条转向，继续处理第二条。",
+			PendingSteers:  0,
 		},
 	})
-	ms1, _ := st.Kanban().Card(multiSteerTask.ID)
-	if !ms1.SteeringInterrupt || ms1.DisplayPhase != KanbanPhaseSteeringInterrupt || ms1.PendingSteers != 1 {
-		t.Fatalf("first Dot reply prematurely cleared steeringInterrupt while 1 steer remained queued: %+v", ms1)
+	close(steerRespRelease)
+	if sErr := <-steerErrCh; sErr != nil {
+		t.Fatalf("raced SteerTaskSegment returned err: %v", sErr)
 	}
-	// Second Dot reply consumes the final queued steer -> PendingSteers becomes 0 -> clears to in_progress!
-	st.Kanban().ApplyEvent(model.Event{
-		Kind: model.EventMessageAdded,
-		Message: &model.HistoryMessage{
-			ID:        "msg-dot-multi-2",
-			SegmentID: "seg-multi-steer-1",
-			Speaker:   model.SpeakerDot,
-			Text:      "第二条转向已处理完成。",
-		},
-	})
-	ms2, _ := st.Kanban().Card(multiSteerTask.ID)
-	if ms2.SteeringInterrupt || ms2.DisplayPhase != KanbanPhaseInProgress || ms2.PendingSteers != 0 {
-		t.Fatalf("second Dot reply should clear steeringInterrupt once PendingSteers reaches 0: %+v", ms2)
+	msRaced, _ := st.Kanban().Card(realSteerTask.ID)
+	if msRaced.PendingSteers != 0 || msRaced.SteeringInterrupt {
+		t.Fatalf("stale raced SteerTaskSegment response clobbered newer PendingSteers==0 at equal ControlVersion: %+v", msRaced)
 	}
+	st.SetKanbanGateway(&adaptedKanbanGateway{inner: eng})
 
 	// 7. Bonus: embedded *core.Engine (via NewState(eng) -> adaptedKanbanGateway) adapts Engine.RefreshExternalTask directly!
 	extEmbedded := p216CreateTask(t, eng, model.TaskCreateRequest{
@@ -3577,4 +3650,22 @@ type p216ErrorCountingGateway struct {
 func (g *p216ErrorCountingGateway) InvokeAction(_ context.Context, _ model.CallerIdentity, _ model.ActionInvokeRequest) (model.ActionInvokeResponse, error) {
 	g.calls.Add(1)
 	return model.ActionInvokeResponse{}, g.err
+}
+
+type p216BlockingSteerGateway struct {
+	inner   KanbanCoreGateway
+	started chan struct{}
+	release chan struct{}
+	once    sync.Once
+}
+
+func (g *p216BlockingSteerGateway) InvokeAction(ctx context.Context, caller model.CallerIdentity, req model.ActionInvokeRequest) (model.ActionInvokeResponse, error) {
+	resp, err := g.inner.InvokeAction(ctx, caller, req)
+	if req.Action == model.ActionSegmentSteer && err == nil {
+		g.once.Do(func() {
+			g.started <- struct{}{}
+			<-g.release
+		})
+	}
+	return resp, err
 }
