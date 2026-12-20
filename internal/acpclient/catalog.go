@@ -1,8 +1,13 @@
 package acpclient
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
+	"os"
+	"path/filepath"
+	"sort"
 	"strings"
 
 	"dorothy/internal/model"
@@ -334,4 +339,58 @@ func mergeEnvMaps(base, override map[string]string) map[string]string {
 		out[k] = v
 	}
 	return out
+}
+
+// loginProfileEnvKeys lists non-secret directory/profile environment variables
+// that determine which local CLI login directory an ACP harness uses (V2-50).
+// Secret tokens and API keys are intentionally excluded so fingerprints never
+// leak or replicate credentials.
+var loginProfileEnvKeys = []string{
+	"HOME",
+	"USERPROFILE",
+	"XDG_CONFIG_HOME",
+	"XDG_DATA_HOME",
+	"APPDATA",
+	"LOCALAPPDATA",
+	"CLAUDE_CONFIG_DIR",
+	"CODEX_HOME",
+	"OPENCODE_CONFIG_DIR",
+	"GEMINI_CLI_HOME",
+	"AGY_HOME",
+	"AGY_PROFILE_DIR",
+	"AGY_PROFILE",
+	"DOROTHY_LOGIN_PROFILE",
+}
+
+// ComputeLoginEnvFingerprint returns a deterministic, non-secret SHA-256 prefix
+// identifying the local executable + login/profile directory environment for a
+// harness instance. Two aliases with the same binary and identical login profile
+// paths produce the same fingerprint so Core detects shared login state (V2-50).
+func ComputeLoginEnvFingerprint(binaryOrCmd string, env map[string]string) string {
+	normBin := strings.TrimSpace(binaryOrCmd)
+	if normBin != "" {
+		if resolved, err := filepath.EvalSymlinks(normBin); err == nil && resolved != "" {
+			normBin = resolved
+		}
+		normBin = filepath.Clean(normBin)
+	}
+
+	keys := append([]string(nil), loginProfileEnvKeys...)
+	sort.Strings(keys)
+
+	h := sha256.New()
+	_, _ = h.Write([]byte("bin=" + normBin + "\n"))
+	for _, k := range keys {
+		val := ""
+		if v, ok := env[k]; ok && strings.TrimSpace(v) != "" {
+			val = strings.TrimSpace(v)
+		} else if hostVal := strings.TrimSpace(os.Getenv(k)); hostVal != "" {
+			val = hostVal
+		}
+		if val != "" {
+			_, _ = h.Write([]byte(k + "=" + filepath.Clean(val) + "\n"))
+		}
+	}
+	sum := hex.EncodeToString(h.Sum(nil))
+	return "env:" + sum[:16]
 }

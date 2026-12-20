@@ -346,21 +346,30 @@ type QueueItem struct {
 
 // SegmentState tracks the active hidden ACP conversation segment and its handoff metadata (D8, D14, D40).
 type SegmentState struct {
-	SegmentID          string      `json:"segment_id"`
-	ACPSessionID       string      `json:"acp_session_id,omitempty"`
-	Harness            HarnessKind `json:"harness"`
-	Model              string      `json:"model,omitempty"`
-	CreatedAt          time.Time   `json:"created_at"`
-	LastReplyAt        time.Time   `json:"last_reply_at,omitempty"`
-	TurnCount          int         `json:"turn_count"`
-	EstimatedTokens    int         `json:"estimated_tokens"`
-	HandoffSummary     string      `json:"handoff_summary,omitempty"`
-	LastHistoryMsgID   string      `json:"last_history_msg_id,omitempty"`
-	LastConfirmedMsgID string      `json:"last_confirmed_msg_id,omitempty"`
-	TurnPhase          TurnPhase   `json:"turn_phase,omitempty"`
-	DriverEpoch        uint64      `json:"driver_epoch,omitempty"`
-	NeedsRotation      bool        `json:"needs_rotation"`
-	RotationReason     string      `json:"rotation_reason,omitempty"`
+	SegmentID               string      `json:"segment_id"`
+	ACPSessionID            string      `json:"acp_session_id,omitempty"`
+	Harness                 HarnessKind `json:"harness"`
+	Model                   string      `json:"model,omitempty"`
+	RequestedHarness        HarnessKind `json:"requested_harness,omitempty"`
+	RequestedModel          string      `json:"requested_model,omitempty"`
+	RequestedEffort         string      `json:"requested_effort,omitempty"`
+	ActualHarness           HarnessKind `json:"actual_harness,omitempty"`
+	ActualModel             string      `json:"actual_model,omitempty"`
+	ActualEffort            string      `json:"actual_effort,omitempty"`
+	ModelVerificationStatus string      `json:"model_verification_status,omitempty"`
+	ModelVerificationReason string      `json:"model_verification_reason,omitempty"`
+	WaitingReason           string      `json:"waiting_reason,omitempty"`
+	CreatedAt               time.Time   `json:"created_at"`
+	LastReplyAt             time.Time   `json:"last_reply_at,omitempty"`
+	TurnCount               int         `json:"turn_count"`
+	EstimatedTokens         int         `json:"estimated_tokens"`
+	HandoffSummary          string      `json:"handoff_summary,omitempty"`
+	LastHistoryMsgID        string      `json:"last_history_msg_id,omitempty"`
+	LastConfirmedMsgID      string      `json:"last_confirmed_msg_id,omitempty"`
+	TurnPhase               TurnPhase   `json:"turn_phase,omitempty"`
+	DriverEpoch             uint64      `json:"driver_epoch,omitempty"`
+	NeedsRotation           bool        `json:"needs_rotation"`
+	RotationReason          string      `json:"rotation_reason,omitempty"`
 }
 
 // ModelOption represents a selectable model advertised by an ACP agent.
@@ -374,19 +383,25 @@ type ModelOption struct {
 // DiscoveredAgent describes a built-in or user-defined ACP CLI agent along with
 // local installation status and cached ACP probe results.
 type DiscoveredAgent struct {
-	ID            string        `json:"id"`
-	Name          string        `json:"name"`
-	Command       string        `json:"command"`
-	Args          []string      `json:"args,omitempty"`
-	Installed     bool          `json:"installed"`
-	BinaryPath    string        `json:"binary_path,omitempty"`
-	Custom        bool          `json:"custom,omitempty"`
-	Models        []ModelOption `json:"models,omitempty"`
-	Efforts       []string      `json:"efforts,omitempty"`
-	CurrentModel  string        `json:"current_model,omitempty"`
-	CurrentEffort string        `json:"current_effort,omitempty"`
-	Modes         []string      `json:"modes,omitempty"`
-	Probed        bool          `json:"probed,omitempty"`
-	Probing       bool          `json:"probing,omitempty"`
-	ProbeError    string        `json:"probe_error,omitempty"`
+	ID                    string                    `json:"id"`
+	Name                  string                    `json:"name"`
+	Command               string                    `json:"command"`
+	Args                  []string                  `json:"args,omitempty"`
+	Installed             bool                      `json:"installed"`
+	BinaryPath            string                    `json:"binary_path,omitempty"`
+	Custom                bool                      `json:"custom,omitempty"`
+	Models                []ModelOption             `json:"models,omitempty"`
+	Efforts               []string                  `json:"efforts,omitempty"`
+	CurrentModel          string                    `json:"current_model,omitempty"`
+	CurrentEffort         string                    `json:"current_effort,omitempty"`
+	Modes                 []string                  `json:"modes,omitempty"`
+	Probed                bool                      `json:"probed,omitempty"`
+	Probing               bool                      `json:"probing,omitempty"`
+	ProbeError            string                    `json:"probe_error,omitempty"`
+	LoginEnvFingerprint   string                    `json:"login_env_fingerprint,omitempty"`
+	LoginIsolation        LoginIsolationStatus      `json:"login_isolation,omitempty"`
+	SharedLoginWith       []string                  `json:"shared_login_with,omitempty"`
+	ClaimsSeparateAccount bool                      `json:"claims_separate_account,omitempty"`
+	Availability          HarnessAvailabilityStatus `json:"availability,omitempty"`
+	AvailabilityReason    string                    `json:"availability_reason,omitempty"`
 }

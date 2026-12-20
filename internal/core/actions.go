@@ -39,7 +39,7 @@ func (e *Engine) ListPermittedActions(caller model.CallerIdentity) model.ActionC
 	all := model.BuiltinActionSpecs()
 	permitted := make([]model.ActionSpec, 0, len(all))
 	for _, spec := range all {
-		if e.standalone && (spec.Name == model.ActionBrowserAction || spec.Name == model.ActionSegmentRotate || spec.Name == model.ActionDreamTrigger) {
+		if e.standalone && (spec.Name == model.ActionBrowserAction || spec.Name == model.ActionSegmentRotate || spec.Name == model.ActionDreamTrigger || spec.Name == model.ActionHarnessProbe) {
 			continue
 		}
 		if e.auth.AuthorizeAction(caller, spec, "", "", "", "") == nil {
@@ -345,10 +345,41 @@ func (e *Engine) executeAuthorizedAction(
 		}
 		return model.ActionInvokeResponse{ID: req.ID, Action: req.Action, Source: source, Data: items}, nil
 
+	case model.ActionConfigList,
+		model.ActionConfigDescribe,
+		model.ActionConfigReset,
+		model.ActionConfigHistory,
+		model.ActionConfigRollback,
+		model.ActionHarnessList,
+		model.ActionHarnessStatus,
+		model.ActionHarnessProbe,
+		model.ActionHarnessPolicyGet,
+		model.ActionHarnessPolicySet,
+		model.ActionModelPolicySet:
+		return e.executeHarnessPolicyAction(ctx, caller, req, targetID)
+
 	case model.ActionConfigGet:
+		var p struct {
+			Branch string `json:"branch"`
+			Key    string `json:"key"`
+		}
+		_ = decodeRawParams(req.Params, &p, false)
 		cfg := e.getConfig()
-		seg, _ := e.store.GetSegmentState()
-		view := model.RedactConfigView(cfg, e.standalone, e.isConfiguredHarnessAvailable(cfg), seg.NeedsRotation)
+		if k := strings.TrimSpace(p.Key); k != "" && isSecretConfigKey(cfg, k) {
+			return model.ActionInvokeResponse{}, &ActionExecError{
+				Status:  http.StatusForbidden,
+				Code:    "secret_read_forbidden",
+				Message: fmt.Sprintf("config key %q is sensitive; plaintext secrets cannot be read via CLI, events, or history", k),
+				Details: map[string]any{
+					"key":        k,
+					"sensitive":  true,
+					"readable":   false,
+					"redacted":   true,
+					"configured": len(cfg.Harness.ExtraEnv) > 0 || len(cfg.CustomAgents) > 0,
+				},
+			}
+		}
+		view := e.BuildConfigView(p.Branch)
 		return model.ActionInvokeResponse{ID: req.ID, Action: req.Action, Source: source, Data: view}, nil
 
 	case model.ActionConfigSet:
@@ -356,24 +387,53 @@ func (e *Engine) executeAuthorizedAction(
 		if err := decodeRawParams(req.Params, &patch, true); err != nil {
 			return model.ActionInvokeResponse{}, err
 		}
+		expVer := patch.ExpectedVersion
+		if expVer == nil && req.ExpectedVersion != nil {
+			v := *req.ExpectedVersion
+			expVer = &v
+		}
+		e.configWriteMu.Lock()
+		if expVer != nil && *expVer != e.ConfigVersion() {
+			curVer := e.ConfigVersion()
+			e.configWriteMu.Unlock()
+			return model.ActionInvokeResponse{}, &ActionExecError{
+				Status:  http.StatusConflict,
+				Code:    "version_conflict",
+				Message: fmt.Sprintf("config version conflict: expected v%d, current v%d", *expVer, curVer),
+			}
+		}
 		current := e.getConfig()
 		next, effective, execErr := mergeConfigPatch(current, patch)
 		if execErr != nil {
+			e.configWriteMu.Unlock()
 			return model.ActionInvokeResponse{}, execErr
 		}
+		// Validate target (harness, model) against current per-harness policy before committing (V2-43, V2-57).
+		if patch.Harness != nil || patch.Model != nil {
+			dec := e.EvaluateModelInvocation(string(next.Harness.Kind), next.Harness.Model, model.CallPurposeMainChat, nil, "", "", nil)
+			if !dec.Allowed {
+				e.configWriteMu.Unlock()
+				return model.ActionInvokeResponse{}, &ActionExecError{
+					Status:  http.StatusForbidden,
+					Code:    dec.Code,
+					Message: dec.Reason,
+				}
+			}
+		}
 		if reflect.DeepEqual(current, next) {
-			seg, _ := e.store.GetSegmentState()
-			view := model.RedactConfigView(current, e.standalone, e.isConfiguredHarnessAvailable(current), seg.NeedsRotation)
+			e.configWriteMu.Unlock()
+			view := e.BuildConfigView("main")
 			return model.ActionInvokeResponse{
 				ID: req.ID, Action: req.Action, Source: source, Changed: false, Effective: "unchanged", Data: view,
 			}, nil
 		}
-		if err := e.applyConfigUpdate(next, "config_updated"); err != nil {
+		changedFields, _ := diffConfigFields(current, next)
+		if err := e.applyConfigUpdateWithMeta(next, source, effective, "config_updated", changedFields, 0); err != nil {
+			e.configWriteMu.Unlock()
 			return model.ActionInvokeResponse{}, &ActionExecError{Status: http.StatusInternalServerError, Code: "config_error", Message: err.Error()}
 		}
-		updatedCfg := e.getConfig()
-		seg, _ := e.store.GetSegmentState()
-		view := model.RedactConfigView(updatedCfg, e.standalone, e.isConfiguredHarnessAvailable(updatedCfg), seg.NeedsRotation)
+		e.configWriteMu.Unlock()
+		view := e.BuildConfigView("main")
 		return model.ActionInvokeResponse{
 			ID: req.ID, Action: req.Action, Source: source, Changed: true, Effective: effective, Data: view,
 		}, nil

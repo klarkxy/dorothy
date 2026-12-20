@@ -237,7 +237,10 @@ func (e *Engine) registerIPCRoutes(mux *http.ServeMux) {
 	}))
 
 	mux.HandleFunc("GET /v1/config", e.withCallerAuth(func(w http.ResponseWriter, r *http.Request, caller model.CallerIdentity) {
-		e.invokeHTTPAction(w, r, caller, model.ActionConfigGet, "", nil, http.StatusOK, true)
+		e.invokeHTTPAction(w, r, caller, model.ActionConfigGet, "", map[string]string{
+			"branch": strings.TrimSpace(r.URL.Query().Get("branch")),
+			"key":    strings.TrimSpace(r.URL.Query().Get("key")),
+		}, http.StatusOK, true)
 	}))
 	mux.HandleFunc("POST /v1/config", e.withCallerAuth(func(w http.ResponseWriter, r *http.Request, caller model.CallerIdentity) {
 		raw, err := readRawIPCBody(r, true)
@@ -360,6 +363,7 @@ func (e *Engine) registerIPCRoutes(mux *http.ServeMux) {
 		e.invokeHTTPAction(w, r, caller, model.ActionDreamCandidate, "", raw, http.StatusCreated, true)
 	}))
 
+	e.registerHarnessPolicyRoutes(mux)
 	e.registerClientAndSyncRoutes(mux)
 	e.registerWorkspaceAndTaskRoutes(mux)
 	e.registerSegmentRoutes(mux)

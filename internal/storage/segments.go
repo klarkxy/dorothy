@@ -728,6 +728,9 @@ func (s *Store) ReleaseSegmentAtomic(
 		node.Controller = restoredController
 		node.TakenOver = false
 		node.TakenOverBy = ""
+		if node.ModelAuthGrant != nil {
+			node.ModelAuthGrant.Revoked = true
+		}
 		node.UpdatedAt = now
 
 		if err := putJSON(tx.Bucket(bucketSegments), []byte(node.SegmentID), node); err != nil {
@@ -1026,6 +1029,68 @@ func (s *Store) SetSegmentACPSessionAtomic(segID, acpSessionID string) (model.Se
 			return ErrSegmentSealed
 		}
 		node.ACPSessionID = strings.TrimSpace(acpSessionID)
+		node.UpdatedAt = time.Now().UTC()
+		if err := putJSON(bs, []byte(node.SegmentID), node); err != nil {
+			return err
+		}
+		out = node
+		return nil
+	})
+	return out, err
+}
+
+// SegmentModelStatePatch carries only the requested/actual model verification and
+// waiting fields to update atomically on a non-terminal SegmentNode (V2-59).
+type SegmentModelStatePatch struct {
+	RequestedHarness        model.HarnessKind
+	RequestedModel          string
+	RequestedEffort         string
+	ActualHarness           model.HarnessKind
+	ActualModel             string
+	ActualEffort            string
+	ModelVerificationStatus string
+	ModelVerificationReason string
+	WaitingReason           string
+	SetRequested            bool
+	SetActual               bool
+	RevokeModelAuthGrant    bool
+}
+
+// UpdateSegmentModelStateAtomic reloads the latest SegmentNode inside a single bbolt
+// write transaction, skips terminal (sealed/cancelled) nodes, and patches only model
+// verification / waiting metadata so concurrent Takeover, SteerQueue, ControlVersion,
+// or Seal transitions are never overwritten.
+func (s *Store) UpdateSegmentModelStateAtomic(segID string, patch SegmentModelStatePatch) (model.SegmentNode, error) {
+	segID = strings.TrimSpace(segID)
+	var out model.SegmentNode
+	err := s.db.Update(func(tx *bbolt.Tx) error {
+		bs := tx.Bucket(bucketSegments)
+		node, ok, err := getJSON[model.SegmentNode](bs, []byte(segID))
+		if err != nil {
+			return err
+		}
+		if !ok {
+			return ErrNotFound
+		}
+		if node.IsTerminal() {
+			return ErrSegmentSealed
+		}
+		if patch.SetRequested {
+			node.RequestedHarness = patch.RequestedHarness
+			node.RequestedModel = patch.RequestedModel
+			node.RequestedEffort = patch.RequestedEffort
+		}
+		if patch.SetActual {
+			node.ActualHarness = patch.ActualHarness
+			node.ActualModel = patch.ActualModel
+			node.ActualEffort = patch.ActualEffort
+		}
+		node.ModelVerificationStatus = patch.ModelVerificationStatus
+		node.ModelVerificationReason = patch.ModelVerificationReason
+		node.WaitingReason = patch.WaitingReason
+		if patch.RevokeModelAuthGrant && node.ModelAuthGrant != nil {
+			node.ModelAuthGrant.Revoked = true
+		}
 		node.UpdatedAt = time.Now().UTC()
 		if err := putJSON(bs, []byte(node.SegmentID), node); err != nil {
 			return err
