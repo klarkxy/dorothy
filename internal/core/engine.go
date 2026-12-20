@@ -276,7 +276,11 @@ func NewEngine(opts EngineOptions) (*Engine, error) {
 
 	discoverFn := opts.DiscoverAgents
 	if discoverFn == nil {
-		discoverFn = acpclient.DiscoverAgents
+		agentsDir := cfg.AgentsDir()
+		discoverFn = func(custom []model.CustomAgentConfig) []model.DiscoveredAgent {
+			agents, _ := acpclient.DiscoverAgentsInDir(agentsDir, custom)
+			return agents
+		}
 	}
 	probeFn := opts.ProbeAgent
 	if probeFn == nil {
