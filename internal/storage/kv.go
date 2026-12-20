@@ -72,6 +72,15 @@ var (
 
 	// ErrDreamReadOnly is returned when attempting to mutate, fork from, or take over the read-only dream ref (D159).
 	ErrDreamReadOnly = errors.New("storage: dream ref is read-only")
+
+	// ErrStaleAttemptEpoch is returned when a callback or update arrives from a sealed or superseded task attempt (V2-13, V2-53, V2-67).
+	ErrStaleAttemptEpoch = errors.New("storage: stale task attempt or epoch")
+
+	// ErrTaskTerminal is returned when attempting to mutate or re-dispatch a completed or cancelled task (V2-13, V2-52).
+	ErrTaskTerminal = errors.New("storage: task is already in terminal state")
+
+	// ErrPendingOpUnverified is returned when an unverified external write or active local write blocks replay or concurrent takeover (V2-12, V2-55, V2-67).
+	ErrPendingOpUnverified = errors.New("storage: unverified pending external operation blocks action")
 )
 
 var (
@@ -94,6 +103,7 @@ var (
 	bucketWorkspaces       = []byte("workspaces")
 	bucketBranches         = []byte("branches")
 	bucketTasks            = []byte("tasks")
+	bucketTaskAttempts     = []byte("task_attempts")
 	bucketRequestLedger    = []byte("request_ledger")
 	bucketNotifications    = []byte("notifications")
 	bucketCapabilities     = []byte("capabilities")
@@ -107,6 +117,7 @@ var (
 	keySeqSteer           = []byte("seq:steer")
 	keySeqWorkspace       = []byte("seq:workspace")
 	keySeqTask            = []byte("seq:task")
+	keySeqTaskAttempt     = []byte("seq:task_attempt")
 	keySeqNotification    = []byte("seq:notification")
 	keySeqReflexGrant     = []byte("seq:reflex_grant")
 	keySeqReflexCandidate = []byte("seq:reflex_candidate")
@@ -139,6 +150,7 @@ var allBuckets = [][]byte{
 	bucketWorkspaces,
 	bucketBranches,
 	bucketTasks,
+	bucketTaskAttempts,
 	bucketRequestLedger,
 	bucketNotifications,
 	bucketCapabilities,
