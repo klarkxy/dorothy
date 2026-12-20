@@ -178,6 +178,7 @@ type RemoteBridge struct {
 	connected    bool
 	attachInfo   model.ClientAttachResponse
 	lastSnap     model.StateSnapshot
+	viewTokens   map[string]string // grant_id -> scoped view bearer token
 
 	reqSeq atomic.Uint64
 
@@ -231,6 +232,7 @@ func NewRemoteBridge(ctx context.Context, opts RemoteBridgeOptions) (*RemoteBrid
 		addr:         addr,
 		token:        token,
 		clientID:     strings.TrimSpace(opts.ClientID),
+		viewTokens:   make(map[string]string),
 		ctx:          runCtx,
 		cancel:       cancel,
 		subscribers:  make(map[uint64]chan model.Event),
@@ -426,6 +428,147 @@ func (b *RemoteBridge) Subscribe() (<-chan model.Event, func()) {
 	}
 }
 
+// IssueSystemViewGrant mints a server-side scoped CallerAppView capability on
+// the remote Core via POST /v1/views/grants and caches its bearer token so
+// subsequent system-App InvokeAction calls authenticate strictly as that
+// CallerAppView rather than reusing the desktop owner token (D86, D134).
+func (b *RemoteBridge) IssueSystemViewGrant(viewID, workspace string, allowedActions []model.ActionName, allowedObjects []string) (model.CallerIdentity, string, error) {
+	ctx, cancel := context.WithTimeout(b.ctx, 5*time.Second)
+	defer cancel()
+	body := map[string]any{
+		"view_id":         strings.TrimSpace(viewID),
+		"workspace":       strings.TrimSpace(workspace),
+		"allowed_actions": allowedActions,
+		"allowed_objects": allowedObjects,
+	}
+	raw, err := b.doJSON(ctx, http.MethodPost, "/v1/views/grants", body, nil)
+	if err != nil {
+		return model.CallerIdentity{}, "", err
+	}
+	var resp struct {
+		Identity model.CallerIdentity `json:"identity"`
+		Token    string               `json:"token"`
+	}
+	if err := json.Unmarshal(raw, &resp); err != nil {
+		return model.CallerIdentity{}, "", err
+	}
+	if strings.TrimSpace(resp.Identity.GrantID) == "" || strings.TrimSpace(resp.Token) == "" {
+		return model.CallerIdentity{}, "", errors.New("ui: remote Core returned incomplete view grant")
+	}
+	b.mu.Lock()
+	if b.viewTokens == nil {
+		b.viewTokens = make(map[string]string)
+	}
+	b.viewTokens[resp.Identity.GrantID] = resp.Token
+	b.mu.Unlock()
+	return resp.Identity, resp.Token, nil
+}
+
+// RevokeSystemViewGrant revokes a previously minted remote view grant token
+// both locally and on the remote Core via POST /v1/views/grants/revoke.
+func (b *RemoteBridge) RevokeSystemViewGrant(token string) {
+	tok := strings.TrimSpace(token)
+	if tok == "" {
+		return
+	}
+	b.mu.Lock()
+	for gid, t := range b.viewTokens {
+		if t == tok {
+			delete(b.viewTokens, gid)
+		}
+	}
+	addr := b.addr
+	ownerTok := b.token
+	b.mu.Unlock()
+	if addr == "" || ownerTok == "" {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	_, _ = b.doJSONWithEndpoint(ctx, addr, ownerTok, http.MethodPost, "/v1/views/grants/revoke", map[string]string{"token": tok}, nil)
+}
+
+// SetProtectedSecret submits a protected harness credential over the remote
+// desktop owner channel (POST /v1/config/secret) and returns the redacted
+// ConfigView without echoing plaintext secrets (V2-43).
+func (b *RemoteBridge) SetProtectedSecret(key, value string) (model.ConfigView, error) {
+	ctx, cancel := context.WithTimeout(b.ctx, 5*time.Second)
+	defer cancel()
+	raw, err := b.doJSON(ctx, http.MethodPost, "/v1/config/secret", map[string]string{
+		"key":   key,
+		"value": value,
+	}, nil)
+	if err != nil {
+		return model.ConfigView{}, err
+	}
+	var view model.ConfigView
+	if err := json.Unmarshal(raw, &view); err != nil {
+		return model.ConfigView{}, err
+	}
+	return view, nil
+}
+
+// InvokeAction submits a unified managed doro action over localhost HTTP IPC
+// (POST /v1/actions/invoke), satisfying ActionBridge for multi-client desktop
+// System WebView Apps (D81, D102, V2-15, V2-42, V2-72).
+// When caller is CallerAppView, it authenticates strictly with the Core-issued
+// scoped view bearer token for caller.GrantID (never falling back to the
+// desktop owner token) so server-side ReverifyCaller and HasRegisteredViewAction
+// enforce the exact per-view least-privilege boundary.
+func (b *RemoteBridge) InvokeAction(ctx context.Context, caller model.CallerIdentity, req model.ActionInvokeRequest) (model.ActionInvokeResponse, error) {
+	if ctx == nil {
+		ctx = b.ctx
+	}
+	if req.ClientID == "" {
+		req.ClientID = b.ClientID()
+	}
+	if req.RequestID == "" {
+		if strings.TrimSpace(req.ID) != "" {
+			req.RequestID = strings.TrimSpace(req.ID)
+		} else {
+			seq := b.reqSeq.Add(1)
+			req.RequestID = fmt.Sprintf("%s-act-%d", req.ClientID, seq)
+		}
+	}
+	if req.Workspace == "" && strings.TrimSpace(b.opts.WorkspaceID) != "" {
+		req.Workspace = strings.TrimSpace(b.opts.WorkspaceID)
+	}
+	headers := map[string]string{
+		"X-Doro-Client-ID":  req.ClientID,
+		"X-Doro-Request-ID": req.RequestID,
+	}
+	if req.Workspace != "" {
+		headers["X-Doro-Workspace"] = req.Workspace
+	}
+	if req.ExpectedVersion != nil {
+		headers["X-Doro-Expected-Version"] = strconv.FormatInt(*req.ExpectedVersion, 10)
+	}
+
+	b.mu.RLock()
+	addr := b.addr
+	authToken := b.token
+	if caller.Kind == model.CallerAppView {
+		viewTok, ok := b.viewTokens[strings.TrimSpace(caller.GrantID)]
+		b.mu.RUnlock()
+		if !ok || strings.TrimSpace(viewTok) == "" {
+			return model.ActionInvokeResponse{}, ErrViewChannelRevoked
+		}
+		authToken = viewTok
+	} else {
+		b.mu.RUnlock()
+	}
+
+	raw, err := b.doJSONWithEndpoint(ctx, addr, authToken, http.MethodPost, "/v1/actions/invoke", req, headers)
+	if err != nil {
+		return model.ActionInvokeResponse{}, err
+	}
+	var out model.ActionInvokeResponse
+	if err := json.Unmarshal(raw, &out); err != nil {
+		return model.ActionInvokeResponse{}, err
+	}
+	return out, nil
+}
+
 // ReplaySince explicitly queries Core's cursor replay endpoint GET /v1/events.
 func (b *RemoteBridge) ReplaySince(ctx context.Context, afterSeq uint64) (model.EventReplayResponse, error) {
 	if ctx == nil {
@@ -516,6 +659,9 @@ func (b *RemoteBridge) streamLoop() {
 		// Re-attach on reconnect so Core knows this client is reachable again.
 		if attachResp, aErr := b.attach(b.ctx); aErr == nil {
 			b.mu.Lock()
+			if attachResp.InstanceID != "" && b.instanceID != "" && attachResp.InstanceID != b.instanceID {
+				b.viewTokens = make(map[string]string)
+			}
 			b.clientID = attachResp.ClientID
 			b.attachInfo = attachResp
 			b.mu.Unlock()
@@ -617,6 +763,9 @@ func (b *RemoteBridge) handleIncomingEvent(ev model.Event) {
 			newInst = ev.Snapshot.InstanceID
 		}
 		instanceChanged := newInst != "" && b.instanceID != "" && newInst != b.instanceID
+		if instanceChanged {
+			b.viewTokens = make(map[string]string)
+		}
 		if newInst != "" {
 			b.instanceID = newInst
 		}
@@ -638,6 +787,9 @@ func (b *RemoteBridge) handleIncomingEvent(ev model.Event) {
 		b.mu.Unlock()
 		if snap, err := b.fetchSnapshot(b.ctx); err == nil {
 			b.mu.Lock()
+			if snap.InstanceID != "" && b.instanceID != "" && snap.InstanceID != b.instanceID {
+				b.viewTokens = make(map[string]string)
+			}
 			b.lastSnap = snap
 			b.instanceID = snap.InstanceID
 			b.lastEventSeq = snap.LastEventSeq
@@ -687,8 +839,13 @@ func (b *RemoteBridge) tryRediscoverEndpoint() {
 		return
 	}
 	b.mu.Lock()
-	b.addr = strings.TrimRight(strings.TrimSpace(info.Addr), "/")
-	b.token = strings.TrimSpace(info.Token)
+	nextAddr := strings.TrimRight(strings.TrimSpace(info.Addr), "/")
+	nextTok := strings.TrimSpace(info.Token)
+	if (nextAddr != "" && nextAddr != b.addr) || (nextTok != "" && nextTok != b.token) {
+		b.viewTokens = make(map[string]string)
+	}
+	b.addr = nextAddr
+	b.token = nextTok
 	b.mu.Unlock()
 }
 

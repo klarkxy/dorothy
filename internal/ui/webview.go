@@ -125,6 +125,7 @@ type WebViewCreateOptions struct {
 	OnDidFinishLoad     func()
 	OnDidFailLoad       func(reason string)
 	OnRenderProcessGone func(reason string)
+	OnMessage           func(rawJSON string) (string, error)
 }
 
 // WebViewInstance abstracts a single mounted platform or simulated WebView.
@@ -482,12 +483,18 @@ func (b *MyGoWebViewBackend) Create(opts WebViewCreateOptions) (WebViewInstance,
 		return nil, fmt.Errorf("%w: %s", ErrWebViewUnavailable, b.UnavailableReason())
 	}
 
+	isBuiltinSystem := opts.Trust == AppTrustSystem && IsBuiltinSystemAppID(opts.AppID)
 	pageOpts := mygo.PageOptions{
-		// Defense in depth: every side App page runs Untrusted at the mygo layer
-		// so it can never invoke window.mygo.window, receive Broadcast events,
-		// or touch host IPC directly. Host actions must go through ViewBinding.
-		Untrusted:  true,
+		// External pages ALWAYS run Untrusted at the mygo layer so they can never
+		// invoke window.mygo.window, bound Go methods, or Broadcast events.
+		// Built-in Dorothy system Apps run strictly scoped to their own
+		// dorothy-app:// origin so their offline forms can call the narrow
+		// dorothySystem.Dispatch RPC (which re-verifies CallerPage + ViewBinding).
+		Untrusted:  !isBuiltinSystem,
 		ZoomFactor: opts.ZoomFactor,
+	}
+	if isBuiltinSystem && opts.Origin != "" {
+		pageOpts.TrustedOrigins = []string{opts.Origin}
 	}
 	if pageOpts.ZoomFactor <= 0 {
 		pageOpts.ZoomFactor = 1.0
@@ -819,16 +826,17 @@ func (f *FakeWebViewBackend) Create(opts WebViewCreateOptions) (WebViewInstance,
 		curURL = opts.BaseURL
 	}
 	inst := &FakeWebViewInstance{
-		backend:   f,
-		opts:      opts,
-		url:       curURL,
-		html:      opts.HTML,
-		zoom:      zoom,
-		finishCb:  opts.OnDidFinishLoad,
-		willNavCb: opts.OnWillNavigate,
-		didNavCb:  opts.OnDidNavigate,
-		failCb:    opts.OnDidFailLoad,
-		crashCb:   opts.OnRenderProcessGone,
+		backend:     f,
+		opts:        opts,
+		url:         curURL,
+		html:        opts.HTML,
+		zoom:        zoom,
+		finishCb:    opts.OnDidFinishLoad,
+		willNavCb:   opts.OnWillNavigate,
+		didNavCb:    opts.OnDidNavigate,
+		failCb:      opts.OnDidFailLoad,
+		crashCb:     opts.OnRenderProcessGone,
+		onMessageCb: opts.OnMessage,
 	}
 	f.created = append(f.created, inst)
 	f.mu.Unlock()
@@ -881,6 +889,7 @@ type FakeWebViewInstance struct {
 	finishCb     func()
 	failCb       func(string)
 	crashCb      func(string)
+	onMessageCb  func(string) (string, error)
 }
 
 func (fi *FakeWebViewInstance) NativeView() ui.NativeWebView { return nil }
@@ -1153,6 +1162,22 @@ func (fi *FakeWebViewInstance) CheckWillNavigate(targetURL string) bool {
 	return cb(targetURL)
 }
 
+// SimulateMessage mimics a page calling window.mygo.call("dorothySystem.Dispatch", rawJSON)
+// inside the WebView so automated tests exercise the complete interactive HTML -> Host -> Core loop.
+func (fi *FakeWebViewInstance) SimulateMessage(rawJSON string) (string, error) {
+	fi.mu.Lock()
+	if fi.destroyed {
+		fi.mu.Unlock()
+		return "", ErrViewChannelRevoked
+	}
+	cb := fi.onMessageCb
+	fi.mu.Unlock()
+	if cb == nil {
+		return "", ErrViewActionForbidden
+	}
+	return cb(rawJSON)
+}
+
 // --- Built-in P2-14 local sample HTML pages (offline, zero network deps) ---
 
 // RenderSampleHTML renders a self-contained offline HTML document for one of
@@ -1166,6 +1191,9 @@ func RenderSampleHTML(appID string, proj ViewSnapshotProjection, dark bool) stri
 // including Title and DetailSummary for read-only detail views so live native
 // WebViews match offline simulated previews.
 func RenderSideAppHTML(desc SideAppDescriptor, proj ViewSnapshotProjection, dark bool) string {
+	if _, isBuiltinSys := LookupSystemAppSpec(desc.AppID); isBuiltinSys {
+		return RenderSystemAppHTML(desc.AppID, SystemAppProjection{Base: proj}, dark)
+	}
 	appID := desc.AppID
 	bg, fg, card, muted, accent := "#FAF7F4", "#2B2127", "#FFFFFF", "#5D4E57", "#A83862"
 	if dark {

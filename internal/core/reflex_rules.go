@@ -38,6 +38,27 @@ func (e *Engine) requireReflexOwner(caller model.CallerIdentity, actionName stri
 			}
 		}
 		return nil
+	case model.CallerAppView:
+		// Built-in Schedule system WebView App (verified via live Core-issued
+		// ScopedGrant in ReverifyCaller above) may pause, resume, rollback,
+		// revoke, update, or enable rules against existing owner-issued grants,
+		// while grant creation/widening remains strictly owner-only (Issue #17, D86).
+		switch model.ActionName(actionName) {
+		case model.ActionReflexEnable,
+			model.ActionReflexUpdate,
+			model.ActionReflexPause,
+			model.ActionReflexResume,
+			model.ActionReflexRollback,
+			model.ActionReflexRevoke:
+			if e.auth.HasRegisteredViewAction(caller, "system-schedule/", model.ActionName(actionName)) {
+				return nil
+			}
+		}
+		return &ActionExecError{
+			Status:  http.StatusForbidden,
+			Code:    "owner_capability_required",
+			Message: fmt.Sprintf("%s requires owner authority; caller %q may only submit candidates", actionName, caller.SourceLabel()),
+		}
 	default:
 		return &ActionExecError{
 			Status:  http.StatusForbidden,
@@ -715,10 +736,14 @@ func (e *Engine) ListReflexRules(caller model.CallerIdentity, includeAll bool) (
 }
 
 func (e *Engine) EnableReflexRule(caller model.CallerIdentity, ruleID string, req model.ReflexRuleEnableRequest) (model.ReflexRule, *ActionExecError) {
+	return e.enableReflexRuleWithAction(caller, "reflex.enable", ruleID, req)
+}
+
+func (e *Engine) enableReflexRuleWithAction(caller model.CallerIdentity, actionName, ruleID string, req model.ReflexRuleEnableRequest) (model.ReflexRule, *ActionExecError) {
 	if err := e.ensureRunning(); err != nil {
 		return model.ReflexRule{}, &ActionExecError{Status: http.StatusServiceUnavailable, Code: "engine_unavailable", Message: err.Error()}
 	}
-	if authErr := e.requireReflexOwner(caller, "reflex.enable"); authErr != nil {
+	if authErr := e.requireReflexOwner(caller, actionName); authErr != nil {
 		return model.ReflexRule{}, authErr
 	}
 
@@ -802,7 +827,7 @@ func (e *Engine) EnableReflexRule(caller model.CallerIdentity, ruleID string, re
 }
 
 func (e *Engine) ResumeReflexRule(caller model.CallerIdentity, ruleID, reason string) (model.ReflexRule, *ActionExecError) {
-	return e.EnableReflexRule(caller, ruleID, model.ReflexRuleEnableRequest{Reason: firstNonEmpty(reason, "resumed")})
+	return e.enableReflexRuleWithAction(caller, "reflex.resume", ruleID, model.ReflexRuleEnableRequest{Reason: firstNonEmpty(reason, "resumed")})
 }
 
 func (e *Engine) UpdateReflexRule(caller model.CallerIdentity, ruleID string, req model.ReflexRuleUpdateRequest) (model.ReflexRule, *ActionExecError) {

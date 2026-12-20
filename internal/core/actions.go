@@ -400,6 +400,12 @@ func (e *Engine) executeAuthorizedAction(
 				Status:  http.StatusConflict,
 				Code:    "version_conflict",
 				Message: fmt.Sprintf("config version conflict: expected v%d, current v%d", *expVer, curVer),
+				Details: model.VersionConflictDetail{
+					Object:          "config",
+					TargetID:        "config",
+					ExpectedVersion: *expVer,
+					CurrentVersion:  curVer,
+				},
 			}
 		}
 		current := e.getConfig()
@@ -428,7 +434,11 @@ func (e *Engine) executeAuthorizedAction(
 			}, nil
 		}
 		changedFields, _ := diffConfigFields(current, next)
-		if err := e.applyConfigUpdateWithMeta(next, source, effective, "config_updated", changedFields, 0); err != nil {
+		opID := strings.TrimSpace(req.RequestID)
+		if opID == "" {
+			opID = strings.TrimSpace(req.ID)
+		}
+		if err := e.applyConfigUpdateWithOp(next, source, effective, "config_updated", opID, changedFields, 0); err != nil {
 			e.configWriteMu.Unlock()
 			return model.ActionInvokeResponse{}, &ActionExecError{Status: http.StatusInternalServerError, Code: "config_error", Message: err.Error()}
 		}
@@ -675,12 +685,14 @@ func (e *Engine) executeAuthorizedAction(
 		if strings.TrimSpace(in.Text) == "" && in.Pinned == nil {
 			return model.ActionInvokeResponse{}, &ActionExecError{Status: http.StatusBadRequest, Code: "invalid_request", Message: "text or pinned is required"}
 		}
-		updated, err := e.store.UpdateCognition(targetID, in.Text, in.Reason, cognitionSourceForCaller(caller), in.Pinned)
+		expVer := in.ExpectedVersion
+		if expVer == nil && req.ExpectedVersion != nil {
+			v := int(*req.ExpectedVersion)
+			expVer = &v
+		}
+		updated, err := e.store.UpdateCognitionWithVersion(targetID, expVer, in.Text, in.Reason, cognitionSourceForCaller(caller), in.Pinned)
 		if err != nil {
-			if errors.Is(err, storage.ErrNotFound) {
-				return model.ActionInvokeResponse{}, &ActionExecError{Status: http.StatusNotFound, Code: "not_found", Message: "cognition not found"}
-			}
-			return model.ActionInvokeResponse{}, &ActionExecError{Status: http.StatusInternalServerError, Code: "storage_error", Message: err.Error()}
+			return model.ActionInvokeResponse{}, translateStorageError(err)
 		}
 		if isExternalCaller && caller.Kind != model.CallerLocalCLI {
 			_, _ = e.markNeedsRotation("memory_updated")
@@ -1651,6 +1663,72 @@ func (e *Engine) executeAuthorizedAction(
 // survive mid-run revocation (D134, D136, D137, V2-72, V2-73, V2-74).
 func (e *Engine) ExecuteActionSteps(ctx context.Context, caller model.CallerIdentity, steps []model.ActionInvokeRequest, continueOnError bool) []model.ActionStepResult {
 	return e.executeActionStepsViaReflex(ctx, caller, steps, continueOnError)
+}
+
+// InvokeAction adapts ExecuteAction to a standard Go error return so UI system
+// Apps can share the exact same domain gateway via a thin interface without
+// importing internal/core (D32, D81, D102, V2-15, V2-21, V2-42, V2-72).
+func (e *Engine) InvokeAction(ctx context.Context, caller model.CallerIdentity, req model.ActionInvokeRequest) (model.ActionInvokeResponse, error) {
+	resp, execErr := e.ExecuteAction(ctx, caller, req)
+	if execErr != nil {
+		return model.ActionInvokeResponse{}, execErr
+	}
+	return resp, nil
+}
+
+// IssueSystemViewGrant mints a scoped CallerAppView capability for a built-in
+// system WebView App instance (D86, D134).
+func (e *Engine) IssueSystemViewGrant(viewID, workspace string, allowedActions []model.ActionName, allowedObjects []string) (model.CallerIdentity, string, error) {
+	if e.auth == nil {
+		return model.CallerIdentity{}, "", errors.New("core: auth registry unavailable")
+	}
+	g, err := e.auth.IssueViewGrant(viewID, workspace, allowedActions, allowedObjects)
+	if err != nil {
+		return model.CallerIdentity{}, "", err
+	}
+	return g.Identity, g.Token, nil
+}
+
+// RevokeSystemViewGrant immediately invalidates a previously issued system
+// WebView App capability token on view close, refresh, crash, or origin change.
+func (e *Engine) RevokeSystemViewGrant(token string) {
+	if e.auth == nil || strings.TrimSpace(token) == "" {
+		return
+	}
+	e.auth.RevokeScopedToken(token)
+}
+
+// SetProtectedSecret updates a protected harness environment secret without
+// ever exposing its plaintext value in events, snapshots, history, or chat (V2-43).
+func (e *Engine) SetProtectedSecret(key, value string) (model.ConfigView, error) {
+	if err := e.ensureRunning(); err != nil {
+		return model.ConfigView{}, err
+	}
+	k := strings.TrimSpace(key)
+	if k == "" {
+		return model.ConfigView{}, &ActionExecError{Status: http.StatusBadRequest, Code: "invalid_config", Message: "secret key is required"}
+	}
+	if strings.ContainsAny(k, "=\r\n\x00") {
+		return model.ConfigView{}, &ActionExecError{Status: http.StatusBadRequest, Code: "invalid_config", Message: "secret key contains invalid characters"}
+	}
+	v := strings.TrimSpace(value)
+	if v == "" {
+		return model.ConfigView{}, &ActionExecError{Status: http.StatusBadRequest, Code: "invalid_config", Message: "secret value is required"}
+	}
+
+	e.configWriteMu.Lock()
+	defer e.configWriteMu.Unlock()
+	next := e.getConfig()
+	copiedEnv := make(map[string]string, len(next.Harness.ExtraEnv)+1)
+	for ek, ev := range next.Harness.ExtraEnv {
+		copiedEnv[ek] = ev
+	}
+	copiedEnv[k] = v
+	next.Harness.ExtraEnv = copiedEnv
+	if err := e.applyConfigUpdateWithOp(next, "protected_input", "next_segment", "protected_secret_updated", "", []string{"extra_env." + k}, 0); err != nil {
+		return model.ConfigView{}, &ActionExecError{Status: http.StatusInternalServerError, Code: "config_error", Message: err.Error()}
+	}
+	return e.BuildConfigView("main"), nil
 }
 
 func (e *Engine) buildStatusResponse() model.StatusResponse {
