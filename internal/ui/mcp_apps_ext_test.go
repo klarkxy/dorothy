@@ -1119,3 +1119,115 @@ func TestMCPAppExt_PumpOutboxAndStringJSONRPCID(t *testing.T) {
 		t.Fatalf("expected standalone mount appearance dark/16, got %+v", initRes.HostContext)
 	}
 }
+
+// TestMCPAppExt_HostStylesDualThemeAndTrustDomainSync verifies BuildMCPExtAppHostStyles
+// exports all DESIGN.md dual-theme, 3-tier trust domain, selection accent, offline
+// resilience, switch pill, and top bar CSS variables while preserving every
+// backward-compatible ext-apps CSS variable across light <-> dark switches.
+func TestMCPAppExt_HostStylesDualThemeAndTrustDomainSync(t *testing.T) {
+	lightStyles := BuildMCPExtAppHostStyles(BuildMCPAppHostAppearance("light", false, 14, ""))
+	darkStyles := BuildMCPExtAppHostStyles(BuildMCPAppHostAppearance("dark", true, 16, ""))
+
+	assertVars := func(name string, got map[string]string, want map[string]string) {
+		t.Helper()
+		for k, wv := range want {
+			if gv := got[k]; gv != wv {
+				t.Errorf("%s[%q] = %q, want %q", name, k, gv, wv)
+			}
+		}
+	}
+
+	assertVars("light", lightStyles.Variables, map[string]string{
+		// Backward-compatible core variables
+		"--color-background-primary":   "#FAF7F4",
+		"--color-background-secondary": "#FFFFFF",
+		"--color-background-tertiary":  "#F3ECE7",
+		"--color-text-primary":         "#2B2127",
+		"--color-text-secondary":       "#5D4E57",
+		"--color-text-tertiary":        "#74636E",
+		"--color-border-primary":       "#E6DCE0",
+		"--color-border-secondary":     "#D4C4CB",
+		"--color-accent-primary":       "#A83862",
+		"--color-accent-secondary":     "#F7EAEF",
+		"--font-text-md-size":          "14px",
+		"--dorothy-theme-preference":   "light",
+		"--dorothy-font-size":          "14px",
+		// DESIGN.md semantic & 3-tier trust domain variables
+		"--color-on-accent":              "#FFFFFF",
+		"--color-on-accent-secondary":    "#851B47",
+		"--color-success":                "#2F7D4F",
+		"--color-success-soft":           "#E9F5EE",
+		"--color-warning":                "#9A5B13",
+		"--color-warning-soft":           "#FEF6E7",
+		"--color-warning-banner":         "#FEF9EE",
+		"--color-warning-line":           "#F2D9A6",
+		"--color-danger":                 "#B42318",
+		"--color-danger-soft":            "#FDECEC",
+		"--dorothy-trust-system-fg":      "#2F7D4F",
+		"--dorothy-trust-system-bg":      "#E9F5EE",
+		"--dorothy-trust-mcp-fg":         "#851B47",
+		"--dorothy-trust-mcp-bg":         "#F7EAEF",
+		"--dorothy-trust-sandbox-fg":     "#9A5B13",
+		"--dorothy-trust-sandbox-bg":     "#FEF6E7",
+		"--dorothy-trust-sandbox-banner": "#FEF9EE",
+		"--dorothy-trust-sandbox-line":   "#F2D9A6",
+		"--dorothy-selection-bar":        "#A83862",
+		"--dorothy-selection-bar-width":  "3px",
+		"--dorothy-selection-bg":         "#F7EAEF",
+		"--dorothy-selection-fg":         "#851B47",
+		"--dorothy-offline-fg":           "#9A5B13",
+		"--dorothy-offline-banner":       "#FEF9EE",
+		"--dorothy-offline-line":         "#F2D9A6",
+		"--dorothy-offline-chip":         "#FEF6E7",
+		"--dorothy-switch-track-on":      "#A83862",
+		"--dorothy-switch-track-off":     "#D4C4CB",
+		"--dorothy-switch-knob":          "#FFFFFF",
+		"--dorothy-topbar-height":        "48px",
+	})
+
+	assertVars("dark", darkStyles.Variables, map[string]string{
+		"--color-background-primary":     "#161317",
+		"--color-background-secondary":   "#1F1A20",
+		"--color-background-tertiary":    "#282129",
+		"--color-text-primary":           "#F1E9ED",
+		"--color-text-secondary":         "#C2B3BC",
+		"--color-text-tertiary":          "#AB99A5",
+		"--color-border-primary":         "#312832",
+		"--color-border-secondary":       "#443846",
+		"--color-accent-primary":         "#E58AAA",
+		"--color-accent-secondary":       "#2D1F28",
+		"--color-on-accent":              "#3F001C",
+		"--color-on-accent-secondary":    "#FFB1C6",
+		"--color-success":                "#5CB883",
+		"--color-success-soft":           "#182A20",
+		"--color-warning":                "#F0B96B",
+		"--color-warning-soft":           "#2D2314",
+		"--color-warning-banner":         "#261E12",
+		"--color-warning-line":           "#594221",
+		"--color-danger":                 "#E5776B",
+		"--color-danger-soft":            "#311B1D",
+		"--dorothy-trust-system-fg":      "#5CB883",
+		"--dorothy-trust-system-bg":      "#182A20",
+		"--dorothy-trust-mcp-fg":         "#FFB1C6",
+		"--dorothy-trust-mcp-bg":         "#2D1F28",
+		"--dorothy-trust-sandbox-fg":     "#F0B96B",
+		"--dorothy-trust-sandbox-bg":     "#2D2314",
+		"--dorothy-trust-sandbox-banner": "#261E12",
+		"--dorothy-trust-sandbox-line":   "#594221",
+		"--dorothy-selection-bar":        "#E58AAA",
+		"--dorothy-selection-bar-width":  "3px",
+		"--dorothy-selection-bg":         "#2D1F28",
+		"--dorothy-selection-fg":         "#FFB1C6",
+		"--dorothy-offline-fg":           "#F0B96B",
+		"--dorothy-offline-banner":       "#261E12",
+		"--dorothy-offline-line":         "#594221",
+		"--dorothy-offline-chip":         "#2D2314",
+		"--dorothy-switch-track-on":      "#E58AAA",
+		"--dorothy-switch-track-off":     "#443846",
+		"--dorothy-switch-knob":          "#FFFFFF",
+		"--dorothy-topbar-height":        "48px",
+		"--font-text-md-size":            "16px",
+		"--dorothy-theme-preference":     "dark",
+		"--dorothy-font-size":            "16px",
+	})
+}

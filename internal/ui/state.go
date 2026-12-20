@@ -179,6 +179,20 @@ type State struct {
 	deepView       *deepViewStore
 	deepViewMsgKey string
 
+	// GV-02 DeepUI streaming turn identity, one-time migration, and draft protection
+	streamTurnSeq             uint64
+	activeStreamTurnID        string
+	activeStreamWorkspace     string
+	activeStreamSegment       string
+	activeStreamAborted       bool
+	pendingMigrationTurnID    string
+	pendingMigrationWorkspace string
+	pendingMigrationSegment   string
+	deepViewStreaming         bool
+	deepViewBlockOrdinal      int
+	deepViewMsgSegmentID      string
+	pendingDeepViewDraft      *DeepViewDraftProposal
+
 	// clock allows deterministic tests for relative reminder parsing & date dividers
 	nowFn func() time.Time
 }
@@ -698,6 +712,7 @@ func effectivePersona(cfg model.AppConfig) string {
 // A theme change, harness switch or snapshot must not replace unrelated edits.
 // Clean fields follow the incoming config. An explicit save normalizes its own input.
 func (s *State) applyConfigLocked(cfg model.AppConfig) {
+	prevWS := s.deepViewWorkspaceIDLocked()
 	cfg.Address = model.NormalizeAddress(cfg.Address)
 	cfg.Persona = model.NormalizePersona(cfg.Persona)
 	cfg.FontSize = model.ClampFontSize(cfg.FontSize)
@@ -712,6 +727,10 @@ func (s *State) applyConfigLocked(cfg model.AppConfig) {
 		s.magpieURLInput = cfg.Harness.MagpieURL
 	}
 	s.config = cfg
+	nextWS := s.deepViewWorkspaceIDLocked()
+	if prevWS != nextWS && s.deepView != nil {
+		s.deepView.ReleaseWorkspace(prevWS)
+	}
 }
 
 func (s *State) sendConfigPatch(mut func(*model.AppConfig), enqueue func(model.Command)) {
@@ -777,6 +796,11 @@ func (s *State) SetSegmentExpanded(segKey string, open bool) {
 }
 
 func (s *State) clearStreamingStateLocked() {
+	if s.activeStreamAborted && s.activeStreamTurnID != "" && s.deepView != nil {
+		s.deepView.AbortStreamTurn(s.activeStreamWorkspace, s.activeStreamSegment, s.activeStreamTurnID)
+		s.activeStreamTurnID = ""
+		s.activeStreamAborted = false
+	}
 	s.StreamingText = ""
 	s.StreamingThought = ""
 	s.StreamingThoughtStartedAt = time.Time{}
@@ -793,6 +817,195 @@ func (s *State) clearStreamingStateLocked() {
 			delete(s.expandedToolRows, k)
 		}
 	}
+}
+
+func (s *State) deepViewWorkspaceIDLocked() string {
+	ws := strings.TrimSpace(s.selectedWorkspaceID)
+	if ws == "" {
+		ws = strings.TrimSpace(s.config.WorkspaceDir)
+	}
+	return normalizeDeepViewKeyPart(ws, "default")
+}
+
+func (s *State) deepViewSegmentIDLocked(override string) string {
+	seg := strings.TrimSpace(override)
+	if seg == "" {
+		seg = strings.TrimSpace(s.segment.SegmentID)
+	}
+	if seg == "" {
+		seg = strings.TrimSpace(s.status.SegmentID)
+	}
+	return normalizeDeepViewKeyPart(seg, "default")
+}
+
+func (s *State) deepViewMessageKeyLocked(msg model.HistoryMessage) string {
+	if strings.TrimSpace(msg.ID) != "" {
+		return msg.ID
+	}
+	return fmt.Sprintf("dot-%d", msg.Timestamp.UnixNano())
+}
+
+func (s *State) ensureActiveStreamTurnLocked() string {
+	if s.activeStreamTurnID != "" {
+		return s.activeStreamTurnID
+	}
+	if s.pendingMigrationTurnID != "" {
+		if s.deepView != nil {
+			s.deepView.AbortStreamTurn(s.pendingMigrationWorkspace, s.pendingMigrationSegment, s.pendingMigrationTurnID)
+		}
+		s.pendingMigrationTurnID = ""
+		s.pendingMigrationWorkspace = ""
+		s.pendingMigrationSegment = ""
+	}
+	s.streamTurnSeq++
+	s.activeStreamTurnID = fmt.Sprintf("turn-%d", s.streamTurnSeq)
+	s.activeStreamWorkspace = s.deepViewWorkspaceIDLocked()
+	s.activeStreamSegment = s.deepViewSegmentIDLocked("")
+	s.activeStreamAborted = false
+	return s.activeStreamTurnID
+}
+
+func (s *State) abortActiveStreamTurnLocked(keepVisible bool) {
+	if s.deepView != nil {
+		if s.activeStreamTurnID != "" {
+			if keepVisible {
+				s.deepView.MarkStreamTurnAborted(s.activeStreamWorkspace, s.activeStreamSegment, s.activeStreamTurnID)
+				s.activeStreamAborted = true
+			} else {
+				s.deepView.AbortStreamTurn(s.activeStreamWorkspace, s.activeStreamSegment, s.activeStreamTurnID)
+				s.activeStreamTurnID = ""
+				s.activeStreamAborted = false
+			}
+		}
+		if s.pendingMigrationTurnID != "" {
+			s.deepView.AbortStreamTurn(s.pendingMigrationWorkspace, s.pendingMigrationSegment, s.pendingMigrationTurnID)
+			s.pendingMigrationTurnID = ""
+			s.pendingMigrationWorkspace = ""
+			s.pendingMigrationSegment = ""
+		}
+	} else {
+		if !keepVisible {
+			s.activeStreamTurnID = ""
+			s.activeStreamAborted = false
+		}
+		s.pendingMigrationTurnID = ""
+		s.pendingMigrationWorkspace = ""
+		s.pendingMigrationSegment = ""
+	}
+}
+
+func (s *State) applyDeepViewDraftProposalLocked(prop DeepViewDraftProposal) {
+	text := strings.TrimSpace(prop.Text)
+	if text == "" {
+		return
+	}
+	if strings.TrimSpace(s.chatInput) == "" {
+		s.chatInput = text
+		s.pendingDeepViewDraft = nil
+		return
+	}
+	cp := prop
+	cp.Text = text
+	s.pendingDeepViewDraft = &cp
+}
+
+// ApplyDeepViewDraftProposal stages or fills a DeepUI card draft snippet while
+// protecting any existing composer draft from silent overwrite (GV-02).
+func (s *State) ApplyDeepViewDraftProposal(prop DeepViewDraftProposal) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.applyDeepViewDraftProposalLocked(prop)
+}
+
+// PendingDeepViewDraft returns a copy of any pending DeepUI draft proposal
+// waiting for owner append/replace confirmation.
+func (s *State) PendingDeepViewDraft() *DeepViewDraftProposal {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.pendingDeepViewDraft == nil {
+		return nil
+	}
+	cp := *s.pendingDeepViewDraft
+	return &cp
+}
+
+// AppendPendingDeepViewDraft appends the pending DeepUI draft proposal to the
+// existing composer draft without clobbering user input or auto-sending.
+func (s *State) AppendPendingDeepViewDraft() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.pendingDeepViewDraft == nil {
+		return false
+	}
+	snippet := strings.TrimSpace(s.pendingDeepViewDraft.Text)
+	s.pendingDeepViewDraft = nil
+	if snippet == "" {
+		return false
+	}
+	if strings.TrimSpace(s.chatInput) == "" {
+		s.chatInput = snippet
+	} else {
+		s.chatInput = strings.TrimRight(s.chatInput, "\n") + "\n" + snippet
+	}
+	return true
+}
+
+// ReplacePendingDeepViewDraft replaces the composer draft with the pending
+// DeepUI draft proposal only on explicit owner confirmation.
+func (s *State) ReplacePendingDeepViewDraft() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.pendingDeepViewDraft == nil {
+		return false
+	}
+	snippet := strings.TrimSpace(s.pendingDeepViewDraft.Text)
+	s.pendingDeepViewDraft = nil
+	if snippet == "" {
+		return false
+	}
+	s.chatInput = snippet
+	return true
+}
+
+// DismissPendingDeepViewDraft discards any pending DeepUI draft proposal,
+// leaving the existing composer draft untouched.
+func (s *State) DismissPendingDeepViewDraft() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.pendingDeepViewDraft = nil
+}
+
+// DeepViewCardSnapshot returns a read-only copy of one DeepUI card's local state.
+func (s *State) DeepViewCardSnapshot(cardKey string) (DeepViewCardSnapshot, bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.deepView == nil {
+		return DeepViewCardSnapshot{}, false
+	}
+	return s.deepView.Snapshot(cardKey)
+}
+
+// DeepViewSourceKeyForMessage builds the canonical GV-01 source key for one
+// DeepUI block inside a finalized history message under the current workspace.
+func (s *State) DeepViewSourceKeyForMessage(msgID, segID string, blockIndex int) model.GeneratedViewSourceKey {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if blockIndex < 0 {
+		blockIndex = 0
+	}
+	return model.GeneratedViewSourceKey{
+		WorkspaceID: s.deepViewWorkspaceIDLocked(),
+		SegmentID:   s.deepViewSegmentIDLocked(segID),
+		MessageID:   normalizeDeepViewKeyPart(msgID, "msg"),
+		BlockID:     fmt.Sprintf("dv-%d", blockIndex),
+	}
+}
+
+// ActiveStreamTurnID returns the host-assigned TurnID of the active streaming turn.
+func (s *State) ActiveStreamTurnID() string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.activeStreamTurnID
 }
 
 func (s *State) eventTimeLocked(ts time.Time) time.Time {
@@ -925,10 +1138,34 @@ func (s *State) applyEventLocked(ev model.Event, syncHost **MCPAppHost, syncApp 
 			msg := *ev.Message
 			s.upsertMessageLocked(msg)
 			if msg.Speaker == model.SpeakerDot {
+				if s.deepView != nil {
+					turnID := s.activeStreamTurnID
+					turnWS := s.activeStreamWorkspace
+					turnSeg := s.activeStreamSegment
+					if turnID == "" && s.pendingMigrationTurnID != "" {
+						turnID = s.pendingMigrationTurnID
+						turnWS = s.pendingMigrationWorkspace
+						turnSeg = s.pendingMigrationSegment
+					}
+					if turnID != "" {
+						msgKey := s.deepViewMessageKeyLocked(msg)
+						finalSeg := s.deepViewSegmentIDLocked(msg.SegmentID)
+						s.deepView.MigrateStreamTurnToMessage(turnWS, turnSeg, turnID, finalSeg, msgKey, msg.Text, s.eventTimeLocked(ev.Timestamp))
+					}
+				}
+				s.activeStreamTurnID = ""
+				s.activeStreamAborted = false
+				s.pendingMigrationTurnID = ""
+				s.pendingMigrationWorkspace = ""
+				s.pendingMigrationSegment = ""
 				s.clearStreamingStateLocked()
 				if msg.SegmentID != "" {
 					*syncKanban = s.kanban
 				}
+			}
+			if msg.Kind == model.MessageKindError {
+				s.abortActiveStreamTurnLocked(false)
+				s.clearStreamingStateLocked()
 			}
 			if msg.Speaker == model.SpeakerMaster {
 				s.dismissedWelcome = true
@@ -943,9 +1180,11 @@ func (s *State) applyEventLocked(ev model.Event, syncHost **MCPAppHost, syncApp 
 			ts := s.eventTimeLocked(ev.Timestamp)
 			switch ev.Turn.Type {
 			case model.TurnEventTextDelta:
+				s.ensureActiveStreamTurnLocked()
 				s.StreamingText += ev.Turn.Text
 				s.streamingActive = true
 			case model.TurnEventThoughtDelta:
+				s.ensureActiveStreamTurnLocked()
 				if s.StreamingThoughtStartedAt.IsZero() {
 					s.StreamingThoughtStartedAt = ts
 				}
@@ -956,9 +1195,15 @@ func (s *State) applyEventLocked(ev model.Event, syncHost **MCPAppHost, syncApp 
 				if ev.Turn.Text != "" {
 					s.errorBanner = ev.Turn.Text
 				}
+				s.abortActiveStreamTurnLocked(s.StreamingText != "")
 				s.streamingActive = false
 				s.ActiveToolTitle = ""
 			case model.TurnEventTurnDone:
+				if isAbortedStopReason(ev.Turn.StopReason) {
+					s.abortActiveStreamTurnLocked(s.StreamingText != "")
+				} else if s.activeStreamTurnID != "" && s.deepView != nil {
+					s.deepView.MarkStreamTurnClosing(s.activeStreamWorkspace, s.activeStreamSegment, s.activeStreamTurnID)
+				}
 				s.streamingActive = false
 				s.ActiveToolTitle = ""
 			}
@@ -967,6 +1212,7 @@ func (s *State) applyEventLocked(ev model.Event, syncHost **MCPAppHost, syncApp 
 	case model.EventTurnPlan:
 		if ev.Turn != nil {
 			if len(ev.Turn.Plan) > 0 {
+				s.ensureActiveStreamTurnLocked()
 				s.StreamingPlan = append([]model.PlanEntry(nil), ev.Turn.Plan...)
 				s.streamingActive = true
 			} else {
@@ -981,6 +1227,7 @@ func (s *State) applyEventLocked(ev model.Event, syncHost **MCPAppHost, syncApp 
 			if isTerminalToolStatus(ev.Turn.ToolStatus) {
 				s.ActiveToolTitle = ""
 			} else {
+				s.ensureActiveStreamTurnLocked()
 				step := humanizeToolActivity(ev.Turn.ToolTitle, ev.Turn.ToolKind)
 				s.ActiveToolTitle = step
 				if step != "" && (len(s.activeToolSteps) == 0 || s.activeToolSteps[len(s.activeToolSteps)-1] != step) {
@@ -991,6 +1238,17 @@ func (s *State) applyEventLocked(ev model.Event, syncHost **MCPAppHost, syncApp 
 		}
 
 	case model.EventTurnDone:
+		if ev.Turn != nil && isAbortedStopReason(ev.Turn.StopReason) {
+			s.abortActiveStreamTurnLocked(false)
+		} else if s.activeStreamTurnID != "" {
+			s.pendingMigrationTurnID = s.activeStreamTurnID
+			s.pendingMigrationWorkspace = s.activeStreamWorkspace
+			s.pendingMigrationSegment = s.activeStreamSegment
+			if s.deepView != nil {
+				s.deepView.MarkStreamTurnClosing(s.pendingMigrationWorkspace, s.pendingMigrationSegment, s.pendingMigrationTurnID)
+			}
+			s.activeStreamTurnID = ""
+		}
 		s.clearStreamingStateLocked()
 
 	case model.EventStatusChanged:
@@ -1110,6 +1368,9 @@ func (s *State) applyEventLocked(ev model.Event, syncHost **MCPAppHost, syncApp 
 			if strings.HasPrefix(ev.Error, "core_offline:") {
 				s.coreOffline = true
 			}
+		}
+		if s.streamingActive || s.activeStreamTurnID != "" || s.pendingMigrationTurnID != "" {
+			s.abortActiveStreamTurnLocked(s.StreamingText != "")
 		}
 	}
 
@@ -1264,7 +1525,12 @@ func (s *State) ActiveBranch() string {
 func (s *State) SetSelectedWorkspace(wsID string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	prevWS := s.deepViewWorkspaceIDLocked()
 	s.selectedWorkspaceID = strings.TrimSpace(wsID)
+	nextWS := s.deepViewWorkspaceIDLocked()
+	if prevWS != nextWS && s.deepView != nil {
+		s.deepView.ReleaseWorkspace(prevWS)
+	}
 }
 
 func (s *State) SelectedWorkspace() string {
@@ -1774,6 +2040,7 @@ func (s *State) prepareDesktopSubmit(text string) desktopComposerPlan {
 			return desktopComposerPlan{}
 		}
 		s.chatInput = ""
+		s.pendingDeepViewDraft = nil
 		s.dismissedWelcome = true
 		s.mu.Unlock()
 		return desktopComposerPlan{

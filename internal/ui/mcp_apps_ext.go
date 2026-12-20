@@ -279,20 +279,20 @@ type MCPExtAppSessionHandle struct {
 // MCPExtAppSessionState exposes read-only lifecycle diagnostics for one mounted
 // standard MCP Apps view session.
 type MCPExtAppSessionState struct {
-	ViewID               string            `json:"view_id"`
-	AppID                string            `json:"app_id"`
-	NavEpoch             uint64            `json:"nav_epoch"`
-	Origin               string            `json:"origin"`
-	ProtocolVersion      string            `json:"protocol_version"`
+	ViewID               string                  `json:"view_id"`
+	AppID                string                  `json:"app_id"`
+	NavEpoch             uint64                  `json:"nav_epoch"`
+	Origin               string                  `json:"origin"`
+	ProtocolVersion      string                  `json:"protocol_version"`
 	GuestAppInfo         MCPExtAppImplementation `json:"guest_app_info"`
-	HandshakeCompleted   bool              `json:"handshake_completed"`
-	Initialized          bool              `json:"initialized"`
-	InitialResultPushed  bool              `json:"initial_result_pushed"`
-	DisplayMode          MCPExtDisplayMode `json:"display_mode"`
-	LayoutMode           DorothyLayoutMode `json:"layout_mode"`
-	FallbackDisplayMode  bool              `json:"fallback_display_mode,omitempty"`
-	ContextUpdatesPushed int               `json:"context_updates_pushed"`
-	ToolResultsPushed    int               `json:"tool_results_pushed"`
+	HandshakeCompleted   bool                    `json:"handshake_completed"`
+	Initialized          bool                    `json:"initialized"`
+	InitialResultPushed  bool                    `json:"initial_result_pushed"`
+	DisplayMode          MCPExtDisplayMode       `json:"display_mode"`
+	LayoutMode           DorothyLayoutMode       `json:"layout_mode"`
+	FallbackDisplayMode  bool                    `json:"fallback_display_mode,omitempty"`
+	ContextUpdatesPushed int                     `json:"context_updates_pushed"`
+	ToolResultsPushed    int                     `json:"tool_results_pushed"`
 }
 
 // MCPExtAppAuditEntry records ext-apps handshake, displayMode, tool, and
@@ -352,10 +352,19 @@ func colorToCSS(c ui.Color) string {
 	return fmt.Sprintf("rgba(%d, %d, %d, %.3f)", c.R, c.G, c.B, float64(c.A)/255.0)
 }
 
-// BuildMCPExtAppHostStyles maps Dorothy's active palette, FontSize, and
-// FontFamily to standard @modelcontextprotocol/ext-apps CSS variables.
+// BuildMCPExtAppHostStyles maps Dorothy's active palette, 3-tier trust domain
+// tokens, FontSize, and FontFamily to standard @modelcontextprotocol/ext-apps
+// CSS variables while preserving backward-compatible keys.
 func BuildMCPExtAppHostStyles(app MCPAppHostAppearance) *MCPExtAppHostStyles {
 	p := paletteFor(app.Dark)
+	sysTok := trustDomainTokensForPalette(TrustDomainSystem, p)
+	mcpTok := trustDomainTokensForPalette(TrustDomainMCP, p)
+	sbxTok := trustDomainTokensForPalette(TrustDomainExternalSandbox, p)
+	selTok := selectionAccentTokensForPalette(p)
+	offTok := offlineResilienceTokensForPalette(p)
+	swOffTrack, swKnob := uiSwitchPillColors(false, false, p)
+	swOnTrack, _ := uiSwitchPillColors(true, false, p)
+
 	fs := model.ClampFontSize(app.FontSize)
 	sm := fs - 2
 	if sm < 10 {
@@ -369,23 +378,67 @@ func BuildMCPExtAppHostStyles(app MCPAppHostAppearance) *MCPExtAppHostStyles {
 	pref := normalizeThemePreference(app.ThemePreference)
 	return &MCPExtAppHostStyles{
 		Variables: map[string]string{
+			// Standard @modelcontextprotocol/ext-apps surface, text, border, accent tokens
 			"--color-background-primary":   colorToCSS(p.Canvas),
 			"--color-background-secondary": colorToCSS(p.Surface),
 			"--color-background-tertiary":  colorToCSS(p.Surface2),
+			"--color-user-bubble":          colorToCSS(p.Bubble),
+			"--color-on-user-bubble":       colorToCSS(p.OnBubble),
 			"--color-text-primary":         colorToCSS(p.Text),
 			"--color-text-secondary":       colorToCSS(p.Text2),
 			"--color-text-tertiary":        colorToCSS(p.Text3),
 			"--color-border-primary":       colorToCSS(p.Line),
 			"--color-border-secondary":     colorToCSS(p.LineStrong),
 			"--color-accent-primary":       colorToCSS(p.Accent),
+			"--color-accent-hover":         colorToCSS(p.AccentHover),
 			"--color-accent-secondary":     colorToCSS(p.AccentSoft),
-			"--font-sans":                  stack,
-			"--font-mono":                  fontMono,
-			"--font-text-sm-size":          strconv.Itoa(sm) + "px",
-			"--font-text-md-size":          strconv.Itoa(fs) + "px",
-			"--font-text-lg-size":          strconv.Itoa(lg) + "px",
-			"--dorothy-theme-preference":   pref,
-			"--dorothy-font-size":          strconv.Itoa(fs) + "px",
+			"--color-on-accent":            colorToCSS(p.OnAccent),
+			"--color-on-accent-secondary":  colorToCSS(p.OnAccentSoft),
+
+			// Semantic status & offline resilience tokens (DESIGN.md)
+			"--color-success":        colorToCSS(p.Success),
+			"--color-on-success":     colorToCSS(p.OnSuccess),
+			"--color-success-soft":   colorToCSS(p.SuccessSoft),
+			"--color-warning":        colorToCSS(p.Warning),
+			"--color-warning-soft":   colorToCSS(p.WarningSoft),
+			"--color-warning-banner": colorToCSS(p.WarningBanner),
+			"--color-warning-line":   colorToCSS(p.WarningLine),
+			"--color-danger":         colorToCSS(p.Danger),
+			"--color-on-danger":      colorToCSS(p.OnDanger),
+			"--color-danger-soft":    colorToCSS(p.DangerSoft),
+
+			// 3-tier trust domain tokens (System App / MCP App / External Sandbox)
+			"--dorothy-trust-system-fg":      colorToCSS(sysTok.Foreground),
+			"--dorothy-trust-system-bg":      colorToCSS(sysTok.Background),
+			"--dorothy-trust-mcp-fg":         colorToCSS(mcpTok.Foreground),
+			"--dorothy-trust-mcp-bg":         colorToCSS(mcpTok.Background),
+			"--dorothy-trust-sandbox-fg":     colorToCSS(sbxTok.Foreground),
+			"--dorothy-trust-sandbox-bg":     colorToCSS(sbxTok.Background),
+			"--dorothy-trust-sandbox-banner": colorToCSS(sbxTok.BannerBg),
+			"--dorothy-trust-sandbox-line":   colorToCSS(sbxTok.Border),
+
+			// Bidirectional selection, offline resilience, switch pill & top bar tokens
+			"--dorothy-selection-bar":       colorToCSS(selTok.BarColor),
+			"--dorothy-selection-bar-width": strconv.Itoa(SelectionBarWidth) + "px",
+			"--dorothy-selection-bg":        colorToCSS(selTok.Highlight),
+			"--dorothy-selection-fg":        colorToCSS(selTok.BadgeFg),
+			"--dorothy-offline-fg":          colorToCSS(offTok.Text),
+			"--dorothy-offline-banner":      colorToCSS(offTok.BannerBg),
+			"--dorothy-offline-line":        colorToCSS(offTok.BannerBorder),
+			"--dorothy-offline-chip":        colorToCSS(offTok.ChipBg),
+			"--dorothy-switch-track-on":     colorToCSS(swOnTrack),
+			"--dorothy-switch-track-off":    colorToCSS(swOffTrack),
+			"--dorothy-switch-knob":         colorToCSS(swKnob),
+			"--dorothy-topbar-height":       strconv.Itoa(TopBarHeight) + "px",
+
+			// Typography & appearance preferences
+			"--font-sans":                stack,
+			"--font-mono":                fontMono,
+			"--font-text-sm-size":        strconv.Itoa(sm) + "px",
+			"--font-text-md-size":        strconv.Itoa(fs) + "px",
+			"--font-text-lg-size":        strconv.Itoa(lg) + "px",
+			"--dorothy-theme-preference": pref,
+			"--dorothy-font-size":        strconv.Itoa(fs) + "px",
 		},
 	}
 }
