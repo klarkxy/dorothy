@@ -945,3 +945,259 @@ func TestP304_SafeCleanupGuards(t *testing.T) {
 	// Avoid unused import warning for time if needed in future assertions.
 	_ = time.Second
 }
+
+// TestP304_ReviewRegressions_CleanupFailClosedOnDiffError verifies that
+// CleanupOwnedWorkCopy fails closed (cleanup_refused_diff_failed) whenever diff
+// collection fails (e.g. unreachable BaseCommit or broken Git metadata) instead
+// of treating diff errors as clean and deleting unarchived dirty worktrees.
+func TestP304_ReviewRegressions_CleanupFailClosedOnDiffError(t *testing.T) {
+	ctx := context.Background()
+	repoDir, _ := initP304TempGitRepo(t, map[string]string{
+		"file.txt": "base\n",
+	})
+	eng := startP304TestEngine(t, "", nil)
+
+	pWT, err := eng.PrepareWorkCopy(ctx, PrepareWorkCopyRequest{
+		TaskID:    "task-diff-err",
+		SegmentID: "seg-diff-err",
+		SourceDir: repoDir,
+	})
+	if err != nil {
+		t.Fatalf("prepare worktree: %v", err)
+	}
+	dirtyFile := filepath.Join(pWT.Lease.WorkCopyPath, "unsaved_work.txt")
+	if wErr := os.WriteFile(dirtyFile, []byte("precious unarchived work\n"), 0o644); wErr != nil {
+		t.Fatalf("write dirty file: %v", wErr)
+	}
+	if _, rErr := eng.ReleaseWorkCopyLease(pWT.Lease.LeaseID, "seg-diff-err", "done"); rErr != nil {
+		t.Fatalf("release lease: %v", rErr)
+	}
+	// Corrupt BaseCommit to an unreachable SHA so collectGitWorkCopyDiff errors.
+	if _, uErr := eng.store.UpdateWorkCopyLeaseAtomic(pWT.Lease.LeaseID, func(rec *model.WorkCopyLease) error {
+		rec.BaseCommit = "deadbeefdeadbeefdeadbeefdeadbeefdeadbeef"
+		return nil
+	}); uErr != nil {
+		t.Fatalf("corrupt BaseCommit: %v", uErr)
+	}
+
+	res, clErr := eng.CleanupOwnedWorkCopy(ctx, CleanupWorkCopyRequest{LeaseID: pWT.Lease.LeaseID})
+	if clErr == nil || res.RefusedCode != "cleanup_refused_diff_failed" || res.Cleaned {
+		t.Fatalf("expected cleanup_refused_diff_failed, got err=%v res=%+v", clErr, res)
+	}
+	if _, statErr := os.Stat(dirtyFile); statErr != nil {
+		t.Fatalf("dirty file must NOT be deleted when diff verification fails: %v", statErr)
+	}
+}
+
+// TestP304_ReviewRegressions_ConflictKinds_AddAdd_ModifyDelete_Binary verifies
+// all non-trivial conflict kinds in DetectWorkCopyConflicts: add_add_conflict,
+// modify_delete_conflict, and binary_conflict, without touching master's tree.
+func TestP304_ReviewRegressions_ConflictKinds_AddAdd_ModifyDelete_Binary(t *testing.T) {
+	ctx := context.Background()
+	repoDir, _ := initP304TempGitRepo(t, map[string]string{
+		"to_delete.go": "package p\n\nconst Keep = true\n",
+		"logo.bin":     string([]byte{0x89, 0x50, 0x4e, 0x47, 0x00, 0x01}),
+	})
+	eng := startP304TestEngine(t, "", nil)
+
+	pL, errL := eng.PrepareWorkCopy(ctx, PrepareWorkCopyRequest{
+		TaskID:    "task-left",
+		SegmentID: "seg-left",
+		SourceDir: repoDir,
+	})
+	if errL != nil {
+		t.Fatalf("prepare left: %v", errL)
+	}
+	pR, errR := eng.PrepareWorkCopy(ctx, PrepareWorkCopyRequest{
+		TaskID:    "task-right",
+		SegmentID: "seg-right",
+		SourceDir: repoDir,
+	})
+	if errR != nil {
+		t.Fatalf("prepare right: %v", errR)
+	}
+
+	// 1. add_add_conflict: both create shared_new.txt with divergent content.
+	_, _ = eng.WriteManagedFile(ManagedWriteRequest{
+		LeaseID: pL.Lease.LeaseID, SegmentID: "seg-left", TargetPath: "shared_new.txt",
+		Content: []byte("created by left\n"),
+	})
+	_, _ = eng.WriteManagedFile(ManagedWriteRequest{
+		LeaseID: pR.Lease.LeaseID, SegmentID: "seg-right", TargetPath: "shared_new.txt",
+		Content: []byte("created by right\n"),
+	})
+
+	// 2. modify_delete_conflict: left deletes to_delete.go while right modifies it.
+	if err := os.Remove(filepath.Join(pL.Lease.WorkCopyPath, "to_delete.go")); err != nil {
+		t.Fatalf("remove left to_delete.go: %v", err)
+	}
+	_, _ = eng.WriteManagedFile(ManagedWriteRequest{
+		LeaseID: pR.Lease.LeaseID, SegmentID: "seg-right", TargetPath: "to_delete.go",
+		Content: []byte("package p\n\nconst Keep = false\n"),
+	})
+
+	// 3. binary_conflict: both modify logo.bin with divergent binary bytes.
+	_, _ = eng.WriteManagedFile(ManagedWriteRequest{
+		LeaseID: pL.Lease.LeaseID, SegmentID: "seg-left", TargetPath: "logo.bin",
+		Content: []byte{0x89, 0x50, 0x4e, 0x47, 0x00, 0xAA},
+	})
+	_, _ = eng.WriteManagedFile(ManagedWriteRequest{
+		LeaseID: pR.Lease.LeaseID, SegmentID: "seg-right", TargetPath: "logo.bin",
+		Content: []byte{0x89, 0x50, 0x4e, 0x47, 0x00, 0xBB},
+	})
+
+	rep, cErr := eng.DetectWorkCopyConflicts(ctx, DetectConflictsRequest{
+		LeftLeaseID:  pL.Lease.LeaseID,
+		RightLeaseID: pR.Lease.LeaseID,
+		LeftLabel:    "left",
+		RightLabel:   "right",
+	})
+	if cErr != nil {
+		t.Fatalf("DetectWorkCopyConflicts: %v", cErr)
+	}
+	if !rep.HasConflicts || len(rep.Conflicts) != 3 {
+		t.Fatalf("expected 3 conflicts (add_add, modify_delete, binary), got %+v", rep.Conflicts)
+	}
+	byPath := make(map[string]model.WorkCopyConflictEntry, len(rep.Conflicts))
+	for _, c := range rep.Conflicts {
+		byPath[c.Path] = c
+	}
+	if c := byPath["shared_new.txt"]; c.Kind != "add_add_conflict" || !strings.Contains(c.ConflictMarkers, "<<<<<<<") {
+		t.Fatalf("expected add_add_conflict with markers for shared_new.txt, got %+v", c)
+	}
+	if c := byPath["to_delete.go"]; c.Kind != "modify_delete_conflict" {
+		t.Fatalf("expected modify_delete_conflict for to_delete.go, got %+v", c)
+	}
+	if c := byPath["logo.bin"]; c.Kind != "binary_conflict" {
+		t.Fatalf("expected binary_conflict for logo.bin, got %+v", c)
+	}
+}
+
+// TestP304_ReviewRegressions_UTF8MultibyteCrossing8192Boundary verifies that
+// valid UTF-8 text files whose multibyte characters (e.g. 3-byte Chinese runes)
+// straddle the 8192-byte probe boundary are classified as text (not binary)
+// across both diff archival and 3-way conflict detection.
+func TestP304_ReviewRegressions_UTF8MultibyteCrossing8192Boundary(t *testing.T) {
+	ctx := context.Background()
+	prefix := strings.Repeat("a", p304BinaryProbeBytes-1) // 8191 ASCII bytes -> next 3-byte Chinese rune crosses byte 8192!
+	baseChinese := prefix + "中文基准行\n结尾行\n"
+	repoDir, _ := initP304TempGitRepo(t, map[string]string{
+		"notes_zh.txt": baseChinese,
+	})
+	eng := startP304TestEngine(t, "", nil)
+	masterCaller := model.CallerIdentity{Kind: model.CallerOwnerClient, ID: "cli-master"}
+
+	pA, errA := eng.PrepareWorkCopy(ctx, PrepareWorkCopyRequest{
+		TaskID:    "task-zh-a",
+		SegmentID: "seg-zh-a",
+		SourceDir: repoDir,
+	})
+	if errA != nil {
+		t.Fatalf("prepare A: %v", errA)
+	}
+	pB, errB := eng.PrepareWorkCopy(ctx, PrepareWorkCopyRequest{
+		TaskID:    "task-zh-b",
+		SegmentID: "seg-zh-b",
+		SourceDir: repoDir,
+	})
+	if errB != nil {
+		t.Fatalf("prepare B: %v", errB)
+	}
+
+	// Write >8192-byte Chinese untracked + tracked files crossing byte 8192.
+	if _, wErr := eng.WriteManagedFile(ManagedWriteRequest{
+		LeaseID: pA.Lease.LeaseID, SegmentID: "seg-zh-a", TargetPath: "notes_zh.txt",
+		Content: []byte(prefix + "中文任务A修改\n结尾行\n"),
+	}); wErr != nil {
+		t.Fatalf("write A tracked zh: %v", wErr)
+	}
+	if _, wErr := eng.WriteManagedFile(ManagedWriteRequest{
+		LeaseID: pA.Lease.LeaseID, SegmentID: "seg-zh-a", TargetPath: "untracked_zh.txt",
+		Content: []byte(prefix + "中文未跟踪跨边界文本\n"),
+	}); wErr != nil {
+		t.Fatalf("write A untracked zh: %v", wErr)
+	}
+	if _, wErr := eng.WriteManagedFile(ManagedWriteRequest{
+		LeaseID: pB.Lease.LeaseID, SegmentID: "seg-zh-b", TargetPath: "notes_zh.txt",
+		Content: []byte(prefix + "中文任务B修改\n结尾行\n"),
+	}); wErr != nil {
+		t.Fatalf("write B tracked zh: %v", wErr)
+	}
+
+	artA, sErr := eng.SubmitWorkCopyResult(ctx, masterCaller, SubmitWorkCopyResultRequest{
+		LeaseID:   pA.Lease.LeaseID,
+		SegmentID: "seg-zh-a",
+		Summary:   "UTF-8 boundary test",
+	})
+	if sErr != nil {
+		t.Fatalf("SubmitWorkCopyResult A: %v", sErr)
+	}
+	for _, ch := range artA.ChangedFiles {
+		if ch.IsBinary {
+			t.Fatalf("UTF-8 Chinese file %q crossing 8192-byte boundary must NOT be classified as binary: %+v", ch.Path, ch)
+		}
+	}
+	if !strings.Contains(artA.UnifiedDiff, "中文未跟踪跨边界文本") || !strings.Contains(artA.UnifiedDiff, "中文任务A修改") {
+		t.Fatalf("expected Chinese text in unified diff, got:\n%s", artA.UnifiedDiff)
+	}
+
+	// 3-way conflict detection on notes_zh.txt MUST produce text content_conflict, NOT binary_conflict!
+	rep, cErr := eng.DetectWorkCopyConflicts(ctx, DetectConflictsRequest{
+		LeftLeaseID:  pA.Lease.LeaseID,
+		RightLeaseID: pB.Lease.LeaseID,
+		LeftLabel:    "task-zh-a",
+		RightLabel:   "task-zh-b",
+	})
+	if cErr != nil || !rep.HasConflicts || len(rep.Conflicts) != 1 {
+		t.Fatalf("expected 1 text conflict, got err=%v rep=%+v", cErr, rep)
+	}
+	if rep.Conflicts[0].Kind != "content_conflict" || !strings.Contains(rep.Conflicts[0].ConflictMarkers, "中文任务A修改") || !strings.Contains(rep.Conflicts[0].ConflictMarkers, "中文任务B修改") {
+		t.Fatalf("expected UTF-8 content_conflict with Chinese markers, got %+v", rep.Conflicts[0])
+	}
+}
+
+// TestP304_ReviewRegressions_StartupReconcileAndSpaceFilename verifies startup
+// stale-PID lease reconciliation across restart and exact filename preservation
+// (leading spaces) in captureMasterDirtySnapshots.
+func TestP304_ReviewRegressions_StartupReconcileAndSpaceFilename(t *testing.T) {
+	ctx := context.Background()
+	dataDir := t.TempDir()
+	repoDir, _ := initP304TempGitRepo(t, map[string]string{
+		"base.txt": "ok\n",
+	})
+	// Master creates an uncommitted file with a leading space in its filename.
+	spaceName := " leading_space_draft.txt"
+	if err := os.WriteFile(filepath.Join(repoDir, spaceName), []byte("master space draft\n"), 0o644); err != nil {
+		t.Fatalf("write leading-space file: %v", err)
+	}
+
+	eng := startP304TestEngine(t, dataDir, nil)
+	prep, pErr := eng.PrepareWorkCopy(ctx, PrepareWorkCopyRequest{
+		TaskID:      "task-reconcile",
+		SegmentID:   "seg-reconcile",
+		SourceDir:   repoDir,
+		ExecutorPID: 888888,
+	})
+	if pErr != nil {
+		t.Fatalf("prepare worktree: %v", pErr)
+	}
+	foundSpaceFile := false
+	for _, snap := range prep.Lease.PreExistingDirtyFiles {
+		if snap.Path == spaceName && snap.Exists && snap.SHA256 != "" {
+			foundSpaceFile = true
+		}
+	}
+	if !foundSpaceFile {
+		t.Fatalf("expected PreExistingDirtyFiles to preserve exact filename %q with SHA-256, got %+v", spaceName, prep.Lease.PreExistingDirtyFiles)
+	}
+
+	// Restart Core and invoke ReconcileWorkCopyLeasesOnStartup -> dead PID becomes needs_verification.
+	if err := eng.Close(); err != nil {
+		t.Fatalf("close engine: %v", err)
+	}
+	eng2 := startP304TestEngine(t, dataDir, nil)
+	reports, recErr := eng2.ReconcileWorkCopyLeasesOnStartup(ctx, func(pid int) bool { return false })
+	if recErr != nil || len(reports) != 1 || !reports[0].ExecutorProcessMissing || reports[0].Status != model.WorktreeLeaseNeedsVerification {
+		t.Fatalf("expected startup reconciliation to mark dead PID lease needs_verification, got err=%v reports=%+v", recErr, reports)
+	}
+}
