@@ -686,6 +686,10 @@ func (e *Engine) ExecuteSegmentTurn(ctx context.Context, segmentID, prompt strin
 		}
 	})
 	if promptErr != nil {
+		if errors.Is(promptErr, ErrTurnYielded) {
+			leaseReleaseReason = ReleaseReasonYielded
+			return model.HistoryMessage{}, ErrTurnYielded
+		}
 		if errors.Is(promptErr, context.Canceled) {
 			leaseReleaseReason = ReleaseReasonCancelled
 		} else if !client.Alive() {

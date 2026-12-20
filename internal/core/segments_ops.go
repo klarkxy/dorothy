@@ -716,6 +716,7 @@ func (e *Engine) CancelSegment(caller model.CallerIdentity, req model.SegmentCon
 		return model.SegmentControlResponse{}, translateStorageError(err)
 	}
 	e.CancelSegmentQueuedTurns(node.SegmentID)
+	e.cancelWaitTicketsForOwner(node.TaskID, node.SegmentID, firstNonEmptyString(req.Reason, "segment_cancelled"))
 	_, _ = e.cancelSegmentSlotTurn(node.SegmentID)
 	_ = e.closeSegmentSlot(node.SegmentID)
 	if e.auth != nil {
