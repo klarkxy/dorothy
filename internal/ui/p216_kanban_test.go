@@ -3431,4 +3431,150 @@ func TestP216_CodexReviewRegressions(t *testing.T) {
 	if scAfterMoved.ActiveSegmentID != "seg-codex-v2" || scAfterMoved.Controller == "old-controller" || scAfterMoved.SegmentStatus == model.SegmentStatusCancelled {
 		t.Fatalf("late response for old segment polluted card after ActiveSegmentID moved: %+v", scAfterMoved)
 	}
+
+	// 5. Gemini App Round 4 #1: renderFromBootstrap must NOT repeatedly loop syncs for a missing/historical segment
+	// within the same NavEpoch, and must record sync errors without re-syncing every render.
+	missingSegTask := eng.RegisterTask(model.ManagedTask{
+		ID:        "task-gemini-missing-seg",
+		Workspace: ws.ID,
+		SegmentID: "seg-deleted-historical-999",
+		Title:     "历史已删除段不重复同步验证",
+		Status:    "in_progress",
+	})
+	stMissing := NewState(eng)
+	stMissing.SetWebViewBackend(NewFakeWebViewBackend())
+	defer stMissing.Shutdown()
+	missingCountGW := &p216ActionCountingGateway{inner: &adaptedKanbanGateway{inner: eng}}
+	stMissing.SetKanbanGateway(missingCountGW)
+	boot1 := &SystemViewBootstrap{
+		AppID:    KanbanAppID,
+		ViewID:   "v-missing-1",
+		NavEpoch: 1,
+		Origin:   KanbanAppOrigin,
+	}
+	_ = stMissing.Kanban().renderFromBootstrap(boot1, false)
+	listCallsAfterFirst := missingCountGW.count(model.ActionTaskList)
+	if listCallsAfterFirst != 1 {
+		t.Fatalf("expected 1 initial bootstrap sync, got %d", listCallsAfterFirst)
+	}
+	// Second & third renders at the same NavEpoch must NOT re-sync even though seg-deleted-historical-999 is missing!
+	_ = stMissing.Kanban().renderFromBootstrap(boot1, false)
+	_ = stMissing.Kanban().renderFromBootstrap(boot1, false)
+	if got := missingCountGW.count(model.ActionTaskList); got != 1 {
+		t.Fatalf("renderFromBootstrap looped sync for checked missing segment %s: task.list calls=%d (want 1)", missingSegTask.SegmentID, got)
+	}
+	// Error path: transient failure records LastSyncError() and does not re-loop at the same epoch.
+	errCountGW := &p216ErrorCountingGateway{err: errors.New("ipc_temp_down")}
+	stMissing.SetKanbanGateway(errCountGW)
+	boot2 := &SystemViewBootstrap{
+		AppID:    KanbanAppID,
+		ViewID:   "v-missing-1",
+		NavEpoch: 2,
+		Origin:   KanbanAppOrigin,
+	}
+	_ = stMissing.Kanban().renderFromBootstrap(boot2, false)
+	_ = stMissing.Kanban().renderFromBootstrap(boot2, false)
+	if errCountGW.calls.Load() != 1 || !strings.Contains(stMissing.Kanban().LastSyncError(), "ipc_temp_down") {
+		t.Fatalf("expected 1 failed bootstrap attempt recording LastSyncError without looping, calls=%d err=%q", errCountGW.calls.Load(), stMissing.Kanban().LastSyncError())
+	}
+
+	// 6. Gemini App Round 4 #2: EventMessageAdded(SpeakerDot) must NOT clear steeringInterrupt while PendingSteers > 1!
+	multiSteerTask := model.ManagedTask{
+		ID:        "task-gemini-multi-steer",
+		Workspace: ws.ID,
+		SegmentID: "seg-multi-steer-1",
+		Title:     "连续两次打断转向状态保留验证",
+		Status:    "in_progress",
+		Version:   1,
+		CreatedAt: clk.Now().UTC(),
+		UpdatedAt: clk.Now().UTC(),
+	}
+	st.Kanban().ApplyEvent(model.Event{Kind: model.EventTaskChanged, Task: &multiSteerTask})
+	st.Kanban().ApplyEvent(model.Event{
+		Kind: model.EventSegmentSteered,
+		Segment: &model.SegmentNode{
+			SegmentID:      "seg-multi-steer-1",
+			TaskID:         multiSteerTask.ID,
+			WorkspaceID:    ws.ID,
+			Status:         model.SegmentStatusActive,
+			ControlVersion: 1,
+			PendingSteers:  2, // 2 queued steers!
+		},
+		Steer: &model.SteerEntry{Mode: model.SteerModeInterrupt},
+	})
+	// First Dot reply consumes only 1 steer -> PendingSteers becomes 1 -> MUST stay KanbanPhaseSteeringInterrupt!
+	st.Kanban().ApplyEvent(model.Event{
+		Kind: model.EventMessageAdded,
+		Message: &model.HistoryMessage{
+			ID:        "msg-dot-multi-1",
+			SegmentID: "seg-multi-steer-1",
+			Speaker:   model.SpeakerDot,
+			Text:      "已处理第一条转向，继续处理第二条。",
+		},
+	})
+	ms1, _ := st.Kanban().Card(multiSteerTask.ID)
+	if !ms1.SteeringInterrupt || ms1.DisplayPhase != KanbanPhaseSteeringInterrupt || ms1.PendingSteers != 1 {
+		t.Fatalf("first Dot reply prematurely cleared steeringInterrupt while 1 steer remained queued: %+v", ms1)
+	}
+	// Second Dot reply consumes the final queued steer -> PendingSteers becomes 0 -> clears to in_progress!
+	st.Kanban().ApplyEvent(model.Event{
+		Kind: model.EventMessageAdded,
+		Message: &model.HistoryMessage{
+			ID:        "msg-dot-multi-2",
+			SegmentID: "seg-multi-steer-1",
+			Speaker:   model.SpeakerDot,
+			Text:      "第二条转向已处理完成。",
+		},
+	})
+	ms2, _ := st.Kanban().Card(multiSteerTask.ID)
+	if ms2.SteeringInterrupt || ms2.DisplayPhase != KanbanPhaseInProgress || ms2.PendingSteers != 0 {
+		t.Fatalf("second Dot reply should clear steeringInterrupt once PendingSteers reaches 0: %+v", ms2)
+	}
+
+	// 7. Bonus: embedded *core.Engine (via NewState(eng) -> adaptedKanbanGateway) adapts Engine.RefreshExternalTask directly!
+	extEmbedded := p216CreateTask(t, eng, model.TaskCreateRequest{
+		ID:          "task-gemini-ext-embedded",
+		Kind:        model.TaskKindExternalWorkflow,
+		WorkspaceID: ws.ID,
+		Title:       "嵌入式 Engine 外部任务直接刷新验证",
+		ExternalRef: &model.ExternalTaskRef{
+			Connection:    "ExtEmb",
+			RemoteID:      "777",
+			SupportsQuery: true,
+			RemoteStatus:  "running",
+		},
+	})
+	var embExtQueries atomic.Int32
+	eng.SetExternalTaskClient(&p216ExternalClient{
+		onQuery: func(_ context.Context, ref model.ExternalTaskRef) (core.ExternalTaskState, error) {
+			if ref.Connection == "ExtEmb" {
+				embExtQueries.Add(1)
+				return core.ExternalTaskState{RemoteStatus: "running", RemoteSeq: 3, Evidence: "embedded_refresh_ok"}, nil
+			}
+			return core.ExternalTaskState{RemoteStatus: "running", RemoteSeq: 1}, nil
+		},
+	})
+	stEmb := NewState(eng)
+	stEmb.SetWebViewBackend(NewFakeWebViewBackend())
+	defer stEmb.Shutdown()
+	if _, err := stEmb.OpenSideApp(KanbanAppID); err != nil {
+		t.Fatalf("stEmb.OpenSideApp: %v", err)
+	}
+	refreshedEmb, err := stEmb.Kanban().RefreshExternalTask(ctx, extEmbedded.ID)
+	if err != nil {
+		t.Fatalf("embedded NewState(eng) RefreshExternalTask failed: %v", err)
+	}
+	if embExtQueries.Load() != 1 || refreshedEmb.Evidence != "embedded_refresh_ok" {
+		t.Fatalf("expected embedded Engine.RefreshExternalTask invoked via adapter, queries=%d card=%+v", embExtQueries.Load(), refreshedEmb)
+	}
+}
+
+type p216ErrorCountingGateway struct {
+	calls atomic.Int32
+	err   error
+}
+
+func (g *p216ErrorCountingGateway) InvokeAction(_ context.Context, _ model.CallerIdentity, _ model.ActionInvokeRequest) (model.ActionInvokeResponse, error) {
+	g.calls.Add(1)
+	return model.ActionInvokeResponse{}, g.err
 }
