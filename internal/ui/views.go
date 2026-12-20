@@ -811,12 +811,8 @@ func (s *State) renderComposer(c *ui.Context, colors palette, sb SidebarSnapshot
 					if k.Key != ui.KeyEnter || k.Mods != 0 {
 						return false
 					}
-					s.mu.Lock()
-					cmd, ok := s.takeMessageLocked(k.Text())
-					s.mu.Unlock()
-					if ok {
+					if s.executeDesktopSubmit(k.Text(), true) {
 						k.SetText("")
-						s.sendCommands([]model.Command{cmd})
 					}
 					return true
 				})
@@ -957,9 +953,10 @@ func (s *State) renderComposer(c *ui.Context, colors palette, sb SidebarSnapshot
 								ui.Icon(c, iconArrowUp).FontSize(16).TextColor(fg)
 							})
 							if sendBtn.Clicked() && canSend {
-								if cmd, ok := s.takeMessageLocked(s.chatInput); ok {
-									enqueue(cmd)
-								}
+								draft := s.chatInput
+								deferAction(func() {
+									s.executeDesktopSubmit(draft, true)
+								})
 							}
 						}
 					})

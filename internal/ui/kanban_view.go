@@ -1,0 +1,526 @@
+package ui
+
+import (
+	"fmt"
+	"html"
+	"strings"
+
+	"dorothy/internal/model"
+)
+
+// RenderKanbanHTML renders the self-contained offline HTML view for Dorothy's
+// built-in P2-16 Kanban system WebView App (Issue #18, tasks.md §2, apps.md §1).
+//
+// Security & architectural invariants:
+//   - Strictly consumes sanitized KanbanCard projections (zero IPC addresses, tokens, or secrets).
+//   - Every card is anchored by stable data-task-id and data-task-version attributes,
+//     never by segment ID or title.
+//   - Explicitly separates "正在请求取消" (cancelling), "已取消" (cancelled),
+//     "打断转向中" (steering_interrupt), and "待核对" (needs_verification).
+//   - Never fabricates percentage progress bars when Core has no reliable progress.
+func RenderKanbanHTML(cards []KanbanCard, selectedTaskID string, filterDraft string, dark bool) string {
+	return RenderKanbanDocument(cards, selectedTaskID, filterDraft, "", 0, "", dark)
+}
+
+// RenderKanbanDocument renders the self-contained offline HTML view for Dorothy's
+// built-in P2-16 Kanban system WebView App with non-secret host binding metadata
+// (data-view-id, data-nav-epoch, data-origin) so native WebView button clicks can
+// dispatch through dorothyKanban.Dispatch without ever exposing ChannelToken or secrets.
+func RenderKanbanDocument(cards []KanbanCard, selectedTaskID string, filterDraft string, viewID string, navEpoch uint64, origin string, dark bool) string {
+	bg, fg, cardBg, muted, accent, border := "#FAF7F4", "#2B2127", "#FFFFFF", "#5D4E57", "#A83862", "rgba(43,33,39,0.14)"
+	warnBg, warnFg := "#FFF4E5", "#9A5B00"
+	dangerBg, dangerFg := "#FDECEC", "#B42318"
+	if dark {
+		bg, fg, cardBg, muted, accent, border = "#161317", "#F1E9ED", "#1F1A20", "#C2B3BC", "#E58AAA", "rgba(241,233,237,0.16)"
+		warnBg, warnFg = "#332613", "#F5B84B"
+		dangerBg, dangerFg = "#351A1D", "#F97066"
+	}
+
+	var activeCards, controlCards, verifyCards, doneCards []KanbanCard
+	for _, c := range cards {
+		switch c.DisplayPhase {
+		case KanbanPhaseCancelling, KanbanPhaseSteeringInterrupt:
+			controlCards = append(controlCards, c)
+		case KanbanPhaseNeedsVerification, KanbanPhaseWaitingJudge, KanbanPhaseBlocked, KanbanPhaseFailed:
+			verifyCards = append(verifyCards, c)
+		case KanbanPhaseCompleted, KanbanPhaseCancelled:
+			doneCards = append(doneCards, c)
+		default:
+			activeCards = append(activeCards, c)
+		}
+	}
+
+	var body strings.Builder
+	body.WriteString(`<header class="kb-head"><h1>任务看板（系统 App）</h1>`)
+	fmt.Fprintf(&body, `<p class="muted">单一任务真相源投影 · 共 %d 项任务 · 卡片按稳定 TaskID 锚定</p>`, len(cards))
+	if strings.TrimSpace(filterDraft) != "" {
+		fmt.Fprintf(&body, `<div class="draft-note" data-local-draft="true">本地筛选草稿：%s</div>`, html.EscapeString(filterDraft))
+	}
+	body.WriteString(`</header>`)
+
+	if len(cards) == 0 {
+		body.WriteString(`<div class="card empty">当前暂无受管任务。所有任务事实由 Core 持久化维护，关闭或重开看板不丢失任务。</div>`)
+	} else {
+		renderKanbanSection(&body, "进行中与排队", "active", activeCards, selectedTaskID)
+		renderKanbanSection(&body, "控制流转中（取消请求 / 打断转向）", "control", controlCards, selectedTaskID)
+		renderKanbanSection(&body, "待核对 / 待判断 / 阻塞与失败", "verify", verifyCards, selectedTaskID)
+		renderKanbanSection(&body, "已结案（已完成 / 已取消）", "terminal", doneCards, selectedTaskID)
+	}
+
+	return fmt.Sprintf(`<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'">
+<title>Dorothy 任务看板</title>
+<style>
+  body { margin: 0; padding: 14px; background: %s; color: %s; font: 13.5px/1.55 system-ui, -apple-system, sans-serif; }
+  h1 { font-size: 16px; margin: 0 0 4px 0; }
+  h2 { font-size: 12.5px; color: %s; margin: 14px 0 8px 0; text-transform: uppercase; letter-spacing: 0.03em; }
+  .muted { color: %s; font-size: 12px; margin: 0 0 8px 0; }
+  .draft-note { font-size: 12px; padding: 6px 10px; border-radius: 8px; border: 1px dashed %s; margin-bottom: 10px; }
+  .card { background: %s; border: 1px solid %s; border-radius: 10px; padding: 11px 12px; margin-bottom: 9px; }
+  .card.selected { border-color: %s; box-shadow: 0 0 0 2px %s; }
+  .row { display: flex; justify-content: space-between; align-items: center; gap: 8px; flex-wrap: wrap; }
+  .badge { display: inline-block; padding: 1px 8px; border-radius: 99px; font-size: 11px; font-weight: 600; background: %s; color: #fff; }
+  .badge.warn { background: %s; color: %s; }
+  .badge.danger { background: %s; color: %s; }
+  .meta { font-size: 11.5px; color: %s; margin-top: 5px; }
+  .reason { font-size: 12px; margin-top: 6px; padding: 6px 8px; border-radius: 7px; background: %s; color: %s; }
+  .actions { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 8px; }
+  .kb-input { width: 100%%; box-sizing: border-box; margin-top: 7px; padding: 5px 8px; font: inherit; font-size: 12px; border-radius: 6px; border: 1px solid %s; background: transparent; color: inherit; }
+  .kb-feedback { display: none; margin: 0 0 10px 0; padding: 7px 10px; border-radius: 8px; font-size: 12px; border: 1px solid %s; background: %s; color: %s; }
+  .kb-feedback.visible { display: block; }
+  .kb-feedback.err { background: %s; color: %s; border-color: %s; }
+  .kb-detail { margin: 0 0 10px 0; padding: 8px 10px; border-radius: 8px; font: 11.5px/1.45 ui-monospace, SFMono-Regular, Consolas, monospace; border: 1px solid %s; background: %s; color: %s; white-space: pre-wrap; word-break: break-word; max-height: 220px; overflow: auto; }
+  button.act { font: inherit; font-size: 11.5px; padding: 3px 9px; border-radius: 6px; border: 1px solid %s; background: transparent; color: inherit; cursor: pointer; }
+  button.act:hover { border-color: %s; color: %s; }
+</style>
+</head>
+<body data-offline="true" data-view-id="%s" data-nav-epoch="%d" data-origin="%s">
+<div id="kb-feedback" class="kb-feedback" role="status" aria-live="polite"></div>
+<pre id="kb-detail" class="kb-detail" hidden></pre>
+<div id="doro-app-root">%s</div>
+<script>
+(function(){
+  var textRequired = { steer_soft: true, steer_interrupt: true, master_message: true, report: true };
+  var textConsumed = {
+    steer_soft: true,
+    steer_interrupt: true,
+    master_message: true,
+    report: true,
+    release_segment: true,
+    retry: true,
+    takeover: true,
+    cross_harness_takeover: true,
+    takeover_segment: true,
+    pause_segment: true
+  };
+  var feedbackEl = document.getElementById('kb-feedback');
+  var detailEl = document.getElementById('kb-detail');
+  var inFlight = {};
+  function requestKey(taskId, action) {
+    return (taskId || '') + ':' + (action || '');
+  }
+  function findCardInput(scope, taskId) {
+    if (!scope || !taskId) return null;
+    var nodes = scope.querySelectorAll('input[data-kanban-input]');
+    for (var i = 0; i < nodes.length; i++) {
+      if (nodes[i].getAttribute('data-kanban-input') === taskId) {
+        return nodes[i];
+      }
+    }
+    return null;
+  }
+  function applyInFlightButtons(scope) {
+    if (!scope) return;
+    var btns = scope.querySelectorAll('button[data-kanban-action]');
+    for (var i = 0; i < btns.length; i++) {
+      var k = requestKey(btns[i].getAttribute('data-task-id'), btns[i].getAttribute('data-kanban-action'));
+      btns[i].disabled = Boolean(inFlight[k]);
+    }
+  }
+  function showFeedback(text, isErr) {
+    if (!feedbackEl) return;
+    feedbackEl.textContent = text || '';
+    feedbackEl.className = text ? (isErr ? 'kb-feedback visible err' : 'kb-feedback visible') : 'kb-feedback';
+  }
+  function formatDetail(action, data) {
+    if (!data || typeof data !== 'object') return '';
+    if (action === 'inspect' && data.task) {
+      var lines = ['任务详情 · ' + (data.task.id || '') + ' (' + (data.task.status || '') + ' v' + (data.task.version || 0) + ')'];
+      if (data.task.title) lines.push('标题: ' + data.task.title);
+      if (data.task.progress_note) lines.push('进展: ' + data.task.progress_note);
+      if (data.task.failure_reason) lines.push('失败原因: ' + data.task.failure_reason);
+      var atts = Array.isArray(data.attempts) ? data.attempts : [];
+      lines.push('尝试记录: ' + atts.length + ' 次');
+      for (var i = 0; i < atts.length; i++) {
+        lines.push('  #' + (i + 1) + ' ' + (atts[i].attempt_id || '') + ' [' + (atts[i].status || '') + '] ' + (atts[i].harness || '') + '/' + (atts[i].model || ''));
+      }
+      var stale = Array.isArray(data.stale_receipts) ? data.stale_receipts : [];
+      if (stale.length) lines.push('已拒绝过期回执: ' + stale.length + ' 条');
+      return lines.join('\n');
+    }
+    if ((action === 'view_segment' || action === 'inspect_segment') && data.segment) {
+      var segLines = ['任务段 · ' + (data.segment.segment_id || '') + ' (' + (data.segment.status || '') + ', ctrl=' + (data.segment.controller || '') + ' v' + (data.segment.control_version || 0) + ')'];
+      if (data.handoff && data.handoff.summary) segLines.push('交接摘要: ' + data.handoff.summary);
+      var msgs = Array.isArray(data.messages) ? data.messages : [];
+      segLines.push('消息数: ' + msgs.length);
+      var start = msgs.length > 6 ? msgs.length - 6 : 0;
+      for (var m = start; m < msgs.length; m++) {
+        segLines.push('  [' + (msgs[m].speaker || '') + '] ' + (msgs[m].text || ''));
+      }
+      return segLines.join('\n');
+    }
+    return '';
+  }
+  // In-place live refresh hook called by KanbanApp / SidebarManager so Core
+  // events never wipe active card text input, focus, caret, scrollY, or in-flight button locks.
+  window.__dorothySystemApplyUpdate = function(nextBodyHTML, nextBoot) {
+    var root = document.getElementById('doro-app-root');
+    if (!root) return false;
+    var savedScrollY = window.scrollY || 0;
+    var activeEl = document.activeElement;
+    var activeTaskId = activeEl && activeEl.getAttribute ? activeEl.getAttribute('data-kanban-input') : '';
+    var activeVal = activeEl && ('value' in activeEl) ? activeEl.value : null;
+    var selStart = activeEl && typeof activeEl.selectionStart === 'number' ? activeEl.selectionStart : null;
+    var selEnd = activeEl && typeof activeEl.selectionEnd === 'number' ? activeEl.selectionEnd : null;
+    var inputValues = {};
+    var inputs = root.querySelectorAll('input[data-kanban-input]');
+    for (var i = 0; i < inputs.length; i++) {
+      var key = inputs[i].getAttribute('data-kanban-input') || ('idx:' + i);
+      inputValues[key] = inputs[i].value || '';
+    }
+    if (nextBoot && document.body) {
+      if (nextBoot.view_id) document.body.dataset.viewId = String(nextBoot.view_id);
+      if (typeof nextBoot.nav_epoch === 'number') document.body.dataset.navEpoch = String(nextBoot.nav_epoch);
+      if (nextBoot.origin) document.body.dataset.origin = String(nextBoot.origin);
+    }
+    root.innerHTML = nextBodyHTML;
+    var newInputs = root.querySelectorAll('input[data-kanban-input]');
+    for (var j = 0; j < newInputs.length; j++) {
+      var nkey = newInputs[j].getAttribute('data-kanban-input') || ('idx:' + j);
+      if (Object.prototype.hasOwnProperty.call(inputValues, nkey)) {
+        newInputs[j].value = inputValues[nkey];
+      }
+    }
+    if (activeTaskId) {
+      var restored = null;
+      for (var k = 0; k < newInputs.length; k++) {
+        if (newInputs[k].getAttribute('data-kanban-input') === activeTaskId) {
+          restored = newInputs[k];
+          break;
+        }
+      }
+      if (restored) {
+        if (activeVal !== null) restored.value = activeVal;
+        if (typeof restored.focus === 'function') restored.focus();
+        if (selStart !== null && selEnd !== null && typeof restored.setSelectionRange === 'function') {
+          try { restored.setSelectionRange(selStart, selEnd); } catch (e) {}
+        }
+      }
+    }
+    applyInFlightButtons(root);
+    try { window.scrollTo(0, savedScrollY); } catch (e) {}
+    return true;
+  };
+  window.__dorothyKanbanDispatch = function(payload) {
+    if (window.dorothyKanbanHost && typeof window.dorothyKanbanHost.postCommand === 'function') {
+      return window.dorothyKanbanHost.postCommand(payload);
+    }
+    if (window.mygo && typeof window.mygo.call === 'function') {
+      return window.mygo.call('dorothyKanban.Dispatch', JSON.stringify(payload));
+    }
+    return Promise.reject(new Error('kanban host bridge unavailable'));
+  };
+  document.addEventListener('click', function(ev) {
+    var btn = ev.target && ev.target.closest ? ev.target.closest('button[data-kanban-action]') : null;
+    if (!btn) return;
+    var action = btn.getAttribute('data-kanban-action') || '';
+    var taskId = btn.getAttribute('data-task-id') || '';
+    var reqKey = requestKey(taskId, action);
+    if (inFlight[reqKey]) return;
+    var card = btn.closest ? btn.closest('article.card') : null;
+    var input = card ? card.querySelector('input[data-kanban-input]') : null;
+    var text = input ? (input.value || '').trim() : '';
+    if (textRequired[action] && !text) {
+      if (input) {
+        input.setAttribute('aria-invalid', 'true');
+        input.focus();
+      }
+      showFeedback('请先在卡片输入框中填写内容。', true);
+      return;
+    }
+    var ds = document.body ? document.body.dataset : {};
+    var payload = {
+      view_id: ds.viewId || '',
+      nav_epoch: Number(ds.navEpoch || '0') || 0,
+      origin: ds.origin || '',
+      action: action,
+      task_id: taskId,
+      expected_version: Number(btn.getAttribute('data-task-version') || '0') || undefined,
+      expected_control_version: Number(btn.getAttribute('data-control-version') || '0') || undefined
+    };
+    var usedText = Boolean(text && textConsumed[action]);
+    if (usedText) {
+      payload.text = text;
+    }
+    inFlight[reqKey] = true;
+    applyInFlightButtons(document.getElementById('doro-app-root') || document);
+    Promise.resolve(window.__dorothyKanbanDispatch(payload)).then(function(raw) {
+      delete inFlight[reqKey];
+      var root = document.getElementById('doro-app-root') || document;
+      applyInFlightButtons(root);
+      var parsed = raw;
+      if (typeof raw === 'string') {
+        try { parsed = JSON.parse(raw); } catch (e) { parsed = { ok: true, data: raw }; }
+      }
+      if (parsed && parsed.ok === false) {
+        showFeedback('操作未完成：' + (parsed.error || '请求被拒绝'), true);
+        return;
+      }
+      if (usedText) {
+        var liveInput = findCardInput(root, taskId) || input;
+        if (liveInput && (liveInput.value || '').trim() === text) {
+          liveInput.value = '';
+          liveInput.removeAttribute('aria-invalid');
+        }
+      }
+      var data = parsed && typeof parsed === 'object' && ('data' in parsed) ? parsed.data : parsed;
+      var detail = formatDetail(action, data);
+      if (detailEl) {
+        if (detail) {
+          detailEl.textContent = detail;
+          detailEl.hidden = false;
+        } else if (action !== 'select') {
+          detailEl.hidden = true;
+        }
+      }
+      showFeedback('已完成操作：' + action + (taskId ? ' (' + taskId + ')' : ''), false);
+    }).catch(function(err) {
+      delete inFlight[reqKey];
+      applyInFlightButtons(document.getElementById('doro-app-root') || document);
+      var msg = (err && err.message) ? err.message : String(err || '未知错误');
+      showFeedback('操作失败：' + msg, true);
+    });
+  });
+})();
+</script>
+</body>
+</html>`,
+		bg, fg,
+		muted,
+		muted,
+		border,
+		cardBg, border,
+		accent, accent,
+		accent,
+		warnBg, warnFg,
+		dangerBg, dangerFg,
+		muted,
+		warnBg, warnFg,
+		border,
+		border, cardBg, fg,
+		dangerBg, dangerFg, dangerFg,
+		border, cardBg, fg,
+		border,
+		accent, accent,
+		html.EscapeString(viewID),
+		navEpoch,
+		html.EscapeString(origin),
+		body.String(),
+	)
+}
+
+func renderKanbanSection(b *strings.Builder, heading, sectionKey string, cards []KanbanCard, selectedTaskID string) {
+	if len(cards) == 0 {
+		return
+	}
+	fmt.Fprintf(b, `<section data-section="%s"><h2>%s（%d）</h2>`, html.EscapeString(sectionKey), html.EscapeString(heading), len(cards))
+	for _, c := range cards {
+		selClass := ""
+		if c.TaskID == selectedTaskID {
+			selClass = " selected"
+		}
+		badgeClass := "badge"
+		switch c.DisplayPhase {
+		case KanbanPhaseCancelling, KanbanPhaseSteeringInterrupt, KanbanPhaseNeedsVerification, KanbanPhaseWaitingJudge:
+			badgeClass = "badge warn"
+		case KanbanPhaseBlocked, KanbanPhaseFailed, KanbanPhaseCancelled:
+			badgeClass = "badge danger"
+		}
+
+		fmt.Fprintf(b, `<article class="card%s" data-task-id="%s" data-task-version="%d" data-phase="%s" data-controller="%s" data-control-version="%d">`,
+			selClass,
+			html.EscapeString(c.TaskID),
+			c.Version,
+			html.EscapeString(string(c.DisplayPhase)),
+			html.EscapeString(c.Controller),
+			c.ControlVersion,
+		)
+		fmt.Fprintf(b, `<div class="row"><strong>%s</strong><span class="%s">%s</span></div>`,
+			html.EscapeString(c.Title),
+			badgeClass,
+			html.EscapeString(c.StatusLabelZH),
+		)
+
+		var metaParts []string
+		metaParts = append(metaParts, "ID: "+c.TaskID)
+		metaParts = append(metaParts, fmt.Sprintf("v%d", c.Version))
+		if c.Kind == model.TaskKindExternalWorkflow && c.ExternalDisplayRef != "" {
+			extInfo := "外部 " + c.ExternalDisplayRef
+			if c.ExternalRef != nil && c.ExternalRef.Offline {
+				extInfo += "（离线 · 保留最后核对事实）"
+			}
+			metaParts = append(metaParts, extInfo)
+		} else {
+			if c.Controller != "" {
+				ctrlInfo := "控制者: " + c.Controller
+				if c.TakenOver {
+					ctrlInfo += " [已接管]"
+				}
+				metaParts = append(metaParts, fmt.Sprintf("%s (ctrl v%d)", ctrlInfo, c.ControlVersion))
+			}
+			if c.ActiveSegmentID != "" {
+				metaParts = append(metaParts, "段: "+c.ActiveSegmentID)
+			}
+		}
+		if c.Harness != "" || c.Model != "" {
+			metaParts = append(metaParts, fmt.Sprintf("底座: %s/%s", c.Harness, c.Model))
+		}
+		if c.AttemptCount > 0 || c.ActiveAttemptID != "" {
+			metaParts = append(metaParts, fmt.Sprintf("尝试 #%d (%s, 重试 %d 次)", maxIntKanban(c.AttemptCount, len(c.Attempts)), c.ActiveAttemptID, c.CumulativeRetries))
+		}
+		if c.WorktreePath != "" {
+			metaParts = append(metaParts, "副本: "+c.WorktreePath)
+		}
+		fmt.Fprintf(b, `<div class="meta">%s</div>`, html.EscapeString(strings.Join(metaParts, " · ")))
+
+		if c.Evidence != "" || c.ProgressNote != "" || c.HandoffRef != "" {
+			var evParts []string
+			if c.ProgressNote != "" {
+				evParts = append(evParts, "进展: "+c.ProgressNote)
+			}
+			if c.Evidence != "" {
+				evParts = append(evParts, "证据: "+c.Evidence)
+			}
+			if c.HandoffRef != "" {
+				evParts = append(evParts, "交接: "+c.HandoffRef)
+			}
+			fmt.Fprintf(b, `<div class="meta">%s</div>`, html.EscapeString(strings.Join(evParts, " · ")))
+		}
+
+		if c.ConfirmPending {
+			b.WriteString(`<div class="reason">正在等待取消确认，未收到明确结果前不显示已取消。</div>`)
+		} else if c.SteeringInterrupt {
+			b.WriteString(`<div class="reason">打断转向中（仅中止当前在途轮次，原任务段保持活跃未封存）。</div>`)
+		} else if c.NeedsVerification || c.VerificationReason != "" || c.WaitingReason != "" || c.FailureReason != "" {
+			reason := firstNonEmptyKanban(c.VerificationReason, c.WaitingReason, c.FailureReason)
+			fmt.Fprintf(b, `<div class="reason">原因：%s</div>`, html.EscapeString(reason))
+		}
+
+		staleTotal := len(c.StaleReceipts) + len(c.LocalStaleReceipts)
+		if staleTotal > 0 {
+			fmt.Fprintf(b, `<div class="meta">已拒绝过期回执：%d 条（只读审计）</div>`, staleTotal)
+		}
+
+		allActions := append(append([]string{"select"}, c.AvailableActions...), c.SegmentActions...)
+		if cardNeedsTextInput(allActions) {
+			fmt.Fprintf(b, `<input type="text" class="kb-input" data-kanban-input="%s" placeholder="输入引导内容、直接留言或进展说明…">`, html.EscapeString(c.TaskID))
+		}
+		if len(allActions) > 0 {
+			b.WriteString(`<div class="actions">`)
+			for _, act := range allActions {
+				fmt.Fprintf(b, `<button type="button" class="act" data-kanban-action="%s" data-task-id="%s" data-task-version="%d" data-control-version="%d">%s</button>`,
+					html.EscapeString(act),
+					html.EscapeString(c.TaskID),
+					c.Version,
+					c.ControlVersion,
+					html.EscapeString(kanbanActionLabelZH(act)),
+				)
+			}
+			b.WriteString(`</div>`)
+		}
+		b.WriteString(`</article>`)
+	}
+	b.WriteString(`</section>`)
+}
+
+// KanbanCardSummary builds a concise, secret-free single-line text representation
+// of a KanbanCard for degraded native fallback or accessibility display (V2-44).
+func KanbanCardSummary(c KanbanCard) string {
+	var parts []string
+	parts = append(parts, fmt.Sprintf("[%s] %s (%s, v%d)", c.TaskID, c.Title, c.StatusLabelZH, c.Version))
+	if c.ExternalDisplayRef != "" {
+		parts = append(parts, "外部="+c.ExternalDisplayRef)
+	}
+	if c.Controller != "" {
+		parts = append(parts, fmt.Sprintf("控制者=%s(v%d)", c.Controller, c.ControlVersion))
+	}
+	if c.ActiveSegmentID != "" {
+		parts = append(parts, "段="+c.ActiveSegmentID)
+	}
+	if c.AttemptCount > 0 {
+		parts = append(parts, fmt.Sprintf("尝试=%d", c.AttemptCount))
+	}
+	return strings.Join(parts, " · ")
+}
+
+func kanbanActionLabelZH(action string) string {
+	switch action {
+	case "select":
+		return "选中卡片"
+	case "inspect":
+		return "查看详情"
+	case "cancel":
+		return "取消任务"
+	case "verify":
+		return "核对结果"
+	case "refresh":
+		return "刷新状态"
+	case "retry":
+		return "原组合重试"
+	case "takeover":
+		return "跨底座接手"
+	case "report":
+		return "汇报进展"
+	case "complete":
+		return "确认完成"
+	case "view_segment":
+		return "查看分叉段"
+	case "takeover_segment":
+		return "接管分叉段"
+	case "release_segment":
+		return "交还控制权"
+	case "master_message":
+		return "直接留言"
+	case "steer_soft":
+		return "软插话引导"
+	case "steer_interrupt":
+		return "打断转向"
+	case "pause_segment":
+		return "暂停分叉段"
+	case "resume_segment":
+		return "恢复分叉段"
+	default:
+		return action
+	}
+}
+
+func cardNeedsTextInput(actions []string) bool {
+	for _, act := range actions {
+		switch act {
+		case "steer_soft", "steer_interrupt", "master_message", "report":
+			return true
+		}
+	}
+	return false
+}
+
+func maxIntKanban(a, b int) int {
+	if a >= b {
+		return a
+	}
+	return b
+}

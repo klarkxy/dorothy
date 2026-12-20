@@ -197,12 +197,22 @@ func BuiltinSystemAppSpecs() []SystemAppSpec {
 				model.ActionStatusGet,
 				model.ActionTaskList,
 				model.ActionTaskGet,
+				model.ActionTaskAttempts,
 				model.ActionTaskCreate,
 				model.ActionTaskUpdate,
+				model.ActionTaskReport,
 				model.ActionTaskComplete,
 				model.ActionTaskCancel,
+				model.ActionTaskRetry,
+				model.ActionTaskTakeover,
+				model.ActionTaskVerify,
 				model.ActionWorkspaceList,
 				model.ActionBranchList,
+				model.ActionSegmentList,
+				model.ActionSegmentRead,
+				model.ActionSegmentSteer,
+				model.ActionSegmentPause,
+				model.ActionSegmentResume,
 			},
 			ViewActions: map[ViewAction]bool{
 				ViewActionReadSnapshot: true,
@@ -493,18 +503,18 @@ type SystemWebViewMessage struct {
 // SystemWebViewReply is the sanitized JSON response envelope returned to the
 // calling system WebView page after host verification and Core execution.
 type SystemWebViewReply struct {
-	OK          bool                      `json:"ok"`
-	Kind        string                    `json:"kind"`
-	Action      model.ActionName          `json:"action,omitempty"`
-	Source      string                    `json:"source,omitempty"`
-	Changed     bool                      `json:"changed,omitempty"`
-	Effective   string                    `json:"effective,omitempty"`
-	EventClass  UIEventClass              `json:"event_class,omitempty"`
-	WokeAgent   bool                      `json:"woke_agent"`
-	Error       string                    `json:"error,omitempty"`
-	Conflict    *DraftConflict            `json:"conflict,omitempty"`
-	Provenance  *AgreementProvenanceCheck `json:"provenance,omitempty"`
-	Data        any                       `json:"data,omitempty"`
+	OK         bool                      `json:"ok"`
+	Kind       string                    `json:"kind"`
+	Action     model.ActionName          `json:"action,omitempty"`
+	Source     string                    `json:"source,omitempty"`
+	Changed    bool                      `json:"changed,omitempty"`
+	Effective  string                    `json:"effective,omitempty"`
+	EventClass UIEventClass              `json:"event_class,omitempty"`
+	WokeAgent  bool                      `json:"woke_agent"`
+	Error      string                    `json:"error,omitempty"`
+	Conflict   *DraftConflict            `json:"conflict,omitempty"`
+	Provenance *AgreementProvenanceCheck `json:"provenance,omitempty"`
+	Data       any                       `json:"data,omitempty"`
 }
 
 // SystemAppProjection bundles sanitized live domain projections used to render
@@ -533,23 +543,23 @@ type SystemAppProjection struct {
 // MinimalRecoveryStatus is the model-free diagnostic snapshot shown by the
 // native recovery entry whenever WebView is unavailable (V2-44, operations.md §4).
 type MinimalRecoveryStatus struct {
-	WebViewAvailable  bool                       `json:"webview_available"`
-	UnavailableReason string                     `json:"unavailable_reason"`
-	CoreReachable     bool                       `json:"core_reachable"`
-	ModelRequired     bool                       `json:"model_required"` // always false
-	ConfigVersion     int64                      `json:"config_version"`
-	SavedHarness      model.HarnessKind          `json:"saved_harness"`
-	SavedModel        string                     `json:"saved_model,omitempty"`
-	ActualHarness     model.HarnessKind          `json:"actual_harness,omitempty"`
-	ActualModel       string                     `json:"actual_model,omitempty"`
-	WaitingReason     string                     `json:"waiting_reason,omitempty"`
-	ActiveReminders   int                        `json:"active_reminders"`
-	PendingQueue      int                        `json:"pending_queue"`
-	RollbackVersions  []int64                    `json:"rollback_versions,omitempty"`
-	CLICommands       []string                   `json:"cli_commands"`
-	LastError         string                     `json:"last_error,omitempty"`
-	SecretsConfigured []model.SecretStatusView   `json:"secrets_configured,omitempty"`
-	UpdatedAt         time.Time                  `json:"updated_at"`
+	WebViewAvailable  bool                     `json:"webview_available"`
+	UnavailableReason string                   `json:"unavailable_reason"`
+	CoreReachable     bool                     `json:"core_reachable"`
+	ModelRequired     bool                     `json:"model_required"` // always false
+	ConfigVersion     int64                    `json:"config_version"`
+	SavedHarness      model.HarnessKind        `json:"saved_harness"`
+	SavedModel        string                   `json:"saved_model,omitempty"`
+	ActualHarness     model.HarnessKind        `json:"actual_harness,omitempty"`
+	ActualModel       string                   `json:"actual_model,omitempty"`
+	WaitingReason     string                   `json:"waiting_reason,omitempty"`
+	ActiveReminders   int                      `json:"active_reminders"`
+	PendingQueue      int                      `json:"pending_queue"`
+	RollbackVersions  []int64                  `json:"rollback_versions,omitempty"`
+	CLICommands       []string                 `json:"cli_commands"`
+	LastError         string                   `json:"last_error,omitempty"`
+	SecretsConfigured []model.SecretStatusView `json:"secrets_configured,omitempty"`
+	UpdatedAt         time.Time                `json:"updated_at"`
 }
 
 type activeViewGrant struct {
@@ -573,19 +583,19 @@ type activeViewGrant struct {
 //   - Zero external Bridge / MCP / App Context overhead for Settings (V2-21).
 //   - Echo deduplication (V2-15, V2-42) and draft preservation on version conflict (V2-09).
 type SystemAppHost struct {
-	mu          sync.Mutex
-	sidebar     *SidebarManager
-	bridge      CoreBridge
-	grants      map[string]*activeViewGrant // keyed by viewID
-	conflicts   map[string]DraftConflict    // keyed by appID + ":" + objectID
+	mu             sync.Mutex
+	sidebar        *SidebarManager
+	bridge         CoreBridge
+	grants         map[string]*activeViewGrant // keyed by viewID
+	conflicts      map[string]DraftConflict    // keyed by appID + ":" + objectID
 	seenOps        map[string]struct{}
 	seenOpOrder    []string
 	lastCfgVer     int64
 	lastInstanceID string
 	lastSeq        uint64
 	metrics        SystemAppMetrics
-	auditLog    []SystemAppAuditEntry
-	nowFn       func() time.Time
+	auditLog       []SystemAppAuditEntry
+	nowFn          func() time.Time
 }
 
 // NewSystemAppHost creates a SystemAppHost bound to sidebar and bridge, and
@@ -728,11 +738,17 @@ func (h *SystemAppHost) RecordLocalEdit(appID, draft string, scrollY float64) er
 }
 
 func (h *SystemAppHost) ensureViewGrant(spec SystemAppSpec, binding ViewBinding) (model.CallerIdentity, error) {
+	id, _, err := h.ensureViewGrantWithToken(spec, binding)
+	return id, err
+}
+
+func (h *SystemAppHost) ensureViewGrantWithToken(spec SystemAppSpec, binding ViewBinding) (model.CallerIdentity, string, error) {
 	h.mu.Lock()
 	if existing, ok := h.grants[binding.ViewID]; ok && existing != nil && existing.navEpoch == binding.NavEpoch && existing.appID == spec.AppID {
 		id := existing.identity
+		tok := existing.token
 		h.mu.Unlock()
-		return id, nil
+		return id, tok, nil
 	}
 	old := h.grants[binding.ViewID]
 	delete(h.grants, binding.ViewID)
@@ -748,11 +764,11 @@ func (h *SystemAppHost) ensureViewGrant(spec SystemAppSpec, binding ViewBinding)
 	viewLabel := spec.AppID + "/" + binding.ViewID
 	gb, ok := bridge.(SystemViewGrantBridge)
 	if !ok || gb == nil {
-		return model.CallerIdentity{}, fmt.Errorf("%w: bridge does not support server-side view grants", ErrSystemActionUnavailable)
+		return model.CallerIdentity{}, "", fmt.Errorf("%w: bridge does not support server-side view grants", ErrSystemActionUnavailable)
 	}
 	ident, tok, err := gb.IssueSystemViewGrant(viewLabel, "", spec.AllowedCoreActions, nil)
 	if err != nil {
-		return model.CallerIdentity{}, err
+		return model.CallerIdentity{}, "", err
 	}
 
 	// Verify the view is still live at the exact same epoch and handle concurrent
@@ -760,16 +776,18 @@ func (h *SystemAppHost) ensureViewGrant(spec SystemAppSpec, binding ViewBinding)
 	liveBinding, stillExists := h.sidebar.BindingForViewID(binding.ViewID)
 	if !stillExists || liveBinding.Revoked || liveBinding.NavEpoch != binding.NavEpoch {
 		gb.RevokeSystemViewGrant(tok)
-		return model.CallerIdentity{}, ErrViewChannelRevoked
+		return model.CallerIdentity{}, "", ErrViewChannelRevoked
 	}
 
 	var toRevoke string
+	finalTok := tok
 	h.mu.Lock()
 	if cur, exists := h.grants[binding.ViewID]; exists && cur != nil {
 		if cur.navEpoch == binding.NavEpoch && cur.appID == spec.AppID {
 			// Another concurrent goroutine already installed a grant for this epoch;
 			// reuse it and revoke our redundant token outside the lock.
 			ident = cur.identity
+			finalTok = cur.token
 			toRevoke = tok
 		} else {
 			toRevoke = cur.token
@@ -794,7 +812,7 @@ func (h *SystemAppHost) ensureViewGrant(spec SystemAppSpec, binding ViewBinding)
 	if toRevoke != "" {
 		gb.RevokeSystemViewGrant(toRevoke)
 	}
-	return ident, nil
+	return ident, finalTok, nil
 }
 
 func (h *SystemAppHost) invalidateViewGrant(viewID, grantID string) {

@@ -160,8 +160,9 @@ type State struct {
 	// Window controls for frameless header
 	windowControls *WindowControls
 
-	// Side App WebView container & navigation shell (P2-14 / P2-15 / P2-17)
+	// Side App WebView container & navigation shell (P2-14 / P2-15 / P2-16 / P2-17)
 	sidebar                  *SidebarManager
+	kanban                   *KanbanApp
 	systemApps               *SystemAppHost
 	lastConfigChange         *model.ConfigChangeMeta
 	reflexRules              []model.ReflexRule
@@ -212,10 +213,22 @@ func NewState(bridge CoreBridge) *State {
 		},
 		nowFn: time.Now,
 	}
+	if kb, err := NewKanbanApp(KanbanAppOptions{
+		AppID:   KanbanAppID,
+		Sidebar: st.sidebar,
+		State:   st,
+		Gateway: detectKanbanGateway(bridge),
+		Now:     st.now,
+	}); err == nil {
+		st.kanban = kb
+	}
 	if bridge != nil {
 		st.Hydrate(bridge.Snapshot())
 	}
 	sb.SetSystemHTMLRenderer(func(appID string, proj ViewSnapshotProjection, boot *SystemViewBootstrap, dark bool) string {
+		if kb := st.Kanban(); kb != nil && appID == kb.AppID() {
+			return kb.renderFromBootstrap(boot, dark)
+		}
 		sysProj := st.BuildSystemAppProjection()
 		sysProj.Base = proj
 		sysProj.ViewBootstrap = boot
@@ -248,6 +261,30 @@ func (s *State) Sidebar() *SidebarManager {
 	return s.sidebar
 }
 
+// Kanban returns the built-in P2-16 Kanban system WebView App bound to this State.
+func (s *State) Kanban() *KanbanApp {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.kanban
+}
+
+// SetKanbanGateway wires or replaces the Core action gateway used by the
+// built-in Kanban system WebView App (for in-process or custom Core hosts).
+func (s *State) SetKanbanGateway(gw KanbanCoreGateway) {
+	s.mu.Lock()
+	kb := s.kanban
+	s.mu.Unlock()
+	if kb != nil {
+		kb.SetGateway(gw)
+	}
+}
+
+func (s *State) setKanbanApp(kb *KanbanApp) {
+	s.mu.Lock()
+	s.kanban = kb
+	s.mu.Unlock()
+}
+
 // SystemApps returns the built-in system WebView App host coordinating Settings,
 // Memory, Schedule, and Board on top of Core's shared ActionBridge (P2-15).
 func (s *State) SystemApps() *SystemAppHost {
@@ -275,8 +312,24 @@ func (s *State) OpenSystemApp(appID string) (*SideAppSnapshot, error) {
 	if s.systemApps == nil {
 		s.systemApps = NewSystemAppHost(s.sidebar, s.bridge)
 	}
+	sb := s.sidebar
 	sysApps := s.systemApps
+	kb := s.kanban
 	s.mu.Unlock()
+	if kb != nil && strings.TrimSpace(appID) == kb.AppID() {
+		snap, err := kb.Open(context.Background(), dark)
+		if err != nil {
+			return nil, err
+		}
+		if snap != nil && snap.Status != ViewStatusDegraded && snap.ViewID != "" {
+			if spec, ok := LookupSystemAppSpec(appID); ok {
+				if b, okB := sb.BindingFor(spec.AppID); okB && !b.Revoked {
+					_, _ = sysApps.ensureViewGrant(spec, b)
+				}
+			}
+		}
+		return snap, nil
+	}
 	return sysApps.OpenSystemApp(appID, proj, dark)
 }
 
@@ -464,7 +517,23 @@ func (s *State) OpenSideApp(appID string) (*SideAppSnapshot, error) {
 		sb = NewSidebarManager(UnavailableWebViewBackend{})
 		s.sidebar = sb
 	}
+	sysApps := s.systemApps
+	kb := s.kanban
 	s.mu.Unlock()
+	if kb != nil && strings.TrimSpace(appID) == kb.AppID() {
+		snap, err := kb.Open(context.Background(), dark)
+		if err != nil {
+			return nil, err
+		}
+		if sysApps != nil && snap != nil && snap.Status != ViewStatusDegraded && snap.ViewID != "" {
+			if spec, ok := LookupSystemAppSpec(appID); ok {
+				if b, okB := sb.BindingFor(spec.AppID); okB && !b.Revoked {
+					_, _ = sysApps.ensureViewGrant(spec, b)
+				}
+			}
+		}
+		return snap, nil
+	}
 	return sb.OpenApp(appID, proj, dark)
 }
 
@@ -474,7 +543,11 @@ func (s *State) RefreshSideApp(appID string) (*SideAppSnapshot, error) {
 	proj := s.sanitizedViewProjectionLocked()
 	dark := strings.EqualFold(strings.TrimSpace(s.config.Theme), "dark")
 	sb := s.sidebar
+	kb := s.kanban
 	s.mu.Unlock()
+	if kb != nil && strings.TrimSpace(appID) == kb.AppID() {
+		return kb.Refresh(context.Background(), dark)
+	}
 	if sb == nil {
 		return nil, ErrViewNotFound
 	}
@@ -520,15 +593,20 @@ func (s *State) SetWindowControls(ctrl *WindowControls) {
 func (s *State) Hydrate(snap model.StateSnapshot) {
 	var syncHost *MCPAppHost
 	var syncApp MCPAppHostAppearance
+	var syncKanban *KanbanApp
 	s.mu.Lock()
 	s.applySnapshotLocked(snap)
 	if s.mcpApps != nil {
 		syncHost = s.mcpApps
 		syncApp = s.currentAppearanceLocked(s.lastSystemDark)
 	}
+	syncKanban = s.kanban
 	s.mu.Unlock()
 	if syncHost != nil {
 		syncHost.SyncAppearance(syncApp)
+	}
+	if syncKanban != nil {
+		syncKanban.SyncFromSnapshot(snap)
 	}
 }
 
@@ -775,8 +853,9 @@ func (s *State) upsertStreamingToolLocked(turn model.TurnEvent, ts time.Time) {
 func (s *State) ApplyEvent(ev model.Event) bool {
 	var syncHost *MCPAppHost
 	var syncApp MCPAppHostAppearance
+	var syncKanban *KanbanApp
 	s.mu.Lock()
-	needsHydrate, sysApps := s.applyEventLocked(ev, &syncHost, &syncApp)
+	needsHydrate, sysApps := s.applyEventLocked(ev, &syncHost, &syncApp, &syncKanban)
 	sb := s.sidebar
 	proj := s.sanitizedViewProjectionLocked()
 	dark := strings.EqualFold(strings.TrimSpace(s.config.Theme), "dark")
@@ -784,16 +863,38 @@ func (s *State) ApplyEvent(ev model.Event) bool {
 	if syncHost != nil {
 		syncHost.SyncAppearance(syncApp)
 	}
+	if syncKanban != nil {
+		if ev.Kind == model.EventSnapshot && ev.Snapshot != nil {
+			syncKanban.SyncFromSnapshot(*ev.Snapshot)
+		} else {
+			syncKanban.ApplyEvent(ev)
+		}
+	}
 	if sysApps != nil {
 		out := sysApps.HandleCoreEvent(ev)
 		if !out.EchoSkipped && len(out.ViewsRefreshed) > 0 && sb != nil {
-			sb.RefreshOpenSystemViews(out.ViewsRefreshed, proj, dark)
+			// Always exclude SystemAppBoardID from SystemAppHost's RefreshOpenSystemViews
+			// so live ChannelToken from SystemViewBootstrap is never injected into Kanban JS
+			// and board updates stay single-source via KanbanApp.
+			kanbanID := SystemAppBoardID
+			if syncKanban != nil {
+				kanbanID = syncKanban.AppID()
+			}
+			filtered := make([]string, 0, len(out.ViewsRefreshed))
+			for _, id := range out.ViewsRefreshed {
+				if id != SystemAppBoardID && id != kanbanID {
+					filtered = append(filtered, id)
+				}
+			}
+			if len(filtered) > 0 {
+				sb.RefreshOpenSystemViews(filtered, proj, dark)
+			}
 		}
 	}
 	return needsHydrate
 }
 
-func (s *State) applyEventLocked(ev model.Event, syncHost **MCPAppHost, syncApp *MCPAppHostAppearance) (bool, *SystemAppHost) {
+func (s *State) applyEventLocked(ev model.Event, syncHost **MCPAppHost, syncApp *MCPAppHostAppearance, syncKanban **KanbanApp) (bool, *SystemAppHost) {
 	if ev.Kind != model.EventSnapshot && ev.Seq > 0 {
 		if ev.InstanceID == "" || s.instanceID == "" || ev.InstanceID == s.instanceID {
 			if ev.Seq <= s.lastEventSeq {
@@ -814,6 +915,7 @@ func (s *State) applyEventLocked(ev model.Event, syncHost **MCPAppHost, syncApp 
 				*syncHost = s.mcpApps
 				*syncApp = s.currentAppearanceLocked(s.lastSystemDark)
 			}
+			*syncKanban = s.kanban
 		} else {
 			return true, s.systemApps
 		}
@@ -824,6 +926,9 @@ func (s *State) applyEventLocked(ev model.Event, syncHost **MCPAppHost, syncApp 
 			s.upsertMessageLocked(msg)
 			if msg.Speaker == model.SpeakerDot {
 				s.clearStreamingStateLocked()
+				if msg.SegmentID != "" {
+					*syncKanban = s.kanban
+				}
 			}
 			if msg.Speaker == model.SpeakerMaster {
 				s.dismissedWelcome = true
@@ -975,6 +1080,7 @@ func (s *State) applyEventLocked(ev model.Event, syncHost **MCPAppHost, syncApp 
 			if bc.BranchRef == activeBranch {
 				s.segment.SegmentID = bc.NewSegmentID
 			}
+			*syncKanban = s.kanban
 		}
 
 	case model.EventWorkspaceChanged:
@@ -985,6 +1091,12 @@ func (s *State) applyEventLocked(ev model.Event, syncHost **MCPAppHost, syncApp 
 	case model.EventTaskChanged:
 		if ev.Task != nil {
 			s.upsertTaskLocked(*ev.Task)
+			*syncKanban = s.kanban
+		}
+
+	case model.EventSegmentChanged, model.EventSegmentControlChanged, model.EventSegmentSteered:
+		if ev.Segment != nil {
+			*syncKanban = s.kanban
 		}
 
 	case model.EventNotificationPending:
@@ -1585,22 +1697,166 @@ func (s *State) Attachments() []ComposerAttachment {
 	return out
 }
 
-// SubmitComposerDraft submits the current composer draft (and any staged attachments
-// or side-view quotes) through the single master CmdSendMessage path (V2-25).
-func (s *State) SubmitComposerDraft(text string) (model.Command, bool, error) {
-	s.mu.Lock()
-	cmd, ok := s.takeMessageLocked(text)
-	bridge := s.bridge
-	s.mu.Unlock()
-	if !ok {
-		return model.Command{}, false, nil
+type desktopComposerPlan struct {
+	cmd          model.Command
+	hasCmd       bool
+	directCancel bool
+	kanban       *KanbanApp
+	frozenRef    *KanbanTaskRef
+	cancelReason string
+}
+
+func isKanbanDirectCancelIntent(text string) bool {
+	trimmed := strings.TrimSpace(text)
+	if trimmed == "" {
+		return false
 	}
-	if bridge != nil {
-		if err := bridge.Send(cmd); err != nil {
-			return cmd, false, err
+	// Questions (e.g. "取消这个任务？", "cancel this task?") must never trigger direct cancellation.
+	if strings.HasSuffix(trimmed, "?") || strings.HasSuffix(trimmed, "？") {
+		return false
+	}
+	norm := strings.ToLower(strings.TrimRight(trimmed, "。.!！"))
+	switch norm {
+	case "/cancel",
+		"取消", "取消任务", "取消这个任务", "取消当前任务", "取消选中任务", "取消该任务", "取消它",
+		"停止这个任务", "停止当前任务", "终止这个任务", "终止当前任务",
+		"cancel", "cancel task", "cancel this task", "cancel selected task", "cancel current task", "cancel it":
+		return true
+	}
+	return false
+}
+
+// prepareDesktopSubmit freezes any active Kanban card selection at submit time
+// (V2-20, V2-23) and routes explicit cancellation of the selected Kanban task
+// onto Core's immediate control path (V2-16) instead of queueing behind a busy
+// model turn. Must be called without holding s.mu.
+func (s *State) prepareDesktopSubmit(text string) desktopComposerPlan {
+	trimmed := strings.TrimSpace(text)
+
+	s.mu.Lock()
+	if s.activeOverlay != OverlayNone {
+		s.mu.Unlock()
+		return desktopComposerPlan{}
+	}
+	kb := s.kanban
+	sb := s.sidebar
+	hasAttachments := len(s.attachments) > 0
+	reqID := fmt.Sprintf("desktop-submit-%d", s.now().UnixNano())
+	s.mu.Unlock()
+
+	var (
+		kanbanRefTag string
+		frozenCancel *KanbanTaskRef
+	)
+	if kb != nil && sb != nil && trimmed != "" {
+		sbSnap := sb.Snapshot()
+		if sbSnap.ActiveAppID == kb.AppID() && kb.SelectedTaskID() != "" {
+			if !hasAttachments && sbSnap.PendingDraftQuote == nil && isKanbanDirectCancelIntent(trimmed) {
+				if ref, err := kb.FreezeSelectedTaskRef(reqID); err == nil && ref != nil {
+					frozenCancel = ref
+				}
+			} else if sbSnap.PendingDraftQuote == nil {
+				if ref, err := kb.FreezeSelectedTaskRef(reqID); err == nil && ref != nil {
+					if qCtx, qErr := kb.ResolveQueryRef(ref.RequestID); qErr == nil && qCtx.Ref != nil {
+						kanbanRefTag = qCtx.Ref.LightweightSummary()
+					}
+					kb.ReleaseQueryRef(ref.RequestID)
+				}
+			}
 		}
 	}
-	return cmd, true, nil
+
+	if frozenCancel != nil {
+		s.mu.Lock()
+		if s.activeOverlay != OverlayNone {
+			s.mu.Unlock()
+			kb.ReleaseQueryRef(frozenCancel.RequestID)
+			return desktopComposerPlan{}
+		}
+		s.chatInput = ""
+		s.dismissedWelcome = true
+		s.mu.Unlock()
+		return desktopComposerPlan{
+			directCancel: true,
+			kanban:       kb,
+			frozenRef:    frozenCancel,
+			cancelReason: trimmed,
+		}
+	}
+
+	s.mu.Lock()
+	cmd, ok := s.takeMessageLocked(text)
+	s.mu.Unlock()
+	if !ok {
+		return desktopComposerPlan{}
+	}
+	if kanbanRefTag != "" {
+		if strings.TrimSpace(cmd.Text) != "" {
+			cmd.Text = kanbanRefTag + "\n\n" + cmd.Text
+		} else {
+			cmd.Text = kanbanRefTag
+		}
+	}
+	return desktopComposerPlan{
+		cmd:    cmd,
+		hasCmd: true,
+	}
+}
+
+func (s *State) executeDesktopSubmit(text string, asyncCancel bool) bool {
+	plan := s.prepareDesktopSubmit(text)
+	if plan.directCancel && plan.kanban != nil && plan.frozenRef != nil {
+		runCancel := func() {
+			defer plan.kanban.ReleaseQueryRef(plan.frozenRef.RequestID)
+			if _, err := plan.kanban.CancelTaskFromChat(context.Background(), plan.frozenRef, plan.cancelReason); err != nil {
+				s.mu.Lock()
+				s.errorBanner = err.Error()
+				ctrl := s.windowControls
+				s.mu.Unlock()
+				if ctrl != nil && ctrl.Invalidate != nil {
+					ctrl.Invalidate()
+				}
+			}
+		}
+		if asyncCancel {
+			go runCancel()
+		} else {
+			runCancel()
+		}
+		return true
+	}
+	if plan.hasCmd {
+		s.sendCommands([]model.Command{plan.cmd})
+		return true
+	}
+	return false
+}
+
+// SubmitComposerDraft submits the current composer draft (and any staged attachments,
+// side-view quotes, or active Kanban selected-card reference) through the desktop
+// submission path. Direct cancellation of a selected Kanban task executes immediately
+// on Core's managed control path without queueing behind a busy model turn (V2-16, V2-20, V2-23).
+func (s *State) SubmitComposerDraft(text string) (model.Command, bool, error) {
+	plan := s.prepareDesktopSubmit(text)
+	if plan.directCancel && plan.kanban != nil && plan.frozenRef != nil {
+		defer plan.kanban.ReleaseQueryRef(plan.frozenRef.RequestID)
+		if _, err := plan.kanban.CancelTaskFromChat(context.Background(), plan.frozenRef, plan.cancelReason); err != nil {
+			return model.Command{}, true, err
+		}
+		return model.Command{}, true, nil
+	}
+	if !plan.hasCmd {
+		return model.Command{}, false, nil
+	}
+	s.mu.Lock()
+	bridge := s.bridge
+	s.mu.Unlock()
+	if bridge != nil {
+		if err := bridge.Send(plan.cmd); err != nil {
+			return plan.cmd, false, err
+		}
+	}
+	return plan.cmd, true, nil
 }
 
 func (s *State) removeAttachmentLocked(path string) {
