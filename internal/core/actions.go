@@ -1652,6 +1652,25 @@ func (e *Engine) executeAuthorizedAction(
 		model.ActionAppEvent:
 		return e.executeCapabilityAction(ctx, caller, req, targetID, targetWS)
 
+	case model.ActionWorkflowPlan,
+		model.ActionWorkflowGet,
+		model.ActionWorkflowInspect,
+		model.ActionWorkflowDispatch,
+		model.ActionWorkflowArtifactSubmit,
+		model.ActionWorkflowAcceptanceUpdate,
+		model.ActionWorkflowReviewStart,
+		model.ActionWorkflowReviewVerdict,
+		model.ActionWorkflowRework,
+		model.ActionWorkflowAccept,
+		model.ActionWorkflowDisconnect,
+		model.ActionWorkflowVerify,
+		model.ActionWorkflowTakeover,
+		model.ActionWorkflowMasterTakeover,
+		model.ActionWorkflowMasterPrompt,
+		model.ActionWorkflowMasterRelease,
+		model.ActionWorkflowCancel:
+		return e.executeWorkflowAction(ctx, caller, req, targetID, targetWS)
+
 	default:
 		return model.ActionInvokeResponse{}, &ActionExecError{Status: http.StatusBadRequest, Code: "unknown_action", Message: string(req.Action)}
 	}
