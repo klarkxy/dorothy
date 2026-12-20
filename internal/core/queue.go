@@ -219,7 +219,22 @@ func (e *Engine) turnWorkerLoop(ctx context.Context) {
 			if ctx.Err() != nil {
 				return
 			}
-			item, ok, err := e.store.ClaimNextInferenceStrictFIFO(isInferenceQueueItem)
+			canRunBg := e.Concurrency().CanAdmitBackground(e.getConfig().Harness.Kind)
+			deferDream := e.Concurrency().ShouldDeferDream()
+			item, ok, err := e.store.ClaimNextInferenceStrictFIFO(func(it model.QueueItem) bool {
+				if !isInferenceQueueItem(it) {
+					return false
+				}
+				// Never let background-only inference follow-ups or deferred dreams
+				// head-of-line block master foreground messages in turnWorkerLoop (D146, V3-02).
+				if it.Kind == model.QueueReminderFired && !canRunBg {
+					return false
+				}
+				if it.Kind == model.QueueDreamTick && deferDream {
+					return false
+				}
+				return true
+			})
 			if err != nil {
 				e.emitError(fmt.Sprintf("claim inference queue item: %v", err))
 				break
@@ -268,6 +283,10 @@ func (e *Engine) finalizeQueueItem(ctx context.Context, seq uint64, seqErr error
 			// requeue for the new driver without polluting QueueCancelled.
 			_ = e.store.RequeueItem(seq)
 			e.signalTurn()
+		case errors.Is(procErr, errBackgroundSlotDeferred):
+			// Background slot became saturated before dispatch: requeue cleanly without
+			// spinning; ConcurrencyManager.onSlotFreed signals turnWorkerLoop on release.
+			_ = e.store.RequeueItem(seq)
 		case errors.Is(procErr, ErrStaleTurnEpoch):
 			// Harness switched mid-turn after prompt dispatch: do not mark
 			// QueueCancelled (which is reserved for user withdrawal) so the
