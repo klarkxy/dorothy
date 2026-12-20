@@ -71,6 +71,7 @@ const (
 	WaitReasonBackgroundSlotsFull   QueueWaitReasonCode = "background_slots_full"
 	WaitReasonBackgroundDraining    QueueWaitReasonCode = "background_draining"
 	WaitReasonForegroundBusy        QueueWaitReasonCode = "foreground_busy"
+	WaitReasonSegmentBusy           QueueWaitReasonCode = "segment_busy"
 	WaitReasonHarnessConcurrencyCap QueueWaitReasonCode = "harness_concurrency_cap"
 	WaitReasonDreamDeferred         QueueWaitReasonCode = "dream_deferred"
 )
@@ -416,14 +417,15 @@ type queuedTurnEntry struct {
 // interactive capacity, D163 foreground-to-background draining demotion, priority+aging
 // background scheduling, dream deferral, and per-harness concurrency limits (D146, V3-02).
 type ConcurrencyManager struct {
-	mu      sync.Mutex
-	nowFn   func() time.Time
-	cfg     ConcurrencyConfig
-	closed  bool
-	nextSeq uint64
-	active  map[string]*TurnLease
-	queued  []*queuedTurnEntry
-	metrics ConcurrencyMetrics
+	mu          sync.Mutex
+	nowFn       func() time.Time
+	cfg         ConcurrencyConfig
+	closed      bool
+	nextSeq     uint64
+	active      map[string]*TurnLease
+	queued      []*queuedTurnEntry
+	metrics     ConcurrencyMetrics
+	onSlotFreed func()
 }
 
 func newConcurrencyManager(cfg ConcurrencyConfig, nowFn func() time.Time) *ConcurrencyManager {
@@ -451,12 +453,48 @@ func (cm *ConcurrencyManager) Config() ConcurrencyConfig {
 	return NormalizeConcurrencyConfig(cm.cfg)
 }
 
+// SetOnSlotFreed registers a lightweight non-blocking callback invoked (outside cm.mu)
+// whenever a turn lease is released or concurrency capacity increases.
+func (cm *ConcurrencyManager) SetOnSlotFreed(fn func()) {
+	if cm == nil {
+		return
+	}
+	cm.mu.Lock()
+	cm.onSlotFreed = fn
+	cm.mu.Unlock()
+}
+
+// CanAdmitBackground reports whether a background turn targeting harness can currently
+// be admitted without waiting (used by turnWorkerLoop to avoid head-of-line blocking
+// foreground master turns behind background-only work).
+func (cm *ConcurrencyManager) CanAdmitBackground(harness model.HarnessKind) bool {
+	if cm == nil {
+		return true
+	}
+	cm.mu.Lock()
+	defer cm.mu.Unlock()
+	if cm.closed {
+		return false
+	}
+	admitted, _, _, _, _ := cm.canAdmitLocked(TurnAcquireRequest{
+		Harness:     harness,
+		SlotClass:   TurnSlotBackground,
+		WakeupRole:  model.WakeupRoleNonHuman,
+		EventSource: "reminder",
+	}, cm.now())
+	return admitted
+}
+
 // SetConfig updates the concurrency limits and immediately dispatches any newly eligible queued turns.
 func (cm *ConcurrencyManager) SetConfig(cfg ConcurrencyConfig) {
 	cm.mu.Lock()
 	cm.cfg = NormalizeConcurrencyConfig(cfg)
 	cm.dispatchLocked()
+	cb := cm.onSlotFreed
 	cm.mu.Unlock()
+	if cb != nil {
+		cb()
+	}
 }
 
 // SetHarnessMaxActiveTurns sets or clears (when maxActive <= 0) the per-harness active turn cap
@@ -476,7 +514,11 @@ func (cm *ConcurrencyManager) SetHarnessMaxActiveTurns(harness model.HarnessKind
 		cm.cfg.HarnessMaxActiveTurns[nk] = maxActive
 	}
 	cm.dispatchLocked()
+	cb := cm.onSlotFreed
 	cm.mu.Unlock()
+	if cb != nil {
+		cb()
+	}
 }
 
 // AuthorizeForegroundPreempt enforces D163 / V3-02: ONLY master human input may
@@ -950,9 +992,8 @@ func (cm *ConcurrencyManager) Close() {
 
 func (cm *ConcurrencyManager) releaseLease(lease *TurnLease, reason LeaseReleaseReason) {
 	cm.mu.Lock()
-	defer cm.mu.Unlock()
-
 	if _, exists := cm.active[lease.id]; !exists {
+		cm.mu.Unlock()
 		return
 	}
 	delete(cm.active, lease.id)
@@ -968,8 +1009,14 @@ func (cm *ConcurrencyManager) releaseLease(lease *TurnLease, reason LeaseRelease
 		cm.metrics.ReleasedByProcessExit++
 	}
 	cm.metrics.LastUpdatedAt = cm.now()
+	var cb func()
 	if !cm.closed {
 		cm.dispatchLocked()
+		cb = cm.onSlotFreed
+	}
+	cm.mu.Unlock()
+	if cb != nil {
+		cb()
 	}
 }
 
@@ -1086,6 +1133,18 @@ func (cm *ConcurrencyManager) harnessCapLocked(h model.HarnessKind) int {
 }
 
 func (cm *ConcurrencyManager) canAdmitLocked(req TurnAcquireRequest, now time.Time) (bool, QueueWaitReasonCode, string, []string, []string) {
+	// Dimension 0: At most one active turn lease per concrete SegmentID so a second
+	// concurrent turn on the same segment queues cleanly without wasting a global slot
+	// while blocked on the per-segment turn mutex.
+	if segID := strings.TrimSpace(req.SegmentID); segID != "" {
+		for _, lease := range cm.active {
+			if lease != nil && lease.SegmentID() == segID {
+				detail := fmt.Sprintf("queued: segment %q already has an active turn in flight", segID)
+				return false, WaitReasonSegmentBusy, detail, []string{segID}, []string{"wait", "cancel_queued"}
+			}
+		}
+	}
+
 	// Dimension 1: Per-harness physical concurrency limit applies across ALL classes,
 	// including foreground, so a single-active-turn harness explicitly queues rather than colliding.
 	normH := model.NormalizeHarnessID(string(req.Harness))
@@ -1491,28 +1550,42 @@ func (e *Engine) CancelSegmentQueuedTurns(segmentID string) int {
 }
 
 // NotifySegmentProcessExit records an unexpected ACP subprocess exit for segmentID,
-// closing its dead slot handle (without erasing persisted ACPSessionID) and releasing
-// any active turn leases via sync.Once under ReleaseReasonProcessExit (zero slot leaks).
+// releasing ONLY that segment's currently in-flight turn lease with ReleaseReasonProcessExit
+// BEFORE cancelling its context (preventing cancel-vs-process_exit race and avoiding release
+// of unrelated queued/next-turn leases), while preserving persisted ACPSessionID.
 func (e *Engine) NotifySegmentProcessExit(segmentID string) int {
 	segID := strings.TrimSpace(segmentID)
 	if segID == "" {
 		return 0
 	}
+	var cancel context.CancelFunc
+	var activeLease *TurnLease
 	e.slotsMu.RLock()
 	slot := e.slots[segID]
 	e.slotsMu.RUnlock()
 	if slot != nil {
 		slot.stateMu.Lock()
-		cancel := slot.turnCancel
+		cancel = slot.turnCancel
+		activeLease = slot.activeLease
 		slot.inFlight = false
 		slot.turnPhase = model.TurnPhaseIdle
 		slot.turnCancel = nil
+		slot.activeLease = nil
 		slot.stateMu.Unlock()
-		if cancel != nil {
-			cancel()
-		}
 	}
-	return e.Concurrency().ReleaseSegmentLeases(segID, ReleaseReasonProcessExit)
+	released := 0
+	if activeLease != nil {
+		if !activeLease.Released() {
+			activeLease.Release(ReleaseReasonProcessExit)
+			released = 1
+		}
+	} else {
+		released = e.Concurrency().ReleaseSegmentLeases(segID, ReleaseReasonProcessExit)
+	}
+	if cancel != nil {
+		cancel()
+	}
+	return released
 }
 
 // SegmentTurnSubmitRequest submits a foreground or background segment turn through
@@ -1538,10 +1611,12 @@ type SubmittedSegmentTurn struct {
 	startedCh chan struct{}
 	doneCh    chan struct{}
 	started   atomic.Bool
+	running   atomic.Bool
 
-	mu  sync.Mutex
-	msg model.HistoryMessage
-	err error
+	mu    sync.Mutex
+	lease *TurnLease
+	msg   model.HistoryMessage
+	err   error
 }
 
 // QueueID returns the scheduler queue identifier usable with Engine.CancelQueuedTurn.
@@ -1558,7 +1633,9 @@ func (s *SubmittedSegmentTurn) Started() <-chan struct{} {
 }
 
 // Cancel cancels this turn: if still queued it is removed before launch (zero prompt calls);
-// if already in-flight its execution context and ACP turn are cancelled cleanly.
+// if currently running its execution context and live ACP turn (including after any
+// checkpoint_rotate segment rebind) are cancelled cleanly. Calling Cancel on an already
+// completed handle is a safe no-op and never cancels a newer turn on the same segment.
 func (s *SubmittedSegmentTurn) Cancel() {
 	if s == nil {
 		return
@@ -1569,8 +1646,18 @@ func (s *SubmittedSegmentTurn) Cancel() {
 	if s.cancelFn != nil {
 		s.cancelFn()
 	}
-	if s.started.Load() && s.engine != nil && s.segmentID != "" {
-		_, _ = s.engine.cancelSegmentSlotTurn(s.segmentID)
+	if s.running.Load() && s.engine != nil {
+		s.mu.Lock()
+		targetSeg := s.segmentID
+		if s.lease != nil {
+			if liveSeg := s.lease.SegmentID(); liveSeg != "" {
+				targetSeg = liveSeg
+			}
+		}
+		s.mu.Unlock()
+		if targetSeg != "" && s.running.Load() {
+			_, _ = s.engine.cancelSegmentSlotTurn(targetSeg)
+		}
 	}
 }
 
@@ -1665,10 +1752,12 @@ func (e *Engine) SubmitSegmentTurn(ctx context.Context, req SegmentTurnSubmitReq
 			Priority:    priority,
 			AllowQueue:  true,
 			OnQueued: func(info QueuedTurnInfo) {
-				markRegistered()
 				if req.OnQueued != nil {
 					req.OnQueued(info)
 				}
+				// Signal registration AFTER OnQueued completes so SubmitSegmentTurn
+				// establishes a strict happens-before edge for caller assertions.
+				markRegistered()
 			},
 		}
 
@@ -1696,12 +1785,17 @@ func (e *Engine) SubmitSegmentTurn(ctx context.Context, req SegmentTurnSubmitReq
 			return
 		}
 
+		handle.mu.Lock()
+		handle.lease = lease
+		handle.mu.Unlock()
 		handle.started.Store(true)
+		handle.running.Store(true)
 		close(handle.startedCh)
 
 		turnCtx := withHeldTurnLease(runCtx, lease)
 		msg, runErr := e.ExecuteSegmentTurn(turnCtx, node.SegmentID, req.Prompt)
-		releaseReason = classifyTurnReleaseReason(e, node.SegmentID, runCtx, runErr)
+		handle.running.Store(false)
+		releaseReason = classifyTurnReleaseReason(e, lease.SegmentID(), runCtx, runErr)
 
 		handle.mu.Lock()
 		handle.msg = msg
