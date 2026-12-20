@@ -81,6 +81,8 @@ $exeSuffix = if ($IsWindows -or $env:OS -eq "Windows_NT") { ".exe" } else { "" }
 $dorothyBin = Join-Path $binDir ("dorothy" + $exeSuffix)
 $doroBin = Join-Path $binDir ("doro" + $exeSuffix)
 $serveProc = $null
+$stderrTask = $null
+$stdoutDrainTask = $null
 
 try {
     $buildSw = [System.Diagnostics.Stopwatch]::StartNew()
@@ -92,11 +94,23 @@ try {
     $doroSizeMB = [math]::Round((Get-Item $doroBin).Length / 1MB, 2)
     Write-Host ("    Built binaries in {0} ms: dorothy={1} MB, doro={2} MB" -f $buildSw.ElapsedMilliseconds, $dorothySizeMB, $doroSizeMB)
 
-    # Start standalone Core from completely empty dataDir.
-    $stdoutFile = Join-Path $smokeRoot "serve-stdout.txt"
-    $stderrFile = Join-Path $smokeRoot "serve-stderr.txt"
-    $serveProc = Start-Process -FilePath $doroBin -ArgumentList @("--data-dir", $dataDir, "serve") `
-        -RedirectStandardOutput $stdoutFile -RedirectStandardError $stderrFile -NoNewWindow -PassThru
+    # Start standalone Core from completely empty dataDir using ProcessStartInfo.ArgumentList
+    # so paths containing spaces are preserved verbatim without shell/string splitting.
+    $psi = [System.Diagnostics.ProcessStartInfo]::new($doroBin)
+    $psi.UseShellExecute = $false
+    $psi.RedirectStandardOutput = $true
+    $psi.RedirectStandardError = $true
+    $psi.CreateNoWindow = $true
+    [void]$psi.ArgumentList.Add("--data-dir")
+    [void]$psi.ArgumentList.Add($dataDir)
+    [void]$psi.ArgumentList.Add("serve")
+
+    $serveProc = [System.Diagnostics.Process]::Start($psi)
+    if ($null -eq $serveProc) {
+        throw "Failed to launch standalone Core process: $doroBin"
+    }
+    $stdoutLineTask = $serveProc.StandardOutput.ReadLineAsync()
+    $stderrTask = $serveProc.StandardError.ReadToEndAsync()
 
     $status1 = Wait-CoreStatus -DoroBin $doroBin -DataDir $dataDir -TimeoutSeconds 10
     $instanceID1 = if ($status1.status -and $status1.status.instance_id) { $status1.status.instance_id } else { $status1.instance_id }
@@ -106,22 +120,17 @@ try {
     Write-Host "    Standalone Core ready: instance_id=$instanceID1"
 
     # Extract out-of-band DORO_OWNER_TOKEN from serve stdout.
+    if (-not $stdoutLineTask.Wait(5000)) {
+        throw "Timed out reading DORO_OWNER_TOKEN from doro serve stdout"
+    }
+    $firstLine = [string]$stdoutLineTask.Result
+    $stdoutDrainTask = $serveProc.StandardOutput.ReadToEndAsync()
     $ownerToken = ""
-    $tokenDeadline = (Get-Date).AddSeconds(5)
-    while ((Get-Date) -lt $tokenDeadline -and -not $ownerToken) {
-        if (Test-Path $stdoutFile) {
-            $lines = Get-Content $stdoutFile -ErrorAction SilentlyContinue
-            foreach ($line in $lines) {
-                if ($line -match '^DORO_OWNER_TOKEN=(.+)$') {
-                    $ownerToken = $Matches[1].Trim()
-                    break
-                }
-            }
-        }
-        if (-not $ownerToken) { Start-Sleep -Milliseconds 50 }
+    if ($firstLine -match '^DORO_OWNER_TOKEN=(.+)$') {
+        $ownerToken = $Matches[1].Trim()
     }
     if (-not $ownerToken) {
-        throw "Failed to capture DORO_OWNER_TOKEN from doro serve stdout"
+        throw "Failed to capture DORO_OWNER_TOKEN from doro serve stdout (line: $firstLine)"
     }
 
     # Verify owner token format and confirm secret is NOT present in ipc.json.
@@ -191,14 +200,21 @@ try {
     if (-not $serveProc.WaitForExit(8000)) {
         throw "Standalone Core did not exit cleanly within 8s after doro stop"
     }
+    if ($serveProc.ExitCode -ne 0) {
+        $serveStderr = if ($stderrTask -and $stderrTask.Wait(2000)) { $stderrTask.Result } else { "" }
+        throw "Standalone Core exited with non-zero code $($serveProc.ExitCode) after doro stop. stderr: $serveStderr"
+    }
     if (Test-Path (Join-Path $dataDir "ipc.json")) {
         throw "ipc.json was not removed after clean Core stop"
     }
     Write-Host "    PASS: clean stop removed ipc.json and exited with code $($serveProc.ExitCode)"
 } finally {
-    if ($serveProc -and -not $serveProc.HasExited) {
-        Stop-Process -Id $serveProc.Id -Force -ErrorAction SilentlyContinue
-        $serveProc.WaitForExit(3000) | Out-Null
+    if ($serveProc) {
+        if (-not $serveProc.HasExited) {
+            Stop-Process -Id $serveProc.Id -Force -ErrorAction SilentlyContinue
+            $serveProc.WaitForExit(3000) | Out-Null
+        }
+        $serveProc.Dispose()
     }
     if (-not $KeepArtifacts -and (Test-Path $smokeRoot)) {
         Remove-Item -Recurse -Force $smokeRoot -ErrorAction SilentlyContinue

@@ -146,12 +146,19 @@ doro --data-dir "<data-dir>" task list
 doro --data-dir "<data-dir>" reminder list --all
 doro --data-dir "<data-dir>" reminder triggers --pending-view
 doro --data-dir "<data-dir>" events --limit 50
-
-# 3. 离线视图渲染验证（验证排版与字体，不拉起原生窗口）
-dorothy --data-dir "<data-dir>" --render-tabs "<temp-render-dir>"
 ```
 
-### 4.1 数据目录关键文件说明（`<data-dir>`）
+### 4.1 离线视图渲染排查（非严格只读，需针对已运行 Core 或独立副本）
+
+如需在不拉起原生窗口的情况下验证桌面排版、字体与主题渲染，可执行：
+
+```powershell
+dorothy --data-dir "<running-core-or-isolated-copy>" --render-tabs "<temp-render-dir>"
+```
+
+> **注意**：`--render-tabs` 遵循与桌面相同的 attach-first 启动路径（`connectOrStartCore`）。当目标目录上已有健康 Core 运行时，它仅附着并读取快照；**若目标目录上没有正在运行的 Core，它会尝试通过 `StartLocal` 启动本地 Core 并自动初始化缺失的 `config.json` / `dorothy.db`**。因此排查已停止目录时，请先复制到独立临时目录再执行 `--render-tabs`，勿将其视为严格只读命令。
+
+### 4.2 数据目录关键文件说明（`<data-dir>`）
 
 | 路径 | 用途 | 能否直接分享给外部排查 |
 |---|---|---|
@@ -163,7 +170,7 @@ dorothy --data-dir "<data-dir>" --render-tabs "<temp-render-dir>"
 | `chrome-profile/` | Dorothy 受管 Playwright 独立浏览器资料目录 | **禁止分享**：含受管会话 Cookie |
 | `worktrees/` | Dorothy 受管 Git worktree 并发工作副本 | 排查冲突时仅附脱敏 `git status` / `git diff --stat` |
 
-### 4.2 强制脱敏红线
+### 4.3 强制脱敏红线
 
 - **严禁**在 Issue、日志、截图或聊天中粘贴 `DORO_OWNER_TOKEN`、`ipc.json` 中的 `token`、任何第三方 API Key / 登录 Cookie 或主人真实隐私记忆原文。
 - 提交路径证据时，将本机绝对路径统一替换为 `<data-dir>`、`<repo>` 或 `<temp>`。
