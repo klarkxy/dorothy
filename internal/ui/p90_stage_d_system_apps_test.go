@@ -814,3 +814,178 @@ func TestP90StageD_GeminiReviewRegressions(t *testing.T) {
 		}
 	})
 }
+
+func TestP90StageD_CodexReviewRegressions(t *testing.T) {
+	// 1. In-place #doro-app-root refresh carries updated theme/font CSS vars and
+	//    updates #doro-theme-vars & body[data-theme] while keeping drafts/tab/scroll intact.
+	t.Run("LiveAppearanceUpdateInsideInPlaceDOMRefresh", func(t *testing.T) {
+		lightDoc := RenderSystemAppHTML(SystemAppSettingsID, SystemAppProjection{
+			Base: ViewSnapshotProjection{Theme: "light", FontSize: 14, FontFamily: ""},
+		}, false)
+		darkDoc := RenderSystemAppHTML(SystemAppSettingsID, SystemAppProjection{
+			Base: ViewSnapshotProjection{Theme: "dark", FontSize: 18, FontFamily: "SimSun"},
+		}, true)
+
+		if !strings.Contains(lightDoc, `<style id="doro-theme-vars">`) || !strings.Contains(lightDoc, `document.getElementById("doro-theme-vars")`) {
+			t.Fatal("expected initial Settings HTML to mount #doro-theme-vars and sync hook")
+		}
+		darkRoot, ok := extractSystemAppRootHTML(darkDoc)
+		if !ok {
+			t.Fatal("extractSystemAppRootHTML failed on dark Settings HTML")
+		}
+		for _, want := range []string{
+			`id="doro-theme-sync"`,
+			`data-theme="dark"`,
+			`--doro-canvas: #161317;`,
+			`--doro-primary: #E58AAA;`,
+			`--doro-font-size: 18px;`,
+			`SimSun`,
+		} {
+			if !strings.Contains(darkRoot, want) {
+				t.Fatalf("extracted #doro-app-root payload missing live appearance sync token %q", want)
+			}
+		}
+
+		// End-to-end live Core EventConfigChanged -> RefreshOpenSystemViews Eval push!
+		eng := newP215Engine(t, false, &p215CountingACPFactory{})
+		st := NewState(eng)
+		fakeWV := NewFakeWebViewBackend()
+		st.SetWebViewBackend(fakeWV)
+		defer st.Shutdown()
+
+		if _, err := st.OpenSystemApp(SystemAppSettingsID); err != nil {
+			t.Fatalf("OpenSystemApp settings: %v", err)
+		}
+		if err := st.SystemApps().RecordLocalEdit(SystemAppSettingsID, "未提交称呼草稿", 210); err != nil {
+			t.Fatalf("RecordLocalEdit: %v", err)
+		}
+		inst := fakeWV.Instances()[0]
+		initialHTML := inst.HTML()
+		inst.SetEvalHandler(func(string) (any, error) { return true, nil })
+
+		evCh, unsub := eng.Subscribe()
+		defer unsub()
+		for len(evCh) > 0 {
+			<-evCh
+		}
+
+		darkTheme := "dark"
+		fs18 := 18
+		fontSimSun := "SimSun"
+		rawPatch, _ := json.Marshal(model.ConfigSetRequest{
+			Theme:      &darkTheme,
+			FontSize:   &fs18,
+			FontFamily: &fontSimSun,
+		})
+		if _, err := eng.InvokeAction(context.Background(), model.CallerIdentity{Kind: model.CallerOwnerClient, ID: "owner-cli"}, model.ActionInvokeRequest{
+			Action: model.ActionConfigSet,
+			Params: rawPatch,
+		}); err != nil {
+			t.Fatalf("config.set appearance: %v", err)
+		}
+		timer := time.NewTimer(2 * time.Second)
+		defer timer.Stop()
+		for {
+			select {
+			case ev := <-evCh:
+				st.ApplyEvent(ev)
+				if ev.Kind == model.EventConfigChanged {
+					goto checkAppearanceEval
+				}
+			case <-timer.C:
+				t.Fatal("timed out waiting for EventConfigChanged")
+			}
+		}
+	checkAppearanceEval:
+		evals := inst.EvalHistory()
+		if len(evals) == 0 {
+			t.Fatal("expected in-place Eval refresh after appearance change")
+		}
+		lastEval := evals[len(evals)-1]
+		for _, want := range []string{
+			`__dorothySystemApplyUpdate`,
+			`doro-theme-sync`,
+			`#161317`,
+			`18px`,
+			`SimSun`,
+			`未提交称呼草稿`,
+		} {
+			if !strings.Contains(lastEval, want) {
+				t.Fatalf("in-place Eval payload missing %q; eval=%s", want, lastEval)
+			}
+		}
+		if inst.HTML() != initialHTML {
+			t.Fatal("expected in-place appearance refresh to avoid full LoadHTML teardown")
+		}
+	})
+
+	// 2. One-click offline recovery MUST filter strictly to policy-allowed models
+	//    and disable the recovery button when all models on a harness are forbidden.
+	t.Run("OfflineRecoveryBlocksPolicyForbiddenModels", func(t *testing.T) {
+		allForbidden := model.HarnessSummaryView{
+			ID:           string(model.HarnessClaude),
+			Name:         "Claude Code",
+			Availability: model.AvailabilityAvailable,
+			Policy:       model.DefaultHarnessPolicy(string(model.HarnessClaude)),
+			Models: []model.EffectiveModelPermission{
+				{HarnessID: string(model.HarnessClaude), ModelID: "claude-sonnet-4", AllowUse: false, AllowAutonomous: false},
+				{HarnessID: string(model.HarnessClaude), ModelID: "claude-opus-4", AllowUse: false, AllowAutonomous: false},
+			},
+		}
+		if mid, ok, reason := selectRecoveryModel(allForbidden); ok || mid != "" || reason == "" {
+			t.Fatalf("expected all-forbidden harness blocked, got mid=%q ok=%v reason=%q", mid, ok, reason)
+		}
+
+		emptyAllowlist := model.HarnessSummaryView{
+			ID:           string(model.HarnessCodex),
+			Name:         "Codex CLI",
+			Availability: model.AvailabilityAvailable,
+			Policy:       model.HarnessPolicy{HarnessID: string(model.HarnessCodex), Mode: model.PolicyModeAllowlist},
+		}
+		if mid, ok, reason := selectRecoveryModel(emptyAllowlist); ok || mid != "" || reason == "" {
+			t.Fatalf("expected empty allowlist harness blocked, got mid=%q ok=%v reason=%q", mid, ok, reason)
+		}
+
+		mixedHarness := model.HarnessSummaryView{
+			ID:           "mixed-cli",
+			Name:         "Mixed CLI",
+			Availability: model.AvailabilityAvailable,
+			Policy:       model.DefaultHarnessPolicy("mixed-cli"),
+			Models: []model.EffectiveModelPermission{
+				{HarnessID: "mixed-cli", ModelID: "forbidden-model", AllowUse: false},
+				{HarnessID: "mixed-cli", ModelID: "allowed-model", AllowUse: true},
+			},
+		}
+		if mid, ok, _ := selectRecoveryModel(mixedHarness); !ok || mid != "allowed-model" {
+			t.Fatalf("expected selectRecoveryModel to pick allowed-model, got mid=%q ok=%v", mid, ok)
+		}
+
+		doc := RenderSystemAppHTML(SystemAppSettingsID, SystemAppProjection{
+			Base: ViewSnapshotProjection{PendingQueue: 1},
+			ConfigView: &model.ConfigView{
+				Version:        2,
+				ModelAvailable: false,
+				Standalone:     true,
+				WaitingReason:  "OpenCode 凭据已过期",
+				Saved:          &model.HarnessSelectionView{Harness: model.HarnessOpenCode, Model: "deepseek-v4.1-flash"},
+			},
+			Harnesses: []model.HarnessSummaryView{allForbidden, mixedHarness},
+		}, false)
+
+		for _, want := range []string{
+			`data-recovery-harness="claude" data-recovery-blocked="policy"`,
+			`无可用授权模型`,
+			`disabled aria-disabled="true" data-recovery-blocked="policy"`,
+			`切换主线至 Claude Code（策略已禁用全部模型）`,
+			`data-recovery-harness="mixed-cli"`,
+			`allowed-model`,
+		} {
+			if !strings.Contains(doc, want) {
+				t.Fatalf("Offline recovery HTML missing expected policy-gated content %q", want)
+			}
+		}
+		if strings.Contains(doc, `&#34;model&#34;:&#34;claude-sonnet-4&#34;`) || strings.Contains(doc, `&#34;model&#34;:&#34;forbidden-model&#34;`) {
+			t.Fatal("offline recovery must never wire a policy-forbidden model into config.set params")
+		}
+	})
+}
