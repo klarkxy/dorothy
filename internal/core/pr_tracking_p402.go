@@ -8,15 +8,23 @@ import (
 	"net/http"
 	"slices"
 	"strings"
+	"sync"
 	"time"
+	"unicode"
 
-	"dorothy/internal/capability"
 	"dorothy/internal/model"
 	"dorothy/internal/persona"
 	"dorothy/internal/storage"
 )
 
 const prTrackingMetaPrefix = "p402:pr_track:"
+
+// savePRTrackingRecordHook allows unit tests in package core to deterministically
+// inject persistence failures to verify compensating rollback and error propagation.
+var (
+	prTrackingSaveHookMu sync.RWMutex
+	prTrackingSaveHook   func(store *storage.Store, key string, rec model.PRTrackingRecord) error
+)
 
 // forbiddenPRWriteVerbs lists GitHub PR write verbs that MUST NEVER appear in a
 // PR notification tracking rule or its bound read-only capability operation (V4-02, D150).
@@ -33,6 +41,39 @@ var forbiddenPRWriteVerbs = []string{
 	"create",
 	"update",
 	"submit",
+	"label",
+	"assign",
+	"add",
+	"post",
+	"put",
+	"patch",
+	"remove",
+	"mutate",
+	"dismiss",
+	"revert",
+	"lock",
+	"unlock",
+}
+
+// forbiddenPRConcatSubstrings catches concatenated lowercase identifiers lacking
+// camelCase or delimiter boundaries (e.g. "mergepullrequest", "addcomment", "pushbranch").
+var forbiddenPRConcatSubstrings = []string{
+	"merge",
+	"push",
+	"comment",
+	"approve",
+	"close",
+	"reopen",
+	"delete",
+	"write",
+	"create",
+	"update",
+	"submit",
+	"mutate",
+	"dismiss",
+	"revert",
+	"edit",
+	"patch",
 	"label",
 	"assign",
 }
@@ -185,72 +226,175 @@ func BuildPRReadOnlyReflexPlan(
 	}
 }
 
+// splitIdentifierTokens splits an identifier on both non-alphanumeric separators
+// and camelCase / PascalCase / acronym boundaries so names like "mergePullRequest",
+// "addComment", "pushBranch", and "createReview" yield discrete lowercase tokens.
+func splitIdentifierTokens(s string) []string {
+	runes := []rune(strings.TrimSpace(s))
+	if len(runes) == 0 {
+		return nil
+	}
+	var tokens []string
+	var cur []rune
+	flush := func() {
+		if len(cur) > 0 {
+			tokens = append(tokens, strings.ToLower(string(cur)))
+			cur = cur[:0]
+		}
+	}
+	for i, r := range runes {
+		if !unicode.IsLetter(r) && !unicode.IsDigit(r) {
+			flush()
+			continue
+		}
+		if len(cur) > 0 && unicode.IsUpper(r) {
+			prev := cur[len(cur)-1]
+			nextIsLower := i+1 < len(runes) && unicode.IsLower(runes[i+1])
+			if unicode.IsLower(prev) || unicode.IsDigit(prev) || (unicode.IsUpper(prev) && nextIsLower) {
+				flush()
+			}
+		}
+		cur = append(cur, r)
+	}
+	flush()
+	return tokens
+}
+
 func containsForbiddenPRWriteVerb(s string) (string, bool) {
-	norm := strings.ToLower(strings.TrimSpace(s))
-	if norm == "" {
+	trimmed := strings.TrimSpace(s)
+	if trimmed == "" {
 		return "", false
 	}
-	tokens := strings.FieldsFunc(norm, func(r rune) bool {
-		return !(r >= 'a' && r <= 'z' || r >= '0' && r <= '9')
-	})
+	tokens := splitIdentifierTokens(trimmed)
 	for _, tok := range tokens {
 		if slices.Contains(forbiddenPRWriteVerbs, tok) {
 			return tok, true
 		}
 	}
+	// Defense-in-depth for all-lowercase concatenated names (e.g. "mergepullrequest", "addcomment").
+	compact := strings.ToLower(strings.Join(tokens, ""))
+	for _, sub := range forbiddenPRConcatSubstrings {
+		if strings.Contains(compact, sub) {
+			return sub, true
+		}
+	}
 	return "", false
 }
 
-// checkForbiddenPRCLIArgs scans discrete CLI args for GitHub PR write subcommands
-// or mutating flags while skipping value arguments of read-only flags like --repo,
-// --json, --jq, and --template so benign repo names (e.g. "org/merge-tool") are not
-// falsely rejected.
+// checkForbiddenPRCLIArgs enforces a fail-closed read-only allowlist on discrete
+// CLI args for GitHub PR tracking:
+//   - Only explicit read-only flags (`--repo`, `-R`, `--json`, `--jq`, `-q`,
+//     `--template`, `-t`, Go test `-test.run=...`, and `--`) are permitted.
+//   - Any other `-*` flag (including `-X`, `--method`, `-a`, `-b`, `-c`, `-d`,
+//     `-f`, `-F`, `-m`, `-s`, `--approve`, `--merge`, `--comment`, etc.) is rejected.
+//   - Explicitly rejects `api`, `graphql`, HTTP write methods (`POST`/`PUT`/`PATCH`/`DELETE`),
+//     mutating `gh pr` subcommands (`review`, `checkout`, `ready`, `lock`, `unlock`,
+//     `revert`, `update-branch`), slash-bearing API paths (`repos/...`), and any
+//     identifier matching `containsForbiddenPRWriteVerb`.
+//   - Benign repo slugs immediately following `--repo`/`-R` (e.g. `acme/merge-tool`)
+//     and read-only field expressions after `--json`/`--jq`/`--template` are allowed.
 func checkForbiddenPRCLIArgs(args []string) (string, string, bool) {
-	valueFlags := map[string]bool{
-		"--repo": true, "-r": true,
-		"--json": true, "--jq": true, "-q": true,
-		"--template": true, "-t": true,
+	allowedValueFlags := map[string]bool{
+		"--repo":     true,
+		"-R":         true,
+		"--json":     true,
+		"--jq":       true,
+		"-q":         true,
+		"--template": true,
+		"-t":         true,
 	}
-	mutatingFlags := []string{
-		"--approve", "--merge", "--squash", "--rebase", "--auto", "--admin",
-		"--comment", "--body", "--body-file", "--close", "--delete-branch",
-		"--request-changes", "--add-label", "--remove-label", "--add-assignee",
+	allowedEqualsPrefixes := []string{
+		"--repo=",
+		"--json=",
+		"--jq=",
+		"--template=",
+		"-test.run=",
+		"--test.run=",
 	}
-	skipNext := false
+	forbiddenSubcommands := map[string]bool{
+		"api":           true,
+		"graphql":       true,
+		"post":          true,
+		"put":           true,
+		"patch":         true,
+		"delete":        true,
+		"review":        true,
+		"checkout":      true,
+		"ready":         true,
+		"lock":          true,
+		"unlock":        true,
+		"revert":        true,
+		"update-branch": true,
+	}
+
+	expectValueFor := ""
+	afterReplayMarker := false
 	for _, raw := range args {
 		arg := strings.TrimSpace(raw)
 		if arg == "" {
 			continue
 		}
-		if skipNext {
-			skipNext = false
+		if expectValueFor != "" {
+			if strings.HasPrefix(arg, "-") {
+				return arg, "missing_flag_value", true
+			}
+			if expectValueFor == "--repo" || expectValueFor == "-R" {
+				// Repo value must be an owner/repo slug (single slash, no API path segments).
+				if strings.Count(arg, "/") != 1 || strings.Contains(arg, "\\") {
+					return arg, "invalid_repo_slug", true
+				}
+			}
+			expectValueFor = ""
+			continue
+		}
+		if afterReplayMarker {
+			// Single fixture path argument immediately following `-- p402-gh-replay`.
+			afterReplayMarker = false
+			continue
+		}
+		if arg == "--" {
+			continue
+		}
+		if arg == "p402-gh-replay" {
+			afterReplayMarker = true
+			continue
+		}
+		if allowedValueFlags[arg] {
+			expectValueFor = arg
 			continue
 		}
 		lower := strings.ToLower(arg)
-		if valueFlags[lower] {
-			skipNext = true
-			continue
-		}
-		if strings.HasPrefix(lower, "--repo=") || strings.HasPrefix(lower, "--json=") || strings.HasPrefix(lower, "--jq=") || strings.HasPrefix(lower, "--template=") {
-			continue
-		}
-		if strings.HasPrefix(lower, "-") {
-			flagName := lower
-			if eq := strings.IndexByte(flagName, '='); eq >= 0 {
-				flagName = flagName[:eq]
+		if strings.HasPrefix(arg, "-") {
+			allowedEq := false
+			for _, pfx := range allowedEqualsPrefixes {
+				if strings.HasPrefix(lower, pfx) {
+					val := arg[len(pfx):]
+					if pfx == "--repo=" && (strings.Count(val, "/") != 1 || strings.Contains(val, "\\")) {
+						return arg, "invalid_repo_slug", true
+					}
+					allowedEq = true
+					break
+				}
 			}
-			if slices.Contains(mutatingFlags, flagName) {
-				return arg, strings.TrimLeft(flagName, "-"), true
+			if !allowedEq {
+				return arg, strings.TrimLeft(lower, "-"), true
 			}
 			continue
 		}
-		// Skip path-like or repo-slug arguments (e.g. "owner/repo" or file paths).
+		if forbiddenSubcommands[lower] {
+			return arg, lower, true
+		}
+		// Reject unflagged slash-bearing paths (such as `repos/owner/repo/issues/33/comments`
+		// or `repos/owner/repo/pulls/33/merge`). Repo slugs must be passed via `--repo`/`-R`.
 		if strings.ContainsAny(arg, `/\`) {
-			continue
+			return arg, "unflagged_path_arg", true
 		}
 		if verb, bad := containsForbiddenPRWriteVerb(arg); bad {
 			return arg, verb, true
 		}
+	}
+	if expectValueFor != "" {
+		return expectValueFor, "missing_flag_value", true
 	}
 	return "", "", false
 }
@@ -707,6 +851,14 @@ func (e *Engine) CreatePRTrackingRule(
 	}
 
 	if err := e.savePRTrackingRecord(rec); err != nil {
+		// Compensate cleanly so a persistence error never leaves orphaned rule, grant, or wait ticket.
+		if strings.TrimSpace(rec.AttachedWaitTicketID) != "" {
+			_, _ = e.CancelWaitTicket(rec.AttachedWaitTicketID, "rollback_failed_pr_tracking_save")
+		}
+		_, _ = e.RevokeReflexRule(caller, rule.ID, "rollback_failed_pr_tracking_save")
+		if createdDedicatedGrant {
+			_, _ = e.RevokeReflexGrant(caller, grantID, "rollback_failed_pr_tracking_save")
+		}
 		return model.PRTrackingRecord{}, model.ReflexRule{}, &ActionExecError{Status: http.StatusInternalServerError, Code: "storage_error", Message: err.Error()}
 	}
 	return rec, rule, nil
@@ -756,6 +908,7 @@ func (e *Engine) AttachPRTrackingWaitTicket(
 	rec.AttachedWaitTicketID = resp.Ticket.TicketID
 	rec.UpdatedAt = e.now().UTC()
 	if sErr := e.savePRTrackingRecord(rec); sErr != nil {
+		_, _ = e.CancelWaitTicket(resp.Ticket.TicketID, "rollback_failed_pr_tracking_save")
 		return model.WaitTicketRegisterResponse{}, &ActionExecError{Status: http.StatusInternalServerError, Code: "storage_error", Message: sErr.Error()}
 	}
 	return resp, nil
@@ -883,7 +1036,9 @@ func (e *Engine) EnablePRTrackingRule(
 	rec.CurrentBackoffMS = rec.BackoffPolicy.Normalize().BaseDelayMS
 	rec.NextRetryAt = nil
 	rec.UpdatedAt = e.now().UTC()
-	_ = e.savePRTrackingRecord(rec)
+	if sErr := e.savePRTrackingRecord(rec); sErr != nil {
+		return model.PRTrackingRecord{}, model.ReflexRule{}, &ActionExecError{Status: http.StatusInternalServerError, Code: "storage_error", Message: sErr.Error()}
+	}
 	return rec, rule, nil
 }
 
@@ -912,7 +1067,9 @@ func (e *Engine) PausePRTrackingRule(
 	rec.BlockedReason = firstNonEmpty(reason, "paused_by_owner")
 	rec.BlockedNextStep = "resume PR tracking rule when ready to continue watching"
 	rec.UpdatedAt = e.now().UTC()
-	_ = e.savePRTrackingRecord(rec)
+	if sErr := e.savePRTrackingRecord(rec); sErr != nil {
+		return model.PRTrackingRecord{}, model.ReflexRule{}, &ActionExecError{Status: http.StatusInternalServerError, Code: "storage_error", Message: sErr.Error()}
+	}
 	return rec, rule, nil
 }
 
@@ -943,7 +1100,9 @@ func (e *Engine) ResumePRTrackingRule(
 	rec.CurrentBackoffMS = rec.BackoffPolicy.Normalize().BaseDelayMS
 	rec.NextRetryAt = nil
 	rec.UpdatedAt = e.now().UTC()
-	_ = e.savePRTrackingRecord(rec)
+	if sErr := e.savePRTrackingRecord(rec); sErr != nil {
+		return model.PRTrackingRecord{}, model.ReflexRule{}, &ActionExecError{Status: http.StatusInternalServerError, Code: "storage_error", Message: sErr.Error()}
+	}
 	return rec, rule, nil
 }
 
@@ -976,7 +1135,9 @@ func (e *Engine) RevokePRTrackingRule(
 	rec.BlockedReason = firstNonEmpty(reason, "revoked_by_owner")
 	rec.BlockedNextStep = "rule permanently revoked; create a new rule to watch again"
 	rec.UpdatedAt = e.now().UTC()
-	_ = e.savePRTrackingRecord(rec)
+	if sErr := e.savePRTrackingRecord(rec); sErr != nil {
+		return model.PRTrackingRecord{}, model.ReflexRule{}, &ActionExecError{Status: http.StatusInternalServerError, Code: "storage_error", Message: sErr.Error()}
+	}
 	return rec, rule, nil
 }
 
@@ -997,7 +1158,38 @@ func (e *Engine) savePRTrackingRecord(rec model.PRTrackingRecord) error {
 	if e == nil || e.store == nil {
 		return ErrEngineNotStarted
 	}
-	return e.store.SetMetaJSON(prTrackingMetaKey(rec.RuleID), rec)
+	key := prTrackingMetaKey(rec.RuleID)
+	prTrackingSaveHookMu.RLock()
+	hook := prTrackingSaveHook
+	prTrackingSaveHookMu.RUnlock()
+	if hook != nil {
+		return hook(e.store, key, rec)
+	}
+	return e.store.SetMetaJSON(key, rec)
+}
+
+func prTrackingInBackoffCooldown(rec model.PRTrackingRecord, now time.Time) bool {
+	return rec.VerificationState == model.PRVerifyBackoffWaiting &&
+		rec.NextRetryAt != nil &&
+		now.Before(*rec.NextRetryAt)
+}
+
+func backoffCooldownOutcome(rule model.ReflexRule, rec model.PRTrackingRecord, eventID string) model.PRTrackingEventOutcome {
+	curSHA := currentTrackedSHA(rule, rec)
+	return model.PRTrackingEventOutcome{
+		RuleID:            rule.ID,
+		EventID:           eventID,
+		Outcome:           "backoff_waiting",
+		CurrentHeadSHA:    curSHA,
+		CapabilityCalls:   0,
+		ModelCalls:        0,
+		VerificationState: model.PRVerifyBackoffWaiting,
+		DirectEvidenceURL: bestPREvidenceURL(rec, curSHA),
+		BlockedReason:     rec.BlockedReason,
+		NextStep:          rec.BlockedNextStep,
+		BackoffAttempts:   rec.BackoffAttempts,
+		NextRetryAt:       cloneTimePtr(rec.NextRetryAt),
+	}
 }
 
 // --- Runtime Event Processing, Automatic Missing-Field Readback, and Bounded Backoff ---
@@ -1108,7 +1300,9 @@ func (e *Engine) ProcessPRTrackingEvent(
 		rec.BlockedNextStep = "re-authorize with a valid read-only notify-only owner grant"
 		rec.VerificationState = model.PRVerifyFailed
 		rec.UpdatedAt = now
-		_ = e.savePRTrackingRecord(rec)
+		if sErr := e.savePRTrackingRecord(rec); sErr != nil {
+			return model.PRTrackingEventOutcome{}, &ActionExecError{Status: http.StatusInternalServerError, Code: "storage_error", Message: sErr.Error()}
+		}
 		return model.PRTrackingEventOutcome{
 			RuleID:            rule.ID,
 			EventID:           ev.EventID,
@@ -1132,7 +1326,7 @@ func (e *Engine) ProcessPRTrackingEvent(
 
 	// 1. Explicit remote disconnect event -> bounded exponential backoff.
 	if ev.RemoteDisconnected || strings.EqualFold(strings.TrimSpace(ev.Kind), "pr.disconnected") {
-		return e.handlePRDisconnectEvent(ctx, caller, rule, &rec, ev, now), nil
+		return e.handlePRDisconnectEvent(ctx, caller, rule, &rec, ev, now)
 	}
 
 	// 2. Ambiguous review comment -> D41 untrusted fencing + defer to Dot (pending_model when model-free).
@@ -1141,9 +1335,12 @@ func (e *Engine) ProcessPRTrackingEvent(
 		return e.handlePRAmbiguousCommentEvent(ctx, caller, rule, &rec, ev, now)
 	}
 
-	// 3. Missing critical fields -> automatic readback via the EXACT SAME unified reflex pipeline.
+	// 3. Missing critical fields -> respect backoff cooldown before automatic readback!
 	missingFields := detectMissingPRFields(ev)
 	if len(missingFields) > 0 {
+		if prTrackingInBackoffCooldown(rec, now) {
+			return backoffCooldownOutcome(rule, rec, ev.EventID), nil
+		}
 		return e.performReadbackAndEvaluate(ctx, caller, rule, &rec, ev.EventID, missingFields, now)
 	}
 
@@ -1156,19 +1353,25 @@ func (e *Engine) ProcessPRTrackingEvent(
 	}
 
 	// 5. Verify-before-notify: if this complete event would satisfy readiness,
-	// perform a read-only readback first to verify the remote is reachable and
-	// that no newer commit invalidated the approval right before notification.
+	// respect backoff cooldown first, then perform a read-only readback to verify
+	// the remote is reachable and no newer commit invalidated the approval.
 	capCalls := 0
 	readbackPerformed := false
 	if rec.VerifyBeforeNotify {
 		wsSim := cloneWaitState(rule.WaitState)
 		wouldMatch, _, _, _ := evaluateEventAgainstRule(rule, reflexEv, wsSim)
 		if wouldMatch {
+			if prTrackingInBackoffCooldown(rec, now) {
+				return backoffCooldownOutcome(rule, rec, ev.EventID), nil
+			}
 			capRes, rbExecErr := e.executePRReadbackViaReflex(ctx, rule, &rec, now)
 			capCalls++
 			readbackPerformed = true
 			if rbExecErr != nil {
-				return e.handlePRReadbackFailure(ctx, caller, rule, &rec, ev.EventID, rbExecErr.Code, rbExecErr.Message, false, capCalls, now), nil
+				if rbExecErr.Code == "storage_error" {
+					return model.PRTrackingEventOutcome{}, rbExecErr
+				}
+				return e.handlePRReadbackFailure(ctx, caller, rule, &rec, ev.EventID, rbExecErr.Code, rbExecErr.Message, false, capCalls, now)
 			}
 			// Re-verify rule was not paused/revoked concurrently during readback.
 			if liveRule, ok, _ := e.store.GetReflexRule(rule.ID); !ok || liveRule.Status != model.ReflexRuleEnabled {
@@ -1185,11 +1388,11 @@ func (e *Engine) ProcessPRTrackingEvent(
 				}, nil
 			}
 			if capRes.State != model.CapabilityStateOK {
-				return e.handleNonOKReadbackResult(ctx, caller, rule, &rec, ev.EventID, capRes, capCalls, now), nil
+				return e.handleNonOKReadbackResult(ctx, caller, rule, &rec, ev.EventID, capRes, capCalls, now)
 			}
 			snap := ParsePRSnapshotFromCapability(rec.Repo, rec.PRNumber, rec.DirectEvidenceURL, capRes)
 			if strings.TrimSpace(snap.HeadSHA) == "" {
-				return e.markPRNeedsVerification(&rec, ev.EventID, "missing_head_sha_on_readback", "readback response omitted head_sha; cannot confirm current commit", capCalls, true, now), nil
+				return e.markPRNeedsVerification(&rec, ev.EventID, "missing_head_sha_on_readback", "readback response omitted head_sha; cannot confirm current commit", capCalls, true, now)
 			}
 			// Always evaluate against the authoritative readback snapshot so stale/spoofed
 			// webhook events or dismissed approvals can never emit a false notification.
@@ -1260,20 +1463,8 @@ func (e *Engine) PollPRTrackingRule(
 	now := e.now().UTC()
 
 	// Respect bounded backoff cooldown window: ZERO calls before NextRetryAt!
-	if rec.VerificationState == model.PRVerifyBackoffWaiting && rec.NextRetryAt != nil && now.Before(*rec.NextRetryAt) {
-		return model.PRTrackingEventOutcome{
-			RuleID:            rule.ID,
-			Outcome:           "backoff_waiting",
-			CurrentHeadSHA:    currentTrackedSHA(rule, rec),
-			CapabilityCalls:   0,
-			ModelCalls:        0,
-			VerificationState: model.PRVerifyBackoffWaiting,
-			DirectEvidenceURL: bestPREvidenceURL(rec, currentTrackedSHA(rule, rec)),
-			BlockedReason:     rec.BlockedReason,
-			NextStep:          rec.BlockedNextStep,
-			BackoffAttempts:   rec.BackoffAttempts,
-			NextRetryAt:       cloneTimePtr(rec.NextRetryAt),
-		}, nil
+	if prTrackingInBackoffCooldown(rec, now) {
+		return backoffCooldownOutcome(rule, rec, ""), nil
 	}
 
 	// Stop unbounded retries once backoff budget is exhausted (explicit failed / needs_verification).
@@ -1309,7 +1500,10 @@ func (e *Engine) performReadbackAndEvaluate(
 ) (model.PRTrackingEventOutcome, *ActionExecError) {
 	capRes, rbExecErr := e.executePRReadbackViaReflex(ctx, rule, rec, now)
 	if rbExecErr != nil {
-		return e.handlePRReadbackFailure(ctx, caller, rule, rec, eventID, rbExecErr.Code, rbExecErr.Message, false, 1, now), nil
+		if rbExecErr.Code == "storage_error" {
+			return model.PRTrackingEventOutcome{}, rbExecErr
+		}
+		return e.handlePRReadbackFailure(ctx, caller, rule, rec, eventID, rbExecErr.Code, rbExecErr.Message, false, 1, now)
 	}
 
 	// Re-verify rule was not paused/revoked concurrently while readback ran.
@@ -1328,13 +1522,13 @@ func (e *Engine) performReadbackAndEvaluate(
 	}
 
 	if capRes.State != model.CapabilityStateOK {
-		return e.handleNonOKReadbackResult(ctx, caller, rule, rec, eventID, capRes, 1, now), nil
+		return e.handleNonOKReadbackResult(ctx, caller, rule, rec, eventID, capRes, 1, now)
 	}
 
 	snap := ParsePRSnapshotFromCapability(rec.Repo, rec.PRNumber, rec.DirectEvidenceURL, capRes)
 	if strings.TrimSpace(snap.HeadSHA) == "" || len(snap.MissingFields) > 0 {
 		reason := fmt.Sprintf("readback still missing critical fields (requested=%v, missing=%v)", missingFields, snap.MissingFields)
-		return e.markPRNeedsVerification(rec, eventID, "missing_critical_fields_after_readback", reason, 1, true, now), nil
+		return e.markPRNeedsVerification(rec, eventID, "missing_critical_fields_after_readback", reason, 1, true, now)
 	}
 
 	return e.applyConfirmedPRSnapshot(ctx, caller, rule, rec, eventID, snap, 1, now)
@@ -1397,7 +1591,9 @@ func (e *Engine) executePRReadbackViaReflex(
 	if execErr != nil {
 		rec.LastErrorCode = execErr.Code
 		rec.LastError = execErr.Message
-		_ = e.savePRTrackingRecord(*rec)
+		if sErr := e.savePRTrackingRecord(*rec); sErr != nil {
+			return model.CapabilityInvokeResult{}, &ActionExecError{Status: http.StatusInternalServerError, Code: "storage_error", Message: sErr.Error()}
+		}
 		return model.CapabilityInvokeResult{}, execErr
 	}
 	if len(res.Steps) == 0 {
@@ -1411,7 +1607,9 @@ func (e *Engine) executePRReadbackViaReflex(
 	if st.Status == model.ReflexStepFailed {
 		rec.LastErrorCode = firstNonEmpty(st.ErrorCode, "readback_failed")
 		rec.LastError = st.Error
-		_ = e.savePRTrackingRecord(*rec)
+		if sErr := e.savePRTrackingRecord(*rec); sErr != nil {
+			return model.CapabilityInvokeResult{}, &ActionExecError{Status: http.StatusInternalServerError, Code: "storage_error", Message: sErr.Error()}
+		}
 		return model.CapabilityInvokeResult{}, &ActionExecError{
 			Status:  http.StatusBadGateway,
 			Code:    firstNonEmpty(st.ErrorCode, "readback_failed"),
@@ -1436,7 +1634,9 @@ func (e *Engine) executePRReadbackViaReflex(
 		rec.LastErrorCode = capRes.ErrorCode
 		rec.LastError = capRes.Error
 	}
-	_ = e.savePRTrackingRecord(*rec)
+	if sErr := e.savePRTrackingRecord(*rec); sErr != nil {
+		return model.CapabilityInvokeResult{}, &ActionExecError{Status: http.StatusInternalServerError, Code: "storage_error", Message: sErr.Error()}
+	}
 	return capRes, nil
 }
 
@@ -1449,7 +1649,7 @@ func (e *Engine) handleNonOKReadbackResult(
 	capRes model.CapabilityInvokeResult,
 	capCalls int,
 	now time.Time,
-) model.PRTrackingEventOutcome {
+) (model.PRTrackingEventOutcome, *ActionExecError) {
 	code := strings.ToLower(strings.TrimSpace(capRes.ErrorCode))
 	switch {
 	case isTransientDisconnectCode(code):
@@ -1481,9 +1681,12 @@ func (e *Engine) handlePRDisconnectEvent(
 	rec *model.PRTrackingRecord,
 	ev model.PRTrackingEvent,
 	now time.Time,
-) model.PRTrackingEventOutcome {
+) (model.PRTrackingEventOutcome, *ActionExecError) {
 	reason := firstNonEmpty(ev.AmbiguousReason, "remote_disconnected")
-	outcome := e.advancePRBackoff(rec, ev.EventID, "remote_disconnected", reason, false, 0, false, now)
+	outcome, bErr := e.advancePRBackoff(rec, ev.EventID, "remote_disconnected", reason, false, 0, false, now)
+	if bErr != nil {
+		return model.PRTrackingEventOutcome{}, bErr
+	}
 
 	// Record blocked_dependency on the persistent reflex rule as well (0 model calls).
 	dispRes, dErr := e.DispatchReflexEvent(ctx, caller, model.ReflexEvent{
@@ -1502,7 +1705,7 @@ func (e *Engine) handlePRDisconnectEvent(
 	if dErr == nil {
 		outcome.RuleRuns = dispRes.Runs
 	}
-	return outcome
+	return outcome, nil
 }
 
 func (e *Engine) handlePRReadbackFailure(
@@ -1516,8 +1719,11 @@ func (e *Engine) handlePRReadbackFailure(
 	exhaustToNeedsVerification bool,
 	capCalls int,
 	now time.Time,
-) model.PRTrackingEventOutcome {
-	outcome := e.advancePRBackoff(rec, eventID, code, detail, exhaustToNeedsVerification, capCalls, true, now)
+) (model.PRTrackingEventOutcome, *ActionExecError) {
+	outcome, bErr := e.advancePRBackoff(rec, eventID, code, detail, exhaustToNeedsVerification, capCalls, true, now)
+	if bErr != nil {
+		return model.PRTrackingEventOutcome{}, bErr
+	}
 	dispRes, dErr := e.DispatchReflexEvent(ctx, caller, model.ReflexEvent{
 		EventID:            eventID + ":dep",
 		Kind:               "pr.disconnected",
@@ -1535,7 +1741,7 @@ func (e *Engine) handlePRReadbackFailure(
 	if dErr == nil {
 		outcome.RuleRuns = dispRes.Runs
 	}
-	return outcome
+	return outcome, nil
 }
 
 func (e *Engine) advancePRBackoff(
@@ -1547,7 +1753,7 @@ func (e *Engine) advancePRBackoff(
 	capCalls int,
 	readbackPerformed bool,
 	now time.Time,
-) model.PRTrackingEventOutcome {
+) (model.PRTrackingEventOutcome, *ActionExecError) {
 	pol := rec.BackoffPolicy.Normalize()
 	rec.BackoffPolicy = pol
 	rec.BackoffAttempts++
@@ -1574,7 +1780,9 @@ func (e *Engine) advancePRBackoff(
 		rec.VerificationState = model.PRVerifyBackoffWaiting
 		rec.BlockedReason = firstNonEmpty(code, "remote_disconnected")
 		rec.BlockedNextStep = fmt.Sprintf("retry read-only PR readback after backoff (%dms, attempt %d/%d) or check external GitHub tool connection", delayMS, rec.BackoffAttempts, pol.MaxAttempts)
-		_ = e.savePRTrackingRecord(*rec)
+		if sErr := e.savePRTrackingRecord(*rec); sErr != nil {
+			return model.PRTrackingEventOutcome{}, &ActionExecError{Status: http.StatusInternalServerError, Code: "storage_error", Message: sErr.Error()}
+		}
 		return model.PRTrackingEventOutcome{
 			RuleID:            rec.RuleID,
 			EventID:           eventID,
@@ -1589,7 +1797,7 @@ func (e *Engine) advancePRBackoff(
 			NextStep:          rec.BlockedNextStep,
 			BackoffAttempts:   rec.BackoffAttempts,
 			NextRetryAt:       cloneTimePtr(rec.NextRetryAt),
-		}
+		}, nil
 	}
 
 	// Bounded backoff exhausted -> explicit failure or needs_verification (never silently passes!).
@@ -1603,7 +1811,9 @@ func (e *Engine) advancePRBackoff(
 	rec.VerificationState = finalState
 	rec.BlockedReason = fmt.Sprintf("%s (backoff exhausted %d/%d)", firstNonEmpty(code, "remote_disconnected"), rec.BackoffAttempts, pol.MaxAttempts)
 	rec.BlockedNextStep = fmt.Sprintf("restore external GitHub CLI/MCP connectivity and verify PR directly at %s before resuming", bestPREvidenceURL(*rec, rec.CurrentHeadSHA))
-	_ = e.savePRTrackingRecord(*rec)
+	if sErr := e.savePRTrackingRecord(*rec); sErr != nil {
+		return model.PRTrackingEventOutcome{}, &ActionExecError{Status: http.StatusInternalServerError, Code: "storage_error", Message: sErr.Error()}
+	}
 
 	return model.PRTrackingEventOutcome{
 		RuleID:            rec.RuleID,
@@ -1618,7 +1828,7 @@ func (e *Engine) advancePRBackoff(
 		BlockedReason:     rec.BlockedReason,
 		NextStep:          rec.BlockedNextStep,
 		BackoffAttempts:   rec.BackoffAttempts,
-	}
+	}, nil
 }
 
 func (e *Engine) markPRNeedsVerification(
@@ -1629,14 +1839,16 @@ func (e *Engine) markPRNeedsVerification(
 	capCalls int,
 	readbackPerformed bool,
 	now time.Time,
-) model.PRTrackingEventOutcome {
+) (model.PRTrackingEventOutcome, *ActionExecError) {
 	rec.VerificationState = model.PRVerifyNeedsVerification
 	rec.LastErrorCode = code
 	rec.LastError = detail
 	rec.BlockedReason = code
 	rec.BlockedNextStep = fmt.Sprintf("verify PR state directly at %s (%s)", bestPREvidenceURL(*rec, rec.CurrentHeadSHA), detail)
 	rec.UpdatedAt = now
-	_ = e.savePRTrackingRecord(*rec)
+	if sErr := e.savePRTrackingRecord(*rec); sErr != nil {
+		return model.PRTrackingEventOutcome{}, &ActionExecError{Status: http.StatusInternalServerError, Code: "storage_error", Message: sErr.Error()}
+	}
 
 	return model.PRTrackingEventOutcome{
 		RuleID:            rec.RuleID,
@@ -1650,7 +1862,7 @@ func (e *Engine) markPRNeedsVerification(
 		DirectEvidenceURL: bestPREvidenceURL(*rec, rec.CurrentHeadSHA),
 		BlockedReason:     code,
 		NextStep:          rec.BlockedNextStep,
-	}
+	}, nil
 }
 
 func (e *Engine) handlePRAmbiguousCommentEvent(
@@ -1705,7 +1917,9 @@ func (e *Engine) handlePRAmbiguousCommentEvent(
 	rec.BlockedReason = "ambiguous_comment_needs_model"
 	rec.BlockedNextStep = fmt.Sprintf("defer ambiguous comment to Dot when model reconnects or verify directly at %s", evidenceURL)
 	rec.UpdatedAt = now
-	_ = e.savePRTrackingRecord(*rec)
+	if sErr := e.savePRTrackingRecord(*rec); sErr != nil {
+		return model.PRTrackingEventOutcome{}, &ActionExecError{Status: http.StatusInternalServerError, Code: "storage_error", Message: sErr.Error()}
+	}
 
 	// If a P3-03 WaitTicket is attached, record ambiguous evidence without falsely fulfilling it.
 	if strings.TrimSpace(rec.AttachedWaitTicketID) != "" {
@@ -1803,40 +2017,12 @@ func (e *Engine) applyConfirmedPRSnapshot(
 		if snap.CommitSeq > 0 {
 			rec.CommitSeq = snap.CommitSeq
 		}
-		_ = e.savePRTrackingRecord(*rec)
-	}
-
-	// If snapshot carries ambiguous unstructured comment from a required reviewer
-	// while structured approval is still absent, escalate to Dot (pending when model-free).
-	if len(snap.AmbiguousComments) > 0 {
-		for _, amb := range snap.AmbiguousComments {
-			if len(rec.RequiredReviewers) == 0 || slices.Contains(rec.RequiredReviewers, amb.Reviewer) {
-				if snap.Approvals[amb.Reviewer] != "approved" {
-					out, aErr := e.handlePRAmbiguousCommentEvent(ctx, caller, rule, rec, model.PRTrackingEvent{
-						EventID:     eventID + ":ambig",
-						Kind:        "pr.comment",
-						Repo:        rec.Repo,
-						PRNumber:    rec.PRNumber,
-						HeadSHA:     snap.HeadSHA,
-						Reviewer:    amb.Reviewer,
-						ReviewState: amb.State,
-						Comment:     firstNonEmpty(amb.Body, "ambiguous comment"),
-						EvidenceURL: firstNonEmpty(amb.EvidenceURL, bestPREvidenceURL(*rec, snap.HeadSHA)),
-						Ambiguous:   true,
-						Timestamp:   now,
-					}, now)
-					if aErr != nil {
-						return model.PRTrackingEventOutcome{}, aErr
-					}
-					out.ReadbackPerformed = true
-					out.CapabilityCalls = capCalls
-					return out, nil
-				}
-			}
+		if sErr := e.savePRTrackingRecord(*rec); sErr != nil {
+			return model.PRTrackingEventOutcome{}, &ActionExecError{Status: http.StatusInternalServerError, Code: "storage_error", Message: sErr.Error()}
 		}
 	}
 
-	// Dispatch confirmed structured snapshot (approvals + checks for current head_sha only).
+	// Build structured snapshot payload for current head_sha.
 	approvalsAny := make(map[string]any, len(snap.Approvals))
 	for k, v := range snap.Approvals {
 		approvalsAny[k] = v
@@ -1861,6 +2047,51 @@ func (e *Engine) applyConfirmedPRSnapshot(
 			"evidence_url": bestPREvidenceURL(*rec, snap.HeadSHA),
 		},
 	}
+
+	// Collect any unapproved ambiguous comments from required reviewers.
+	// Always sync structured Approvals/Checks into rule.WaitState FIRST so progress
+	// from other reviewers and checks is preserved before deferring ambiguous comments to Dot!
+	var pendingAmbig *model.PRReviewRecord
+	for i := range snap.AmbiguousComments {
+		amb := snap.AmbiguousComments[i]
+		if len(rec.RequiredReviewers) == 0 || slices.Contains(rec.RequiredReviewers, amb.Reviewer) {
+			if snap.Approvals[amb.Reviewer] != "approved" {
+				cp := amb
+				pendingAmbig = &cp
+				break
+			}
+		}
+	}
+	if pendingAmbig != nil {
+		if len(approvalsAny) > 0 || len(checksAny) > 0 {
+			if _, syncErr := e.DispatchReflexEvent(ctx, caller, snapEv); syncErr != nil {
+				return model.PRTrackingEventOutcome{}, syncErr
+			}
+			if refreshed, ok, _ := e.store.GetReflexRule(rule.ID); ok {
+				rule = refreshed
+			}
+		}
+		out, aErr := e.handlePRAmbiguousCommentEvent(ctx, caller, rule, rec, model.PRTrackingEvent{
+			EventID:     eventID + ":ambig",
+			Kind:        "pr.comment",
+			Repo:        rec.Repo,
+			PRNumber:    rec.PRNumber,
+			HeadSHA:     snap.HeadSHA,
+			Reviewer:    pendingAmbig.Reviewer,
+			ReviewState: pendingAmbig.State,
+			Comment:     firstNonEmpty(pendingAmbig.Body, "ambiguous comment"),
+			EvidenceURL: firstNonEmpty(pendingAmbig.EvidenceURL, bestPREvidenceURL(*rec, snap.HeadSHA)),
+			Ambiguous:   true,
+			Timestamp:   now,
+		}, now)
+		if aErr != nil {
+			return model.PRTrackingEventOutcome{}, aErr
+		}
+		out.ReadbackPerformed = true
+		out.CapabilityCalls = capCalls
+		return out, nil
+	}
+
 	out, dErr := e.dispatchAndSyncPRTracking(ctx, caller, rule, rec, snapEv, capCalls, true, now)
 	if dErr == nil && shaAdvanced && !out.NotificationSent && out.Outcome == "watching" {
 		out.Outcome = "head_sha_advanced"
@@ -1966,7 +2197,9 @@ func (e *Engine) dispatchAndSyncPRTracking(
 		}
 	}
 	rec.UpdatedAt = now
-	_ = e.savePRTrackingRecord(*rec)
+	if sErr := e.savePRTrackingRecord(*rec); sErr != nil {
+		return model.PRTrackingEventOutcome{}, &ActionExecError{Status: http.StatusInternalServerError, Code: "storage_error", Message: sErr.Error()}
+	}
 
 	evidenceURL := bestPREvidenceURL(*rec, curSHA)
 	waitTicketDelivered := false
@@ -2135,6 +2368,12 @@ func ParsePRSnapshotFromCapability(
 				cStatus := normalizePRCheckStatus(firstNonEmpty(stringField(m, "conclusion"), stringField(m, "state"), stringField(m, "status")))
 				if cStatus != "" {
 					snap.Checks[cName] = cStatus
+					snap.ChecksDetailed = append(snap.ChecksDetailed, model.PRCheckRecord{
+						Name:        cName,
+						Status:      cStatus,
+						CommitSHA:   firstNonEmpty(cSHA, snap.HeadSHA),
+						EvidenceURL: firstNonEmpty(stringField(m, "detailsUrl"), stringField(m, "targetUrl"), stringField(m, "url")),
+					})
 				}
 			}
 		}
@@ -2469,6 +2708,3 @@ func cloneAnyMap(in map[string]any) map[string]any {
 	}
 	return out
 }
-
-// Compile-time check that capability package reference stays aligned.
-var _ *capability.Manager

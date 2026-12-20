@@ -92,6 +92,7 @@ type PRSnapshot struct {
 	CommitEvidenceURL string                 `json:"commit_evidence_url,omitempty"`
 	Approvals         map[string]string      `json:"approvals,omitempty"`
 	Checks            map[string]string      `json:"checks,omitempty"`
+	ChecksDetailed    []PRCheckRecord        `json:"checks_detailed,omitempty"`
 	Reviews           []PRReviewRecord       `json:"reviews,omitempty"`
 	StaleReviews      []PRReviewRecord       `json:"stale_reviews,omitempty"`
 	AmbiguousComments []PRReviewRecord       `json:"ambiguous_comments,omitempty"`
