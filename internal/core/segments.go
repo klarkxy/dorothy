@@ -765,11 +765,20 @@ func (e *Engine) ExecuteSegmentTurn(ctx context.Context, segmentID, prompt strin
 		return model.HistoryMessage{}, storage.ErrSegmentSealed
 	}
 
+	resSummary := formatToolSummary(toolsRun)
+	if wID := waitWakeupIDFromContext(ctx); wID != "" {
+		tag := waitWakeupConfirmTag(wID)
+		if resSummary != "" {
+			resSummary = resSummary + "; " + tag
+		} else {
+			resSummary = tag
+		}
+	}
 	msg, err := e.segDocs.AppendSegmentMessage(latestNode, model.HistoryMessage{
 		Speaker:       model.SpeakerDot,
 		Text:          replyText,
 		SegmentID:     latestNode.SegmentID,
-		ResultSummary: formatToolSummary(toolsRun),
+		ResultSummary: resSummary,
 	})
 	if err != nil {
 		return model.HistoryMessage{}, err
