@@ -1,6 +1,6 @@
 # 从一次回答到可复用的 App
 
-[交付总表 #80](https://github.com/klarkxy/dorothy/issues/80) · [App](apps.md) · [反射](reflex.md) · [段与历史](context.md) · [协作工作台](../p4-workbench/README.md)
+[交付总表 #80](https://github.com/klarkxy/dorothy/issues/80) · [开发期验收与 D158 证据（GV-08）](generated-views-acceptance.md) · [App](apps.md) · [反射](reflex.md) · [段与历史](context.md) · [协作工作台](../p4-workbench/README.md)
 
 **设计提案，尚待施工。** 以 [c5a8119](https://github.com/klarkxy/dorothy/tree/c5a8119c9c14048f2433bc5cea47b3c98cc89256) 为代码基线。补充 D75–D90、D105、D132–D140、D149–D151、D159–D165。沿用单机单 Core 与 D158 的开发验收方式。
 
