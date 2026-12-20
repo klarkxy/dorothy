@@ -2557,3 +2557,384 @@ func (g *p216CapturingGateway) lastParams(action model.ActionName) string {
 	defer g.mu.Unlock()
 	return g.params[action]
 }
+
+type p216CallerRecordingGateway struct {
+	inner   KanbanCoreGateway
+	mu      sync.Mutex
+	callers map[model.ActionName]model.CallerIdentity
+}
+
+func (g *p216CallerRecordingGateway) InvokeAction(ctx context.Context, caller model.CallerIdentity, req model.ActionInvokeRequest) (model.ActionInvokeResponse, error) {
+	g.mu.Lock()
+	if g.callers == nil {
+		g.callers = make(map[model.ActionName]model.CallerIdentity)
+	}
+	g.callers[req.Action] = caller
+	g.mu.Unlock()
+	return g.inner.InvokeAction(ctx, caller, req)
+}
+
+func (g *p216CallerRecordingGateway) lastCaller(action model.ActionName) model.CallerIdentity {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return g.callers[action]
+}
+
+// Regression suite covering all Margo Round 2 integration review items on PR #75:
+//  1. [high] Drawer open/refresh uses live SystemHTMLRenderer (never stale CustomHTML) + preserves dark theme
+//  2. [medium] Single in-place DOM patch via #doro-app-root & __dorothySystemApplyUpdate (zero double LoadHTML)
+//  3. [medium] Embedded *core.Engine cancel conflict translates *core.ActionExecError -> Conflict + Current hydration
+//  4. [medium] Non-head background segment preserves its own Controller/ControlVersion (no branch-head bleed)
+//  5. [medium] Completed/updated tasks recompute AvailableActions (never leak stale cancel/report/complete)
+//  6. [medium] Sticky steeringInterrupt clears on EventMessageAdded(SpeakerDot) and SyncFromCore(PendingSteers==0)
+//  7. [medium] Empty retry preserves card.FailureReason instead of overwriting with "unknown error"
+//  8. [medium, security] Strict Kanban Core action allowlist + scoped CallerAppView grant routing
+//  9. [low] verify fallback to RefreshExternalTask when PendingOps empty; clean report Evidence separation & JS input clear
+func TestP216_MargoIntegrationRegressions(t *testing.T) {
+	ctx := context.Background()
+	dataDir := t.TempDir()
+	clk := newP216Clock(time.Date(2026, 12, 20, 22, 0, 0, 0, time.UTC))
+	acp := &p216BlockingACPFactory{}
+	eng := startP216Engine(t, dataDir, clk, acp, time.Hour, func(cfg *model.AppConfig) {
+		cfg.Theme = "dark"
+		yes := true
+		cfg.HarnessPolicies = map[string]model.HarnessPolicy{
+			string(model.HarnessClaude): {
+				HarnessID:              string(model.HarnessClaude),
+				Mode:                   model.PolicyModeAllowAll,
+				DefaultAllowAutonomous: true,
+				Models: map[string]model.ModelPermissionRule{
+					"claude-sonnet": {ModelID: "claude-sonnet", AllowUse: &yes, AllowAutonomous: &yes, PresentInCatalog: true},
+				},
+			},
+		}
+	})
+	defer eng.Close()
+
+	ws, _, err := eng.ResolveOrCreateWorkspace(model.WorkspaceResolveRequest{
+		WorkspaceID: "ws-margo-r2",
+		RootPath:    filepath.Join(dataDir, "repo-margo"),
+	})
+	if err != nil {
+		t.Fatalf("ResolveOrCreateWorkspace: %v", err)
+	}
+	task := p216CreateTask(t, eng, model.TaskCreateRequest{
+		ID:          "task-margo-1",
+		WorkspaceID: ws.ID,
+		BranchRef:   "task/margo-1",
+		Title:       "Margo 集成回归验证任务",
+		Harness:     model.HarnessClaude,
+		Model:       "claude-sonnet",
+	})
+	fork := p216ForkTaskSegment(t, eng, ws.ID, "task/margo-1", task.ID, filepath.Join(dataDir, "wt-margo"), model.HarnessClaude, "claude-sonnet")
+	if _, _, aErr := eng.StartTaskAttempt(p216Owner(), task.ID, model.TaskAttempt{
+		SegmentID: fork.Segment.SegmentID,
+		BranchRef: fork.Branch.Ref,
+		Harness:   model.HarnessClaude,
+		Model:     "claude-sonnet",
+	}, nil); aErr != nil {
+		t.Fatalf("StartTaskAttempt: %v", aErr)
+	}
+
+	// 1. [high] Opening & refreshing from desktop drawer (SidebarManager.OpenApp / RefreshApp) MUST render live ViewID/NavEpoch & dark theme!
+	st := NewState(eng)
+	fakeWV := NewFakeWebViewBackend()
+	st.SetWebViewBackend(fakeWV)
+	defer st.Shutdown()
+
+	if desc, ok := st.Sidebar().catalog[KanbanAppID]; !ok || desc.CustomHTML != "" {
+		t.Fatalf("built-in system-board catalog entry must not cache CustomHTML: ok=%v len=%d", ok, len(desc.CustomHTML))
+	}
+	drawerSnap, err := st.Sidebar().OpenApp(KanbanAppID, ViewSnapshotProjection{Theme: "dark"}, true)
+	if err != nil {
+		t.Fatalf("drawer Sidebar.OpenApp(system-board): %v", err)
+	}
+	insts := fakeWV.Instances()
+	if len(insts) == 0 {
+		t.Fatal("expected mounted WebView from drawer open")
+	}
+	boardInst := insts[len(insts)-1]
+	drawerHTML := boardInst.HTML()
+	if !strings.Contains(drawerHTML, fmt.Sprintf(`data-view-id="%s"`, drawerSnap.ViewID)) ||
+		!strings.Contains(drawerHTML, fmt.Sprintf(`data-nav-epoch="%d"`, drawerSnap.NavEpoch)) ||
+		!strings.Contains(drawerHTML, `background: #161317`) ||
+		!strings.Contains(drawerHTML, `<div id="doro-app-root">`) ||
+		!strings.Contains(drawerHTML, `window.__dorothySystemApplyUpdate`) {
+		t.Fatalf("drawer open HTML missing live view_id/nav_epoch, dark theme, or in-place update root")
+	}
+	refSnap, err := st.Sidebar().RefreshApp(KanbanAppID, ViewSnapshotProjection{Theme: "dark"}, true)
+	if err != nil {
+		t.Fatalf("drawer Sidebar.RefreshApp(system-board): %v", err)
+	}
+	refHTML := boardInst.HTML()
+	if !strings.Contains(refHTML, fmt.Sprintf(`data-nav-epoch="%d"`, refSnap.NavEpoch)) {
+		t.Fatalf("drawer refresh HTML carried stale nav_epoch (want %d)", refSnap.NavEpoch)
+	}
+	// Clicking SelectCard must keep dark theme (#161317), never flipping back to light (#FAF7F4).
+	if _, err := st.Kanban().SyncFromCore(ctx); err != nil {
+		t.Fatalf("SyncFromCore: %v", err)
+	}
+	if _, err := st.Kanban().SelectCard(task.ID); err != nil {
+		t.Fatalf("SelectCard: %v", err)
+	}
+	if !strings.Contains(boardInst.HTML(), `background: #161317`) {
+		t.Fatalf("SelectCard flipped dark theme back to light")
+	}
+
+	// 2. [medium] State.ApplyEvent pushes ONCE via in-place Eval (__dorothySystemApplyUpdate), zero double LoadHTML!
+	var evalCount atomic.Int32
+	boardInst.SetEvalHandler(func(script string) (any, error) {
+		if strings.Contains(script, "__dorothySystemApplyUpdate") {
+			evalCount.Add(1)
+			return true, nil
+		}
+		return false, nil
+	})
+	liveUpdate := model.ManagedTask{
+		ID:        "task-margo-inplace",
+		Workspace: ws.ID,
+		Title:     "原位更新单次推送验证",
+		Status:    "in_progress",
+		Version:   1,
+		CreatedAt: clk.Now().UTC(),
+		UpdatedAt: clk.Now().UTC(),
+	}
+	st.ApplyEvent(model.Event{Kind: model.EventTaskChanged, Task: &liveUpdate})
+	if got := evalCount.Load(); got != 1 {
+		t.Fatalf("expected exactly 1 in-place __dorothySystemApplyUpdate eval on EventTaskChanged (no double refresh), got %d", got)
+	}
+	boardInst.SetEvalHandler(nil)
+
+	// 3. [medium] Embedded *core.Engine cancel conflict translates *core.ActionExecError -> Conflict=true + Current hydration!
+	// Advance task version in Core to v3, then cancel via embedded engine gateway with stale expected_version=1.
+	repRaw, _ := json.Marshal(model.TaskReportRequest{ProgressNote: "bump version"})
+	repResp, uErr := eng.ExecuteAction(ctx, p216Owner(), model.ActionInvokeRequest{
+		Action:   model.ActionTaskReport,
+		TargetID: task.ID,
+		Params:   repRaw,
+	})
+	if uErr != nil {
+		t.Fatalf("ActionTaskReport: %v", uErr)
+	}
+	updatedTask := repResp.Data.(model.ManagedTask)
+	staleV := 1
+	cancelOut, cancelErr := st.Kanban().CancelTaskFromKanban(ctx, task.ID, &staleV, "stale cancel")
+	if cancelErr == nil || !cancelOut.Conflict || cancelOut.ConflictCode != "version_conflict" {
+		t.Fatalf("expected embedded *core.Engine cancel conflict translated to Conflict=true/version_conflict, got out=%+v err=%v", cancelOut, cancelErr)
+	}
+	hydratedCard, _ := st.Kanban().Card(task.ID)
+	if hydratedCard.Version != updatedTask.Version {
+		t.Fatalf("expected embedded cancel conflict to hydrate current task v%d, got v%d", updatedTask.Version, hydratedCard.Version)
+	}
+
+	// 4. [medium] Non-head background segment must NOT inherit branch-head Controller/TakenOver/ControlVersion!
+	nonHeadTask := model.ManagedTask{
+		ID:        "task-margo-nonhead",
+		Workspace: ws.ID,
+		BranchRef: "branch/shared-nonhead",
+		SegmentID: "seg-bg-nonhead",
+		Title:     "非 Head 后台段控制版本隔离",
+		Status:    "in_progress",
+		Version:   1,
+		CreatedAt: clk.Now().UTC(),
+		UpdatedAt: clk.Now().UTC(),
+	}
+	st.Kanban().ApplyEvent(model.Event{Kind: model.EventTaskChanged, Task: &nonHeadTask})
+	st.Kanban().mu.Lock()
+	st.Kanban().applySegmentControlLocked(nonHeadTask.ID, model.SegmentControlResponse{
+		Segment: model.SegmentNode{
+			SegmentID:      "seg-bg-nonhead",
+			Ref:            "branch/shared-nonhead",
+			Status:         model.SegmentStatusActive,
+			Controller:     "dot",
+			TakenOver:      false,
+			ControlVersion: 2,
+		},
+		Branch: model.BranchRefState{
+			Ref:            "branch/shared-nonhead",
+			HeadSegmentID:  "seg-newer-head", // different from seg-bg-nonhead!
+			Controller:     "master:head",
+			TakenOver:      true,
+			ControlVersion: 10,
+		},
+	})
+	st.Kanban().mu.Unlock()
+	nhCard, _ := st.Kanban().Card(nonHeadTask.ID)
+	if nhCard.Controller != "dot" || nhCard.TakenOver || nhCard.ControlVersion != 2 {
+		t.Fatalf("non-head background segment polluted by branch head state: %+v", nhCard)
+	}
+
+	// 5. [medium] Completed task with stale AvailableActions must recompute to ["inspect"] only!
+	staleCompleted := model.ManagedTask{
+		ID:               "task-margo-completed-stale-actions",
+		Workspace:        ws.ID,
+		Title:            "已完成任务旧动作清理",
+		Status:           "completed",
+		Version:          5,
+		AvailableActions: []string{"cancel", "report", "complete"}, // stale!
+		CreatedAt:        clk.Now().UTC(),
+		UpdatedAt:        clk.Now().UTC(),
+	}
+	st.Kanban().ApplyEvent(model.Event{Kind: model.EventTaskChanged, Task: &staleCompleted})
+	compCard, _ := st.Kanban().Card(staleCompleted.ID)
+	if len(compCard.AvailableActions) != 1 || compCard.AvailableActions[0] != "inspect" {
+		t.Fatalf("completed task kept stale AvailableActions: %+v", compCard.AvailableActions)
+	}
+
+	// 6. [medium] Sticky steeringInterrupt clears on EventMessageAdded(SpeakerDot) AND on SyncFromCore(PendingSteers==0)!
+	if _, err := st.Kanban().SteerTaskSegment(ctx, task.ID, "转向先修复单测", true, nil); err != nil {
+		t.Fatalf("SteerTaskSegment interrupt #1: %v", err)
+	}
+	cSteer1, _ := st.Kanban().Card(task.ID)
+	if cSteer1.DisplayPhase != KanbanPhaseSteeringInterrupt {
+		t.Fatalf("expected steering_interrupt, got %+v", cSteer1)
+	}
+	st.ApplyEvent(model.Event{
+		Kind: model.EventMessageAdded,
+		Message: &model.HistoryMessage{
+			ID:        "msg-dot-steer-ack",
+			SegmentID: fork.Segment.SegmentID,
+			Speaker:   model.SpeakerDot,
+			Text:      "已按新指令转向处理。",
+		},
+	})
+	cSteerClearedByMsg, _ := st.Kanban().Card(task.ID)
+	if cSteerClearedByMsg.SteeringInterrupt || cSteerClearedByMsg.DisplayPhase != KanbanPhaseInProgress {
+		t.Fatalf("expected EventMessageAdded(SpeakerDot) to clear steering_interrupt -> in_progress, got %+v", cSteerClearedByMsg)
+	}
+	// Trigger again and verify SyncFromCore with PendingSteers==0 clears it too.
+	st.Kanban().mu.Lock()
+	st.Kanban().steeringInterrupt[task.ID] = true
+	st.Kanban().mu.Unlock()
+	if _, _, err := eng.ConsumeSegmentSteers(fork.Segment.SegmentID); err != nil {
+		t.Fatalf("ConsumeSegmentSteers: %v", err)
+	}
+	if _, err := st.Kanban().SyncFromCore(ctx); err != nil {
+		t.Fatalf("SyncFromCore after steer consumed: %v", err)
+	}
+	cSteerClearedBySync, _ := st.Kanban().Card(task.ID)
+	if cSteerClearedBySync.SteeringInterrupt || cSteerClearedBySync.DisplayPhase != KanbanPhaseInProgress {
+		t.Fatalf("expected SyncFromCore(PendingSteers==0) to clear steering_interrupt -> in_progress, got %+v", cSteerClearedBySync)
+	}
+
+	// 7. [medium] Empty retry preserves card.FailureReason instead of sending empty ErrorText ("unknown error")!
+	failedCardTask := eng.RegisterTask(model.ManagedTask{
+		ID:            "task-margo-failed-retry",
+		Workspace:     ws.ID,
+		Title:         "空重试保留失败原因验证",
+		Status:        "failed",
+		FailureReason: "insufficient_quota",
+	})
+	capGW := &p216CapturingGateway{inner: &adaptedKanbanGateway{inner: eng}}
+	st.Kanban().SetGateway(capGW)
+	if _, err := st.Kanban().SyncFromCore(ctx); err != nil {
+		t.Fatalf("SyncFromCore failedCardTask: %v", err)
+	}
+	bLive, _ := st.Sidebar().BindingFor(KanbanAppID)
+	if _, err := st.Kanban().HandleViewCommand(ctx, KanbanViewCommand{
+		ViewID:       bLive.ViewID,
+		NavEpoch:     bLive.NavEpoch,
+		Origin:       bLive.Origin,
+		ChannelToken: bLive.ChannelToken,
+		Action:       "retry",
+		TaskID:       failedCardTask.ID,
+	}); err != nil {
+		t.Fatalf("HandleViewCommand(retry empty): %v", err)
+	}
+	if !strings.Contains(capGW.lastParams(model.ActionTaskRetry), "insufficient_quota") {
+		t.Fatalf("empty retry did not preserve FailureReason 'insufficient_quota', params=%s", capGW.lastParams(model.ActionTaskRetry))
+	}
+
+	// 8. [medium, security] Strict Kanban action allowlist & scoped CallerAppView grant routing!
+	for _, forbidden := range []model.ActionName{model.ActionConfigSet, model.ActionHarnessPolicySet, model.ActionDreamTrigger} {
+		if IsKanbanAllowedCoreAction(forbidden) {
+			t.Fatalf("action %s must not be in Kanban allowlist", forbidden)
+		}
+		if _, fErr := (&adaptedKanbanGateway{inner: eng}).InvokeAction(ctx, p216Owner(), model.ActionInvokeRequest{Action: forbidden}); !errors.Is(fErr, ErrViewActionForbidden) {
+			t.Fatalf("expected ErrViewActionForbidden for %s on adaptedKanbanGateway, got %v", forbidden, fErr)
+		}
+	}
+	rb, rbErr := NewRemoteBridge(ctx, RemoteBridgeOptions{DataDir: dataDir, Kind: model.ClientKindDesktop})
+	if rbErr != nil {
+		t.Fatalf("NewRemoteBridge: %v", rbErr)
+	}
+	defer rb.Close()
+	rkg := NewRemoteKanbanGateway(rb)
+	if _, fErr := rkg.InvokeAction(ctx, p216Owner(), model.ActionInvokeRequest{Action: model.ActionConfigSet}); !errors.Is(fErr, ErrViewActionForbidden) {
+		t.Fatalf("expected ErrViewActionForbidden for config.set on RemoteKanbanGateway, got %v", fErr)
+	}
+
+	callerRec := &p216CallerRecordingGateway{inner: &adaptedKanbanGateway{inner: eng}}
+	st.Kanban().SetGateway(callerRec)
+	if _, err := st.Kanban().SyncFromCore(ctx); err != nil {
+		t.Fatalf("SyncFromCore with caller recorder: %v", err)
+	}
+	if got := callerRec.lastCaller(model.ActionTaskList); got.Kind != model.CallerAppView {
+		t.Fatalf("expected ActionTaskList routed via scoped CallerAppView grant, got %+v", got)
+	}
+	tCard, _ := st.Kanban().Card(task.ID)
+	if _, err := st.Kanban().TakeoverTaskSegment(ctx, task.ID, tCard.ControlVersion, "master:owner", "owner takeover"); err != nil {
+		t.Fatalf("TakeoverTaskSegment: %v", err)
+	}
+	if got := callerRec.lastCaller(model.ActionSegmentTakeover); got.Kind != model.CallerOwnerClient {
+		t.Fatalf("expected owner-only ActionSegmentTakeover routed via CallerOwnerClient, got %+v", got)
+	}
+
+	// 9. [low] verify fallback to RefreshExternalTask when PendingOps empty + clean report Evidence + JS input clear / cancel exclusion!
+	extOnly := p216CreateTask(t, eng, model.TaskCreateRequest{
+		ID:          "task-margo-ext-verify",
+		Kind:        model.TaskKindExternalWorkflow,
+		WorkspaceID: ws.ID,
+		Title:       "外部无 PendingOps 核对降级刷新",
+		ExternalRef: &model.ExternalTaskRef{
+			Connection:    "ExtVerify",
+			RemoteID:      "88",
+			SupportsQuery: true,
+			RemoteStatus:  "running",
+		},
+	})
+	var extQueried atomic.Int32
+	eng.SetExternalTaskClient(&p216ExternalClient{
+		onQuery: func(_ context.Context, _ model.ExternalTaskRef) (core.ExternalTaskState, error) {
+			extQueried.Add(1)
+			return core.ExternalTaskState{RemoteStatus: "running", RemoteSeq: 2, Evidence: "fresh_ext_read"}, nil
+		},
+	})
+	st.Kanban().SetGateway(&p216EngineGateway{eng: eng})
+	if _, err := st.Kanban().SyncFromCore(ctx); err != nil {
+		t.Fatalf("SyncFromCore extOnly: %v", err)
+	}
+	if _, err := st.Kanban().HandleViewCommand(ctx, KanbanViewCommand{
+		ViewID:       bLive.ViewID,
+		NavEpoch:     bLive.NavEpoch,
+		Origin:       bLive.Origin,
+		ChannelToken: bLive.ChannelToken,
+		Action:       "verify",
+		TaskID:       extOnly.ID,
+	}); err != nil {
+		t.Fatalf("HandleViewCommand(verify external fallback): %v", err)
+	}
+	if extQueried.Load() != 1 {
+		t.Fatalf("expected verify on external task with no PendingOps to fall back to RefreshExternalTask, queries=%d", extQueried.Load())
+	}
+	repTask, repErr := st.Kanban().HandleViewCommand(ctx, KanbanViewCommand{
+		ViewID:       bLive.ViewID,
+		NavEpoch:     bLive.NavEpoch,
+		Origin:       bLive.Origin,
+		ChannelToken: bLive.ChannelToken,
+		Action:       "report",
+		TaskID:       task.ID,
+		Text:         "仅进度说明",
+	})
+	if repErr != nil {
+		t.Fatalf("HandleViewCommand(report text only): %v", repErr)
+	}
+	repMT := repTask.(model.ManagedTask)
+	if repMT.ProgressNote != "仅进度说明" || repMT.Evidence != "" {
+		t.Fatalf("report must set ProgressNote only and leave Evidence empty when Reason is empty: %+v", repMT)
+	}
+	latestHTML := st.Kanban().RenderHTML(true)
+	if !strings.Contains(latestHTML, `input.value = ''`) || !strings.Contains(latestHTML, `textConsumed[action]`) {
+		t.Fatalf("Kanban HTML script missing input clear after submit or textConsumed action gating")
+	}
+}

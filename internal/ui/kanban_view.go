@@ -94,10 +94,66 @@ func RenderKanbanDocument(cards []KanbanCard, selectedTaskID string, filterDraft
   button.act:hover { border-color: %s; color: %s; }
 </style>
 </head>
-<body data-offline="true" data-view-id="%s" data-nav-epoch="%d" data-origin="%s">%s
+<body data-offline="true" data-view-id="%s" data-nav-epoch="%d" data-origin="%s">
+<div id="doro-app-root">%s</div>
 <script>
 (function(){
   var textRequired = { steer_soft: true, steer_interrupt: true, master_message: true, report: true };
+  var textConsumed = {
+    steer_soft: true,
+    steer_interrupt: true,
+    master_message: true,
+    report: true,
+    release_segment: true,
+    retry: true,
+    takeover: true,
+    cross_harness_takeover: true,
+    takeover_segment: true,
+    pause_segment: true
+  };
+  // In-place live refresh hook called by KanbanApp / SidebarManager so Core
+  // events never wipe active card text input, focus, caret, or scrollY.
+  window.__dorothySystemApplyUpdate = function(nextBodyHTML, nextBoot) {
+    var root = document.getElementById('doro-app-root');
+    if (!root) return false;
+    var savedScrollY = window.scrollY || 0;
+    var activeEl = document.activeElement;
+    var activeTaskId = activeEl && activeEl.getAttribute ? activeEl.getAttribute('data-kanban-input') : '';
+    var activeVal = activeEl && ('value' in activeEl) ? activeEl.value : null;
+    var selStart = activeEl && typeof activeEl.selectionStart === 'number' ? activeEl.selectionStart : null;
+    var selEnd = activeEl && typeof activeEl.selectionEnd === 'number' ? activeEl.selectionEnd : null;
+    var inputValues = {};
+    var inputs = root.querySelectorAll('input[data-kanban-input]');
+    for (var i = 0; i < inputs.length; i++) {
+      var key = inputs[i].getAttribute('data-kanban-input') || ('idx:' + i);
+      inputValues[key] = inputs[i].value || '';
+    }
+    if (nextBoot && document.body) {
+      if (nextBoot.view_id) document.body.dataset.viewId = String(nextBoot.view_id);
+      if (typeof nextBoot.nav_epoch === 'number') document.body.dataset.navEpoch = String(nextBoot.nav_epoch);
+      if (nextBoot.origin) document.body.dataset.origin = String(nextBoot.origin);
+    }
+    root.innerHTML = nextBodyHTML;
+    var newInputs = root.querySelectorAll('input[data-kanban-input]');
+    for (var j = 0; j < newInputs.length; j++) {
+      var nkey = newInputs[j].getAttribute('data-kanban-input') || ('idx:' + j);
+      if (Object.prototype.hasOwnProperty.call(inputValues, nkey)) {
+        newInputs[j].value = inputValues[nkey];
+      }
+    }
+    if (activeTaskId) {
+      var restored = root.querySelector('input[data-kanban-input="' + activeTaskId.replace(/"/g, '\\"') + '"]');
+      if (restored) {
+        if (activeVal !== null) restored.value = activeVal;
+        if (typeof restored.focus === 'function') restored.focus();
+        if (selStart !== null && selEnd !== null && typeof restored.setSelectionRange === 'function') {
+          try { restored.setSelectionRange(selStart, selEnd); } catch (e) {}
+        }
+      }
+    }
+    try { window.scrollTo(0, savedScrollY); } catch (e) {}
+    return true;
+  };
   window.__dorothyKanbanDispatch = function(payload) {
     if (window.dorothyKanbanHost && typeof window.dorothyKanbanHost.postCommand === 'function') {
       return window.dorothyKanbanHost.postCommand(payload);
@@ -131,10 +187,15 @@ func RenderKanbanDocument(cards []KanbanCard, selectedTaskID string, filterDraft
       expected_version: Number(btn.getAttribute('data-task-version') || '0') || undefined,
       expected_control_version: Number(btn.getAttribute('data-control-version') || '0') || undefined
     };
-    if (text) {
+    if (text && textConsumed[action]) {
       payload.text = text;
     }
-    window.__dorothyKanbanDispatch(payload);
+    var res = window.__dorothyKanbanDispatch(payload);
+    if (input && text && textConsumed[action]) {
+      input.value = '';
+      input.removeAttribute('aria-invalid');
+    }
+    return res;
   });
 })();
 </script>
