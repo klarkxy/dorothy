@@ -16,8 +16,8 @@ import (
 )
 
 const (
-	handoffTimeout      = 45 * time.Second
-	cancelCallTimeout   = 5 * time.Second
+	handoffTimeout            = 45 * time.Second
+	cancelCallTimeout         = 5 * time.Second
 	maxSummaryLength          = 160
 	wakeupCognitionCap        = 30
 	turnDebounceRuneThreshold = 256
@@ -53,10 +53,63 @@ func (e *Engine) deliverTurn(ctx context.Context, triggerKind, msgID, text strin
 		return errQueueItemCancelled
 	}
 
+	// P3-02 (D146, D163, V3-02): Acquire the reserved foreground slot for master turns
+	// (or a background slot for semantic follow-up reminders — NEVER foreground!) before
+	// locking e.acpMu so single-slot harness backpressure and cancellation stay observable.
+	preCfg := e.getConfig()
+	preSegID := e.currentSegmentID()
+	if preSegID == "" && e.store != nil {
+		if br, ok, bErr := e.store.GetBranch("main"); bErr == nil && ok {
+			preSegID = br.HeadSegmentID
+		}
+	}
+	slotClass := TurnSlotForeground
+	wakeupRole := model.WakeupRoleMaster
+	eventSource := "master"
+	prio := PriorityUrgent
+	if triggerKind != "master" {
+		slotClass = TurnSlotBackground
+		wakeupRole = model.WakeupRoleNonHuman
+		eventSource = firstNonEmptyString(triggerKind, "reminder")
+		prio = PriorityNormal
+	}
+	queueID := ""
+	if queueSeq != 0 {
+		queueID = fmt.Sprintf("queue:%d", queueSeq)
+	}
+	turnLease, leaseErr := e.Concurrency().AcquireTurnSlot(ctx, TurnAcquireRequest{
+		QueueID:     queueID,
+		RefID:       strings.TrimSpace(msgID),
+		SegmentID:   preSegID,
+		BranchRef:   "main",
+		Harness:     preCfg.Harness.Kind,
+		SlotClass:   slotClass,
+		WakeupRole:  wakeupRole,
+		EventSource: eventSource,
+		Priority:    prio,
+		AllowQueue:  true,
+		OnQueued: func(_ QueuedTurnInfo) {
+			e.emitStatusChanged()
+		},
+	})
+	if leaseErr != nil {
+		if errors.Is(leaseErr, ErrTurnQueueCancelled) {
+			return errQueueItemCancelled
+		}
+		return leaseErr
+	}
+	leaseReleaseReason := ReleaseReasonError
+	defer func() {
+		turnLease.Release(leaseReleaseReason)
+	}()
+	turnStartTime := e.now()
+	var fgFirstRespRecorded bool
+
 	e.acpMu.Lock()
 	defer e.acpMu.Unlock()
 
 	if queueSeq != 0 && e.isQueueItemCancelled(queueSeq) {
+		leaseReleaseReason = ReleaseReasonCancelled
 		return errQueueItemCancelled
 	}
 
@@ -69,6 +122,9 @@ func (e *Engine) deliverTurn(ctx context.Context, triggerKind, msgID, text strin
 	if err != nil {
 		e.emitError(fmt.Sprintf("load segment state: %v", err))
 		return err
+	}
+	if seg.SegmentID != "" {
+		turnLease.SetSegmentID(seg.SegmentID)
 	}
 
 	now := e.now()
@@ -309,6 +365,9 @@ func (e *Engine) deliverTurn(ctx context.Context, triggerKind, msgID, text strin
 		}
 		if prevSegID != "" && prevSegID != newSegID && e.auth != nil {
 			e.auth.SealSegment(prevSegID)
+		}
+		if newSegID != "" {
+			turnLease.SetSegmentID(newSegID)
 		}
 		// Sync Segment DAG + per-segment Markdown archives & broadcast branch head advance (D160, D162).
 		var prevHandoff *model.SegmentHandoff
@@ -622,6 +681,10 @@ func (e *Engine) deliverTurn(ctx context.Context, triggerKind, msgID, text strin
 		nowUTC := e.now().UTC()
 		switch ev.Type {
 		case model.TurnEventTextDelta:
+			if !fgFirstRespRecorded && turnLease != nil && turnLease.Class() == TurnSlotForeground {
+				fgFirstRespRecorded = true
+				e.Concurrency().RecordForegroundFirstResponse(e.now().Sub(turnStartTime))
+			}
 			replyBuf.WriteString(ev.Text)
 			replyRunes += utf8.RuneCountInString(ev.Text)
 			if replyRunes >= turnDebounceRuneThreshold {
@@ -697,6 +760,11 @@ func (e *Engine) deliverTurn(ctx context.Context, triggerKind, msgID, text strin
 	}
 
 	if promptErr != nil {
+		if errors.Is(promptErr, context.Canceled) {
+			leaseReleaseReason = ReleaseReasonCancelled
+		} else if !client.Alive() {
+			leaseReleaseReason = ReleaseReasonProcessExit
+		}
 		if errors.Is(promptErr, context.Canceled) && ctx.Err() == nil {
 			if intentKey != "" && e.store != nil {
 				_ = e.store.CancelWriteIntent(intentKey, "cancelled_by_master")
@@ -872,6 +940,10 @@ func (e *Engine) deliverTurn(ctx context.Context, triggerKind, msgID, text strin
 		})
 	}
 
+	if !fgFirstRespRecorded && turnLease != nil && turnLease.Class() == TurnSlotForeground {
+		e.Concurrency().RecordForegroundFirstResponse(e.now().Sub(turnStartTime))
+	}
+	leaseReleaseReason = ReleaseReasonSuccess
 	e.setLastError("")
 	e.emitStatusChanged()
 	return nil
@@ -1065,6 +1137,9 @@ func (e *Engine) closeACPClientLocked() error {
 }
 
 func (e *Engine) cancelCurrentTurn() {
+	if e.concurrency != nil {
+		e.concurrency.CancelQueuedForeground()
+	}
 	e.turnMu.RLock()
 	cancelFn := e.turnCancel
 	client := e.activeClient

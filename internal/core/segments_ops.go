@@ -149,6 +149,10 @@ func (e *Engine) SendSegmentMessage(
 			if pErr != nil {
 				return model.SegmentMessageResponse{}, translateStorageError(pErr)
 			}
+			// P3-02 (D146, D163): Atomically transfer S1's active foreground turn lease
+			// into the background ledger (draining if bg slots are full) so newly forked S2
+			// immediately acquires the reserved foreground slot without interrupting S1.
+			e.Concurrency().DemoteForegroundToBackground(demoted.SegmentID)
 			preempted = true
 			demotedID = demoted.SegmentID
 			newFGID = newHead.SegmentID
@@ -711,6 +715,7 @@ func (e *Engine) CancelSegment(caller model.CallerIdentity, req model.SegmentCon
 	if err != nil {
 		return model.SegmentControlResponse{}, translateStorageError(err)
 	}
+	e.CancelSegmentQueuedTurns(node.SegmentID)
 	_, _ = e.cancelSegmentSlotTurn(node.SegmentID)
 	_ = e.closeSegmentSlot(node.SegmentID)
 	if e.auth != nil {

@@ -10,6 +10,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"time"
 	"unicode/utf8"
 
 	"dorothy/internal/acpclient"
@@ -22,21 +23,23 @@ import (
 // active segment node so pausing, cancelling, sealing, or interrupting any segment
 // never blocks other active segments or Core scheduling (D159, V2-60).
 type segmentSlot struct {
-	mu           sync.Mutex // serializes ACP turns within this segment only
-	ctrlMu       sync.Mutex // serializes fast bbolt + Markdown control/write transitions on this segment
-	stateMu      sync.RWMutex
-	segmentID    string
-	acpClient    acpclient.SessionRunner
-	sharedClient bool // true when sharing a parent ACP process via native session/fork
-	acpSessionID string
-	attemptID    string
-	attemptToken string
-	turnPhase    model.TurnPhase
-	inFlight     bool
+	mu                  sync.Mutex // serializes ACP turns within this segment only
+	ctrlMu              sync.Mutex // serializes fast bbolt + Markdown control/write transitions on this segment
+	stateMu             sync.RWMutex
+	segmentID           string
+	acpClient           acpclient.SessionRunner
+	sharedClient        bool // true when sharing a parent ACP process via native session/fork
+	acpSessionID        string
+	attemptID           string
+	attemptToken        string
+	turnPhase           model.TurnPhase
+	inFlight            bool
 	turnCancel          context.CancelFunc
 	activeTools         []string
 	pendingWakeupPrompt string
 	nativeForked        bool
+	harness             model.HarnessKind
+	lastActiveAt        time.Time
 }
 
 func (e *Engine) getOrCreateSlot(segmentID string) *segmentSlot {
@@ -168,6 +171,9 @@ func (e *Engine) closeSegmentSlot(segmentID string) error {
 	if cancel != nil {
 		cancel()
 	}
+	if e.concurrency != nil {
+		e.concurrency.ReleaseSegmentLeases(segID, ReleaseReasonProcessExit)
+	}
 	// Never tear down a shared ACP subprocess while another active slot still references it.
 	if client != nil && !shared && !stillReferenced {
 		return client.Close()
@@ -211,6 +217,9 @@ func (e *Engine) closeAllSegmentSlots() error {
 			}
 		}
 	}
+	if e.concurrency != nil {
+		e.concurrency.ReleaseAllLeases(ReleaseReasonProcessExit)
+	}
 	return firstErr
 }
 
@@ -253,16 +262,29 @@ func (e *Engine) ExecuteSegmentTurn(ctx context.Context, segmentID, prompt strin
 		return model.HistoryMessage{}, fmt.Errorf("%w: segment %q is paused", storage.ErrControlConflict, node.SegmentID)
 	}
 
-	holdsMainACPMu := br.Ref == "main" || node.Ref == "main"
-	if holdsMainACPMu {
-		e.acpMu.Lock()
-		defer e.acpMu.Unlock()
+	// P3-02 (D146, D163): Acquire the segment's turn slot lease BEFORE locking activeSlot.mu
+	// or spawning an ACP subprocess. Do NOT hold e.acpMu across main turns so a passively
+	// demoted foreground segment S1 never blocks newly forked foreground S2.
+	cfgPre := e.getConfig()
+	preHarness := firstNonEmptyHarness(node.Harness, cfgPre.Harness.Kind)
+	turnLease, ownsLease, leaseErr := e.acquireLeaseForSegmentTurn(ctx, node, br, preHarness)
+	if leaseErr != nil {
+		return model.HistoryMessage{}, leaseErr
 	}
+	leaseReleaseReason := ReleaseReasonError
+	defer func() {
+		if ownsLease && turnLease != nil {
+			turnLease.Release(leaseReleaseReason)
+		}
+	}()
+	turnStartTime := e.now()
+	var fgFirstRespRecorded bool
 
 	activeSlot := e.getOrCreateSlot(node.SegmentID)
 	activeSlot.mu.Lock()
 	defer func() {
 		activeSlot.mu.Unlock()
+		e.EnforceIdleResidentLimit()
 	}()
 
 	// Re-verify live status after acquiring the per-segment turn lock.
@@ -330,7 +352,7 @@ func (e *Engine) ExecuteSegmentTurn(ctx context.Context, segmentID, prompt strin
 		isFreshSlot = true
 		if strings.TrimSpace(node.ACPSessionID) != "" {
 			// V2-64: Cold slot with persisted ACPSessionID -> attempt RestoreSession or checkpoint-rotate fallback.
-			restoredSlot, restoredNode, restoredBr, rErr := e.restoreOrFallbackForTurnLocked(ctx, activeSlot, node, br, holdsMainACPMu)
+			restoredSlot, restoredNode, restoredBr, rErr := e.restoreOrFallbackForTurnLocked(ctx, activeSlot, node, br, false)
 			if rErr != nil {
 				return model.HistoryMessage{}, rErr
 			}
@@ -341,6 +363,9 @@ func (e *Engine) ExecuteSegmentTurn(ctx context.Context, segmentID, prompt strin
 			}
 			node = restoredNode
 			br = restoredBr
+			if turnLease != nil {
+				turnLease.SetSegmentID(node.SegmentID)
+			}
 			turnPurpose = segmentTurnPurpose(node)
 			activeGrant = effectiveSegmentModelGrant(node)
 			postRestoreDec := e.EvaluateModelInvocation(string(harnessCfg.Kind), harnessCfg.Model, turnPurpose, activeGrant, node.SegmentID, node.TaskID, nil)
@@ -435,6 +460,8 @@ func (e *Engine) ExecuteSegmentTurn(ctx context.Context, segmentID, prompt strin
 			activeSlot.stateMu.Lock()
 			activeSlot.acpClient = newClient
 			activeSlot.acpSessionID = newSessID
+			activeSlot.harness = harnessCfg.Kind
+			activeSlot.lastActiveAt = e.now().UTC()
 			activeSlot.stateMu.Unlock()
 			client = newClient
 			sessID = newSessID
@@ -516,6 +543,8 @@ func (e *Engine) ExecuteSegmentTurn(ctx context.Context, segmentID, prompt strin
 		activeSlot.turnPhase = model.TurnPhaseIdle
 		activeSlot.turnCancel = nil
 		activeSlot.activeTools = nil
+		activeSlot.harness = harnessCfg.Kind
+		activeSlot.lastActiveAt = e.now().UTC()
 		activeSlot.stateMu.Unlock()
 	}()
 
@@ -609,6 +638,10 @@ func (e *Engine) ExecuteSegmentTurn(ctx context.Context, segmentID, prompt strin
 		nowUTC := e.now().UTC()
 		switch ev.Type {
 		case model.TurnEventTextDelta:
+			if !fgFirstRespRecorded && turnLease != nil && turnLease.Class() == TurnSlotForeground {
+				fgFirstRespRecorded = true
+				e.Concurrency().RecordForegroundFirstResponse(e.now().Sub(turnStartTime))
+			}
 			replyBuf.WriteString(ev.Text)
 			replyRunes += utf8.RuneCountInString(ev.Text)
 			if replyRunes >= turnDebounceRuneThreshold {
@@ -653,7 +686,11 @@ func (e *Engine) ExecuteSegmentTurn(ctx context.Context, segmentID, prompt strin
 		}
 	})
 	if promptErr != nil {
-		if !errors.Is(promptErr, context.Canceled) {
+		if errors.Is(promptErr, context.Canceled) {
+			leaseReleaseReason = ReleaseReasonCancelled
+		} else if !client.Alive() {
+			leaseReleaseReason = ReleaseReasonProcessExit
+		} else {
 			avail, availReason := ClassifyDriverError(promptErr)
 			if avail == model.AvailabilityQuotaExhausted || avail == model.AvailabilityUnauthenticated {
 				e.RecordHarnessAvailability(string(harnessCfg.Kind), avail, availReason)
@@ -743,6 +780,10 @@ func (e *Engine) ExecuteSegmentTurn(ctx context.Context, segmentID, prompt strin
 		WorkspaceID: latestNode.WorkspaceID,
 		Message:     &msg,
 	})
+	if !fgFirstRespRecorded && turnLease != nil && turnLease.Class() == TurnSlotForeground {
+		e.Concurrency().RecordForegroundFirstResponse(e.now().Sub(turnStartTime))
+	}
+	leaseReleaseReason = ReleaseReasonSuccess
 	return msg, nil
 }
 
@@ -809,6 +850,24 @@ func (e *Engine) RunDreamOnSealedSegments(ctx context.Context) (model.DreamTrigg
 		}, model.SegmentNode{}, nil
 	}
 
+	// P3-02 (D146, V3-02): Acquire dream concurrency lease BEFORE creating any dream
+	// segment node or launching an ACP runner; defer cleanly under load without advancing cursor.
+	dreamLease, dreamLeaseErr := e.Concurrency().TryAcquireDreamSlot(ctx, cfg.Harness.Kind, "dream")
+	if dreamLeaseErr != nil {
+		if errors.Is(dreamLeaseErr, ErrDreamDeferred) {
+			return model.DreamTriggerResponse{
+				Triggered:     false,
+				SkippedReason: "dream_deferred_under_load",
+				State:         dreamState,
+			}, model.SegmentNode{}, nil
+		}
+		return model.DreamTriggerResponse{}, model.SegmentNode{}, dreamLeaseErr
+	}
+	dreamReleaseReason := ReleaseReasonError
+	defer func() {
+		dreamLease.Release(dreamReleaseReason)
+	}()
+
 	// Create a read-only dream segment node on refs/dream.
 	dreamNode, _, err := e.store.CreateForkSegment(model.SegmentNode{
 		Ref:          "dream",
@@ -825,6 +884,7 @@ func (e *Engine) RunDreamOnSealedSegments(ctx context.Context) (model.DreamTrigg
 		return model.DreamTriggerResponse{}, model.SegmentNode{}, err
 	}
 	_, _ = e.segDocs.EnsureSegmentFile(dreamNode)
+	dreamLease.SetSegmentID(dreamNode.SegmentID)
 
 	agreements, _ := e.store.ListAgreements(false)
 	cognitions, _ := e.store.ListCognitions(false)
@@ -835,7 +895,7 @@ func (e *Engine) RunDreamOnSealedSegments(ctx context.Context) (model.DreamTrigg
 		HistoryMessages: batchMsgs,
 	})
 
-	replyMsg, runErr := e.ExecuteSegmentTurn(ctx, dreamNode.SegmentID, prompt)
+	replyMsg, runErr := e.ExecuteSegmentTurn(withHeldTurnLease(ctx, dreamLease), dreamNode.SegmentID, prompt)
 	defer func() {
 		_ = e.closeSegmentSlot(dreamNode.SegmentID)
 	}()
@@ -857,6 +917,7 @@ func (e *Engine) RunDreamOnSealedSegments(ctx context.Context) (model.DreamTrigg
 	}
 
 	if runErr != nil {
+		dreamReleaseReason = classifyTurnReleaseReason(e, dreamNode.SegmentID, ctx, runErr)
 		sealDream(fmt.Sprintf("dream failed: %v", runErr))
 		if latest, lErr := e.store.GetDreamState(); lErr == nil {
 			latest.LastFailureAt = now
@@ -891,6 +952,7 @@ func (e *Engine) RunDreamOnSealedSegments(ctx context.Context) (model.DreamTrigg
 		e.emitStatusChanged()
 	}
 
+	dreamReleaseReason = ReleaseReasonSuccess
 	return model.DreamTriggerResponse{
 		Triggered: true,
 		Result:    &res,
