@@ -55,77 +55,115 @@ func chatFontLabel(pref string) string {
 	return resolveChatFontOption(pref).label
 }
 
-// palette mirrors ds-dot's "玫瑰与信笺" (light) and "夜樱与梅紫" (dark) tokens:
-// warm ivory & rose-plum neutrals paired with rose-berry accents.
+// palette mirrors Dorothy's "玫瑰与信笺" (light) and "夜樱与梅紫" (dark) tokens
+// from docs/design/desktop-workbench/DESIGN.md: warm ivory & night-plum neutrals
+// paired with rose-berry / sakura-plum accents, 3-tier trust boundaries, and
+// calm warm-amber offline resilience states.
 type palette struct {
-	Dark        bool
-	Canvas      ui.Color
-	Surface     ui.Color
-	Surface2    ui.Color
-	Bubble      ui.Color
-	Hover       ui.Color
-	Line        ui.Color
-	LineStrong  ui.Color
-	Text        ui.Color
-	Text2       ui.Color
-	Text3       ui.Color
-	Accent      ui.Color
-	AccentHover ui.Color
-	AccentSoft  ui.Color
-	OnAccent    ui.Color
-	Success     ui.Color
-	Danger      ui.Color
-	DangerSoft  ui.Color
-	Scrim       ui.Color
-	ShadowPop   ui.Color
-	ShadowSoft  ui.Color
+	Dark           bool
+	Canvas         ui.Color
+	Surface        ui.Color
+	Surface2       ui.Color
+	Bubble         ui.Color
+	OnBubble       ui.Color
+	Hover          ui.Color
+	Line           ui.Color
+	LineStrong     ui.Color
+	Text           ui.Color
+	Text2          ui.Color
+	Text3          ui.Color
+	Accent         ui.Color
+	AccentHover    ui.Color
+	AccentSoft     ui.Color
+	OnAccent       ui.Color
+	OnAccentSoft   ui.Color
+	Success        ui.Color
+	OnSuccess      ui.Color
+	SuccessSoft    ui.Color
+	Warning        ui.Color
+	WarningSoft    ui.Color
+	WarningBanner  ui.Color
+	WarningLine    ui.Color
+	Danger         ui.Color
+	OnDanger       ui.Color
+	DangerSoft     ui.Color
+	SelectionBar   ui.Color
+	SwitchKnob     ui.Color
+	SwitchOffTrack ui.Color
+	Scrim          ui.Color
+	ShadowPop      ui.Color
+	ShadowSoft     ui.Color
 }
 
 var lightPalette = palette{
-	Canvas:      ui.Hex("#FAF7F4"),
-	Surface:     ui.Hex("#FFFFFF"),
-	Surface2:    ui.Hex("#F3ECE7"),
-	Bubble:      ui.Hex("#F5E5EB"),
-	Hover:       ui.Hex("#2B2127").Alpha(0.05),
-	Line:        ui.Hex("#E6DCE0"),
-	LineStrong:  ui.Hex("#D4C4CB"),
-	Text:        ui.Hex("#2B2127"),
-	Text2:       ui.Hex("#5D4E57"),
-	Text3:       ui.Hex("#74636E"),
-	Accent:      ui.Hex("#A83862"),
-	AccentHover: ui.Hex("#8C2B4F"),
-	AccentSoft:  ui.Hex("#F7EAEF"),
-	OnAccent:    ui.Hex("#FFFFFF"),
-	Success:     ui.Hex("#2F7D4F"),
-	Danger:      ui.Hex("#B42318"),
-	DangerSoft:  ui.Hex("#B42318").Alpha(0.08),
-	Scrim:       ui.Hex("#1C1419").Alpha(0.24),
-	ShadowPop:   ui.Hex("#2B2127").Alpha(0.14),
-	ShadowSoft:  ui.Hex("#2B2127").Alpha(0.05),
+	Canvas:         ui.Hex("#FAF7F4"),
+	Surface:        ui.Hex("#FFFFFF"),
+	Surface2:       ui.Hex("#F3ECE7"),
+	Bubble:         ui.Hex("#F5E5EB"),
+	OnBubble:       ui.Hex("#2B2127"),
+	Hover:          ui.Hex("#2B2127").Alpha(0.05),
+	Line:           ui.Hex("#E6DCE0"),
+	LineStrong:     ui.Hex("#D4C4CB"),
+	Text:           ui.Hex("#2B2127"),
+	Text2:          ui.Hex("#5D4E57"),
+	Text3:          ui.Hex("#74636E"),
+	Accent:         ui.Hex("#A83862"),
+	AccentHover:    ui.Hex("#8C2B4F"),
+	AccentSoft:     ui.Hex("#F7EAEF"),
+	OnAccent:       ui.Hex("#FFFFFF"),
+	OnAccentSoft:   ui.Hex("#851B47"),
+	Success:        ui.Hex("#2F7D4F"),
+	OnSuccess:      ui.Hex("#FFFFFF"),
+	SuccessSoft:    ui.Hex("#E9F5EE"),
+	Warning:        ui.Hex("#9A5B13"),
+	WarningSoft:    ui.Hex("#FEF6E7"),
+	WarningBanner:  ui.Hex("#FEF9EE"),
+	WarningLine:    ui.Hex("#F2D9A6"),
+	Danger:         ui.Hex("#B42318"),
+	OnDanger:       ui.Hex("#FFFFFF"),
+	DangerSoft:     ui.Hex("#FDECEC"),
+	SelectionBar:   ui.Hex("#A83862"),
+	SwitchKnob:     ui.Hex("#FFFFFF"),
+	SwitchOffTrack: ui.Hex("#D4C4CB"),
+	Scrim:          ui.Hex("#1C1419").Alpha(0.24),
+	ShadowPop:      ui.Hex("#2B2127").Alpha(0.14),
+	ShadowSoft:     ui.Hex("#2B2127").Alpha(0.05),
 }
 
 var darkPalette = palette{
-	Dark:        true,
-	Canvas:      ui.Hex("#161317"),
-	Surface:     ui.Hex("#1F1A20"),
-	Surface2:    ui.Hex("#282129"),
-	Bubble:      ui.Hex("#372433"),
-	Hover:       ui.Hex("#F1E9ED").Alpha(0.06),
-	Line:        ui.Hex("#312832"),
-	LineStrong:  ui.Hex("#443846"),
-	Text:        ui.Hex("#F1E9ED"),
-	Text2:       ui.Hex("#C2B3BC"),
-	Text3:       ui.Hex("#AB99A5"),
-	Accent:      ui.Hex("#E58AAA"),
-	AccentHover: ui.Hex("#F0A3BE"),
-	AccentSoft:  ui.Hex("#2D1F28"),
-	OnAccent:    ui.Hex("#1D1218"),
-	Success:     ui.Hex("#5CB883"),
-	Danger:      ui.Hex("#E5776B"),
-	DangerSoft:  ui.Hex("#E5776B").Alpha(0.12),
-	Scrim:       ui.Hex("#0A080C").Alpha(0.46),
-	ShadowPop:   ui.Hex("#000000").Alpha(0.45),
-	ShadowSoft:  ui.Transparent,
+	Dark:           true,
+	Canvas:         ui.Hex("#161317"),
+	Surface:        ui.Hex("#1F1A20"),
+	Surface2:       ui.Hex("#282129"),
+	Bubble:         ui.Hex("#372433"),
+	OnBubble:       ui.Hex("#F1E9ED"),
+	Hover:          ui.Hex("#F1E9ED").Alpha(0.06),
+	Line:           ui.Hex("#312832"),
+	LineStrong:     ui.Hex("#443846"),
+	Text:           ui.Hex("#F1E9ED"),
+	Text2:          ui.Hex("#C2B3BC"),
+	Text3:          ui.Hex("#AB99A5"),
+	Accent:         ui.Hex("#E58AAA"),
+	AccentHover:    ui.Hex("#F0A3BE"),
+	AccentSoft:     ui.Hex("#2D1F28"),
+	OnAccent:       ui.Hex("#3F001C"),
+	OnAccentSoft:   ui.Hex("#FFB1C6"),
+	Success:        ui.Hex("#5CB883"),
+	OnSuccess:      ui.Hex("#002105"),
+	SuccessSoft:    ui.Hex("#182A20"),
+	Warning:        ui.Hex("#F0B96B"),
+	WarningSoft:    ui.Hex("#2D2314"),
+	WarningBanner:  ui.Hex("#261E12"),
+	WarningLine:    ui.Hex("#594221"),
+	Danger:         ui.Hex("#E5776B"),
+	OnDanger:       ui.Hex("#410002"),
+	DangerSoft:     ui.Hex("#311B1D"),
+	SelectionBar:   ui.Hex("#E58AAA"),
+	SwitchKnob:     ui.Hex("#FFFFFF"),
+	SwitchOffTrack: ui.Hex("#443846"),
+	Scrim:          ui.Hex("#0A080C").Alpha(0.46),
+	ShadowPop:      ui.Hex("#000000").Alpha(0.45),
+	ShadowSoft:     ui.Transparent,
 }
 
 func paletteFor(dark bool) palette {
@@ -525,37 +563,57 @@ func uiWindowButtons(c *ui.Context, controls *WindowControls, colors palette) {
 	})
 }
 
-// uiSwitchPill draws just the 34x20 brass toggle pill visual inside a SwitchBase container.
-func uiSwitchPill(c *ui.Context, checked, hot bool, colors palette) ui.Element {
-	bg := colors.LineStrong
+// uiSwitchPillColors resolves the track and unified white-dot knob colors for
+// uiSwitchPill across both light ("玫瑰与信笺") and dark ("夜樱与梅紫") themes.
+func uiSwitchPillColors(checked, hot bool, colors palette) (track, knob ui.Color) {
+	track = colors.SwitchOffTrack
+	if track.A == 0 {
+		track = colors.LineStrong
+	}
 	if checked {
-		bg = colors.Accent
+		track = colors.Accent
 		if hot {
-			bg = colors.AccentHover
+			track = colors.AccentHover
 		}
 	} else if hot {
-		bg = colors.Text3
+		track = colors.Text3
 	}
+	knob = colors.SwitchKnob
+	if knob.A == 0 {
+		knob = ui.Hex("#FFFFFF")
+	}
+	return track, knob
+}
+
+// uiSwitchPill draws the unified 34x20 toggle pill visual (white circular dot
+// + rose/sakura active track / warm-gray inactive track) inside a SwitchBase container.
+func uiSwitchPill(c *ui.Context, checked, hot bool, colors palette) ui.Element {
+	track, knob := uiSwitchPillColors(checked, hot, colors)
 	return ui.Box(c).
-		Size(34, 20).
-		Radius(10).
-		Background(bg).
+		Size(SwitchPillWidth, SwitchPillHeight).
+		Radius(SwitchPillHeight / 2).
+		Background(track).
 		Transition(uiColorTransition).
 		Shrink(0).
 		Draw(func(p *ui.Painter, r ui.Rect) {
-			knobX := r.X + 2
+			knobX := r.X + SwitchKnobInset
 			if checked {
-				knobX = r.X + r.W - 18
+				knobX = r.X + r.W - SwitchKnobSize - SwitchKnobInset
 			}
-			p.Fill(ui.Rect{X: knobX, Y: r.Y + 2, W: 16, H: 16}, ui.Hex("#ffffff"), 8)
+			p.Fill(
+				ui.Rect{X: knobX, Y: r.Y + SwitchKnobInset, W: SwitchKnobSize, H: SwitchKnobSize},
+				knob,
+				SwitchKnobSize/2,
+			)
 		})
 }
 
-// uiSwitch draws a standalone 34x20 brass pill toggle using mygo's SwitchBase for RoleSwitch accessibility.
+// uiSwitch draws a standalone 34x20 pill toggle using mygo's SwitchBase for
+// keyboard focusability and RoleSwitch accessibility.
 func uiSwitch(c *ui.Context, key, label string, on *bool, colors palette) ui.Element {
 	sw := ui.SwitchBase(c.Key(key), on).
-		Size(34, 20).
-		Radius(10).
+		Size(SwitchPillWidth, SwitchPillHeight).
+		Radius(SwitchPillHeight / 2).
 		Label(label).
 		Cursor(ui.CursorPointer).
 		Shrink(0)

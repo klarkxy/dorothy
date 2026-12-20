@@ -1,0 +1,419 @@
+package ui
+
+import (
+	"math"
+	"testing"
+
+	"github.com/egoist/mygo/ui"
+)
+
+func srgbChannelLinear(v uint8) float64 {
+	c := float64(v) / 255.0
+	if c <= 0.04045 {
+		return c / 12.92
+	}
+	return math.Pow((c+0.055)/1.055, 2.4)
+}
+
+func relativeLuminance(c ui.Color) float64 {
+	return 0.2126*srgbChannelLinear(c.R) +
+		0.7152*srgbChannelLinear(c.G) +
+		0.0722*srgbChannelLinear(c.B)
+}
+
+func wcagContrastRatio(fg, bg ui.Color) float64 {
+	l1 := relativeLuminance(fg)
+	l2 := relativeLuminance(bg)
+	if l1 < l2 {
+		l1, l2 = l2, l1
+	}
+	return (l1 + 0.05) / (l2 + 0.05)
+}
+
+func assertColorHex(t *testing.T, name string, got ui.Color, wantHex string) {
+	t.Helper()
+	want := ui.Hex(wantHex)
+	if got != want {
+		t.Errorf("%s = %s (rgba=%d,%d,%d,%d), want %s (rgba=%d,%d,%d,%d)",
+			name, colorToCSS(got), got.R, got.G, got.B, got.A,
+			wantHex, want.R, want.G, want.B, want.A)
+	}
+}
+
+// TestThemeDualPaletteExactHexFidelity verifies every light ("玫瑰与信笺") and
+// dark ("夜樱与梅紫") color token against docs/design/desktop-workbench/DESIGN.md.
+func TestThemeDualPaletteExactHexFidelity(t *testing.T) {
+	light := paletteFor(false)
+	if light.Dark {
+		t.Fatalf("expected light palette Dark=false")
+	}
+	assertColorHex(t, "light.Canvas", light.Canvas, "#FAF7F4")
+	assertColorHex(t, "light.Surface", light.Surface, "#FFFFFF")
+	assertColorHex(t, "light.Surface2", light.Surface2, "#F3ECE7")
+	assertColorHex(t, "light.Bubble", light.Bubble, "#F5E5EB")
+	assertColorHex(t, "light.OnBubble", light.OnBubble, "#2B2127")
+	assertColorHex(t, "light.Line", light.Line, "#E6DCE0")
+	assertColorHex(t, "light.LineStrong", light.LineStrong, "#D4C4CB")
+	assertColorHex(t, "light.Text", light.Text, "#2B2127")
+	assertColorHex(t, "light.Text2", light.Text2, "#5D4E57")
+	assertColorHex(t, "light.Text3", light.Text3, "#74636E")
+	assertColorHex(t, "light.Accent", light.Accent, "#A83862")
+	assertColorHex(t, "light.AccentHover", light.AccentHover, "#8C2B4F")
+	assertColorHex(t, "light.AccentSoft", light.AccentSoft, "#F7EAEF")
+	assertColorHex(t, "light.OnAccent", light.OnAccent, "#FFFFFF")
+	assertColorHex(t, "light.OnAccentSoft", light.OnAccentSoft, "#851B47")
+	assertColorHex(t, "light.Success", light.Success, "#2F7D4F")
+	assertColorHex(t, "light.OnSuccess", light.OnSuccess, "#FFFFFF")
+	assertColorHex(t, "light.SuccessSoft", light.SuccessSoft, "#E9F5EE")
+	assertColorHex(t, "light.Warning", light.Warning, "#9A5B13")
+	assertColorHex(t, "light.WarningSoft", light.WarningSoft, "#FEF6E7")
+	assertColorHex(t, "light.WarningBanner", light.WarningBanner, "#FEF9EE")
+	assertColorHex(t, "light.WarningLine", light.WarningLine, "#F2D9A6")
+	assertColorHex(t, "light.Danger", light.Danger, "#B42318")
+	assertColorHex(t, "light.OnDanger", light.OnDanger, "#FFFFFF")
+	assertColorHex(t, "light.DangerSoft", light.DangerSoft, "#FDECEC")
+	assertColorHex(t, "light.SelectionBar", light.SelectionBar, "#A83862")
+	assertColorHex(t, "light.SwitchKnob", light.SwitchKnob, "#FFFFFF")
+	assertColorHex(t, "light.SwitchOffTrack", light.SwitchOffTrack, "#D4C4CB")
+
+	dark := paletteFor(true)
+	if !dark.Dark {
+		t.Fatalf("expected dark palette Dark=true")
+	}
+	assertColorHex(t, "dark.Canvas", dark.Canvas, "#161317")
+	assertColorHex(t, "dark.Surface", dark.Surface, "#1F1A20")
+	assertColorHex(t, "dark.Surface2", dark.Surface2, "#282129")
+	assertColorHex(t, "dark.Bubble", dark.Bubble, "#372433")
+	assertColorHex(t, "dark.OnBubble", dark.OnBubble, "#F1E9ED")
+	assertColorHex(t, "dark.Line", dark.Line, "#312832")
+	assertColorHex(t, "dark.LineStrong", dark.LineStrong, "#443846")
+	assertColorHex(t, "dark.Text", dark.Text, "#F1E9ED")
+	assertColorHex(t, "dark.Text2", dark.Text2, "#C2B3BC")
+	assertColorHex(t, "dark.Text3", dark.Text3, "#AB99A5")
+	assertColorHex(t, "dark.Accent", dark.Accent, "#E58AAA")
+	assertColorHex(t, "dark.AccentHover", dark.AccentHover, "#F0A3BE")
+	assertColorHex(t, "dark.AccentSoft", dark.AccentSoft, "#2D1F28")
+	assertColorHex(t, "dark.OnAccent", dark.OnAccent, "#3F001C")
+	assertColorHex(t, "dark.OnAccentSoft", dark.OnAccentSoft, "#FFB1C6")
+	assertColorHex(t, "dark.Success", dark.Success, "#5CB883")
+	assertColorHex(t, "dark.OnSuccess", dark.OnSuccess, "#002105")
+	assertColorHex(t, "dark.SuccessSoft", dark.SuccessSoft, "#182A20")
+	assertColorHex(t, "dark.Warning", dark.Warning, "#F0B96B")
+	assertColorHex(t, "dark.WarningSoft", dark.WarningSoft, "#2D2314")
+	assertColorHex(t, "dark.WarningBanner", dark.WarningBanner, "#261E12")
+	assertColorHex(t, "dark.WarningLine", dark.WarningLine, "#594221")
+	assertColorHex(t, "dark.Danger", dark.Danger, "#E5776B")
+	assertColorHex(t, "dark.OnDanger", dark.OnDanger, "#410002")
+	assertColorHex(t, "dark.DangerSoft", dark.DangerSoft, "#311B1D")
+	assertColorHex(t, "dark.SelectionBar", dark.SelectionBar, "#E58AAA")
+	assertColorHex(t, "dark.SwitchKnob", dark.SwitchKnob, "#FFFFFF")
+	assertColorHex(t, "dark.SwitchOffTrack", dark.SwitchOffTrack, "#443846")
+}
+
+// TestThemeDualPaletteWCAGContrast verifies every foreground/background token
+// pair in both light and dark themes meets WCAG 2.1 AA normal-text contrast (>= 4.5:1).
+func TestThemeDualPaletteWCAGContrast(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		p    palette
+	}{
+		{"light", paletteFor(false)},
+		{"dark", paletteFor(true)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p := tc.p
+			pairs := []struct {
+				label string
+				fg    ui.Color
+				bg    ui.Color
+			}{
+				{"Text on Canvas", p.Text, p.Canvas},
+				{"Text on Surface", p.Text, p.Surface},
+				{"Text on Surface2", p.Text, p.Surface2},
+				{"OnBubble on Bubble", p.OnBubble, p.Bubble},
+				{"Text2 on Surface", p.Text2, p.Surface},
+				{"Text3 on Surface", p.Text3, p.Surface},
+				{"OnAccent on Accent", p.OnAccent, p.Accent},
+				{"OnAccentSoft on AccentSoft", p.OnAccentSoft, p.AccentSoft},
+				{"OnSuccess on Success", p.OnSuccess, p.Success},
+				{"Success on SuccessSoft (System App badge)", p.Success, p.SuccessSoft},
+				{"Warning on WarningSoft (External Sandbox badge)", p.Warning, p.WarningSoft},
+				{"Warning on WarningBanner (Offline / Sandbox strip)", p.Warning, p.WarningBanner},
+				{"OnDanger on Danger", p.OnDanger, p.Danger},
+				{"Danger on DangerSoft", p.Danger, p.DangerSoft},
+			}
+			for _, pair := range pairs {
+				ratio := wcagContrastRatio(pair.fg, pair.bg)
+				if ratio < 4.5 {
+					t.Errorf("%s/%s contrast = %.2f:1 (fg=%s bg=%s), want >= 4.5:1",
+						tc.name, pair.label, ratio, colorToCSS(pair.fg), colorToCSS(pair.bg))
+				}
+			}
+		})
+	}
+}
+
+// TestWorkbenchLayoutConstants verifies the unified desktop workbench geometry
+// constants align with DESIGN.md, README.md, and existing compact defaults.
+func TestWorkbenchLayoutConstants(t *testing.T) {
+	checks := []struct {
+		name string
+		got  int
+		want int
+	}{
+		{"TopBarHeight", TopBarHeight, 48},
+		{"WorkbenchReferenceWidth", WorkbenchReferenceWidth, 1440},
+		{"WorkbenchReferenceHeight", WorkbenchReferenceHeight, 900},
+		{"ChatPaneWidth", ChatPaneWidth, 420},
+		{"CatalogWidth", CatalogWidth, 236},
+		{"CatalogSearchHeight", CatalogSearchHeight, 34},
+		{"CatalogScopeHeight", CatalogScopeHeight, 30},
+		{"CatalogRowIndent", CatalogRowIndent, 16},
+		{"CompactWidth", CompactWidth, 460},
+		{"CompactHeight", CompactHeight, 780},
+		{"NarrowBreakpoint", NarrowBreakpoint, 760},
+		{"SelectionBarWidth", SelectionBarWidth, 3},
+		{"SwitchPillWidth", SwitchPillWidth, 34},
+		{"SwitchPillHeight", SwitchPillHeight, 20},
+		{"SwitchKnobSize", SwitchKnobSize, 16},
+		{"SwitchKnobInset", SwitchKnobInset, 2},
+		{"CompactWidth == defaultWidth", CompactWidth, defaultWidth},
+		{"CompactHeight == defaultHeight", CompactHeight, defaultHeight},
+		{"NarrowBreakpoint == wideSplitBreakpoint", NarrowBreakpoint, wideSplitBreakpoint},
+	}
+	for _, c := range checks {
+		if c.got != c.want {
+			t.Errorf("%s = %d, want %d", c.name, c.got, c.want)
+		}
+	}
+}
+
+// TestWorkbenchTrustDomainMappingAndFailClosed verifies 3-tier trust domain
+// classification (including fail-closed spoofing rejection) and exact dual-theme tokens.
+func TestWorkbenchTrustDomainMappingAndFailClosed(t *testing.T) {
+	mcpOrigin := MCPAppSandboxOrigin("github", "ui://github-panel/pr-view")
+	cases := []struct {
+		name     string
+		trust    AppTrustLevel
+		origin   string
+		isMCPApp bool
+		want     WorkbenchTrustDomain
+	}{
+		{"built-in system app", AppTrustSystem, "dorothy-app://system-settings", false, TrustDomainSystem},
+		{"built-in system app uppercase scheme", AppTrustSystem, "DOROTHY-APP://system-board", false, TrustDomainSystem},
+		{"spoofed system trust with https origin fails closed", AppTrustSystem, "https://evil.example", false, TrustDomainExternalSandbox},
+		{"spoofed system trust with empty origin fails closed", AppTrustSystem, "", false, TrustDomainExternalSandbox},
+		{"spoofed external trust with dorothy-app origin fails closed", AppTrustExternal, "dorothy-app://system-settings", false, TrustDomainExternalSandbox},
+		{"mounted mcp app by sandbox origin", AppTrustExternal, mcpOrigin, true, TrustDomainMCP},
+		{"mounted mcp app detected solely from host-minted sandbox origin", AppTrustExternal, mcpOrigin, false, TrustDomainMCP},
+		{"unmounted mcp catalog entry", AppTrustExternal, "", true, TrustDomainMCP},
+		{"drifted mcp app on external web origin fails closed", AppTrustExternal, "https://evil.example", true, TrustDomainExternalSandbox},
+		{"malformed mcp-app lookalike origin fails closed", AppTrustExternal, "https://mcp-app-nothex1234567890.dorothy.invalid", true, TrustDomainExternalSandbox},
+		{"external sandbox https page", AppTrustExternal, "https://www.notion.so/doc", false, TrustDomainExternalSandbox},
+		{"unknown empty trust fails closed", AppTrustLevel(""), mcpOrigin, true, TrustDomainExternalSandbox},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := ResolveWorkbenchTrustDomain(tc.trust, tc.origin, tc.isMCPApp); got != tc.want {
+				t.Fatalf("ResolveWorkbenchTrustDomain(%q, %q, %v) = %q, want %q",
+					tc.trust, tc.origin, tc.isMCPApp, got, tc.want)
+			}
+		})
+	}
+
+	// Verify exact dual-theme 3-tier token colors and fallback for unknown domain.
+	lightSys := TrustDomainTokensFor(TrustDomainSystem, false)
+	assertColorHex(t, "light System fg", lightSys.Foreground, "#2F7D4F")
+	assertColorHex(t, "light System bg", lightSys.Background, "#E9F5EE")
+	if lightSys.BadgeLabel != "系统 App · 本地可信" {
+		t.Errorf("unexpected System badge label: %q", lightSys.BadgeLabel)
+	}
+
+	darkSys := TrustDomainTokensFor(TrustDomainSystem, true)
+	assertColorHex(t, "dark System fg", darkSys.Foreground, "#5CB883")
+	assertColorHex(t, "dark System bg", darkSys.Background, "#182A20")
+
+	lightMCP := TrustDomainTokensFor(TrustDomainMCP, false)
+	assertColorHex(t, "light MCP fg", lightMCP.Foreground, "#851B47")
+	assertColorHex(t, "light MCP bg", lightMCP.Background, "#F7EAEF")
+	assertColorHex(t, "light MCP dot", lightMCP.Dot, "#A83862")
+
+	darkMCP := TrustDomainTokensFor(TrustDomainMCP, true)
+	assertColorHex(t, "dark MCP fg", darkMCP.Foreground, "#FFB1C6")
+	assertColorHex(t, "dark MCP bg", darkMCP.Background, "#2D1F28")
+	assertColorHex(t, "dark MCP dot", darkMCP.Dot, "#E58AAA")
+
+	lightSbx := TrustDomainTokensFor(TrustDomainExternalSandbox, false)
+	assertColorHex(t, "light Sandbox fg", lightSbx.Foreground, "#9A5B13")
+	assertColorHex(t, "light Sandbox bg", lightSbx.Background, "#FEF6E7")
+	assertColorHex(t, "light Sandbox border", lightSbx.Border, "#F2D9A6")
+	assertColorHex(t, "light Sandbox banner", lightSbx.BannerBg, "#FEF9EE")
+
+	darkSbx := TrustDomainTokensFor(TrustDomainExternalSandbox, true)
+	assertColorHex(t, "dark Sandbox fg", darkSbx.Foreground, "#F0B96B")
+	assertColorHex(t, "dark Sandbox bg", darkSbx.Background, "#2D2314")
+	assertColorHex(t, "dark Sandbox border", darkSbx.Border, "#594221")
+	assertColorHex(t, "dark Sandbox banner", darkSbx.BannerBg, "#261E12")
+
+	// Unknown trust domain must fail closed to External Sandbox palette.
+	unknownTok := TrustDomainTokensFor(WorkbenchTrustDomain("bogus"), false)
+	if unknownTok.Domain != TrustDomainExternalSandbox || unknownTok.Foreground != lightSbx.Foreground {
+		t.Fatalf("unknown trust domain did not fail closed to External Sandbox: %+v", unknownTok)
+	}
+
+	// Verify badge text formatting.
+	if got := TrustDomainBadgeText(TrustDomainMCP, "GitHub Server"); got != "MCP App · GitHub Server" {
+		t.Errorf("TrustDomainBadgeText(MCP, GitHub Server) = %q", got)
+	}
+	if got := TrustDomainBadgeText(TrustDomainSystem, ""); got != "系统 App · 本地可信" {
+		t.Errorf("TrustDomainBadgeText(System, empty) = %q", got)
+	}
+	if got := TrustDomainBadgeText(TrustDomainExternalSandbox, ""); got != "外部沙箱 · 只读观察" {
+		t.Errorf("TrustDomainBadgeText(Sandbox, empty) = %q", got)
+	}
+}
+
+// TestWorkbenchSelectionAndOfflineTokens verifies bidirectional selection
+// accent tokens and calm warm-amber offline Life Loop resilience tokens.
+func TestWorkbenchSelectionAndOfflineTokens(t *testing.T) {
+	lightSel := SelectionAccentTokensFor(false)
+	assertColorHex(t, "light selection bar", lightSel.BarColor, "#A83862")
+	assertColorHex(t, "light selection highlight", lightSel.Highlight, "#F7EAEF")
+	assertColorHex(t, "light selection badge fg", lightSel.BadgeFg, "#851B47")
+	if lightSel.BarWidth != SelectionBarWidth {
+		t.Errorf("light selection bar width = %v, want %d", lightSel.BarWidth, SelectionBarWidth)
+	}
+
+	darkSel := SelectionAccentTokensFor(true)
+	assertColorHex(t, "dark selection bar", darkSel.BarColor, "#E58AAA")
+	assertColorHex(t, "dark selection highlight", darkSel.Highlight, "#2D1F28")
+	assertColorHex(t, "dark selection badge fg", darkSel.BadgeFg, "#FFB1C6")
+
+	lightOff := OfflineResilienceTokensFor(false)
+	assertColorHex(t, "light offline dot", lightOff.Dot, "#9A5B13")
+	assertColorHex(t, "light offline banner", lightOff.BannerBg, "#FEF9EE")
+	assertColorHex(t, "light offline border", lightOff.BannerBorder, "#F2D9A6")
+	assertColorHex(t, "light offline chip", lightOff.ChipBg, "#FEF6E7")
+
+	darkOff := OfflineResilienceTokensFor(true)
+	assertColorHex(t, "dark offline dot", darkOff.Dot, "#F0B96B")
+	assertColorHex(t, "dark offline banner", darkOff.BannerBg, "#261E12")
+	assertColorHex(t, "dark offline border", darkOff.BannerBorder, "#594221")
+	assertColorHex(t, "dark offline chip", darkOff.ChipBg, "#2D2314")
+}
+
+// TestWorkbenchSwitchPillStateAndRendering verifies the unified white-dot
+// uiSwitchPill across both light and dark themes and interactive toggle state.
+func TestWorkbenchSwitchPillStateAndRendering(t *testing.T) {
+	for _, tc := range []struct {
+		name           string
+		p              palette
+		wantOnTrack    string
+		wantOnHotTrack string
+		wantOffTrack   string
+		wantOffHot     string
+	}{
+		{"light", paletteFor(false), "#A83862", "#8C2B4F", "#D4C4CB", "#74636E"},
+		{"dark", paletteFor(true), "#E58AAA", "#F0A3BE", "#443846", "#AB99A5"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			tr, knob := uiSwitchPillColors(false, false, tc.p)
+			assertColorHex(t, "off track", tr, tc.wantOffTrack)
+			assertColorHex(t, "off knob", knob, "#FFFFFF")
+
+			tr, knob = uiSwitchPillColors(false, true, tc.p)
+			assertColorHex(t, "off-hot track", tr, tc.wantOffHot)
+			assertColorHex(t, "off-hot knob", knob, "#FFFFFF")
+
+			tr, knob = uiSwitchPillColors(true, false, tc.p)
+			assertColorHex(t, "on track", tr, tc.wantOnTrack)
+			assertColorHex(t, "on knob", knob, "#FFFFFF")
+
+			tr, knob = uiSwitchPillColors(true, true, tc.p)
+			assertColorHex(t, "on-hot track", tr, tc.wantOnHotTrack)
+			assertColorHex(t, "on-hot knob", knob, "#FFFFFF")
+
+			// Render & toggle standalone uiSwitch through mygo Tester.
+			enabled := false
+			tt := ui.NewTester(func(c *ui.Context) {
+				ui.Column(c).Fill().Background(tc.p.Canvas).Padding(16).Children(func() {
+					uiSwitch(c, "allow-auto", "允许自主调用", &enabled, tc.p)
+				})
+			}, 320, 120)
+			tt.Frame()
+			if enabled {
+				t.Fatalf("expected initial switch state false")
+			}
+			if err := tt.Click("允许自主调用"); err != nil {
+				t.Fatalf("click switch to turn on: %v", err)
+			}
+			tt.Frame()
+			if !enabled {
+				t.Fatalf("expected switch state true after first click")
+			}
+			if err := tt.Click("允许自主调用"); err != nil {
+				t.Fatalf("click switch to turn off: %v", err)
+			}
+			tt.Frame()
+			if enabled {
+				t.Fatalf("expected switch state false after second click")
+			}
+		})
+	}
+
+	// Partial zero-value palette must still fall back to pure white knob and LineStrong track.
+	partial := palette{LineStrong: ui.Hex("#D4C4CB"), Accent: ui.Hex("#A83862")}
+	tr, knob := uiSwitchPillColors(false, false, partial)
+	assertColorHex(t, "partial off track", tr, "#D4C4CB")
+	assertColorHex(t, "partial knob fallback", knob, "#FFFFFF")
+}
+
+// TestWorkbenchSharedPrimitivesRender verifies all Stage A shared workbench
+// primitives render cleanly in both light and dark modes with expected labels.
+func TestWorkbenchSharedPrimitivesRender(t *testing.T) {
+	for _, dark := range []bool{false, true} {
+		mode := "light"
+		if dark {
+			mode = "dark"
+		}
+		t.Run(mode, func(t *testing.T) {
+			colors := paletteFor(dark)
+			tt := ui.NewTester(func(c *ui.Context) {
+				ui.Column(c).Fill().Background(colors.Canvas).Gap(WorkbenchSpaceSM).Children(func() {
+					uiTopBarShell(c, "workbench-topbar", colors, func() {
+						ui.Text(c, "桃乐丝").FontSize(14).FontWeight(600).TextColor(colors.Text)
+						uiTrustDomainBadge(c, TrustDomainSystem, "", colors)
+						uiTrustDomainBadge(c, TrustDomainMCP, "GitHub Server", colors)
+						uiTrustDomainBadge(c, TrustDomainExternalSandbox, "", colors)
+					})
+					uiSelectionAccentRow(c, "sel-row", colors, func() {
+						ui.Text(c, "internal/core/segments.go").FontSize(12).TextColor(colors.Text)
+						uiSelectionReferencedBadge(c, "L42-L58", colors)
+					})
+					uiOfflineStatusBanner(
+						c,
+						"offline-banner",
+						"当前无可用推理模型，定时提醒与确定性反射照常运行。",
+						"已在右侧打开恢复面板",
+						colors,
+					)
+				})
+			}, 720, 320)
+			tt.Frame()
+
+			for _, want := range []string{
+				"桃乐丝",
+				"系统 App · 本地可信",
+				"MCP App · GitHub Server",
+				"外部沙箱 · 只读观察",
+				"已引用 L42-L58",
+				"当前无可用推理模型，定时提醒与确定性反射照常运行。",
+				"已在右侧打开恢复面板",
+			} {
+				if !tt.HasText(want) {
+					t.Errorf("%s render missing expected text %q; got texts=%v", mode, want, tt.Texts())
+				}
+			}
+		})
+	}
+}
