@@ -21,6 +21,45 @@ import (
 	"dorothy/internal/model"
 )
 
+// TestP217MockCLIHelperProcess acts as a cross-platform mock CLI subprocess
+// (avoiding /bin/sh scripts that fail on Windows) when invoked with
+// `-test.run=^TestP217MockCLIHelperProcess$ -- p217-mock-cli <stateFile> <write|read>`.
+func TestP217MockCLIHelperProcess(t *testing.T) {
+	sep := -1
+	for i, arg := range os.Args {
+		if arg == "--" {
+			sep = i
+			break
+		}
+	}
+	if sep < 0 || sep+3 >= len(os.Args) || os.Args[sep+1] != "p217-mock-cli" {
+		return
+	}
+	stateFile := os.Args[sep+2]
+	action := os.Args[sep+3]
+	switch action {
+	case "write":
+		payload := `{"revision":"r2","status":"published"}`
+		if err := os.WriteFile(stateFile, []byte(payload), 0o600); err != nil {
+			fmt.Fprintf(os.Stderr, "write state: %v\n", err)
+			os.Exit(1)
+		}
+		fmt.Print(payload)
+		os.Exit(0)
+	case "read":
+		data, err := os.ReadFile(stateFile)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "read state: %v\n", err)
+			os.Exit(1)
+		}
+		_, _ = os.Stdout.Write(data)
+		os.Exit(0)
+	default:
+		fmt.Fprintf(os.Stderr, "unknown action: %s\n", action)
+		os.Exit(2)
+	}
+}
+
 // --- Mock Standard MCP Apps Server & Test Harness (D158) ---
 
 type mockMCPAppsServer struct {
@@ -975,23 +1014,17 @@ func TestP217_V2_19_ReadbackConvergenceAndUnobservableExternalPages(t *testing.T
 	if err := os.WriteFile(stateFile, []byte(`{"revision":"r1","status":"draft"}`), 0o600); err != nil {
 		t.Fatalf("write state file: %v", err)
 	}
-	cliScript := filepath.Join(t.TempDir(), "mock-cli.sh")
-	scriptBody := fmt.Sprintf(`#!/bin/sh
-if [ "$1" = "write" ]; then
-  printf '{"revision":"r2","status":"published"}' > %q
-  printf '{"revision":"r2","status":"published"}'
-elif [ "$1" = "read" ]; then
-  cat %q
-fi
-`, stateFile, stateFile)
-	if err := os.WriteFile(cliScript, []byte(scriptBody), 0o700); err != nil {
-		t.Fatalf("write cli script: %v", err)
+	testExe, exeErr := os.Executable()
+	if exeErr != nil {
+		t.Fatalf("os.Executable: %v", exeErr)
 	}
+	mockCLIBaseArgs := []string{"-test.run=^TestP217MockCLIHelperProcess$", "--", "p217-mock-cli", stateFile}
 	if _, regErr := caps.RegisterConnection(model.CapabilityConnectionConfig{
 		Name:      "local-notes",
 		Kind:      model.CapabilityKindCLI,
 		Ownership: model.OwnershipManaged,
-		Command:   cliScript,
+		Command:   testExe,
+		BaseArgs:  mockCLIBaseArgs,
 		Readback:  model.ReadbackPostWriteReadback,
 		Enabled:   true,
 		Operations: []model.CapabilityOperationSpec{
@@ -1041,7 +1074,8 @@ fi
 		Name:            "poll-feed",
 		Kind:            model.CapabilityKindCLI,
 		Ownership:       model.OwnershipManaged,
-		Command:         cliScript,
+		Command:         testExe,
+		BaseArgs:        mockCLIBaseArgs,
 		Readback:        model.ReadbackBoundedPoll,
 		PollMaxAttempts: 4,
 		PollIntervalMS:  1000,
