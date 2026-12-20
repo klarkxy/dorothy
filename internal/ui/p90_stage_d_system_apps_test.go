@@ -1,0 +1,632 @@
+package ui
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"strings"
+	"testing"
+	"time"
+
+	"dorothy/internal/model"
+)
+
+func TestP90StageD_DualThemeTokensAndOfflineCSP(t *testing.T) {
+	appIDs := []string{
+		SystemAppSettingsID,
+		SystemAppMemoryID,
+		SystemAppScheduleID,
+		SystemAppBoardID,
+	}
+	proj := SystemAppProjection{
+		Base: ViewSnapshotProjection{
+			Theme:    "light",
+			FontSize: 14,
+		},
+		ViewBootstrap: &SystemViewBootstrap{
+			AppID:        SystemAppSettingsID,
+			ViewID:       "view-stage-d-1",
+			NavEpoch:     1,
+			Origin:       "dorothy-app://system-settings",
+			ChannelToken: "tok-stage-d-test",
+		},
+	}
+
+	for _, appID := range appIDs {
+		for _, tc := range []struct {
+			name       string
+			dark       bool
+			themeAttr  string
+			wantColors []string
+		}{
+			{
+				name:       "LightRoseStationery",
+				dark:       false,
+				themeAttr:  `data-theme="light"`,
+				wantColors: []string{"#FAF7F4", "#A83862", "#2F7D4F", "#9A5B13", "#FFFFFF"},
+			},
+			{
+				name:       "DarkNightSakuraPlum",
+				dark:       true,
+				themeAttr:  `data-theme="dark"`,
+				wantColors: []string{"#161317", "#E58AAA", "#5CB883", "#F0B96B", "#1F1A20"},
+			},
+		} {
+			t.Run(appID+"/"+tc.name, func(t *testing.T) {
+				doc := RenderSystemAppHTML(appID, proj, tc.dark)
+				for _, want := range []string{
+					`default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src data:;`,
+					`data-offline="true"`,
+					`data-trust-domain="system"`,
+					tc.themeAttr,
+					`系统 App · 本地可信`,
+					`<div id="doro-app-root">`,
+					"</div>\n<script>",
+					`window.__dorothySystemApplyUpdate`,
+				} {
+					if !strings.Contains(doc, want) {
+						t.Fatalf("%s (%s) missing required token/marker %q", appID, tc.name, want)
+					}
+				}
+				for _, hex := range tc.wantColors {
+					if !strings.Contains(strings.ToUpper(doc), strings.ToUpper(hex)) {
+						t.Fatalf("%s (%s) missing Stage A dual-theme color %s", appID, tc.name, hex)
+					}
+				}
+				if _, ok := extractSystemAppRootHTML(doc); !ok {
+					t.Fatalf("%s (%s) failed extractSystemAppRootHTML in-place DOM patch contract", appID, tc.name)
+				}
+			})
+		}
+	}
+}
+
+func TestP90StageD_Screen05_MemoryProvenanceCognitionsAndSummarySpine(t *testing.T) {
+	now := time.Date(2026, 12, 20, 17, 50, 0, 0, time.UTC)
+	proj := SystemAppProjection{
+		Agreements: []model.Agreement{
+			{
+				ID:          "ag-master-1",
+				Text:        "汇报先给结论，下面用短列表",
+				SourceMsgID: "msg-1217-01",
+				SourceQuote: "以后汇报先给结论，下面用短列表。",
+				Active:      true,
+				CreatedAt:   now,
+			},
+			{
+				ID:     "ag-missing-src",
+				Text:   "待补录出处的约定",
+				Active: true,
+			},
+			{
+				ID:          "ag-inactive",
+				Text:        "已撤回的旧约定",
+				SourceMsgID: "msg-old",
+				Active:      false,
+			},
+		},
+		Cognitions: []model.Cognition{
+			{
+				ID:      "cog-1",
+				Text:    "主仓库放在 H:\\Code\\，worktree 建在 H:\\Worktrees\\",
+				Version: 3,
+				Pinned:  true,
+				Active:  true,
+				History: []model.CognitionVersion{
+					{Version: 3, Text: "主仓库放在 H:\\Code\\", Source: "master", Reason: "目录规范更新"},
+				},
+			},
+			{
+				ID:      "cog-inactive",
+				Text:    "旧认知",
+				Version: 1,
+				Active:  false,
+			},
+		},
+		Segments: []model.SegmentNode{
+			{
+				SegmentID: "seg-1219-03",
+				Ref:       "main",
+				Status:    model.SegmentStatusSealed,
+				Handoff:   &model.SegmentHandoff{Source: "core", Summary: "更早的已归档交接"},
+			},
+			{
+				SegmentID: "seg-1219-04",
+				Ref:       "main",
+				Status:    model.SegmentStatusSealed,
+				Handoff:   &model.SegmentHandoff{Source: "dream", Summary: "阶段 A 主题与原语已完成"},
+			},
+			{
+				SegmentID: "seg-1220-01",
+				Ref:       "main",
+				Status:    model.SegmentStatusSealed,
+				Handoff:   &model.SegmentHandoff{Source: "core", Summary: "已封存交接块就绪"},
+			},
+			{
+				SegmentID: "seg-1220-02",
+				Ref:       "main",
+				Status:    model.SegmentStatusActive,
+			},
+		},
+		Dream: model.DreamState{
+			DreamedSegmentIDs:     []string{"seg-1219-04"},
+			CognitionStoreVersion: 7,
+		},
+	}
+
+	doc := RenderSystemAppHTML(SystemAppMemoryID, proj, false)
+
+	for _, want := range []string{
+		`记忆与约定`,
+		`aria-controls="panel-memory-spine"`,
+		`id="panel-memory-spine" role="tabpanel" aria-labelledby="tab-memory-spine"`,
+		`长期约定（2）`,
+		`长期认知（1 · 存储版本 v7）`,
+		`master 原话核验`,
+		`待核验出处`,
+		`核对本地原话`,
+		`已置顶`,
+		`data-section="summary-spine" data-readonly="true"`,
+		`近期摘要主干（Summary Spine · 零推理滑窗）`,
+		`data-spine-segment="seg-1219-04"`,
+		`已封存 · 已做梦`,
+		`data-spine-segment="seg-1220-01"`,
+		`已封存 · 交接块就绪`,
+		`data-spine-segment="seg-1220-02"`,
+		`当前主线 main · 热缓存`,
+		`做梦游标：已整理至 seg-1219-04 · 认知存储版本 v7`,
+		`交接（core）：已封存交接块就绪`,
+	} {
+		if !strings.Contains(doc, want) {
+			t.Fatalf("Screen 05 Memory HTML missing %q", want)
+		}
+	}
+	// Sliding window of 3 should omit seg-1219-03 from spine nodes while keeping it in full segment list.
+	if strings.Contains(doc, `data-spine-segment="seg-1219-03"`) {
+		t.Fatal("Summary Spine sliding window should contain at most the 3 most recent segments")
+	}
+	if strings.Count(doc, "master 原话核验") != 1 {
+		t.Fatalf("expected exactly 1 master 原话核验 badge, got %d", strings.Count(doc, "master 原话核验"))
+	}
+	if strings.Contains(doc, "已撤回的旧约定") {
+		t.Fatal("inactive agreement must not be rendered in active agreements list")
+	}
+}
+
+func TestP90StageD_Screen06_ReflexRulesRemindersAndZeroPrivilegeDreamCandidates(t *testing.T) {
+	now := time.Date(2026, 12, 20, 8, 0, 0, 0, time.UTC)
+	proj := SystemAppProjection{
+		Reminders: []model.Reminder{
+			{
+				ID:       "rem-1",
+				Text:     "工作日早 08:00 吃早饭",
+				CronExpr: "0 8 * * 1-5",
+				FireAt:   now,
+				Status:   model.ReminderActive,
+			},
+			{
+				ID:     "rem-2",
+				Text:   "已暂停的周报提醒",
+				FireAt: now.Add(time.Hour),
+				Status: model.ReminderPaused,
+			},
+		},
+		ReflexRules: []model.ReflexRule{
+			{
+				ID:      "r1",
+				Name:    "每日 08:00 失败任务汇总",
+				Status:  model.ReflexRuleEnabled,
+				Version: 2,
+				Trigger: model.ReflexTriggerSpec{Kind: model.ReflexTriggerSchedule, Timezone: "Asia/Shanghai"},
+				Scope:   model.ReflexScopeSpec{AllowedActions: []model.ActionName{model.ActionTaskList}},
+			},
+			{
+				ID:      "r2",
+				Name:    "已暂停的巡检规则",
+				Status:  model.ReflexRulePaused,
+				Version: 1,
+				Trigger: model.ReflexTriggerSpec{Kind: model.ReflexTriggerEvent},
+			},
+		},
+		Candidates: []model.ReflexCandidate{
+			{
+				ID:      "cand-dream-1",
+				Title:   "core 单测失败时自动归档日志并附差异摘要",
+				Summary: "近 5 次重复操作经验提炼",
+				Origin:  model.ReflexOriginDream,
+				Status:  model.ReflexCandidatePending,
+				Scope:   model.ReflexScopeSpec{AllowedActions: []model.ActionName{model.ActionTaskList}},
+			},
+			{
+				ID:             "cand-promoted-2",
+				Title:          "已提升待试跑的告警归档候选",
+				Summary:        "已进入草稿规则等待试跑与批准",
+				Origin:         model.ReflexOriginDream,
+				Status:         model.ReflexCandidatePending,
+				PromotedRuleID: "rule-draft-2",
+			},
+		},
+	}
+
+	doc := RenderSystemAppHTML(SystemAppScheduleID, proj, false)
+
+	for _, want := range []string{
+		`反射规则与提醒`,
+		`aria-controls="panel-schedule-candidates"`,
+		`id="panel-schedule-candidates" role="tabpanel" aria-labelledby="tab-schedule-candidates"`,
+		`role="switch"`,
+		`aria-checked="true"`,
+		`aria-checked="false"`,
+		`aria-label="启用 r1：每日 08:00 失败任务汇总"`,
+		`aria-label="启用 r2：已暂停的巡检规则"`,
+		`aria-label="启用提醒 rem-1：工作日早 08:00 吃早饭"`,
+		`<span class="doro-switch-thumb" aria-hidden="true"></span>`,
+		`免模型执行`,
+		`Asia/Shanghai`,
+		`已由主人暂停`,
+		`data-section="dream-candidates"`,
+		`data-candidate-id="cand-dream-1" data-zero-privilege="true"`,
+		`做梦提炼的反射候选（待审批 · 当前无执行权）`,
+		`零执行权限`,
+		`审批前不会进入调度器`,
+		`data-requires-dryrun-approval="true"`,
+		`data-doro-action="reflex.test_run" data-doro-target="rule-draft-2"`,
+		`data-doro-action="reflex.enable" data-doro-target="rule-draft-2"`,
+	} {
+		if !strings.Contains(doc, want) {
+			t.Fatalf("Screen 06 Schedule/Reflex HTML missing %q", want)
+		}
+	}
+}
+
+func TestP90StageD_Screen07_SettingsDualToggleModelPolicyAndRequestedVsEffective(t *testing.T) {
+	proj := SystemAppProjection{
+		ConfigView: &model.ConfigView{
+			Version:        5,
+			Theme:          "light",
+			FontSize:       14,
+			ModelAvailable: true,
+			NeedsRotation:  true,
+			Saved: &model.HarnessSelectionView{
+				Harness: model.HarnessClaude,
+				Model:   "claude-sonnet-4",
+			},
+			Actual: &model.HarnessSelectionView{
+				Harness:            model.HarnessOpenCode,
+				Model:              "deepseek-v4.1-flash",
+				VerificationStatus: model.VerifyStatusVerified,
+			},
+			Pending: &model.HarnessSelectionView{
+				Harness:         model.HarnessClaude,
+				Model:           "claude-sonnet-4",
+				EffectiveTiming: "next_segment",
+			},
+		},
+		Harnesses: []model.HarnessSummaryView{
+			{
+				ID:           "claude",
+				Name:         "Claude Code",
+				Availability: model.AvailabilityAvailable,
+				Policy:       model.DefaultHarnessPolicy("claude"),
+				Models: []model.EffectiveModelPermission{
+					{HarnessID: "claude", ModelID: "claude-sonnet-4", AllowUse: true, AllowAutonomous: true},
+					{HarnessID: "claude", ModelID: "claude-opus-4", AllowUse: true, AllowAutonomous: false},
+					{HarnessID: "claude", ModelID: "claude-disabled", AllowUse: false, AllowAutonomous: false},
+				},
+			},
+		},
+	}
+
+	doc := RenderSystemAppHTML(SystemAppSettingsID, proj, false)
+
+	for _, want := range []string{
+		`各底座探测与双向模型权限`,
+		`aria-controls="panel-settings-models"`,
+		`id="panel-settings-models" role="tabpanel" aria-labelledby="tab-settings-models"`,
+		`严格区分「允许使用」与「允许自主调用」`,
+		`请求值与实际生效值存在差异 · 生效时机：next_segment`,
+		`data-doro-switch-action="model.policy.set"`,
+		`data-doro-switch-field="allow_use"`,
+		`data-doro-switch-field="allow_autonomous"`,
+		`data-doro-harness="claude"`,
+		`data-doro-model="claude-opus-4"`,
+		`允许使用`,
+		`允许自主调用`,
+		`主线默认`,
+		`仅手动选择`,
+		`已禁止使用`,
+		`aria-labelledby="`,
+		`玫瑰与信笺（浅色）`,
+		`夜樱与梅紫（暗色）`,
+	} {
+		if !strings.Contains(doc, want) {
+			t.Fatalf("Screen 07 Settings HTML missing %q", want)
+		}
+	}
+
+	// Verify matched requested vs effective renders the synchronized emerald badge.
+	projMatched := proj
+	projMatched.ConfigView = &model.ConfigView{
+		Version:        6,
+		Theme:          "dark",
+		FontSize:       14,
+		ModelAvailable: true,
+		Saved:          &model.HarnessSelectionView{Harness: model.HarnessClaude, Model: "claude-sonnet-4"},
+		Actual:         &model.HarnessSelectionView{Harness: model.HarnessClaude, Model: "claude-sonnet-4", VerificationStatus: model.VerifyStatusVerified},
+	}
+	matchedDoc := RenderSystemAppHTML(SystemAppSettingsID, projMatched, true)
+	if !strings.Contains(matchedDoc, `当前主线生效中 · 请求值与实际值一致`) {
+		t.Fatal("expected synchronized requested-vs-effective emerald banner when saved matches actual")
+	}
+
+	// End-to-end WebView dispatch for model.policy.set via SystemAppHost (zero agent wake).
+	acpFactory := &p215CountingACPFactory{}
+	eng := newP215Engine(t, false, acpFactory)
+	st := NewState(eng)
+	fakeWV := NewFakeWebViewBackend()
+	st.SetWebViewBackend(fakeWV)
+	defer st.Shutdown()
+
+	if _, err := st.OpenSystemApp(SystemAppSettingsID); err != nil {
+		t.Fatalf("OpenSystemApp settings: %v", err)
+	}
+	bSet, _ := st.Sidebar().BindingFor(SystemAppSettingsID)
+	allowUse := true
+	allowAuto := false
+	rawParams, _ := json.Marshal(model.ModelPolicySetRequest{
+		HarnessID:       string(model.HarnessClaude),
+		ModelID:         "claude-opus-4-6",
+		AllowUse:        &allowUse,
+		AllowAutonomous: &allowAuto,
+	})
+	rawMsg, _ := json.Marshal(SystemWebViewMessage{
+		Kind:         "action",
+		ViewID:       bSet.ViewID,
+		NavEpoch:     bSet.NavEpoch,
+		Origin:       bSet.Origin,
+		ChannelToken: bSet.ChannelToken,
+		Action:       model.ActionModelPolicySet,
+		TargetID:     string(model.HarnessClaude),
+		Params:       rawParams,
+	})
+	replyRaw, err := st.SystemApps().HandleWebViewMessage(context.Background(), string(rawMsg))
+	if err != nil {
+		t.Fatalf("HandleWebViewMessage(model.policy.set): %v", err)
+	}
+	var rep SystemWebViewReply
+	if err := json.Unmarshal([]byte(replyRaw), &rep); err != nil || !rep.OK || rep.Effective != "immediate" || rep.WokeAgent {
+		t.Fatalf("expected immediate model.policy.set success with zero wake, got %+v", rep)
+	}
+	if acpFactory.prompts.Load() != 0 {
+		t.Fatalf("model.policy.set must not wake agent, prompts=%d", acpFactory.prompts.Load())
+	}
+}
+
+func TestP90StageD_Screen08_OfflineModelFreeRecoveryAndLifeLoop(t *testing.T) {
+	proj := SystemAppProjection{
+		Base: ViewSnapshotProjection{
+			PendingQueue:   2,
+			ActiveReminder: 3,
+			CoreOffline:    false,
+		},
+		ConfigView: &model.ConfigView{
+			Version:        4,
+			Theme:          "light",
+			ModelAvailable: false,
+			Standalone:     true,
+			WaitingReason:  "OpenCode 登录凭据已过期 (AUTH_EXPIRED)",
+			Saved: &model.HarnessSelectionView{
+				Harness: model.HarnessOpenCode,
+				Model:   "deepseek-v4.1-flash",
+			},
+		},
+		Harnesses: []model.HarnessSummaryView{
+			{
+				ID:                 string(model.HarnessOpenCode),
+				Name:               "OpenCode",
+				Availability:       model.AvailabilityUnauthenticated,
+				AvailabilityReason: "本地 OAuth 会话已失效",
+			},
+			{
+				ID:           string(model.HarnessClaude),
+				Name:         "Claude Code",
+				Availability: model.AvailabilityAvailable,
+				Models: []model.EffectiveModelPermission{
+					{HarnessID: string(model.HarnessClaude), ModelID: "claude-sonnet-4", AllowUse: true, AllowAutonomous: true},
+				},
+			},
+		},
+		ReflexRules: []model.ReflexRule{
+			{ID: "r1", Name: "早报汇总", Status: model.ReflexRuleEnabled},
+			{ID: "r2", Name: "PR 通知", Status: model.ReflexRuleEnabled},
+		},
+	}
+
+	doc := RenderSystemAppHTML(SystemAppSettingsID, proj, false)
+	for _, want := range []string{
+		`data-section="offline-recovery" data-offline-lifeloop="true"`,
+		`Core 运行中 · 暂无可用模型（离线生命循环恢复）`,
+		`已安全落盘 · 待处理留言 (2) · 保留原话`,
+		`OpenCode 登录凭据已过期 (AUTH_EXPIRED)`,
+		`data-doro-action="harness.probe" data-doro-target="opencode"`,
+		`重新探测登录态`,
+		`切换主线至 Claude Code 并处理待办 (2)`,
+		`data-doro-action="config.set"`,
+		`无模型期间仍在守护的 Core 能力`,
+		`4 项核心能力均在线`,
+		`活跃提醒 3 条`,
+		`2 条运行中 · 免模型执行`,
+		`排队留言 2 条已持久化`,
+	} {
+		if !strings.Contains(doc, want) {
+			t.Fatalf("Screen 08 offline recovery HTML missing %q", want)
+		}
+	}
+
+	// Verify standalone engine InspectRecoveryStatus + RenderOfflineRecoveryHTML + ExecuteRecoveryAction.
+	eng := newP215Engine(t, true, nil)
+	st := NewState(eng)
+	st.SetWebViewBackend(UnavailableWebViewBackend{Reason: "headless offline check"})
+	defer st.Shutdown()
+
+	// Seed a queued owner message and an active reminder while standalone (zero models).
+	if err := eng.Send(model.Command{Kind: model.CmdSendMessage, Text: "恢复后请帮我继续看 PR #90"}); err != nil {
+		t.Fatalf("seed queued message: %v", err)
+	}
+	fireAt := time.Now().Add(30 * time.Minute)
+	owner := model.CallerIdentity{Kind: model.CallerOwnerClient, ID: "owner"}
+	remRaw, _ := json.Marshal(model.ReminderAddRequest{Text: "离线提醒照常运行", FireAt: &fireAt})
+	if _, err := eng.ExecuteAction(context.Background(), owner, model.ActionInvokeRequest{Action: model.ActionReminderAdd, Params: remRaw}); err != nil {
+		t.Fatalf("add reminder: %v", err)
+	}
+
+	rec := st.SystemApps().InspectRecoveryStatus(context.Background())
+	if rec.ModelRequired || !rec.CoreReachable || rec.ActiveReminders < 1 {
+		t.Fatalf("unexpected recovery status: %+v", rec)
+	}
+	recHTML := RenderOfflineRecoveryHTML(rec, true)
+	for _, want := range []string{
+		`data-system-app="offline-recovery"`,
+		`data-theme="dark"`,
+		`#161317`,
+		`#F0B96B`,
+		`Core 生命循环正常运行`,
+		`无模型期间仍在守护的 Core 能力`,
+		`doro config rollback`,
+	} {
+		if !strings.Contains(recHTML, want) {
+			t.Fatalf("RenderOfflineRecoveryHTML missing %q", want)
+		}
+	}
+
+	// Recovery entry forbids unrelated mutating actions fail-closed.
+	if _, err := st.SystemApps().ExecuteRecoveryAction(context.Background(), model.ActionAgreementRemove, nil, nil); !errors.Is(err, ErrViewActionForbidden) {
+		t.Fatalf("expected ErrViewActionForbidden for disallowed recovery action, got %v", err)
+	}
+}
+
+type stageDConflictPatchTarget struct {
+	currentRev  string
+	currentText string
+}
+
+func (t *stageDConflictPatchTarget) Capabilities() CollabWriteCapability {
+	return WriteCapScopedRevisionPatch
+}
+
+func (t *stageDConflictPatchTarget) Authorized(string, uint64, string, string) bool {
+	return true
+}
+
+func (t *stageDConflictPatchTarget) ApplyScopedPatch(_ context.Context, req CollabPatchRequest) (CollabPatchReceipt, error) {
+	if req.ExpectedRevision != t.currentRev {
+		return CollabPatchReceipt{
+			Applied:         false,
+			CurrentRevision: t.currentRev,
+			CurrentText:     t.currentText,
+			AnchorValid:     true,
+			ConflictReason:  ConflictRevisionMismatch,
+		}, nil
+	}
+	return CollabPatchReceipt{
+		Applied:         true,
+		NewRevision:     "v15",
+		CurrentRevision: "v15",
+		AnchorValid:     true,
+	}, nil
+}
+
+func TestP90StageD_Screen03_ExternalSandboxNonOverwriteCollabCards(t *testing.T) {
+	// 1. Fail-closed nil result -> External Sandbox read-only observation.
+	nilCard := BuildCollabSuggestionCard(nil, "")
+	if nilCard.TrustDomain != TrustDomainExternalSandbox || !nilCard.ReadOnlyObservation || !nilCard.DraftPreserved {
+		t.Fatalf("nil result must fail-closed to read-only external sandbox with draft preserved: %+v", nilCard)
+	}
+	if nilCard.ModeBadge != "非覆盖模式" {
+		t.Fatalf("expected 非覆盖模式, got %q", nilCard.ModeBadge)
+	}
+
+	// 2. ParseUnifiedDiffLines extracts removed/added/context lines cleanly.
+	diff := BuildUnifiedDiff("当前现稿 (rev v15)", "建议修改", "原文第一行\n旧文案段落", "原文第一行\n新改写段落")
+	lines := ParseUnifiedDiffLines(diff)
+	if len(lines) != 3 || lines[0].Kind != "context" || lines[0].Text != "原文第一行" {
+		t.Fatalf("unexpected parsed diff lines: %+v", lines)
+	}
+	var sawRemoved, sawAdded bool
+	for _, dl := range lines[1:] {
+		if dl.Kind == "removed" && dl.Text == "旧文案段落" {
+			sawRemoved = true
+		}
+		if dl.Kind == "added" && dl.Text == "新改写段落" {
+			sawAdded = true
+		}
+	}
+	if !sawRemoved || !sawAdded {
+		t.Fatalf("expected both removed and added diff lines, got: %+v", lines)
+	}
+
+	// 3. Real CollabEditCoordinator version conflict preserves owner draft and renders Screen 03 card.
+	_, _, _, _, ctxCoord, collab, _, _, _ := setupP219WritingHarness(t, true)
+	if _, err := ctxCoord.FreezeTargetForRequest(context.Background(), FreezeTargetRequest{
+		RequestID:        "req-stage-d-collab",
+		MessageText:      "把这段改得更克制一点",
+		Source:           TriggerMasterMessage,
+		Caller:           ContextCallerMainTurn,
+		Need:             AppContextNeedBusinessRevision,
+		AutoDetectDeixis: true,
+	}); err != nil {
+		t.Fatalf("FreezeTargetForRequest: %v", err)
+	}
+
+	res, err := collab.ApplyProposal(context.Background(), CollabApplyRequest{
+		RequestID:       "req-stage-d-collab",
+		Caller:          ContextCallerMainTurn,
+		Target:          &stageDConflictPatchTarget{currentRev: "16", currentText: "主人刚改好的现稿 <script>alert(1)</script>"},
+		OriginalExcerpt: "旧文案 <script>alert(1)</script>",
+		ProposedText:    "桃乐丝仅读取显式锁定段落并在核对版本后生成建议。",
+	})
+	if err != nil {
+		t.Fatalf("ApplyProposal: %v", err)
+	}
+	if res.Status != CollabStatusConflict || !res.DraftPreserved {
+		t.Fatalf("expected conflict with DraftPreserved=true, got %+v", res)
+	}
+
+	card := BuildCollabSuggestionCard(res, TrustDomainExternalSandbox)
+	if card.ModeBadge != "版本冲突 · 已保留现稿" || !card.DraftPreserved || len(card.DiffLines) == 0 {
+		t.Fatalf("unexpected conflict suggestion card: %+v", card)
+	}
+	foundRebase := false
+	for _, act := range card.Actions {
+		if act.Action == ResolutionRebaseAndReapply && act.Primary {
+			foundRebase = true
+		}
+	}
+	if !foundRebase {
+		t.Fatalf("expected primary ResolutionRebaseAndReapply action on revision conflict card, got %+v", card.Actions)
+	}
+
+	for _, dark := range []bool{false, true} {
+		cardHTML := RenderCollabSuggestionCardHTML(card, dark)
+		for _, want := range []string{
+			`data-collab-card="true"`,
+			`data-trust-domain="external_sandbox"`,
+			`data-draft-preserved="true"`,
+			`data-collab-safety-strip="true"`,
+			`外部沙箱 · 只读观察`,
+			`绝不静默覆盖你的本地草稿`,
+			`版本冲突 · 已保留现稿`,
+			`data-diff-kind="removed"`,
+			`data-diff-kind="added"`,
+			`data-collab-resolution="rebase_reapply"`,
+			`&lt;script&gt;alert(1)&lt;/script&gt;`,
+		} {
+			if !strings.Contains(cardHTML, want) {
+				t.Fatalf("Screen 03 collab card HTML (dark=%v) missing %q", dark, want)
+			}
+		}
+		if strings.Contains(cardHTML, "<script>alert(1)</script>") {
+			t.Fatal("Screen 03 collab card HTML failed to escape raw <script> tag!")
+		}
+	}
+}
