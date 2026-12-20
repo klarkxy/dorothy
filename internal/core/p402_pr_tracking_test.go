@@ -261,7 +261,21 @@ func TestP402_V402_CoreScenarioUnifiedReflexStaleApprovalNewCommitDedupZeroModel
 					notifMu.Unlock()
 				}
 			case <-stopCollect:
-				return
+				for {
+					select {
+					case ev, ok := <-evCh:
+						if !ok {
+							return
+						}
+						if ev.Kind == model.EventReflexNotification {
+							notifMu.Lock()
+							notifEvents = append(notifEvents, ev)
+							notifMu.Unlock()
+						}
+					default:
+						return
+					}
+				}
 			}
 		}
 	}()
@@ -1770,6 +1784,340 @@ func TestP402_ReviewRegressions_GeminiApp(t *testing.T) {
 			ruleNow.WaitState.Checks["ci/test"] != "passed" ||
 			ruleNow.WaitState.Checks["ci/vet"] != "passed" {
 			t.Fatalf("expected bob's approval and passing checks synced onto WaitState before ambiguous deferral, got %+v", ruleNow.WaitState)
+		}
+	})
+}
+
+// TestP402_ReviewRegressions_Margo verifies all 5 Margo inline review fixes:
+//  1. Authoritative readback snapshots replace (not merely union) WaitState Approvals/Checks.
+//  2. Ambiguous events (even with ReviewState="approved" or empty RequiredReviewers)
+//     never fire a notification while reporting Outcome="needs_model".
+//  3. A transiently failed notification run does not permanently burn the (rule, PR, head_sha)
+//     business key; retrying after recovery emits exactly 1 notification and then deduplicates.
+//  4. `p402-gh-replay` cannot be used in production CLI args to bypass write-verb checks.
+//  5. Nil WaitState dry-run does not panic, unmatched events do not clobber exhausted
+//     failed/needs_verification states, and PRBackoffPolicy clamps BaseDelayMS <= MaxDelayMS.
+func TestP402_ReviewRegressions_Margo(t *testing.T) {
+	t.Run("AuthoritativeReadbackClearsForgedOrDismissedWaitState", func(t *testing.T) {
+		dataDir := t.TempDir()
+		clk := newFakeClock(time.Date(2026, 12, 20, 18, 0, 0, 0, time.UTC))
+		acp := &p212CountingACPFactory{}
+		eng := newP402ModelFreeEngine(t, dataDir, clk, acp)
+		defer eng.Close()
+		owner := p212OwnerCaller()
+
+		fixture := newP402ReplayMCPFixture("gh-auth-replace-mcp")
+		registerP402ReadOnlyMCP(t, eng, owner, "gh-auth-replace-mcp", "proj-dorothy", fixture)
+
+		_, rule, cErr := eng.CreatePRTrackingRule(owner, model.PRTrackingSpec{
+			Workspace:         "proj-dorothy",
+			Recipient:         "master",
+			Repo:              "klarkxy/dorothy",
+			PRNumber:          201,
+			InitialHeadSHA:    "sha-201",
+			RequiredReviewers: []string{"alice"},
+			RequiredChecks:    []string{"ci/test"},
+			Connection:        "gh-auth-replace-mcp",
+			Operation:         "pr-view",
+			SimulatedReplay:   true,
+		})
+		if cErr != nil {
+			t.Fatalf("CreatePRTrackingRule: %v", cErr)
+		}
+		_, _, _ = eng.EnablePRTrackingRule(owner, rule.ID, "enable")
+
+		// Unverified webhook claims alice approved sha-201 (checks still missing -> stored in WaitState).
+		clk.Advance(time.Second)
+		_, _ = eng.ProcessPRTrackingEvent(context.Background(), owner, rule.ID, model.PRTrackingEvent{
+			EventID: "ev-forged-approve", Kind: "pr.review", Repo: "klarkxy/dorothy", PRNumber: 201,
+			HeadSHA: "sha-201", Reviewer: "alice", ReviewState: "approved",
+		})
+
+		// Authoritative remote state has ci/test passed, but alice's approval was dismissed/absent!
+		fixture.SetPayload(map[string]any{
+			"object_ref": "pr:klarkxy/dorothy#201",
+			"repo":       "klarkxy/dorothy",
+			"pr_number":  201,
+			"head_sha":   "sha-201",
+			"url":        "https://github.com/klarkxy/dorothy/pull/201",
+			"reviews":    []any{},
+			"checks":     map[string]any{"ci/test": "passed"},
+		})
+
+		// Poll (and also a complete check event) MUST replace WaitState authoritatively -> ZERO notification!
+		clk.Advance(time.Second)
+		outPoll, pErr := eng.PollPRTrackingRule(context.Background(), owner, rule.ID)
+		if pErr != nil || outPoll.NotificationSent || outPoll.Matched {
+			t.Fatalf("authoritative readback omitting alice must clear forged/dismissed approval: out=%+v err=%v", outPoll, pErr)
+		}
+		ruleNow, _ := eng.GetReflexRule(owner, rule.ID)
+		if ruleNow.WaitState == nil || ruleNow.WaitState.Approvals["alice"] != "" || ruleNow.WaitState.Checks["ci/test"] != "passed" {
+			t.Fatalf("expected WaitState Approvals cleared and Checks replaced authoritatively, got %+v", ruleNow.WaitState)
+		}
+		if msgs, _ := eng.history.Recent(20); len(msgs) != 0 {
+			t.Fatalf("expected 0 notifications when authoritative snapshot omits required approval, got %d", len(msgs))
+		}
+	})
+
+	t.Run("AmbiguousEventWithApprovedStateAndZeroRequiredReviewersNeverFiresNotification", func(t *testing.T) {
+		dataDir := t.TempDir()
+		clk := newFakeClock(time.Date(2026, 12, 20, 18, 10, 0, 0, time.UTC))
+		acp := &p212CountingACPFactory{}
+		eng := newP402ModelFreeEngine(t, dataDir, clk, acp)
+		defer eng.Close()
+		owner := p212OwnerCaller()
+
+		fixture := newP402ReplayMCPFixture("gh-ambig-nofire-mcp")
+		registerP402ReadOnlyMCP(t, eng, owner, "gh-ambig-nofire-mcp", "proj-dorothy", fixture)
+
+		// Case A: Ambiguous=true alongside ReviewState="approved" MUST defer, NEVER notify!
+		_, ruleA, _ := eng.CreatePRTrackingRule(owner, model.PRTrackingSpec{
+			Workspace:         "proj-dorothy",
+			Recipient:         "master",
+			Repo:              "klarkxy/dorothy",
+			PRNumber:          202,
+			InitialHeadSHA:    "sha-202",
+			RequiredReviewers: []string{"alice"},
+			RequiredChecks:    []string{"ci/test"},
+			Connection:        "gh-ambig-nofire-mcp",
+			Operation:         "pr-view",
+			SimulatedReplay:   true,
+		})
+		_, _, _ = eng.EnablePRTrackingRule(owner, ruleA.ID, "enable A")
+		clk.Advance(time.Second)
+		_, _ = eng.ProcessPRTrackingEvent(context.Background(), owner, ruleA.ID, model.PRTrackingEvent{
+			EventID: "ev-chk-202", Kind: "pr.check", Repo: "klarkxy/dorothy", PRNumber: 202,
+			HeadSHA: "sha-202", CheckName: "ci/test", CheckStatus: "passed",
+		})
+		clk.Advance(time.Second)
+		outA, errA := eng.ProcessPRTrackingEvent(context.Background(), owner, ruleA.ID, model.PRTrackingEvent{
+			EventID: "ev-ambig-approved-202", Kind: "pr.review", Repo: "klarkxy/dorothy", PRNumber: 202,
+			HeadSHA: "sha-202", Reviewer: "alice", ReviewState: "approved",
+			Comment: "大致可以但先别合", Ambiguous: true,
+		})
+		if errA != nil || outA.Outcome != "needs_model" || outA.NotificationSent || outA.PendingJudgmentID == "" {
+			t.Fatalf("ambiguous event with ReviewState=approved must defer without notifying: out=%+v err=%v", outA, errA)
+		}
+
+		// Case B: Empty RequiredReviewers + passing check + ambiguous comment on readback -> defer, NEVER notify!
+		_, ruleB, _ := eng.CreatePRTrackingRule(owner, model.PRTrackingSpec{
+			Workspace:       "proj-dorothy",
+			Recipient:       "master",
+			Repo:            "klarkxy/dorothy",
+			PRNumber:        203,
+			InitialHeadSHA:  "sha-203",
+			RequiredChecks:  []string{"ci/test"},
+			Connection:      "gh-ambig-nofire-mcp",
+			Operation:       "pr-view",
+			SimulatedReplay: true,
+		})
+		_, _, _ = eng.EnablePRTrackingRule(owner, ruleB.ID, "enable B")
+		fixture.SetPayload(map[string]any{
+			"object_ref": "pr:klarkxy/dorothy#203",
+			"repo":       "klarkxy/dorothy",
+			"pr_number":  203,
+			"head_sha":   "sha-203",
+			"url":        "https://github.com/klarkxy/dorothy/pull/203",
+			"reviews": []any{
+				map[string]any{"reviewer": "alice", "state": "COMMENTED", "commit_sha": "sha-203", "body": "大致可以"},
+			},
+			"checks": map[string]any{"ci/test": "passed"},
+		})
+		clk.Advance(time.Second)
+		outB, errB := eng.PollPRTrackingRule(context.Background(), owner, ruleB.ID)
+		if errB != nil || outB.Outcome != "needs_model" || outB.NotificationSent || outB.PendingJudgmentID == "" {
+			t.Fatalf("empty RequiredReviewers with ambiguous snapshot must defer without notifying: out=%+v err=%v", outB, errB)
+		}
+		ruleBNow, _ := eng.GetReflexRule(owner, ruleB.ID)
+		if ruleBNow.WaitState == nil || ruleBNow.WaitState.Checks["ci/test"] != "passed" {
+			t.Fatalf("expected WaitState Checks synced before ambiguous deferral, got %+v", ruleBNow.WaitState)
+		}
+		if msgs, _ := eng.history.Recent(20); len(msgs) != 0 {
+			t.Fatalf("expected 0 notifications across both ambiguous deferral cases, got %d", len(msgs))
+		}
+	})
+
+	t.Run("TransientFailedNotificationRunRetriesAndDoesNotBurnBusinessKey", func(t *testing.T) {
+		dataDir := t.TempDir()
+		clk := newFakeClock(time.Date(2026, 12, 20, 18, 20, 0, 0, time.UTC))
+		acp := &p212CountingACPFactory{}
+		eng := newP402ModelFreeEngine(t, dataDir, clk, acp)
+		defer eng.Close()
+		owner := p212OwnerCaller()
+
+		fixture := newP402ReplayMCPFixture("gh-retry-key-mcp")
+		registerP402ReadOnlyMCP(t, eng, owner, "gh-retry-key-mcp", "proj-dorothy", fixture)
+		fixture.SetPayload(map[string]any{
+			"object_ref": "pr:klarkxy/dorothy#204",
+			"repo":       "klarkxy/dorothy",
+			"pr_number":  204,
+			"head_sha":   "sha-204",
+			"url":        "https://github.com/klarkxy/dorothy/pull/204",
+			"approvals":  map[string]any{"alice": "approved"},
+			"checks":     map[string]any{"ci/test": "passed"},
+		})
+
+		verifyFalse := false
+		_, rule, cErr := eng.CreatePRTrackingRule(owner, model.PRTrackingSpec{
+			Workspace:          "proj-dorothy",
+			Recipient:          "master",
+			Repo:               "klarkxy/dorothy",
+			PRNumber:           204,
+			InitialHeadSHA:     "sha-204",
+			RequiredReviewers:  []string{"alice"},
+			RequiredChecks:     []string{"ci/test"},
+			Connection:         "gh-retry-key-mcp",
+			Operation:          "pr-view",
+			VerifyBeforeNotify: &verifyFalse,
+			SimulatedReplay:    true,
+		})
+		if cErr != nil {
+			t.Fatalf("CreatePRTrackingRule: %v", cErr)
+		}
+		_, _, _ = eng.EnablePRTrackingRule(owner, rule.ID, "enable")
+
+		// Inject a one-time transient 503 failure during finalizeReflexRuleRunLocked's ActionAppRefresh step.
+		var observerCalls atomic.Int64
+		eng.SetReflexActionObserver(func(_ context.Context, caller model.CallerIdentity, req model.ActionInvokeRequest) error {
+			if caller.Kind == model.CallerReflexRule && req.Action == model.ActionAppRefresh {
+				if observerCalls.Add(1) == 1 {
+					return errors.New("transient 503 upstream timeout")
+				}
+			}
+			return nil
+		})
+		defer eng.SetReflexActionObserver(nil)
+
+		// Attempt 1: fails transiently during rule.Plan -> NotificationSent=false, Outcome="failed".
+		clk.Advance(time.Second)
+		out1, err1 := eng.ProcessPRTrackingEvent(context.Background(), owner, rule.ID, model.PRTrackingEvent{
+			EventID: "ev-204-attempt1", Kind: "pr.snapshot", Repo: "klarkxy/dorothy", PRNumber: 204,
+			HeadSHA: "sha-204", Approvals: map[string]string{"alice": "approved"}, Checks: map[string]string{"ci/test": "passed"},
+		})
+		if err1 != nil || out1.NotificationSent || out1.Outcome != "failed" {
+			t.Fatalf("expected transient failure on attempt 1, got out=%+v err=%v", out1, err1)
+		}
+
+		// Attempt 2: after transient outage clears, SAME business key retries and notifies ONCE!
+		clk.Advance(time.Second)
+		out2, err2 := eng.ProcessPRTrackingEvent(context.Background(), owner, rule.ID, model.PRTrackingEvent{
+			EventID: "ev-204-attempt2", Kind: "pr.snapshot", Repo: "klarkxy/dorothy", PRNumber: 204,
+			HeadSHA: "sha-204", Approvals: map[string]string{"alice": "approved"}, Checks: map[string]string{"ci/test": "passed"},
+		})
+		if err2 != nil || !out2.NotificationSent || out2.Outcome != "notified" {
+			t.Fatalf("expected failed business key to retry and notify once after recovery, got out=%+v err=%v", out2, err2)
+		}
+
+		// Attempt 3: now that notification SUCCEEDED, duplicate event is strictly deduplicated!
+		clk.Advance(time.Second)
+		out3, err3 := eng.ProcessPRTrackingEvent(context.Background(), owner, rule.ID, model.PRTrackingEvent{
+			EventID: "ev-204-attempt3-dup", Kind: "pr.snapshot", Repo: "klarkxy/dorothy", PRNumber: 204,
+			HeadSHA: "sha-204", Approvals: map[string]string{"alice": "approved"}, Checks: map[string]string{"ci/test": "passed"},
+		})
+		if err3 != nil || out3.NotificationSent || !out3.Deduplicated || out3.Outcome != "duplicate_ignored" {
+			t.Fatalf("expected succeeded notification to deduplicate on attempt 3, got out=%+v err=%v", out3, err3)
+		}
+		if msgs, _ := eng.history.Recent(20); len(msgs) != 1 {
+			t.Fatalf("expected strictly 1 history notification after retry+dedup, got %d", len(msgs))
+		}
+	})
+
+	t.Run("ReplayMarkerArgBypassBlocked", func(t *testing.T) {
+		dataDir := t.TempDir()
+		clk := newFakeClock(time.Date(2026, 12, 20, 18, 30, 0, 0, time.UTC))
+		acp := &p212CountingACPFactory{}
+		eng := newP402ModelFreeEngine(t, dataDir, clk, acp)
+		defer eng.Close()
+		owner := p212OwnerCaller()
+
+		fixture := newP402ReplayMCPFixture("gh-replay-sec-mcp")
+		registerP402ReadOnlyMCP(t, eng, owner, "gh-replay-sec-mcp", "proj-dorothy", fixture)
+
+		base := model.PRTrackingSpec{
+			Workspace:       "proj-dorothy",
+			Recipient:       "master",
+			Repo:            "klarkxy/dorothy",
+			PRNumber:        205,
+			Connection:      "gh-replay-sec-mcp",
+			Operation:       "pr-view",
+			SimulatedReplay: true,
+		}
+		for _, bypassArgs := range [][]string{
+			{"pr", "p402-gh-replay", "comment"},
+			{"p402-gh-replay", "merge"},
+			{"-test.run=^TestP402HelperProcess$", "--", "p402-gh-replay", "merge"},
+			{"-test.run=^TestP402HelperProcess$", "--", "p402-gh-replay", "-X"},
+		} {
+			bad := base
+			bad.CLIArgs = bypassArgs
+			if _, _, err := eng.ValidatePRNotifyOnlyBoundary(bad); err == nil || err.Code != "pr_notify_only_violation" {
+				t.Fatalf("expected pr_notify_only_violation for replay bypass args %v, got %v", bypassArgs, err)
+			}
+		}
+	})
+
+	t.Run("NilWaitStateDryRunAndExhaustedStatePreservationAndBackoffClamp", func(t *testing.T) {
+		// 1. PRBackoffPolicy clamps default BaseDelayMS down to caller's MaxDelayMS.
+		pol := (model.PRBackoffPolicy{MaxDelayMS: 1000}).Normalize()
+		if pol.BaseDelayMS != 1000 || pol.MaxDelayMS != 1000 {
+			t.Fatalf("expected BaseDelayMS clamped to MaxDelayMS=1000, got %+v", pol)
+		}
+
+		dataDir := t.TempDir()
+		clk := newFakeClock(time.Date(2026, 12, 20, 18, 40, 0, 0, time.UTC))
+		acp := &p212CountingACPFactory{}
+		eng := newP402ModelFreeEngine(t, dataDir, clk, acp)
+		defer eng.Close()
+		owner := p212OwnerCaller()
+
+		fixture := newP402ReplayMCPFixture("gh-edge-mcp")
+		registerP402ReadOnlyMCP(t, eng, owner, "gh-edge-mcp", "proj-dorothy", fixture)
+		fixture.SetDisconnect("connection refused")
+
+		_, rule, _ := eng.CreatePRTrackingRule(owner, model.PRTrackingSpec{
+			Workspace:         "proj-dorothy",
+			Recipient:         "master",
+			Repo:              "klarkxy/dorothy",
+			PRNumber:          206,
+			InitialHeadSHA:    "sha-206",
+			RequiredReviewers: []string{"alice"},
+			RequiredChecks:    []string{"ci/test"},
+			Connection:        "gh-edge-mcp",
+			Operation:         "pr-view",
+			Backoff:           model.PRBackoffPolicy{MaxAttempts: 1},
+			SimulatedReplay:   true,
+		})
+		_, _, _ = eng.EnablePRTrackingRule(owner, rule.ID, "enable")
+
+		// Exhaust backoff into failed state (1/1), then send an unmatched stale event -> MUST NOT reset to watching!
+		clk.Advance(time.Second)
+		outExh, _ := eng.ProcessPRTrackingEvent(context.Background(), owner, rule.ID, model.PRTrackingEvent{
+			EventID: "ev-exh-1", Kind: "pr.disconnected", Repo: "klarkxy/dorothy", PRNumber: 206, RemoteDisconnected: true,
+		})
+		if outExh.VerificationState != model.PRVerifyFailed {
+			t.Fatalf("expected failed on 1/1 disconnect, got %+v", outExh)
+		}
+		clk.Advance(time.Second)
+		outStale, _ := eng.ProcessPRTrackingEvent(context.Background(), owner, rule.ID, model.PRTrackingEvent{
+			EventID: "ev-stale-after-fail", Kind: "pr.review", Repo: "klarkxy/dorothy", PRNumber: 206,
+			HeadSHA: "sha-old-999", Reviewer: "alice", ReviewState: "approved",
+		})
+		if outStale.VerificationState != model.PRVerifyFailed {
+			t.Fatalf("unmatched stale event must not clobber exhausted failed state back to watching: %+v", outStale)
+		}
+
+		// ClearCondition on rule -> DryRunPRTrackingRule with nil WaitState must NOT panic!
+		if _, upErr := eng.UpdateReflexRule(owner, rule.ID, model.ReflexRuleUpdateRequest{
+			ClearCondition: true,
+			ChangeReason:   "clear condition for nil wsSim regression test",
+		}); upErr != nil {
+			t.Fatalf("UpdateReflexRule ClearCondition: %v", upErr)
+		}
+		dryRep, dryErr := eng.DryRunPRTrackingRule(context.Background(), owner, rule.ID, nil, []model.PRTrackingEvent{
+			{EventID: "dry-nil-ws", Kind: "pr.review", Repo: "klarkxy/dorothy", PRNumber: 206},
+		})
+		if dryErr != nil || len(dryRep.ReplaySteps) != 1 {
+			t.Fatalf("DryRunPRTrackingRule with cleared condition should not panic/fail: rep=%+v err=%v", dryRep, dryErr)
 		}
 	})
 }

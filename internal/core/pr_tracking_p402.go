@@ -328,7 +328,9 @@ func checkForbiddenPRCLIArgs(args []string) (string, string, bool) {
 	}
 
 	expectValueFor := ""
-	afterReplayMarker := false
+	hasGoTestRun := false
+	afterDoubleDash := false
+	expectReplayFixturePath := false
 	for _, raw := range args {
 		arg := strings.TrimSpace(raw)
 		if arg == "" {
@@ -347,16 +349,20 @@ func checkForbiddenPRCLIArgs(args []string) (string, string, bool) {
 			expectValueFor = ""
 			continue
 		}
-		if afterReplayMarker {
-			// Single fixture path argument immediately following `-- p402-gh-replay`.
-			afterReplayMarker = false
+		if expectReplayFixturePath {
+			// Only permitted inside Go test helper invocation (`-test.run=... -- p402-gh-replay <file.json>`).
+			expectReplayFixturePath = false
+			if strings.HasPrefix(arg, "-") || !strings.HasSuffix(strings.ToLower(arg), ".json") {
+				return arg, "invalid_replay_fixture_path", true
+			}
 			continue
 		}
 		if arg == "--" {
+			afterDoubleDash = true
 			continue
 		}
-		if arg == "p402-gh-replay" {
-			afterReplayMarker = true
+		if arg == "p402-gh-replay" && hasGoTestRun && afterDoubleDash {
+			expectReplayFixturePath = true
 			continue
 		}
 		if allowedValueFlags[arg] {
@@ -371,6 +377,9 @@ func checkForbiddenPRCLIArgs(args []string) (string, string, bool) {
 					val := arg[len(pfx):]
 					if pfx == "--repo=" && (strings.Count(val, "/") != 1 || strings.Contains(val, "\\")) {
 						return arg, "invalid_repo_slug", true
+					}
+					if pfx == "-test.run=" || pfx == "--test.run=" {
+						hasGoTestRun = true
 					}
 					allowedEq = true
 					break
@@ -395,6 +404,9 @@ func checkForbiddenPRCLIArgs(args []string) (string, string, bool) {
 	}
 	if expectValueFor != "" {
 		return expectValueFor, "missing_flag_value", true
+	}
+	if expectReplayFixturePath {
+		return "p402-gh-replay", "missing_replay_fixture_path", true
 	}
 	return "", "", false
 }
@@ -982,11 +994,15 @@ func (e *Engine) DryRunPRTrackingRule(
 				predictedNotifs++
 			}
 		}
+		simSHA := ""
+		if wsSim != nil {
+			simSHA = wsSim.CurrentHeadSHA
+		}
 		steps = append(steps, model.PRDryRunReplayStep{
 			StepIndex:    i,
 			EventID:      ev.EventID,
 			Kind:         ev.Kind,
-			HeadSHA:      firstNonEmpty(ev.HeadSHA, wsSim.CurrentHeadSHA),
+			HeadSHA:      firstNonEmpty(ev.HeadSHA, simSHA),
 			Matched:      matched,
 			WouldNotify:  wouldNotify,
 			SkipReason:   skipReason,
@@ -1166,6 +1182,53 @@ func (e *Engine) savePRTrackingRecord(rec model.PRTrackingRecord) error {
 		return hook(e.store, key, rec)
 	}
 	return e.store.SetMetaJSON(key, rec)
+}
+
+func (e *Engine) retryFailedPRNotificationRun(
+	ctx context.Context,
+	rule model.ReflexRule,
+	rec model.PRTrackingRecord,
+	headSHA string,
+	ev *model.ReflexEvent,
+	now time.Time,
+) (model.ReflexRuleRun, bool) {
+	if e.store == nil || strings.TrimSpace(headSHA) == "" {
+		return model.ReflexRuleRun{}, false
+	}
+	bKey := fmt.Sprintf("pr_ready:%s#%d@%s", rec.Repo, rec.PRNumber, strings.TrimSpace(headSHA))
+	runKey := storage.ReflexRuleEventRunID(rule.ID, bKey)
+
+	e.reflexRuleSchedMu.Lock()
+	defer e.reflexRuleSchedMu.Unlock()
+
+	runs, err := e.store.ListReflexRuleRuns(rule.ID)
+	if err != nil {
+		return model.ReflexRuleRun{}, false
+	}
+	var existing *model.ReflexRuleRun
+	for i := range runs {
+		if runs[i].ID == runKey {
+			cp := runs[i]
+			existing = &cp
+			break
+		}
+	}
+	if existing == nil || existing.NotificationSent || existing.Status == model.ReflexRuleRunSucceeded {
+		return model.ReflexRuleRun{}, false
+	}
+	if existing.Status != model.ReflexRuleRunFailed && existing.Status != model.ReflexRuleRunBlockedAuth && existing.Status != model.ReflexRuleRunBlockedDependency {
+		return model.ReflexRuleRun{}, false
+	}
+
+	existing.Status = model.ReflexRuleRunRecorded
+	existing.Reason = "retry_after_transient_failure"
+	existing.StepResults = nil
+	updatedRun, uErr := e.store.UpdateReflexRuleRun(*existing)
+	if uErr != nil {
+		return model.ReflexRuleRun{}, false
+	}
+	finalRun, _ := e.finalizeReflexRuleRunLocked(ctx, rule, updatedRun, ev, now)
+	return finalRun, true
 }
 
 func prTrackingInBackoffCooldown(rec model.PRTrackingRecord, now time.Time) bool {
@@ -1879,6 +1942,15 @@ func (e *Engine) handlePRAmbiguousCommentEvent(
 	headSHA := firstNonEmpty(ev.HeadSHA, currentTrackedSHA(rule, *rec))
 	evidenceURL := firstNonEmpty(ev.EvidenceURL, bestPREvidenceURL(*rec, headSHA))
 
+	rawReviewState := strings.ToLower(strings.TrimSpace(ev.ReviewState))
+	// Never pass review_state="approved" into evaluatePRReadyCondition when ev.Ambiguous
+	// is true, or P2-12 would skip the ambiguous branch and emit a notification while
+	// this function reports Outcome="needs_model".
+	safeReviewState := rawReviewState
+	if safeReviewState == "" || safeReviewState == "approved" {
+		safeReviewState = "ambiguous_unconfirmed"
+	}
+
 	reflexEv := model.ReflexEvent{
 		EventID:         ev.EventID,
 		Kind:            "pr.comment",
@@ -1888,13 +1960,14 @@ func (e *Engine) handlePRAmbiguousCommentEvent(
 		Ambiguous:       true,
 		AmbiguousReason: fenced,
 		Data: map[string]any{
-			"repo":         rec.Repo,
-			"pr_number":    rec.PRNumber,
-			"head_sha":     headSHA,
-			"reviewer":     strings.TrimSpace(ev.Reviewer),
-			"review_state": strings.ToLower(strings.TrimSpace(ev.ReviewState)),
-			"comment":      fenced,
-			"evidence_url": evidenceURL,
+			"repo":             rec.Repo,
+			"pr_number":        rec.PRNumber,
+			"head_sha":         headSHA,
+			"reviewer":         strings.TrimSpace(ev.Reviewer),
+			"review_state":     safeReviewState,
+			"raw_review_state": rawReviewState,
+			"comment":          fenced,
+			"evidence_url":     evidenceURL,
 		},
 	}
 
@@ -2022,6 +2095,36 @@ func (e *Engine) applyConfirmedPRSnapshot(
 		}
 	}
 
+	// Authoritatively replace WaitState Approvals & Checks for the current head_sha
+	// from the confirmed readback snapshot so stale, dismissed, or forged entries from
+	// prior unverified webhook events can never linger and trigger false readiness!
+	if rule.WaitState == nil {
+		rule.WaitState = &model.ReflexWaitState{
+			Repo:     rec.Repo,
+			PRNumber: rec.PRNumber,
+		}
+	}
+	if snap.HeadSHA != "" {
+		rule.WaitState.CurrentHeadSHA = snap.HeadSHA
+	}
+	if snap.CommitSeq > 0 {
+		rule.WaitState.CommitSeq = snap.CommitSeq
+	}
+	authApprovals := make(map[string]string, len(snap.Approvals))
+	for k, v := range snap.Approvals {
+		authApprovals[k] = v
+	}
+	authChecks := make(map[string]string, len(snap.Checks))
+	for k, v := range snap.Checks {
+		authChecks[k] = v
+	}
+	rule.WaitState.Approvals = authApprovals
+	rule.WaitState.Checks = authChecks
+	rule.WaitState.LastEventAt = now
+	if err := e.store.SaveReflexRule(rule); err != nil {
+		return model.PRTrackingEventOutcome{}, &ActionExecError{Status: http.StatusInternalServerError, Code: "storage_error", Message: err.Error()}
+	}
+
 	// Build structured snapshot payload for current head_sha.
 	approvalsAny := make(map[string]any, len(snap.Approvals))
 	for k, v := range snap.Approvals {
@@ -2049,8 +2152,9 @@ func (e *Engine) applyConfirmedPRSnapshot(
 	}
 
 	// Collect any unapproved ambiguous comments from required reviewers.
-	// Always sync structured Approvals/Checks into rule.WaitState FIRST so progress
-	// from other reviewers and checks is preserved before deferring ambiguous comments to Dot!
+	// WaitState already holds the authoritative Approvals/Checks saved above, so we
+	// defer directly to handlePRAmbiguousCommentEvent without dispatching snapEv
+	// (preventing accidental notification when RequiredReviewers is empty).
 	var pendingAmbig *model.PRReviewRecord
 	for i := range snap.AmbiguousComments {
 		amb := snap.AmbiguousComments[i]
@@ -2063,14 +2167,6 @@ func (e *Engine) applyConfirmedPRSnapshot(
 		}
 	}
 	if pendingAmbig != nil {
-		if len(approvalsAny) > 0 || len(checksAny) > 0 {
-			if _, syncErr := e.DispatchReflexEvent(ctx, caller, snapEv); syncErr != nil {
-				return model.PRTrackingEventOutcome{}, syncErr
-			}
-			if refreshed, ok, _ := e.store.GetReflexRule(rule.ID); ok {
-				rule = refreshed
-			}
-		}
 		out, aErr := e.handlePRAmbiguousCommentEvent(ctx, caller, rule, rec, model.PRTrackingEvent{
 			EventID:     eventID + ":ambig",
 			Kind:        "pr.comment",
@@ -2179,6 +2275,40 @@ func (e *Engine) dispatchAndSyncPRTracking(
 		}
 	}
 
+	// If a prior attempt for the same (rule, PR, head_sha) business key failed transiently
+	// (NotificationSent=false, Status=failed/blocked_auth/blocked_dependency), P2-12's
+	// ClaimEventReflexRunIdempotent returns duplicate_business_trigger without retrying.
+	// Retry that exact ledger run idempotently so transient failures never permanently burn
+	// the business key, while succeeded notifications remain strictly once-only forever.
+	if deduped && !notifSent && curSHA != "" {
+		if retriedRun, retried := e.retryFailedPRNotificationRun(ctx, updatedRule, *rec, curSHA, &reflexEv, now); retried {
+			dispRes.Runs = append(dispRes.Runs, retriedRun)
+			capCalls += len(retriedRun.StepResults)
+			deduped = false
+			if refreshed, ok, _ := e.store.GetReflexRule(rule.ID); ok {
+				updatedRule = refreshed
+			}
+			switch retriedRun.Status {
+			case model.ReflexRuleRunSucceeded:
+				matched = true
+				if retriedRun.NotificationSent {
+					notifSent = true
+					outcomeLabel = "notified"
+				} else {
+					outcomeLabel = "confirmed"
+				}
+			case model.ReflexRuleRunBlockedAuth, model.ReflexRuleRunFailed:
+				outcomeLabel = "failed"
+				blockedReason = retriedRun.Reason
+				nextStep = retriedRun.NextStep
+			case model.ReflexRuleRunBlockedDependency:
+				outcomeLabel = "backoff_waiting"
+				blockedReason = retriedRun.Reason
+				nextStep = retriedRun.NextStep
+			}
+		}
+	}
+
 	if notifSent {
 		rec.NotificationCount++
 		if curSHA != "" && !slices.Contains(rec.NotifiedHeadSHAs, curSHA) {
@@ -2192,7 +2322,13 @@ func (e *Engine) dispatchAndSyncPRTracking(
 		rec.BlockedReason = blockedReason
 		rec.BlockedNextStep = nextStep
 	} else if outcomeLabel == "watching" || outcomeLabel == "head_sha_advanced" || outcomeLabel == "stale_ignored" {
-		if rec.VerificationState != model.PRVerifyNotified {
+		// Preserve exhausted/blocked states (backoff_waiting, needs_verification, failed)
+		// on unconfirmed/unmatched events; only return to watching when a confirmed readback
+		// ran or the tracker was already healthy.
+		isBlockedState := rec.VerificationState == model.PRVerifyBackoffWaiting ||
+			rec.VerificationState == model.PRVerifyNeedsVerification ||
+			rec.VerificationState == model.PRVerifyFailed
+		if rec.VerificationState != model.PRVerifyNotified && (readbackPerformed || !isBlockedState) {
 			rec.VerificationState = model.PRVerifyWatching
 		}
 	}
