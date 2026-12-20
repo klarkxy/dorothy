@@ -1849,4 +1849,205 @@ func TestP302_ReviewRegressions_ReleaseReasonsReminderHOLRotateCancelAndSegmentB
 		}
 		assertZeroSlotLeaks(t, eng)
 	})
+
+	t.Run("ReminderDoesNotBusyLoopWhenMainSegmentActive", func(t *testing.T) {
+		clk := newControllableClock(time.Date(2026, 12, 20, 16, 0, 0, 0, time.UTC))
+		spec := newP302BlockingDriverSpec()
+		eng := startP302TestEngine(t, spec, clk)
+
+		mainNode, _, err := eng.store.ResolveSegmentOrRef("main")
+		if err != nil {
+			t.Fatalf("resolve main: %v", err)
+		}
+
+		// Hold main segment S1 active (while bg=0/2 is FREE!).
+		s1Block := make(chan struct{})
+		s1Entered := spec.setBehavior("BUSYLOOP_S1", p302TurnBehavior{blockCh: s1Block})
+		remEntered := spec.setBehavior("BUSYLOOP_REM", p302TurnBehavior{replyText: "rem-after-s1"})
+
+		hS1, err := eng.SubmitSegmentTurn(context.Background(), SegmentTurnSubmitRequest{
+			SegmentID: mainNode.SegmentID,
+			Prompt:    "BUSYLOOP_S1",
+		})
+		if err != nil {
+			t.Fatalf("submit S1: %v", err)
+		}
+		waitForSignal(t, s1Entered, "S1 active on main")
+
+		// Verify CanAdmitBackgroundForSegment(main) is false while S1 is active,
+		// so turnWorkerLoop skips QueueReminderFired without spinning on bbolt!
+		if eng.Concurrency().CanAdmitBackgroundForSegment(mainNode.SegmentID, model.HarnessClaude) {
+			t.Fatal("expected CanAdmitBackgroundForSegment(main) == false while main segment is active")
+		}
+
+		fireAt := clk.Now().Add(5 * time.Second)
+		if err := eng.Send(model.Command{
+			Kind:           model.CmdAddReminder,
+			Text:           "BUSYLOOP_REM",
+			FireAt:         &fireAt,
+			NeedsInference: true,
+		}); err != nil {
+			t.Fatalf("CmdAddReminder: %v", err)
+		}
+		clk.Advance(time.Minute)
+		eng.checkDueReminders(context.Background(), clk.Now())
+
+		// Give turnWorkerLoop time; the reminder queue item must stay pending with Attempts == 0 (no busy-loop!).
+		time.Sleep(120 * time.Millisecond)
+		items, err := eng.store.ListQueueItems()
+		if err != nil {
+			t.Fatalf("ListQueueItems: %v", err)
+		}
+		foundRem := false
+		for _, it := range items {
+			if it.Kind == model.QueueReminderFired {
+				foundRem = true
+				if it.Attempts > 1 {
+					t.Fatalf("turnWorkerLoop busy-looped on QueueReminderFired while main segment was active: attempts=%d", it.Attempts)
+				}
+			}
+		}
+		if !foundRem {
+			t.Fatal("expected QueueReminderFired pending in store")
+		}
+
+		// Release S1 -> onSlotFreed wakes turnWorkerLoop and reminder runs cleanly!
+		close(s1Block)
+		if _, err := hS1.Wait(context.Background()); err != nil {
+			t.Fatalf("S1 wait: %v", err)
+		}
+		waitForSignal(t, remEntered, "reminder ran once main segment freed")
+		waitUntil(t, 3*time.Second, "all turns drained", func() bool {
+			return eng.ConcurrencySnapshot().TotalActiveTurns == 0
+		})
+		assertZeroSlotLeaks(t, eng)
+	})
+
+	t.Run("DemoteForegroundDemotesPinnedWaitersAndRebindsFollowHeadMaster", func(t *testing.T) {
+		cm := newConcurrencyManager(DefaultConcurrencyConfig(), time.Now)
+
+		// Active foreground lease on S1.
+		s1Lease, err := cm.AcquireTurnSlot(context.Background(), TurnAcquireRequest{
+			SegmentID:   "seg-s1",
+			BranchRef:   "main",
+			Harness:     model.HarnessClaude,
+			SlotClass:   TurnSlotForeground,
+			WakeupRole:  model.WakeupRoleMaster,
+			EventSource: "master",
+		})
+		if err != nil {
+			t.Fatalf("acquire S1: %v", err)
+		}
+
+		// Queue 1: segment-pinned foreground waiter for S1 (must demote to background on S1 demotion).
+		pinnedQueued := make(chan struct{})
+		pinnedDone := make(chan *TurnLease, 1)
+		go func() {
+			l, lErr := cm.AcquireTurnSlot(context.Background(), TurnAcquireRequest{
+				SegmentID:        "seg-s1",
+				BranchRef:        "main",
+				Harness:          model.HarnessClaude,
+				SlotClass:        TurnSlotForeground,
+				WakeupRole:       model.WakeupRoleMaster,
+				EventSource:      "master",
+				AllowQueue:       true,
+				FollowBranchHead: false,
+				OnQueued:         func(QueuedTurnInfo) { close(pinnedQueued) },
+			})
+			if lErr == nil {
+				pinnedDone <- l
+			}
+		}()
+		waitForSignal(t, pinnedQueued, "pinned S1 waiter queued")
+
+		// Queue 2: FollowBranchHead master waiter (e.g. deliverTurn) initially seeing S1;
+		// must rebind to S2 and acquire the freed foreground slot IMMEDIATELY on demotion!
+		followQueued := make(chan struct{})
+		followDone := make(chan *TurnLease, 1)
+		go func() {
+			l, lErr := cm.AcquireTurnSlot(context.Background(), TurnAcquireRequest{
+				SegmentID:        "seg-s1",
+				BranchRef:        "main",
+				Harness:          model.HarnessClaude,
+				SlotClass:        TurnSlotForeground,
+				WakeupRole:       model.WakeupRoleMaster,
+				EventSource:      "master",
+				AllowQueue:       true,
+				FollowBranchHead: true,
+				OnQueued:         func(QueuedTurnInfo) { close(followQueued) },
+			})
+			if lErr == nil {
+				followDone <- l
+			}
+		}()
+		waitForSignal(t, followQueued, "follow-head master waiter queued")
+
+		// Demote S1 -> S2: follow-head waiter immediately acquires foreground on seg-s2,
+		// while pinned S1 waiter is demoted to TurnSlotBackground and cannot steal foreground!
+		if !cm.DemoteForegroundToBackgroundWithNewHead("seg-s1", "seg-s2") {
+			t.Fatal("expected DemoteForegroundToBackgroundWithNewHead to return true")
+		}
+		var s2Lease *TurnLease
+		select {
+		case s2Lease = <-followDone:
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for FollowBranchHead master waiter to acquire freed foreground slot")
+		}
+		if s2Lease.Class() != TurnSlotForeground || s2Lease.SegmentID() != "seg-s2" {
+			t.Fatalf("expected follow-head lease on foreground seg-s2, got class=%q seg=%q", s2Lease.Class(), s2Lease.SegmentID())
+		}
+
+		// Finish S1 -> pinned waiter runs as TurnSlotBackground (NOT foreground!).
+		s1Lease.Release(ReleaseReasonSuccess)
+		var pinnedLease *TurnLease
+		select {
+		case pinnedLease = <-pinnedDone:
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for demoted pinned S1 waiter")
+		}
+		if pinnedLease.Class() != TurnSlotBackground {
+			t.Fatalf("pinned S1 waiter must be demoted to TurnSlotBackground, got %q", pinnedLease.Class())
+		}
+		pinnedLease.Release(ReleaseReasonSuccess)
+		s2Lease.Release(ReleaseReasonSuccess)
+	})
+
+	t.Run("SubmittedCancelWhileQueuedDeterministicallyReturnsErrTurnQueueCancelled", func(t *testing.T) {
+		spec := newP302BlockingDriverSpec()
+		eng := startP302TestEngine(t, spec, nil)
+		cfg := eng.ConcurrencyConfig()
+		cfg.MaxBackgroundActiveTurns = 1
+		eng.SetConcurrencyConfig(cfg)
+
+		b1 := forkBackgroundTaskSegment(t, eng, "det-c-b1", model.HarnessClaude, "claude-sonnet-4")
+		b2 := forkBackgroundTaskSegment(t, eng, "det-c-b2", model.HarnessClaude, "claude-sonnet-4")
+		b1Block := make(chan struct{})
+		b1Entered := spec.setBehavior("DET_C_B1", p302TurnBehavior{blockCh: b1Block})
+		h1, err := eng.SubmitSegmentTurn(context.Background(), SegmentTurnSubmitRequest{SegmentID: b1.SegmentID, Prompt: "DET_C_B1"})
+		if err != nil {
+			t.Fatalf("submit b1: %v", err)
+		}
+		waitForSignal(t, b1Entered, "b1 entered")
+
+		// Repeat 20 times to confirm zero select-race returning context.Canceled instead of ErrTurnQueueCancelled!
+		for i := 0; i < 20; i++ {
+			hq, qErr := eng.SubmitSegmentTurn(context.Background(), SegmentTurnSubmitRequest{
+				SegmentID: b2.SegmentID,
+				Prompt:    fmt.Sprintf("DET_C_Q_%d", i),
+			})
+			if qErr != nil {
+				t.Fatalf("submit queued %d: %v", i, qErr)
+			}
+			hq.Cancel()
+			if _, wErr := hq.Wait(context.Background()); !errors.Is(wErr, ErrTurnQueueCancelled) {
+				t.Fatalf("iter %d: expected ErrTurnQueueCancelled, got %v", i, wErr)
+			}
+		}
+
+		close(b1Block)
+		if _, err := h1.Wait(context.Background()); err != nil {
+			t.Fatalf("b1 wait: %v", err)
+		}
+		assertZeroSlotLeaks(t, eng)
+	})
 }

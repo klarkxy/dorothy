@@ -219,14 +219,24 @@ func (e *Engine) turnWorkerLoop(ctx context.Context) {
 			if ctx.Err() != nil {
 				return
 			}
-			canRunBg := e.Concurrency().CanAdmitBackground(e.getConfig().Harness.Kind)
+			mainSegID := ""
+			if e.store != nil {
+				if br, bOk, bErr := e.store.GetBranch("main"); bErr == nil && bOk && strings.TrimSpace(br.HeadSegmentID) != "" {
+					mainSegID = strings.TrimSpace(br.HeadSegmentID)
+				}
+			}
+			if mainSegID == "" {
+				mainSegID = e.currentSegmentID()
+			}
+			canRunBg := e.Concurrency().CanAdmitBackgroundForSegment(mainSegID, e.getConfig().Harness.Kind)
 			deferDream := e.Concurrency().ShouldDeferDream()
 			item, ok, err := e.store.ClaimNextInferenceStrictFIFO(func(it model.QueueItem) bool {
 				if !isInferenceQueueItem(it) {
 					return false
 				}
 				// Never let background-only inference follow-ups or deferred dreams
-				// head-of-line block master foreground messages in turnWorkerLoop (D146, V3-02).
+				// head-of-line block master foreground messages or busy-loop when
+				// the target main segment or background slots are busy (D146, V3-02).
 				if it.Kind == model.QueueReminderFired && !canRunBg {
 					return false
 				}
@@ -255,6 +265,13 @@ func (e *Engine) turnWorkerLoop(ctx context.Context) {
 
 			if isWaitingDriverError(procErr) {
 				break
+			}
+			if errors.Is(procErr, errBackgroundSlotDeferred) {
+				// Avoid tight re-claim loop if background/segment became busy right at dispatch;
+				// ConcurrencyManager.onSlotFreed wakes turnWorkerLoop on release.
+				if !e.Concurrency().CanAdmitBackgroundForSegment(mainSegID, e.getConfig().Harness.Kind) {
+					break
+				}
 			}
 			if procErr == nil {
 				// A previously parked item succeeded: resume any remaining parked
