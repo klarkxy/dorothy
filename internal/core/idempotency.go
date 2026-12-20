@@ -17,10 +17,28 @@ type inFlightRequest struct {
 	done chan struct{}
 }
 
-// canonicalRequestHash returns a deterministic SHA-256 digest over action, target,
-// workspace, expected version, and canonicalized JSON parameters so identical retries
-// match regardless of JSON whitespace or key order while mutated parameters are rejected (V2-47).
-func canonicalRequestHash(action, targetID, workspace string, expectedVersion *int64, rawParams json.RawMessage) string {
+// idempotencyPrincipal derives the authenticated security boundary key for the
+// request ledger so restricted segment/view/reflex credentials can never replay
+// cached responses from another principal or squat on local client request IDs (Gemini #4).
+func idempotencyPrincipal(caller model.CallerIdentity) string {
+	switch caller.Kind {
+	case model.CallerOwnerClient, model.CallerLocalCLI:
+		return "local_master"
+	case model.CallerSegmentAttempt:
+		return "segment:" + strings.TrimSpace(caller.SegmentID)
+	case model.CallerAppView:
+		return "view:" + strings.TrimSpace(caller.GrantID)
+	case model.CallerReflexRule:
+		return "reflex:" + strings.TrimSpace(caller.GrantID)
+	default:
+		return "caller:" + string(caller.Kind) + ":" + strings.TrimSpace(caller.ID)
+	}
+}
+
+// canonicalRequestHash returns a deterministic SHA-256 digest over principal, action,
+// target, workspace, expected version, and canonicalized JSON parameters so identical
+// retries match regardless of JSON whitespace or key order while mutated parameters are rejected (V2-47).
+func canonicalRequestHash(principal, action, targetID, workspace string, expectedVersion *int64, rawParams json.RawMessage) string {
 	var canonicalParams string
 	trimmed := strings.TrimSpace(string(rawParams))
 	if trimmed != "" && trimmed != "null" {
@@ -36,6 +54,8 @@ func canonicalRequestHash(action, targetID, workspace string, expectedVersion *i
 		}
 	}
 	h := sha256.New()
+	h.Write([]byte(strings.TrimSpace(principal)))
+	h.Write([]byte{0})
 	h.Write([]byte(strings.TrimSpace(action)))
 	h.Write([]byte{0})
 	h.Write([]byte(strings.TrimSpace(targetID)))
@@ -51,8 +71,8 @@ func canonicalRequestHash(action, targetID, workspace string, expectedVersion *i
 }
 
 // acquireIdempotencySlot serializes concurrent retries carrying the same
-// (client_id, request_id) so at most one execution runs while peers wait for its
-// persisted ledger outcome (V2-47).
+// (principal, client_id, request_id) so at most one execution runs while peers wait
+// for its persisted ledger outcome (V2-47).
 func (e *Engine) acquireIdempotencySlot(key string) func() {
 	for {
 		e.idempMu.Lock()
@@ -74,9 +94,10 @@ func (e *Engine) acquireIdempotencySlot(key string) func() {
 	}
 }
 
-// executeIdempotent wraps a mutating operation in durable (client_id, request_id)
+// executeIdempotent wraps a mutating operation in durable (principal, client_id, request_id)
 // deduplication. If clientID or requestID is empty, fn runs directly without ledger tracking.
 func (e *Engine) executeIdempotent(
+	caller model.CallerIdentity,
 	clientID string,
 	requestID string,
 	action string,
@@ -93,13 +114,14 @@ func (e *Engine) executeIdempotent(
 		return d, s, false, err
 	}
 
-	key := storage.RequestLedgerKey(cid, rid)
+	principal := idempotencyPrincipal(caller)
+	key := storage.ScopedRequestLedgerKey(principal, cid, rid)
 	release := e.acquireIdempotencySlot(key)
 	defer release()
 
-	paramsHash := canonicalRequestHash(action, targetID, workspace, expectedVersion, rawParams)
+	paramsHash := canonicalRequestHash(principal, action, targetID, workspace, expectedVersion, rawParams)
 
-	if rec, found, err := e.store.GetRequestLedger(cid, rid); err != nil {
+	if rec, found, err := e.store.GetRequestLedgerForPrincipal(principal, cid, rid); err != nil {
 		return nil, http.StatusInternalServerError, false, &ActionExecError{
 			Status:  http.StatusInternalServerError,
 			Code:    "storage_error",
@@ -148,6 +170,7 @@ func (e *Engine) executeIdempotent(
 	}
 
 	if _, saveErr := e.store.SaveRequestLedger(model.RequestLedgerRecord{
+		Principal:    principal,
 		ClientID:     cid,
 		RequestID:    rid,
 		Action:       action,

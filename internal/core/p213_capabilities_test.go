@@ -717,3 +717,172 @@ func TestP213_VerifierRegressions_FilePathAndWatchWorkspaceScope(t *testing.T) {
 		t.Fatalf("view-a leaked cross-workspace waits: %+v", viewWaits)
 	}
 }
+
+// TestP213_GeminiReviewRegressions_AuthScopeAndSchedulerPoll verifies Gemini App PR #55 review items 1, 2, and 3:
+// 1) target_id vs params consistency on app.watch/app.watch.list/app.event + unified conn vs conn/op AllowedObjects matching,
+// 2) unbound (Workspace == "") global connections denied/filtered for project/workspace-restricted callers unless explicitly allowlisted,
+// 3) Engine runSchedulerTick drives due ReadbackBoundedPoll waits to completion with 0 ACP prompts.
+func TestP213_GeminiReviewRegressions_AuthScopeAndSchedulerPoll(t *testing.T) {
+	dir := t.TempDir()
+	cfg := model.DefaultConfig(dir)
+	cfg.Dream.Enabled = false
+
+	var nowMu sync.Mutex
+	curNow := time.Date(2026, 12, 18, 12, 0, 0, 0, time.UTC)
+	nowFn := func() time.Time {
+		nowMu.Lock()
+		defer nowMu.Unlock()
+		return curNow
+	}
+
+	acpFactory := newFakeACPFactory()
+	eng, err := NewEngine(EngineOptions{
+		Config:            cfg,
+		NewACPClient:      acpFactory.New,
+		Browser:           &fakeBrowser{},
+		DiscoverAgents:    func([]model.CustomAgentConfig) []model.DiscoveredAgent { return nil },
+		Now:               nowFn,
+		SchedulerInterval: time.Hour,
+	})
+	if err != nil {
+		t.Fatalf("NewEngine: %v", err)
+	}
+	if err := eng.Start(context.Background()); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	defer eng.Close()
+
+	info := eng.IPCInfo()
+	exe := coreHelperBin(t)
+
+	// Register one workspace-bound connection (proj-a) and one unbound global connection (Workspace == "").
+	for _, c := range []model.CapabilityConnectionConfig{
+		{
+			Name:            "conn-a",
+			Kind:            model.CapabilityKindCLI,
+			Workspace:       "proj-a",
+			Command:         exe,
+			BaseArgs:        []string{"-test.run=^TestCoreCapabilityHelperProcess$", "--", "core-pr-cli"},
+			Readback:        model.ReadbackBoundedPoll,
+			PollIntervalMS:  1000,
+			PollMaxAttempts: 3,
+			Enabled:         true,
+			Operations: []model.CapabilityOperationSpec{
+				{Name: "pr-view", Exposure: model.ExposureAlways},
+				{Name: "pr-other", Exposure: model.ExposureOnDemand},
+			},
+		},
+		{
+			Name:      "global-conn",
+			Kind:      model.CapabilityKindCLI,
+			Workspace: "",
+			Command:   exe,
+			BaseArgs:  []string{"-test.run=^TestCoreCapabilityHelperProcess$", "--", "core-pr-cli"},
+			Enabled:   true,
+			Operations: []model.CapabilityOperationSpec{
+				{Name: "pr-view", Exposure: model.ExposureAlways},
+			},
+		},
+	} {
+		resp, body := ipcDoWithToken(t, info.Addr, info.Token, http.MethodPost, "/v1/apps/register", c, nil)
+		if resp.StatusCode != http.StatusCreated {
+			t.Fatalf("register %s failed: status=%d body=%s", c.Name, resp.StatusCode, string(body))
+		}
+	}
+
+	// Register waits on conn-a/pr-view, conn-a/pr-other, and global-conn/pr-view.
+	for _, spec := range []model.CapabilityWaitSpec{
+		{ID: "w-a-view", Connection: "conn-a", Operation: "pr-view", ObjectRef: "klarkxy/dorothy#15", TargetRevision: "sha-core-2", Condition: model.CapabilityWaitCondition{ReviewDecision: "APPROVED"}},
+		{ID: "w-a-other", Connection: "conn-a", Operation: "pr-other", ObjectRef: "klarkxy/dorothy#99", TargetRevision: "sha-other"},
+		{ID: "w-global", Connection: "global-conn", Operation: "pr-view", ObjectRef: "global#1", TargetRevision: "sha-core-2"},
+	} {
+		resp, body := ipcDoWithToken(t, info.Addr, info.Token, http.MethodPost, "/v1/apps/watches", spec, nil)
+		if resp.StatusCode != http.StatusCreated {
+			t.Fatalf("watch %s failed: status=%d body=%s", spec.ID, resp.StatusCode, string(body))
+		}
+	}
+
+	// Item #1a: target_id vs params mismatch rejected on app.watch, app.watch.list, and app.event via /v1/actions/invoke.
+	opView, _ := eng.Auth().IssueViewGrant("view-op", "proj-a", []model.ActionName{
+		model.ActionAppWatch, model.ActionAppWatchList, model.ActionAppEvent, model.ActionAppInvoke,
+	}, []string{"conn-a/pr-view"})
+
+	for _, tc := range []struct {
+		action   model.ActionName
+		targetID string
+		params   string
+	}{
+		{model.ActionAppWatch, "conn-a/pr-view", `{"connection":"conn-a","operation":"pr-other","object_ref":"x"}`},
+		{model.ActionAppWatchList, "conn-a", `{"connection":"global-conn"}`},
+		{model.ActionAppEvent, "conn-a", `{"event_id":"e1","kind":"review_event","connection":"global-conn"}`},
+	} {
+		resp, body := ipcDoWithToken(t, info.Addr, opView.Token, http.MethodPost, "/v1/actions/invoke", model.ActionInvokeRequest{
+			Action:   tc.action,
+			TargetID: tc.targetID,
+			Params:   json.RawMessage(tc.params),
+		}, nil)
+		if resp.StatusCode != http.StatusBadRequest || !strings.Contains(string(body), "target_mismatch") {
+			t.Fatalf("expected 400 target_mismatch for %s, got status=%d body=%s", tc.action, resp.StatusCode, string(body))
+		}
+	}
+
+	// Item #1b: Unified AllowedObjects granularity:
+	// - op-level grant ("conn-a/pr-view") CAN query GET /v1/apps/watches?connection=conn-a (sees only w-a-view!).
+	resp, body := ipcDoWithToken(t, info.Addr, opView.Token, http.MethodGet, "/v1/apps/watches?connection=conn-a", nil, nil)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("op-level view watch list ?connection=conn-a failed: status=%d body=%s", resp.StatusCode, string(body))
+	}
+	var opWaits []model.CapabilityWaitRecord
+	_ = json.Unmarshal(body, &opWaits)
+	if len(opWaits) != 1 || opWaits[0].ID != "w-a-view" {
+		t.Fatalf("expected only w-a-view for op-level view, got %+v", opWaits)
+	}
+
+	// - connection-level grant ("conn-a") CAN invoke POST /v1/apps/conn-a/ops/pr-view/invoke!
+	connView, _ := eng.Auth().IssueViewGrant("view-conn", "proj-a", []model.ActionName{model.ActionAppInvoke}, []string{"conn-a"})
+	resp, body = ipcDoWithToken(t, info.Addr, connView.Token, http.MethodPost, "/v1/apps/conn-a/ops/pr-view/invoke", map[string]any{}, nil)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("connection-level grant should permit op invoke: status=%d body=%s", resp.StatusCode, string(body))
+	}
+
+	// Item #2: Unbound global connection denied & filtered for project-restricted segment and workspace-restricted view.
+	branchA, _ := eng.Auth().IssueSegmentAttempt("seg-branch-a", "att-1", model.DefaultSegmentScope(model.SegmentRoleBranch, "proj-a", ""))
+	resp, body = ipcDoWithToken(t, info.Addr, branchA.Token, http.MethodPost, "/v1/apps/global-conn/ops/pr-view/invoke", map[string]any{}, nil)
+	if resp.StatusCode != http.StatusForbidden || !strings.Contains(string(body), "workspace_out_of_scope") {
+		t.Fatalf("project-restricted branch must be denied unbound global-conn: status=%d body=%s", resp.StatusCode, string(body))
+	}
+	resp, body = ipcDoWithToken(t, info.Addr, branchA.Token, http.MethodGet, "/v1/apps", nil, nil)
+	if resp.StatusCode != http.StatusOK || strings.Contains(string(body), `"global-conn"`) {
+		t.Fatalf("project-restricted branch app.list must filter out unbound global-conn: status=%d body=%s", resp.StatusCode, string(body))
+	}
+	resp, body = ipcDoWithToken(t, info.Addr, branchA.Token, http.MethodGet, "/v1/apps/watches", nil, nil)
+	if resp.StatusCode != http.StatusOK || strings.Contains(string(body), `"w-global"`) {
+		t.Fatalf("project-restricted branch app.watch.list must filter out unbound global-conn waits: status=%d body=%s", resp.StatusCode, string(body))
+	}
+
+	// Workspace-restricted view with empty AllowedObjects is denied global-conn, while explicitly allowlisted view IS allowed.
+	wsOnlyView, _ := eng.Auth().IssueViewGrant("view-ws-only", "proj-a", []model.ActionName{model.ActionAppList, model.ActionAppInvoke, model.ActionAppWatchList}, nil)
+	resp, _ = ipcDoWithToken(t, info.Addr, wsOnlyView.Token, http.MethodPost, "/v1/apps/global-conn/ops/pr-view/invoke", map[string]any{}, nil)
+	if resp.StatusCode != http.StatusForbidden {
+		t.Fatalf("workspace-restricted view without allowlist must be denied unbound global-conn, got %d", resp.StatusCode)
+	}
+	allowGlobalView, _ := eng.Auth().IssueViewGrant("view-allow-global", "proj-a", []model.ActionName{model.ActionAppInvoke}, []string{"global-conn/pr-view"})
+	resp, _ = ipcDoWithToken(t, info.Addr, allowGlobalView.Token, http.MethodPost, "/v1/apps/global-conn/ops/pr-view/invoke", map[string]any{}, nil)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("explicitly allowlisted view should invoke unbound global-conn/pr-view, got %d", resp.StatusCode)
+	}
+
+	// Item #3: Engine runSchedulerTick automatically advances due ReadbackBoundedPoll wait w-a-view with 0 ACP prompts!
+	nowMu.Lock()
+	curNow = curNow.Add(2 * time.Second)
+	nowMu.Unlock()
+	eng.runSchedulerTick(context.Background())
+
+	wAfter, ok := eng.Capabilities().GetWait("w-a-view")
+	if !ok || wAfter.Status != "satisfied" || wAfter.NotifiedCount != 1 {
+		t.Fatalf("expected runSchedulerTick to drive bounded_poll wait w-a-view to satisfied, got %+v ok=%v", wAfter, ok)
+	}
+	if prompts := len(acpFactory.allPrompts()); prompts != 0 {
+		t.Fatalf("expected 0 ACP prompts from scheduler wait poll, got %d", prompts)
+	}
+}

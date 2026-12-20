@@ -1,6 +1,7 @@
 package ui
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -8,11 +9,13 @@ import (
 	"errors"
 	"fmt"
 	"html"
-	"regexp"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
 	"time"
+
+	nethtml "golang.org/x/net/html"
 
 	"dorothy/internal/capability"
 	"dorothy/internal/model"
@@ -24,16 +27,6 @@ const (
 	MCPAppSandboxCSPMeta = `<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src data:; form-action 'none'; base-uri 'none'; frame-ancestors 'none'">`
 
 	maxMCPAppPayloadBytes = 64 * 1024
-)
-
-var (
-	htmlCommentRe      = regexp.MustCompile(`(?s)<!--.*?-->`)
-	unclosedCommentRe  = regexp.MustCompile(`(?s)<!--.*$`)
-	baseTagStripRe     = regexp.MustCompile(`(?is)<base\b[^>]*>`)
-	metaCSPTagRe       = regexp.MustCompile(`(?is)<meta\b[^>]*http-equiv\s*=\s*["']?\s*content-security-policy(?:-report-only)?\s*["']?[^>]*>`)
-	metaRefreshTagRe   = regexp.MustCompile(`(?is)<meta\b[^>]*http-equiv\s*=\s*["']?\s*refresh\s*["']?[^>]*>`)
-	headOpenTagRe      = regexp.MustCompile(`(?is)<head\b[^>]*>`)
-	scriptOrBodyOpenRe = regexp.MustCompile(`(?is)<(?:body|script|style|textarea|title)\b`)
 )
 
 // CapabilityActionInvoker executes a Core-authorized action on behalf of a scoped
@@ -145,6 +138,7 @@ type MCPAppMountOptions struct {
 	Title             string
 	Connection        string
 	Operation         string
+	Workspace         string
 	ResourceURI       string
 	ObjectRef         string
 	StandardRequestID string
@@ -163,6 +157,7 @@ type MCPAppViewRecord struct {
 	Mode                PresentationMode             `json:"mode"`
 	Connection          string                       `json:"connection,omitempty"`
 	Operation           string                       `json:"operation,omitempty"`
+	Workspace           string                       `json:"workspace,omitempty"`
 	ReadbackOperation   string                       `json:"readback_operation,omitempty"`
 	ResourceURI         string                       `json:"resource_uri,omitempty"`
 	ResourceDigest      string                       `json:"resource_digest,omitempty"`
@@ -227,6 +222,7 @@ type ExternalPageOnboardOptions struct {
 	URL               string
 	Origin            string
 	Connection        string // optional P2-13 capability connection name
+	Workspace         string // optional workspace scope (defaults from ConnectionWorkspace)
 	ReadbackOperation string // optional read-only refresh op on Connection
 	ObjectRef         string
 	ExpectedRevision  string
@@ -301,7 +297,59 @@ func (h *MCPAppHost) SetCoreGrantManager(mgr CoreViewGrantManager) {
 	h.mu.Unlock()
 }
 
-func (h *MCPAppHost) ensureCoreViewGrant(viewID string, allowedActions []model.ActionName, allowedObjects []string) (model.CallerIdentity, error) {
+func callerIdentityCovers(id model.CallerIdentity, workspace string, actions []model.ActionName, objects []string) bool {
+	if strings.TrimSpace(id.Workspace) != strings.TrimSpace(workspace) {
+		return false
+	}
+	for _, a := range actions {
+		if !slices.Contains(id.AllowedActions, a) {
+			return false
+		}
+	}
+	for _, o := range objects {
+		if !slices.Contains(id.AllowedObjects, o) {
+			return false
+		}
+	}
+	return true
+}
+
+func mergeActions(existing, requested []model.ActionName) []model.ActionName {
+	out := make([]model.ActionName, 0, len(existing)+len(requested))
+	for _, a := range existing {
+		if !slices.Contains(out, a) {
+			out = append(out, a)
+		}
+	}
+	for _, a := range requested {
+		if !slices.Contains(out, a) {
+			out = append(out, a)
+		}
+	}
+	return out
+}
+
+func mergeObjects(existing, requested []string) []string {
+	set := make(map[string]bool, len(existing)+len(requested))
+	for _, o := range existing {
+		if t := strings.TrimSpace(o); t != "" {
+			set[t] = true
+		}
+	}
+	for _, o := range requested {
+		if t := strings.TrimSpace(o); t != "" {
+			set[t] = true
+		}
+	}
+	out := make([]string, 0, len(set))
+	for o := range set {
+		out = append(out, o)
+	}
+	sort.Strings(out)
+	return out
+}
+
+func (h *MCPAppHost) ensureCoreViewGrant(viewID, workspace string, allowedActions []model.ActionName, allowedObjects []string) (model.CallerIdentity, error) {
 	if h.sidebar != nil {
 		b, ok := h.sidebar.BindingForViewID(viewID)
 		if !ok || b.Revoked {
@@ -309,6 +357,7 @@ func (h *MCPAppHost) ensureCoreViewGrant(viewID string, allowedActions []model.A
 			return model.CallerIdentity{}, ErrViewChannelRevoked
 		}
 	}
+	ws := strings.TrimSpace(workspace)
 	h.mu.Lock()
 	mgr := h.coreGrants
 	existing, hasExisting := h.coreViewGrants[viewID]
@@ -318,25 +367,42 @@ func (h *MCPAppHost) ensureCoreViewGrant(viewID string, allowedActions []model.A
 		return model.CallerIdentity{
 			Kind:           model.CallerAppView,
 			ID:             viewID,
+			Workspace:      ws,
 			AllowedActions: allowedActions,
 			AllowedObjects: allowedObjects,
 		}, nil
 	}
-	if hasExisting && existing.Identity.GrantID != "" {
+	if hasExisting && existing.Identity.GrantID != "" && callerIdentityCovers(existing.Identity, ws, allowedActions, allowedObjects) {
 		return existing.Identity, nil
 	}
-	g, err := mgr.IssueViewGrant(viewID, "", allowedActions, allowedObjects)
+	// If an existing narrower grant shares the same workspace, preserve its
+	// already-granted actions/objects while expanding to cover the new request.
+	mintActions := allowedActions
+	mintObjects := allowedObjects
+	if hasExisting && existing.Identity.GrantID != "" && strings.TrimSpace(existing.Identity.Workspace) == ws {
+		mintActions = mergeActions(existing.Identity.AllowedActions, allowedActions)
+		mintObjects = mergeObjects(existing.Identity.AllowedObjects, allowedObjects)
+	}
+	g, err := mgr.IssueViewGrant(viewID, ws, mintActions, mintObjects)
 	if err != nil {
 		return model.CallerIdentity{}, err
 	}
+	var oldToken string
 	h.mu.Lock()
 	if rec, ok := h.viewsByID[viewID]; ok && rec != nil && rec.Closed {
 		h.mu.Unlock()
 		mgr.RevokeViewGrant(g.Token)
 		return model.CallerIdentity{}, ErrViewChannelRevoked
 	}
+	if prev, existed := h.coreViewGrants[viewID]; existed && prev.Token != "" && prev.Token != g.Token {
+		oldToken = prev.Token
+	}
 	h.coreViewGrants[viewID] = g
 	h.mu.Unlock()
+
+	if oldToken != "" {
+		mgr.RevokeViewGrant(oldToken)
+	}
 
 	// Post-store TOCTOU guard: if the view closed or changed origin concurrently
 	// while IssueViewGrant was running, immediately revoke the minted Core token.
@@ -479,7 +545,7 @@ func (h *MCPAppHost) SelectPresentationMode(connName, opName string) Presentatio
 		return PresentationHeadless
 	}
 	cfg, op, disc, ok := h.caps.OperationSpec(connName, opName)
-	if !ok {
+	if !ok || !cfg.Enabled || op.Revoked || op.Exposure == model.ExposureDisabled {
 		return PresentationHeadless
 	}
 	if cfg.Kind == model.CapabilityKindExternalPage {
@@ -624,13 +690,65 @@ func MCPAppSandboxOrigin(connName, resourceURI string) string {
 // IPC tokens or credentials!). Stripping comments and rejecting `<head>` tags
 // located after `<body`/`<script`/`<style`/`<textarea`/`<title>` ensures host
 // CSP can never be neutralized via comment or script-string injection (Finding 3).
-func SanitizeMCPAppHTML(rawHTML string, res model.MCPAppResource, initial *model.CapabilityInvokeResult, dark bool) string {
-	cleaned := htmlCommentRe.ReplaceAllString(rawHTML, "")
-	cleaned = unclosedCommentRe.ReplaceAllString(cleaned, "")
-	cleaned = baseTagStripRe.ReplaceAllString(cleaned, "")
-	cleaned = metaCSPTagRe.ReplaceAllString(cleaned, "")
-	cleaned = metaRefreshTagRe.ReplaceAllString(cleaned, "")
+func stripUnsafeMCPAppNodes(parent *nethtml.Node) {
+	for c := parent.FirstChild; c != nil; {
+		next := c.NextSibling
+		if shouldStripMCPAppNode(c) {
+			parent.RemoveChild(c)
+			c = next
+			continue
+		}
+		stripUnsafeMCPAppNodes(c)
+		c = next
+	}
+}
 
+func shouldStripMCPAppNode(n *nethtml.Node) bool {
+	if n == nil {
+		return false
+	}
+	if n.Type == nethtml.CommentNode {
+		return true
+	}
+	if n.Type != nethtml.ElementNode {
+		return false
+	}
+	tag := strings.ToLower(strings.TrimSpace(n.Data))
+	if tag == "base" {
+		return true
+	}
+	if tag == "meta" {
+		for _, attr := range n.Attr {
+			if strings.EqualFold(strings.TrimSpace(attr.Key), "http-equiv") {
+				val := strings.ToLower(strings.TrimSpace(attr.Val))
+				if val == "content-security-policy" || val == "content-security-policy-report-only" || val == "refresh" {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
+func renderOpenTag(n *nethtml.Node, tagName string) string {
+	shallow := &nethtml.Node{
+		Type: nethtml.ElementNode,
+		Data: tagName,
+		Attr: n.Attr,
+	}
+	var buf bytes.Buffer
+	if err := nethtml.Render(&buf, shallow); err != nil {
+		return "<" + tagName + ">"
+	}
+	closeTag := "</" + tagName + ">"
+	rendered := buf.String()
+	if idx := strings.LastIndex(rendered, closeTag); idx >= 0 {
+		return rendered[:idx]
+	}
+	return "<" + tagName + ">"
+}
+
+func SanitizeMCPAppHTML(rawHTML string, res model.MCPAppResource, initial *model.CapabilityInvokeResult, dark bool) string {
 	var initJSON []byte
 	if initial != nil {
 		canon := ExtractCanonicalBusinessResult(*initial)
@@ -657,13 +775,54 @@ func SanitizeMCPAppHTML(rawHTML string, res model.MCPAppResource, initial *model
 		initScript,
 	)
 
-	if loc := headOpenTagRe.FindStringIndex(cleaned); loc != nil {
-		firstNonHead := scriptOrBodyOpenRe.FindStringIndex(cleaned)
-		if firstNonHead == nil || loc[0] < firstNonHead[0] {
-			return cleaned[:loc[1]] + "\n" + hostMeta + "\n" + cleaned[loc[1]:]
+	doc, err := nethtml.Parse(strings.NewReader(rawHTML))
+	if err != nil {
+		return fmt.Sprintf("<!DOCTYPE html><html><head>\n%s\n<meta charset=\"utf-8\"></head><body>%s</body></html>", hostMeta, html.EscapeString(rawHTML))
+	}
+	stripUnsafeMCPAppNodes(doc)
+
+	var htmlNode, headNode *nethtml.Node
+	for c := doc.FirstChild; c != nil; c = c.NextSibling {
+		if c.Type == nethtml.ElementNode && strings.EqualFold(c.Data, "html") {
+			htmlNode = c
+			break
 		}
 	}
-	return fmt.Sprintf("<!DOCTYPE html><html><head><meta charset=\"utf-8\">%s</head><body>%s</body></html>", hostMeta, cleaned)
+	if htmlNode == nil {
+		return fmt.Sprintf("<!DOCTYPE html><html><head>\n%s\n<meta charset=\"utf-8\"></head><body></body></html>", hostMeta)
+	}
+	for c := htmlNode.FirstChild; c != nil; c = c.NextSibling {
+		if c.Type == nethtml.ElementNode && strings.EqualFold(c.Data, "head") {
+			headNode = c
+			break
+		}
+	}
+
+	var out bytes.Buffer
+	out.WriteString("<!DOCTYPE html>")
+	out.WriteString(renderOpenTag(htmlNode, "html"))
+	if headNode != nil {
+		out.WriteString(renderOpenTag(headNode, "head"))
+	} else {
+		out.WriteString("<head>")
+	}
+	out.WriteString("\n")
+	out.WriteString(hostMeta)
+	out.WriteString("\n")
+	if headNode != nil {
+		for c := headNode.FirstChild; c != nil; c = c.NextSibling {
+			_ = nethtml.Render(&out, c)
+		}
+	}
+	out.WriteString("</head>")
+	for c := htmlNode.FirstChild; c != nil; c = c.NextSibling {
+		if c == headNode {
+			continue
+		}
+		_ = nethtml.Render(&out, c)
+	}
+	out.WriteString("</html>")
+	return out.String()
 }
 
 // RenderReadOnlyFallbackHTML renders a self-contained offline read-only fallback
@@ -739,10 +898,57 @@ func (h *MCPAppHost) MountMCPApp(
 		return MCPAppViewRecord{}, nil, errors.New("sidebar manager is not configured")
 	}
 
+	var cfg model.CapabilityConnectionConfig
 	var opSpec model.CapabilityOperationSpec
 	var disc model.CapabilityDiscoveredTool
+	var hasOp bool
 	if h.caps != nil && opName != "" {
-		_, opSpec, disc, _ = h.caps.OperationSpec(connName, opName)
+		cfg, opSpec, disc, hasOp = h.caps.OperationSpec(connName, opName)
+	}
+	opDisabledReason := ""
+	if hasOp {
+		if !cfg.Enabled {
+			opDisabledReason = fmt.Sprintf("capability connection %q is disabled", connName)
+		} else if opSpec.Revoked || opSpec.Exposure == model.ExposureDisabled {
+			opDisabledReason = strings.TrimSpace(opSpec.RevokedReason)
+			if opDisabledReason == "" {
+				opDisabledReason = fmt.Sprintf("operation %s/%s is revoked or disabled", connName, opName)
+			}
+		}
+	}
+	if opDisabledReason != "" && !opts.FromHistory {
+		return MCPAppViewRecord{}, nil, fmt.Errorf("%w: %s", ErrViewActionForbidden, opDisabledReason)
+	}
+
+	workspace := strings.TrimSpace(opts.Workspace)
+	if h.caps != nil && connName != "" {
+		if connWS, exists := h.caps.ConnectionWorkspace(connName); exists {
+			connWS = strings.TrimSpace(connWS)
+			if connWS != "" {
+				if workspace == "" {
+					workspace = connWS
+				} else if connWS != workspace {
+					return MCPAppViewRecord{}, nil, fmt.Errorf("%w: connection %q belongs to workspace %q, not %q", ErrViewActionForbidden, connName, connWS, workspace)
+				}
+			}
+		}
+	}
+	if h.caps != nil {
+		for _, t := range opts.AllowedTools {
+			norm := strings.ToLower(strings.TrimSpace(t))
+			if toolConn, _, hasSlash := strings.Cut(norm, "/"); hasSlash {
+				if toolWS, exists := h.caps.ConnectionWorkspace(toolConn); exists {
+					toolWS = strings.TrimSpace(toolWS)
+					if toolWS != "" {
+						if workspace == "" {
+							workspace = toolWS
+						} else if toolWS != workspace {
+							return MCPAppViewRecord{}, nil, fmt.Errorf("%w: allowed tool %q belongs to workspace %q, outside view workspace %q", ErrViewActionForbidden, norm, toolWS, workspace)
+						}
+					}
+				}
+			}
+		}
 	}
 
 	resourceURI := strings.TrimSpace(opts.ResourceURI)
@@ -778,7 +984,13 @@ func (h *MCPAppHost) MountMCPApp(
 	fallbackActive := false
 	fallbackReason := ""
 	sandboxOrigin := ""
-	if uriErr != nil {
+	if opDisabledReason != "" {
+		fallbackActive = true
+		fallbackReason = opDisabledReason
+		readOnly = true
+		allowWrite = false
+		sandboxOrigin = MCPAppSandboxOrigin(connName, "fallback/"+appID)
+	} else if uriErr != nil {
 		fallbackActive = true
 		fallbackReason = uriErr.Error()
 		sandboxOrigin = MCPAppSandboxOrigin(connName, "fallback/"+appID)
@@ -858,6 +1070,7 @@ func (h *MCPAppHost) MountMCPApp(
 		Mode:              mode,
 		Connection:        connName,
 		Operation:         opName,
+		Workspace:         workspace,
 		ReadbackOperation: opSpec.ReadbackOperation,
 		ResourceURI:       normURI,
 		ResourceDigest:    fetched.Digest,
@@ -898,7 +1111,7 @@ func (h *MCPAppHost) MountMCPApp(
 
 	// Mint the exact least-privilege Core AuthRegistry CallerAppView grant at mount time
 	// (never for degraded/revoked views), matching allowed tools + readback op 1:1.
-	if snap.Status != ViewStatusDegraded {
+	if snap.Status != ViewStatusDegraded && opDisabledReason == "" {
 		var coreActions []model.ActionName
 		coreObjSet := make(map[string]bool)
 		if !rec.FromHistory && !rec.ReadOnly && len(rec.AllowedTools) > 0 {
@@ -920,7 +1133,7 @@ func (h *MCPAppHost) MountMCPApp(
 		}
 		sort.Strings(coreObjs)
 		if len(coreObjs) > 0 {
-			_, _ = h.ensureCoreViewGrant(snap.ViewID, coreActions, coreObjs)
+			_, _ = h.ensureCoreViewGrant(snap.ViewID, rec.Workspace, coreActions, coreObjs)
 		}
 	}
 
@@ -1050,7 +1263,7 @@ func (h *MCPAppHost) HandleMCPAppToolCall(ctx context.Context, req MCPAppToolCal
 		allowedObjects = append(allowedObjects, rec.Connection+"/"+rec.ReadbackOperation)
 	}
 	sort.Strings(allowedObjects)
-	caller, gErr := h.ensureCoreViewGrant(req.ViewID, allowedActions, allowedObjects)
+	caller, gErr := h.ensureCoreViewGrant(req.ViewID, rec.Workspace, allowedActions, allowedObjects)
 	if gErr != nil {
 		return model.CapabilityInvokeResult{}, false, gErr
 	}
@@ -1108,62 +1321,119 @@ func (h *MCPAppHost) RefreshMCPAppView(
 		}
 	}
 
-	// 1. Read-only state readback (NEVER replay mutating write!).
-	readOp := rec.ReadbackOperation
-	if readOp == "" && h.caps != nil && rec.Connection != "" && rec.Operation != "" {
-		if _, opSpec, _, found := h.caps.OperationSpec(rec.Connection, rec.Operation); found && !opSpec.Mutating {
-			readOp = rec.Operation
-		}
-	}
-	if readOp != "" && h.caps != nil {
-		objRef := ""
-		if rec.LastResult != nil {
-			objRef = rec.LastResult.ObjectRef
-		}
-		refCaller, gErr := h.ensureCoreViewGrant(rec.ViewID, []model.ActionName{model.ActionAppRefresh}, []string{rec.Connection + "/" + readOp})
-		if gErr == nil {
-			refRes, err := h.invokeCapability(ctx, refCaller, model.ActionAppRefresh, model.CapabilityInvokeRequest{
-				Connection: rec.Connection,
-				Operation:  readOp,
-				ObjectRef:  objRef,
-				ViewID:     rec.ViewID,
-			})
-			if err == nil {
-				refRes.WokeModel = false
-				cp := refRes
-				canon := ExtractCanonicalBusinessResult(cp)
-				rec.LastResult = &cp
-				rec.CanonicalResult = &canon
-				rec.Confirmation = cp.Confirmation
-				rec.KnownEvidence = cp.Summary
-				if cp.ConfirmedAt != nil {
-					t := *cp.ConfirmedAt
-					rec.LastConfirmedAt = &t
+	// Check whether the underlying connection or operation was revoked/disabled
+	// before contacting the MCP server or minting Core view grants.
+	opRevoked := false
+	opRevokedReason := ""
+	if h.caps != nil && rec.Connection != "" && rec.Operation != "" {
+		if cfg, opSpec, _, found := h.caps.OperationSpec(rec.Connection, rec.Operation); found {
+			if !cfg.Enabled {
+				opRevoked = true
+				opRevokedReason = fmt.Sprintf("capability connection %q is disabled", rec.Connection)
+			} else if opSpec.Revoked || opSpec.Exposure == model.ExposureDisabled {
+				opRevoked = true
+				opRevokedReason = strings.TrimSpace(opSpec.RevokedReason)
+				if opRevokedReason == "" {
+					opRevokedReason = fmt.Sprintf("operation %s/%s is revoked or disabled", rec.Connection, rec.Operation)
 				}
-				rec.LastCheckedAt = cp.CheckedAt
 			}
 		}
 	}
 
-	// 2. Re-fetch ui:// resource to pick up updates or fall back gracefully if it broke.
-	if rec.ResourceURI != "" && h.caps != nil {
-		res, readErr := h.caps.ReadMCPAppResource(ctx, rec.Connection, rec.ResourceURI)
-		if readErr != nil {
-			rec.FallbackActive = true
-			rec.FallbackReason = readErr.Message
-			rec.Mode = PresentationReadOnlyFallback
-			fallbackHTML := RenderReadOnlyFallbackHTML(appID, readErr.Message, rec.LastResult, dark)
-			_ = h.sidebar.UpdateExternalHTML(appID, fallbackHTML)
-		} else {
-			if res.Digest != rec.ResourceDigest {
-				rec.ResourceDigest = res.Digest
-				rec.ResourceUpdates++
+	if opRevoked {
+		h.revokeCoreViewGrant(rec.ViewID)
+		rec.Confirmation = model.ConfirmationRefreshFailed
+		rec.KnownEvidence = opRevokedReason
+		rec.FallbackActive = true
+		rec.FallbackReason = opRevokedReason
+		rec.Mode = PresentationReadOnlyFallback
+		rec.ReadOnly = true
+		rec.AllowWrite = false
+		fallbackHTML := RenderReadOnlyFallbackHTML(appID, opRevokedReason, rec.LastResult, dark)
+		_ = h.sidebar.UpdateExternalHTML(appID, fallbackHTML)
+	} else {
+		// 1. Read-only state readback (NEVER replay mutating write!).
+		readOp := rec.ReadbackOperation
+		if readOp == "" && h.caps != nil && rec.Connection != "" && rec.Operation != "" {
+			if _, opSpec, _, found := h.caps.OperationSpec(rec.Connection, rec.Operation); found && !opSpec.Mutating {
+				readOp = rec.Operation
 			}
-			rec.FallbackActive = false
-			rec.FallbackReason = ""
-			rec.Mode = PresentationMCPApp
-			sanitized := SanitizeMCPAppHTML(res.HTML, res, rec.LastResult, dark)
-			_ = h.sidebar.UpdateExternalHTML(appID, sanitized)
+		}
+		readbackRevoked := false
+		readbackErrMsg := ""
+		if readOp != "" && h.caps != nil {
+			objRef := ""
+			if rec.LastResult != nil {
+				objRef = rec.LastResult.ObjectRef
+			}
+			refCaller, gErr := h.ensureCoreViewGrant(rec.ViewID, rec.Workspace, []model.ActionName{model.ActionAppRefresh}, []string{rec.Connection + "/" + readOp})
+			if gErr != nil {
+				rec.Confirmation = model.ConfirmationRefreshFailed
+				rec.KnownEvidence = gErr.Error()
+				readbackErrMsg = gErr.Error()
+			} else {
+				refRes, err := h.invokeCapability(ctx, refCaller, model.ActionAppRefresh, model.CapabilityInvokeRequest{
+					Connection: rec.Connection,
+					Operation:  readOp,
+					ObjectRef:  objRef,
+					ViewID:     rec.ViewID,
+				})
+				if err != nil {
+					rec.Confirmation = model.ConfirmationRefreshFailed
+					rec.KnownEvidence = err.Error()
+					readbackErrMsg = err.Error()
+					var capErr *capability.Error
+					if errors.As(err, &capErr) && (capErr.Code == "action_revoked" || capErr.Code == "capability_disabled") {
+						readbackRevoked = true
+					} else if strings.Contains(err.Error(), "action_revoked") || strings.Contains(err.Error(), "capability_disabled") {
+						readbackRevoked = true
+					}
+				} else {
+					refRes.WokeModel = false
+					cp := refRes
+					canon := ExtractCanonicalBusinessResult(cp)
+					rec.LastResult = &cp
+					rec.CanonicalResult = &canon
+					rec.Confirmation = cp.Confirmation
+					rec.KnownEvidence = cp.Summary
+					if cp.ConfirmedAt != nil {
+						t := *cp.ConfirmedAt
+						rec.LastConfirmedAt = &t
+					}
+					rec.LastCheckedAt = cp.CheckedAt
+				}
+			}
+		}
+
+		// 2. Re-fetch ui:// resource to pick up updates or fall back gracefully if revoked/broken.
+		if readbackRevoked {
+			h.revokeCoreViewGrant(rec.ViewID)
+			rec.FallbackActive = true
+			rec.FallbackReason = readbackErrMsg
+			rec.Mode = PresentationReadOnlyFallback
+			rec.ReadOnly = true
+			rec.AllowWrite = false
+			fallbackHTML := RenderReadOnlyFallbackHTML(appID, readbackErrMsg, rec.LastResult, dark)
+			_ = h.sidebar.UpdateExternalHTML(appID, fallbackHTML)
+		} else if rec.ResourceURI != "" && h.caps != nil {
+			res, readErr := h.caps.ReadMCPAppResource(ctx, rec.Connection, rec.ResourceURI)
+			if readErr != nil {
+				rec.FallbackActive = true
+				rec.FallbackReason = readErr.Message
+				rec.Mode = PresentationReadOnlyFallback
+				fallbackHTML := RenderReadOnlyFallbackHTML(appID, readErr.Message, rec.LastResult, dark)
+				_ = h.sidebar.UpdateExternalHTML(appID, fallbackHTML)
+			} else {
+				if res.Digest != rec.ResourceDigest {
+					rec.ResourceDigest = res.Digest
+					rec.ResourceUpdates++
+				}
+				rec.FallbackActive = false
+				rec.FallbackReason = ""
+				rec.Mode = PresentationMCPApp
+				sanitized := SanitizeMCPAppHTML(res.HTML, res, rec.LastResult, dark)
+				_ = h.sidebar.UpdateExternalHTML(appID, sanitized)
+			}
 		}
 	}
 
@@ -1243,6 +1513,22 @@ func (h *MCPAppHost) OnboardExternalPage(
 		grantedObjects[obj] = true
 	}
 
+	connName := strings.ToLower(strings.TrimSpace(opts.Connection))
+	readbackOp := strings.ToLower(strings.TrimSpace(opts.ReadbackOperation))
+	workspace := strings.TrimSpace(opts.Workspace)
+	if connName != "" && h.caps != nil {
+		if connWS, exists := h.caps.ConnectionWorkspace(connName); exists {
+			connWS = strings.TrimSpace(connWS)
+			if connWS != "" {
+				if workspace == "" {
+					workspace = connWS
+				} else if connWS != workspace {
+					return MCPAppViewRecord{}, nil, fmt.Errorf("%w: connection %q belongs to workspace %q, not %q", ErrViewActionForbidden, connName, connWS, workspace)
+				}
+			}
+		}
+	}
+
 	desc := SideAppDescriptor{
 		AppID:          appID,
 		Title:          strings.TrimSpace(opts.Title),
@@ -1261,14 +1547,13 @@ func (h *MCPAppHost) OnboardExternalPage(
 	}
 
 	now := h.now()
-	connName := strings.ToLower(strings.TrimSpace(opts.Connection))
-	readbackOp := strings.ToLower(strings.TrimSpace(opts.ReadbackOperation))
 
 	rec := MCPAppViewRecord{
 		AppID:             appID,
 		ViewID:            snap.ViewID,
 		Mode:              PresentationExternalPage,
 		Connection:        connName,
+		Workspace:         workspace,
 		ReadbackOperation: readbackOp,
 		SandboxOrigin:     normOrigin,
 		ReadOnly:          opts.ReadOnly,
@@ -1281,10 +1566,10 @@ func (h *MCPAppHost) OnboardExternalPage(
 	}
 
 	if connName != "" && h.caps != nil {
-		if cfg, opSpec, _, found := h.caps.OperationSpec(connName, readbackOp); found && cfg.Kind != model.CapabilityKindExternalPage && cfg.Readback != model.ReadbackUnobservable && !opSpec.Mutating {
+		if cfg, opSpec, _, found := h.caps.OperationSpec(connName, readbackOp); found && cfg.Enabled && !opSpec.Revoked && opSpec.Exposure != model.ExposureDisabled && cfg.Kind != model.CapabilityKindExternalPage && cfg.Readback != model.ReadbackUnobservable && !opSpec.Mutating {
 			rec.Trackable = true
 			rec.ManualCheckHint = ""
-			if refCaller, gErr := h.ensureCoreViewGrant(snap.ViewID, []model.ActionName{model.ActionAppRefresh}, []string{connName + "/" + readbackOp}); gErr == nil {
+			if refCaller, gErr := h.ensureCoreViewGrant(snap.ViewID, rec.Workspace, []model.ActionName{model.ActionAppRefresh}, []string{connName + "/" + readbackOp}); gErr == nil {
 				if refRes, refErr := h.invokeCapability(ctx, refCaller, model.ActionAppRefresh, model.CapabilityInvokeRequest{
 					Connection:       connName,
 					Operation:        readbackOp,
@@ -1356,7 +1641,7 @@ func (h *MCPAppHost) RefreshExternalPage(
 	}
 
 	if rec.Trackable && rec.Connection != "" && rec.ReadbackOperation != "" && h.caps != nil {
-		refCaller, gErr := h.ensureCoreViewGrant(rec.ViewID, []model.ActionName{model.ActionAppRefresh}, []string{rec.Connection + "/" + rec.ReadbackOperation})
+		refCaller, gErr := h.ensureCoreViewGrant(rec.ViewID, rec.Workspace, []model.ActionName{model.ActionAppRefresh}, []string{rec.Connection + "/" + rec.ReadbackOperation})
 		if gErr != nil {
 			rec.Confirmation = model.ConfirmationRefreshFailed
 			rec.KnownEvidence = gErr.Error()

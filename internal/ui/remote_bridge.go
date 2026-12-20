@@ -219,9 +219,6 @@ func NewRemoteBridge(ctx context.Context, opts RemoteBridgeOptions) (*RemoteBrid
 	if opts.Kind == "" {
 		opts.Kind = model.ClientKindDesktop
 	}
-	if strings.TrimSpace(opts.BranchRef) == "" {
-		opts.BranchRef = "main"
-	}
 	if opts.ReconnectInterval <= 0 {
 		opts.ReconnectInterval = defaultReconnectInterval
 	}
@@ -461,11 +458,15 @@ func (b *RemoteBridge) attach(ctx context.Context) (model.ClientAttachResponse, 
 	if b.opts.Notifiable != nil {
 		notifiable = *b.opts.Notifiable
 	}
+	attachBranch := strings.TrimSpace(b.opts.BranchRef)
+	if attachBranch == "" {
+		attachBranch = "main"
+	}
 	req := model.ClientAttachRequest{
 		ClientID:    b.ClientID(),
 		Kind:        b.opts.Kind,
 		PID:         os.Getpid(),
-		BranchRef:   b.opts.BranchRef,
+		BranchRef:   attachBranch,
 		WorkspaceID: b.opts.WorkspaceID,
 		Notifiable:  &notifiable,
 	}
