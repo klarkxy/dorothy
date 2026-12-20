@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"image/png"
 	"os"
 	"path/filepath"
@@ -174,7 +175,7 @@ func TestGV08_UI_EndToEndACPStreamingExpandEditPinRefreshPromoteAndModelFreeOffl
 	owner := model.CallerIdentity{Kind: model.CallerOwnerClient, ID: "ui"}
 	mainSeg := eng1.Snapshot().Segment.SegmentID
 	if mainSeg == "" {
-		mainSeg = "seg-0001"
+		t.Fatalf("expected non-empty main segment ID from Core snapshot")
 	}
 
 	var ticketMu sync.Mutex
@@ -275,11 +276,14 @@ func TestGV08_UI_EndToEndACPStreamingExpandEditPinRefreshPromoteAndModelFreeOffl
 	ticket := boundTicket
 	ticketMu.Unlock()
 
-	// Render desktop frame so the finalized DeepUI card is registered in st1.deepView.
+	// Render desktop frame so the streaming/finalized DeepUI card is registered in st1.
 	tt1 := ui.NewTester(st1.Render, 1080, 780)
 	tt1.Frame()
 
-	// Persist finalized Dot message in segment doc & bind verified snapshot in Core!
+	// Archive finalized Dot reply into the D162 segment doc (since CmdSendMessage currently emits
+	// daily-history IDs while GV-04..GV-07 Core binding validates segment-scoped seg-xxxx#NNN IDs),
+	// feed that segment-scoped message into Desktop State via normal ApplyEvent + Render (zero
+	// direct mutation of internal card fields!), and bind the verified snapshot in Core!
 	segMsgResp, segErr := eng1.SendSegmentMessage(ctx, owner, model.SegmentMessageRequest{
 		SegmentID: mainSeg,
 		Text:      finalDotMsg.Text,
@@ -288,10 +292,19 @@ func TestGV08_UI_EndToEndACPStreamingExpandEditPinRefreshPromoteAndModelFreeOffl
 	if segErr != nil {
 		t.Fatalf("SendSegmentMessage: %v", segErr)
 	}
+	segDotMsg := segMsgResp.Message
+	segDotMsg.SegmentID = mainSeg
+	st1.ApplyEvent(model.Event{
+		Kind:      model.EventMessageAdded,
+		Timestamp: curNow,
+		Message:   &segDotMsg,
+	})
+	tt1.Frame()
+
 	srcKey := model.GeneratedViewSourceKey{
 		WorkspaceID: wsAlpha,
 		SegmentID:   mainSeg,
-		MessageID:   segMsgResp.Message.ID,
+		MessageID:   segDotMsg.ID,
 		BlockID:     "dv-0",
 	}
 	layout := deepui.Project(cardSrc, deepui.ProjectOptions{SchemaVersion: model.GeneratedViewSchemaVersion})
@@ -312,21 +325,12 @@ func TestGV08_UI_EndToEndACPStreamingExpandEditPinRefreshPromoteAndModelFreeOffl
 		t.Fatalf("BindFinalizedGeneratedView: %v", err)
 	}
 
-	// Attach verified snapshot to Desktop UI card & wire real DeepViewRefreshController directly to Core Engine!
-	cardKey := st1.DeepViewSourceKeyForMessage(finalDotMsg.ID, finalDotMsg.SegmentID, 0).CanonicalKey()
+	// Attach verified snapshot to the normally hydrated Desktop UI card & wire real DeepViewRefreshController!
+	cardKey := st1.DeepViewSourceKeyForMessage(segDotMsg.ID, mainSeg, 0).CanonicalKey()
 	refreshCtrl := NewDeepViewRefreshController(st1, st1.DeepViewSide(), eng1, owner, "desktop-gv08-ui")
 	if !refreshCtrl.AttachVerifiedSnapshot(cardKey, bound.Definition.DefinitionID, bound.Snapshot, false) {
 		t.Fatalf("AttachVerifiedSnapshot(%q) failed", cardKey)
 	}
-	// Align card's sourceKey with Core's segment-scoped sourceKey so pin & reflex hosts share the exact definition.
-	st1.mu.Lock()
-	if c := st1.deepView.cards[cardKey]; c != nil {
-		skCopy := srcKey
-		c.sourceKey = &skCopy
-		c.workspaceID = wsAlpha
-		c.segmentID = mainSeg
-	}
-	st1.mu.Unlock()
 
 	// 2. Assert 3 raw rows (2 测试失败 + 1 未知 never "0") -> filter 测试失败 -> 2 rows -> 0 master messages!
 	msgCountBeforeInteract := len(eng1.Snapshot().Messages)
@@ -544,51 +548,96 @@ func TestGV08_UI_CrossIntegrationKanbanP216AndDeliverablesP401(t *testing.T) {
 		t.Fatalf("expected Escape keyboard return handled on deliverables view: %+v", escRes)
 	}
 
-	// 3. Verify Generated View card referencing the exact same ManagedTask coexists cleanly in Sidebar!
+	// 3. Bind a REAL Core-verified Generated View (ExecuteTemporaryReflex + RequestViewBinding +
+	//    BindFinalizedGeneratedView) referencing the exact same ManagedTask and verify coexistence in Sidebar!
+	mainSeg := h.eng.Snapshot().Segment.SegmentID
+	if mainSeg == "" {
+		t.Fatalf("expected non-empty main segment ID")
+	}
+	paramsBytes, _ := json.Marshal(model.TaskListRequest{Workspace: seeded.Task.Workspace, PageSize: 50})
+	expose := true
+	tempRes, rErr := h.eng.ExecuteTemporaryReflex(h.ctx, h.owner, model.TemporaryReflexRequest{
+		Mode:      model.ReflexModePTC,
+		Workspace: seeded.Task.Workspace,
+		Steps: []model.ReflexStep{{
+			ID:           "list_tasks",
+			Kind:         model.ReflexStepKindAction,
+			Op:           model.ActionTaskList,
+			Workspace:    seeded.Task.Workspace,
+			Params:       paramsBytes,
+			ExposeResult: &expose,
+		}},
+	})
+	if rErr != nil {
+		t.Fatalf("ExecuteTemporaryReflex(cross-integration): %v", rErr)
+	}
+	bindResp, bErr := h.eng.RequestViewBinding(h.ctx, h.owner, model.ViewBindActionRequest{
+		SourceExecutionID: tempRes.RunID,
+		ResultStepID:      "list_tasks",
+		AllowedFields:     []string{"id", "title", "status", "failure_reason", "updated_at"},
+		WorkspaceID:       seeded.Task.Workspace,
+		SegmentID:         mainSeg,
+		TurnID:            "turn-p401-cross",
+		BlockID:           "dv-0",
+		WindowDays:        7,
+	})
+	if bErr != nil {
+		t.Fatalf("RequestViewBinding(cross-integration): %v", bErr)
+	}
+
 	cardSrc := gv08UIDeepUICardSource("关联任务失败视图")
-	msgID := "seg-0001#099"
+	segMsgResp, segErr := h.eng.SendSegmentMessage(h.ctx, h.owner, model.SegmentMessageRequest{
+		SegmentID: mainSeg,
+		Text:      "```deepui\n" + cardSrc + "\n```",
+		Speaker:   model.SpeakerDot,
+	})
+	if segErr != nil {
+		t.Fatalf("SendSegmentMessage(cross-integration): %v", segErr)
+	}
+	segMsg := segMsgResp.Message
+	segMsg.SegmentID = mainSeg
+	h.state.SetSelectedWorkspace(seeded.Task.Workspace)
 	h.state.ApplyEvent(model.Event{
 		Kind:      model.EventMessageAdded,
 		Timestamp: h.clock.Now(),
-		Message: &model.HistoryMessage{
-			ID:        msgID,
-			SegmentID: "seg-0001",
-			Speaker:   model.SpeakerDot,
-			Text:      "```deepui\n" + cardSrc + "\n```",
-			Timestamp: h.clock.Now(),
-		},
+		Message:   &segMsg,
 	})
 	tt := ui.NewTester(h.state.Render, 1080, 780)
 	tt.Frame()
 
-	cardKey := h.state.DeepViewSourceKeyForMessage(msgID, "seg-0001", 0).CanonicalKey()
-	gvSnap := model.GeneratedViewResultSnapshot{
-		SnapshotID:                "gvsnap-p401-cross-1",
-		DefinitionID:              "gvdef-p401-cross-1",
-		CompatiblePresentationRev: 1,
-		TrustLevel:                model.ViewTrustHostVerified,
-		Status:                    model.SnapshotStatusVerified,
-		Objects: []model.GeneratedViewObjectRef{{
-			ObjectKind:    "task",
-			ObjectID:      seeded.Task.ID,
-			WorkspaceID:   seeded.Task.Workspace,
-			ObjectVersion: int64(seeded.Task.Version),
-			AttemptID:     seeded.Task.ActiveAttemptID,
-			AttemptNo:     1,
-		}},
-		ObservedAt:     h.clock.Now(),
-		ApprovedFields: []string{"id", "title", "failure_reason"},
-		ProjectedRows: []map[string]model.ProjectedValue{{
-			"id":             model.ProjectedString(seeded.Task.ID),
-			"title":          model.ProjectedString(seeded.Task.Title),
-			"failure_reason": model.ProjectedString("测试失败"),
-		}},
+	srcKey := model.GeneratedViewSourceKey{
+		WorkspaceID: seeded.Task.Workspace,
+		SegmentID:   mainSeg,
+		MessageID:   segMsg.ID,
+		BlockID:     "dv-0",
 	}
-	if !h.state.AttachDeepViewSnapshot(cardKey, gvSnap, 1, nil) {
-		t.Fatalf("AttachDeepViewSnapshot failed")
+	bound, err := h.eng.BindFinalizedGeneratedView(h.ctx, h.owner, core.FinalizeBoundGeneratedViewRequest{
+		SourceKey: srcKey,
+		TurnID:    "turn-p401-cross",
+		TicketID:  bindResp.TicketID,
+		RawSource: cardSrc,
+		Layout:    deepui.Project(cardSrc, deepui.ProjectOptions{SchemaVersion: model.GeneratedViewSchemaVersion}),
+		Provenance: model.GeneratedViewProvenance{
+			SourceKey:  srcKey,
+			CallerKind: h.owner.Kind,
+			CallerID:   h.owner.ID,
+		},
+		CreatedBy: "ui",
+	})
+	if err != nil {
+		t.Fatalf("BindFinalizedGeneratedView(cross-integration): %v", err)
+	}
+	if len(bound.Snapshot.Objects) == 0 || bound.Snapshot.Objects[0].ObjectID != seeded.Task.ID || bound.Snapshot.Objects[0].AttemptID != seeded.Task.ActiveAttemptID {
+		t.Fatalf("Core-bound snapshot did not reference seeded P4-01 task %s: %+v", seeded.Task.ID, bound.Snapshot.Objects)
+	}
+
+	cardKey := h.state.DeepViewSourceKeyForMessage(segMsg.ID, mainSeg, 0).CanonicalKey()
+	refreshCtrl := NewDeepViewRefreshController(h.state, h.state.DeepViewSide(), h.eng, h.owner, "desktop-gv08-p401")
+	if !refreshCtrl.AttachVerifiedSnapshot(cardKey, bound.Definition.DefinitionID, bound.Snapshot, false) {
+		t.Fatalf("AttachVerifiedSnapshot(cross-integration) failed")
 	}
 	sideSnap, err := h.state.ExpandDeepViewCard(cardKey)
-	if err != nil || sideSnap.SnapshotID != gvSnap.SnapshotID {
+	if err != nil || sideSnap.SnapshotID != bound.Snapshot.SnapshotID || sideSnap.GeneratedViewID != bound.Definition.DefinitionID {
 		t.Fatalf("ExpandDeepViewCard alongside Kanban/Deliverables failed: snap=%+v err=%v", sideSnap, err)
 	}
 	if h.state.ChatDraft() != "看板和产物联动期间草稿不能丢失" {
@@ -606,13 +655,28 @@ func TestGV08_UI_CrossIntegrationKanbanP216AndDeliverablesP401(t *testing.T) {
 func TestGV08_UI_NarrowKeyboardThemeNoWebViewAndOfflinePNGEvidence(t *testing.T) {
 	fx := deepui.BuildSharedFixtures()
 	baseTime := time.Date(2026, 12, 20, 8, 0, 0, 0, time.UTC)
-	msgs := []model.HistoryMessage{{
+	// Seed enough history rows so narrow screen scrolling is genuinely verifiable.
+	msgs := make([]model.HistoryMessage, 0, 25)
+	for i := 0; i < 24; i++ {
+		spk := model.SpeakerMaster
+		if i%2 == 1 {
+			spk = model.SpeakerDot
+		}
+		msgs = append(msgs, model.HistoryMessage{
+			ID:        fmt.Sprintf("msg-gv08-pad-%02d", i),
+			SegmentID: "seg-main-01",
+			Speaker:   spk,
+			Text:      fmt.Sprintf("第 %d 条历史消息，用于验证窄屏展开返回时的滚动位置保持。", i+1),
+			Timestamp: baseTime.Add(time.Duration(i) * time.Minute),
+		})
+	}
+	msgs = append(msgs, model.HistoryMessage{
 		ID:        "msg-gv08-ui-01",
 		SegmentID: "seg-main-01",
 		Speaker:   model.SpeakerDot,
 		Text:      "最近七天失败任务：\n\n```deepui\n" + fx.VersionedResult.Rev1Source + "\n```",
-		Timestamp: baseTime,
-	}}
+		Timestamp: baseTime.Add(30 * time.Minute),
+	})
 
 	// --- 1. Narrow screen + Light & Dark Themes + Offscreen PNG Evidence ---
 	outDir := t.TempDir()
@@ -621,11 +685,11 @@ func TestGV08_UI_NarrowKeyboardThemeNoWebViewAndOfflinePNGEvidence(t *testing.T)
 		theme  string
 		width  int
 		height int
-		dark   bool
+		narrow bool
 	}{
-		{name: "narrow-light", theme: "light", width: 420, height: 740, dark: false},
-		{name: "wide-light", theme: "light", width: 1080, height: 780, dark: false},
-		{name: "wide-dark", theme: "dark", width: 1080, height: 780, dark: true},
+		{name: "narrow-light", theme: "light", width: 420, height: 740, narrow: true},
+		{name: "wide-light", theme: "light", width: 1080, height: 780, narrow: false},
+		{name: "wide-dark", theme: "dark", width: 1080, height: 780, narrow: false},
 	} {
 		snap := model.StateSnapshot{
 			Config: model.AppConfig{
@@ -644,9 +708,9 @@ func TestGV08_UI_NarrowKeyboardThemeNoWebViewAndOfflinePNGEvidence(t *testing.T)
 		}
 		gv08UIAssertValidPNG(t, pngPath, tc.width, tc.height)
 
-		// Verify themed Side App HTML & narrow-screen draft/attachment preservation.
+		// Verify themed Side App HTML & draft/attachment/scroll/Escape preservation.
 		fakeWV := NewFakeWebViewBackend()
-		st, br := buildGV03TestState(t, msgs, fakeWV, baseTime)
+		st, br := buildGV03TestState(t, msgs, fakeWV, baseTime.Add(31*time.Minute))
 		st.mu.Lock()
 		st.config.Theme = tc.theme
 		st.mu.Unlock()
@@ -655,26 +719,72 @@ func TestGV08_UI_NarrowKeyboardThemeNoWebViewAndOfflinePNGEvidence(t *testing.T)
 		tt.Frame()
 		cardKey := st.DeepViewSourceKeyForMessage("msg-gv08-ui-01", "seg-main-01", 0).CanonicalKey()
 		st.AttachDeepViewSnapshot(cardKey, fx.VersionedResult.SnapshotV1, 1, fx.VersionedResult.Rev1Layout.FieldMappings)
-		st.SetChatDraft("窄屏与主题草稿-" + tc.name)
+
+		// Scroll up away from bottom so chat scroll position preservation is genuinely verified.
+		tt.Scroll(200, 300, 0, -520)
+		tt.Frame()
+		if st.chatList.AtEnd() {
+			t.Fatalf("%s expected chat list scrolled away from bottom before expand", tc.name)
+		}
+		firstBefore, _ := st.chatList.Visible()
+
+		draftText := "窄屏与主题草稿-" + tc.name
+		st.SetChatDraft(draftText)
 		attachPath := filepath.Join(outDir, tc.name+".txt")
 		_ = os.WriteFile(attachPath, []byte("attachment"), 0o644)
 		st.AddAttachments([]string{attachPath}, attachFile)
+		tt.Frame()
 
 		sideSnap, err := st.ExpandDeepViewCard(cardKey)
 		if err != nil || sideSnap == nil {
 			t.Fatalf("ExpandDeepViewCard(%s): %v", tc.name, err)
 		}
+		tt.Frame()
+
 		htmlDoc := fakeWV.Instances()[0].HTML()
+		wantThemeAttr := fmt.Sprintf(`data-theme="%s"`, tc.theme)
+		if !strings.Contains(htmlDoc, wantThemeAttr) {
+			t.Fatalf("themed HTML (%s) missing theme attribute %q", tc.name, wantThemeAttr)
+		}
 		if !strings.Contains(htmlDoc, fx.VersionedResult.DefinitionID) || !strings.Contains(htmlDoc, `data-row-id="task-101"`) {
 			t.Fatalf("themed HTML (%s) missing expected card content", tc.name)
 		}
-		// Keyboard Escape + close returns cleanly without losing draft or attachment!
-		tt.Key(0, ui.KeyEscape)
-		tt.Frame()
-		st.Sidebar().CloseApp(sideSnap.AppID)
-		tt.Frame()
-		if st.ChatDraft() != "窄屏与主题草稿-"+tc.name {
-			t.Fatalf("%s lost chat draft after expand/return: %q", tc.name, st.ChatDraft())
+
+		if tc.narrow {
+			if !st.Sidebar().Snapshot().NarrowShowingSide {
+				t.Fatalf("%s expected NarrowShowingSide=true after expand", tc.name)
+			}
+			// Assert ui.KeyEscape ITSELF closes the narrow overlay and restores composer focus + scroll!
+			tt.Key(0, ui.KeyEscape)
+			tt.Frame()
+			tt.Frame()
+			if st.Sidebar().Snapshot().NarrowShowingSide {
+				t.Fatalf("%s expected ui.KeyEscape to return from narrow overlay to chat", tc.name)
+			}
+			tt.Type("·键盘恢复")
+			tt.Frame()
+			if !strings.Contains(st.ChatDraft(), draftText) || !strings.Contains(st.ChatDraft(), "键盘恢复") {
+				t.Fatalf("%s expected composer focus restored after KeyEscape, got draft %q", tc.name, st.ChatDraft())
+			}
+		} else {
+			st.Sidebar().CloseApp(sideSnap.AppID)
+			tt.Frame()
+			if st.ChatDraft() != draftText {
+				t.Fatalf("%s lost chat draft after close: %q", tc.name, st.ChatDraft())
+			}
+		}
+
+		// Assert attachment count & path AND chat scroll position survived expand/return!
+		atts := st.Attachments()
+		if len(atts) != 1 || filepath.Clean(atts[0].Path) != filepath.Clean(attachPath) {
+			t.Fatalf("%s attachment lost or altered after return: %+v", tc.name, atts)
+		}
+		if st.chatList.AtEnd() {
+			t.Fatalf("%s chat scroll jumped to bottom after return (firstBefore=%d)", tc.name, firstBefore)
+		}
+		firstAfter, _ := st.chatList.Visible()
+		if diff := firstAfter - firstBefore; diff < -2 || diff > 2 {
+			t.Fatalf("%s chat scroll drifted after return: before=%d after=%d", tc.name, firstBefore, firstAfter)
 		}
 		if br.actionCalls.Load() != 0 || br.sentCommandCount() != 0 {
 			t.Fatalf("%s triggered unexpected Core calls: actions=%d cmds=%d", tc.name, br.actionCalls.Load(), br.sentCommandCount())
