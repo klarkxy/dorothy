@@ -700,6 +700,7 @@ func (e *Engine) ResumeSegment(caller model.CallerIdentity, req model.SegmentCon
 		WorkspaceID: node.WorkspaceID,
 		Segment:     &nodeCopy,
 	})
+	e.resumePendingWaitTicketsForSegment(node.SegmentID)
 	return model.SegmentControlResponse{Branch: br, Segment: node}, nil
 }
 
@@ -734,6 +735,7 @@ func (e *Engine) CancelSegment(caller model.CallerIdentity, req model.SegmentCon
 		return model.SegmentControlResponse{}, translateStorageError(err)
 	}
 	e.CancelSegmentQueuedTurns(node.SegmentID)
+	e.cancelWaitTicketsForOwner(node.TaskID, node.SegmentID, firstNonEmptyString(req.Reason, "segment_cancelled"))
 	_, _ = e.cancelSegmentSlotTurn(node.SegmentID)
 	_ = e.closeSegmentSlotWithReason(node.SegmentID, ReleaseReasonCancelled)
 	if e.auth != nil {
@@ -902,6 +904,7 @@ func (e *Engine) sealSegmentLocked(caller model.CallerIdentity, req model.Segmen
 	if e.auth != nil {
 		e.auth.SealSegment(sealedNode.SegmentID)
 	}
+	e.cancelWaitTicketsForOwner("", sealedNode.SegmentID, "segment_sealed")
 	_, _ = e.cancelSegmentSlotTurn(sealedNode.SegmentID)
 	_ = e.closeSegmentSlot(sealedNode.SegmentID)
 	if inFlightConstructing {

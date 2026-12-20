@@ -755,6 +755,7 @@ func (e *Engine) sealSegmentCheckpointQuietly(segmentID, reason string) string {
 	if sErr == nil {
 		node = sealed
 	}
+	e.cancelWaitTicketsForOwner("", node.SegmentID, "segment_sealed")
 	_, _ = e.cancelSegmentSlotTurn(node.SegmentID)
 	_ = e.closeSegmentSlot(node.SegmentID)
 	if e.auth != nil {
@@ -1223,6 +1224,9 @@ func (e *Engine) CancelTaskManaged(
 			}
 			e.syncTaskCache(finalTask)
 			e.broadcastTaskChanged(finalTask)
+			if finalTask.Status == "cancelled" {
+				e.cancelWaitTicketsForOwner(finalTask.ID, finalTask.SegmentID, reason)
+			}
 			return finalTask, nil
 		}
 
@@ -1305,6 +1309,9 @@ func (e *Engine) CancelTaskManaged(
 		}
 		e.syncTaskCache(finalTask)
 		e.broadcastTaskChanged(finalTask)
+		if finalTask.Status == "cancelled" {
+			e.cancelWaitTicketsForOwner(finalTask.ID, finalTask.SegmentID, reason)
+		}
 		return finalTask, nil
 	}
 
@@ -1365,6 +1372,7 @@ func (e *Engine) CancelTaskManaged(
 		return model.ManagedTask{}, translateStorageError(uErr)
 	}
 	e.revokeTaskSegmentCredentials(updatedTask.ID)
+	e.cancelWaitTicketsForOwner(updatedTask.ID, updatedTask.SegmentID, reason)
 	e.syncTaskCache(updatedTask)
 	e.broadcastTaskChanged(updatedTask)
 	return updatedTask, nil

@@ -713,6 +713,10 @@ func (e *Engine) ExecuteSegmentTurn(ctx context.Context, segmentID, prompt strin
 		}
 	})
 	if promptErr != nil {
+		if errors.Is(promptErr, ErrTurnYielded) {
+			leaseReleaseReason = ReleaseReasonYielded
+			return model.HistoryMessage{}, ErrTurnYielded
+		}
 		if errors.Is(promptErr, context.Canceled) {
 			leaseReleaseReason = ReleaseReasonCancelled
 		} else if !client.Alive() {
@@ -764,11 +768,20 @@ func (e *Engine) ExecuteSegmentTurn(ctx context.Context, segmentID, prompt strin
 		return model.HistoryMessage{}, storage.ErrSegmentSealed
 	}
 
+	resSummary := formatToolSummary(toolsRun)
+	if wID := waitWakeupIDFromContext(ctx); wID != "" {
+		tag := waitWakeupConfirmTag(wID)
+		if resSummary != "" {
+			resSummary = resSummary + "; " + tag
+		} else {
+			resSummary = tag
+		}
+	}
 	msg, err := e.segDocs.AppendSegmentMessage(latestNode, model.HistoryMessage{
 		Speaker:       model.SpeakerDot,
 		Text:          replyText,
 		SegmentID:     latestNode.SegmentID,
-		ResultSummary: formatToolSummary(toolsRun),
+		ResultSummary: resSummary,
 	})
 	if err != nil {
 		return model.HistoryMessage{}, err
