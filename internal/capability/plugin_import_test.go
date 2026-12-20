@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"errors"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"reflect"
 	"runtime"
@@ -480,6 +481,80 @@ func TestInspectAgentPluginDirSecurityBoundaries(t *testing.T) {
 		}
 		if len(plan.Connections) != 1 || plan.Connections[0].Config.Name != "my-mcp" {
 			t.Fatalf("unexpected renamed connection: %+v", plan.Connections)
+		}
+	})
+
+	t.Run("intermediate directory symlink escape rejected", func(t *testing.T) {
+		outside := t.TempDir()
+		writePluginFile(t, outside, "bin/server", "stub")
+		writePluginFile(t, outside, "secret.json", `{"secret":true}`)
+
+		dir := t.TempDir()
+		writePluginFile(t, dir, "plugin.json", basePluginJSON)
+
+		linkDir := filepath.Join(dir, "sub")
+		if err := os.Symlink(outside, linkDir); err != nil {
+			if runtime.GOOS == "windows" {
+				// Windows directory junctions do not require admin privileges and are resolved by os.Readlink.
+				if out, jErr := exec.Command("cmd", "/c", "mklink", "/J", linkDir, outside).CombinedOutput(); jErr != nil {
+					t.Skipf("directory symlink/junction creation unavailable on this Windows host: symlink=%v junction=%v (%s)", err, jErr, strings.TrimSpace(string(out)))
+				}
+			} else {
+				t.Fatalf("os.Symlink dir: %v", err)
+			}
+		}
+
+		// Case 1: existing regular file leaf under symlinked intermediate directory (`./sub/bin/server`)
+		// + non-existent leaf under symlinked intermediate directory (`./sub/missing/tool`)
+		// + cwd under symlinked intermediate directory (`./sub/bin`)
+		// + ${PLUGIN_ROOT} arg and --config=${PLUGIN_ROOT}/... under symlinked intermediate directory.
+		writePluginFile(t, dir, "mcp.json", `{
+  "mcpServers": {
+    "cmd-existing-leaf": {
+      "type": "stdio",
+      "command": "./sub/bin/server"
+    },
+    "cmd-missing-leaf": {
+      "type": "stdio",
+      "command": "./sub/missing/tool"
+    },
+    "cwd-escape": {
+      "type": "stdio",
+      "command": "npx",
+      "cwd": "./sub/bin"
+    },
+    "arg-escape": {
+      "type": "stdio",
+      "command": "node",
+      "args": ["${PLUGIN_ROOT}/sub/secret.json", "--config=${PLUGIN_ROOT}/sub/nonexistent.json"]
+    }
+  }
+}`)
+
+		_, err := InspectAgentPluginDir(dir, PluginImportOptions{})
+		if err == nil {
+			t.Fatalf("expected intermediate directory symlink escapes to be rejected")
+		}
+		var valErr *PluginImportValidationError
+		if !errors.As(err, &valErr) {
+			t.Fatalf("expected PluginImportValidationError, got %T: %v", err, err)
+		}
+
+		got := map[string]string{}
+		for _, issue := range valErr.Issues {
+			got[issue.Field] = issue.Code
+		}
+		wantFields := []string{
+			"mcpServers.cmd-existing-leaf.command",
+			"mcpServers.cmd-missing-leaf.command",
+			"mcpServers.cwd-escape.cwd",
+			"mcpServers.arg-escape.args[0]",
+			"mcpServers.arg-escape.args[1]",
+		}
+		for _, wf := range wantFields {
+			if got[wf] != "symlink_escape" {
+				t.Fatalf("expected symlink_escape for %s, got %q (all issues: %+v)", wf, got[wf], valErr.Issues)
+			}
 		}
 	})
 
