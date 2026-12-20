@@ -228,7 +228,7 @@ func (e *Engine) callerAllowsWorkspace(caller model.CallerIdentity, workspaceID 
 
 func isValidTaskStatus(status string) bool {
 	switch strings.TrimSpace(status) {
-	case "pending", "in_progress", "blocked", "needs_verification", "completed", "cancelled":
+	case "pending", "in_progress", "blocked", "needs_verification", "waiting_judge", "cancelling", "completed", "cancelled":
 		return true
 	default:
 		return false
@@ -292,6 +292,21 @@ func translateStorageError(err error) *ActionExecError {
 	}
 	if errors.Is(err, storage.ErrDreamReadOnly) {
 		return &ActionExecError{Status: http.StatusForbidden, Code: "dream_readonly", Message: err.Error()}
+	}
+	if errors.Is(err, storage.ErrStaleAttemptEpoch) {
+		return &ActionExecError{Status: http.StatusConflict, Code: "stale_attempt", Message: err.Error()}
+	}
+	if errors.Is(err, storage.ErrTaskTerminal) {
+		return &ActionExecError{Status: http.StatusConflict, Code: "task_terminal", Message: err.Error()}
+	}
+	if errors.Is(err, storage.ErrPendingOpUnverified) {
+		return &ActionExecError{Status: http.StatusConflict, Code: "unverified_external_write", Message: err.Error()}
+	}
+	if errors.Is(err, storage.ErrUnverifiedIntentExists) {
+		return &ActionExecError{Status: http.StatusConflict, Code: "unverified_external_write", Message: err.Error()}
+	}
+	if errors.Is(err, storage.ErrIntentAlreadyConfirmed) {
+		return &ActionExecError{Status: http.StatusConflict, Code: "external_write_already_confirmed", Message: err.Error()}
 	}
 	return &ActionExecError{Status: http.StatusInternalServerError, Code: "storage_error", Message: err.Error()}
 }
@@ -424,6 +439,38 @@ func (e *Engine) registerWorkspaceAndTaskRoutes(mux *http.ServeMux) {
 		e.invokeHTTPAction(w, r, caller, model.ActionTaskUpdate, r.PathValue("id"), raw, http.StatusOK, true)
 	}))
 	mux.HandleFunc("POST /v1/tasks/{id}/cancel", e.withCallerAuth(func(w http.ResponseWriter, r *http.Request, caller model.CallerIdentity) {
-		e.invokeHTTPAction(w, r, caller, model.ActionTaskCancel, r.PathValue("id"), nil, http.StatusOK, true)
+		raw, err := readRawIPCBody(r, false)
+		if err != nil {
+			writeIPCError(w, err.Status, err.Code, err.Message)
+			return
+		}
+		e.invokeHTTPAction(w, r, caller, model.ActionTaskCancel, r.PathValue("id"), raw, http.StatusOK, true)
+	}))
+	mux.HandleFunc("GET /v1/tasks/{id}/attempts", e.withCallerAuth(func(w http.ResponseWriter, r *http.Request, caller model.CallerIdentity) {
+		e.invokeHTTPAction(w, r, caller, model.ActionTaskAttempts, r.PathValue("id"), nil, http.StatusOK, true)
+	}))
+	mux.HandleFunc("POST /v1/tasks/{id}/retry", e.withCallerAuth(func(w http.ResponseWriter, r *http.Request, caller model.CallerIdentity) {
+		raw, err := readRawIPCBody(r, false)
+		if err != nil {
+			writeIPCError(w, err.Status, err.Code, err.Message)
+			return
+		}
+		e.invokeHTTPAction(w, r, caller, model.ActionTaskRetry, r.PathValue("id"), raw, http.StatusOK, true)
+	}))
+	mux.HandleFunc("POST /v1/tasks/{id}/takeover", e.withCallerAuth(func(w http.ResponseWriter, r *http.Request, caller model.CallerIdentity) {
+		raw, err := readRawIPCBody(r, false)
+		if err != nil {
+			writeIPCError(w, err.Status, err.Code, err.Message)
+			return
+		}
+		e.invokeHTTPAction(w, r, caller, model.ActionTaskTakeover, r.PathValue("id"), raw, http.StatusOK, true)
+	}))
+	mux.HandleFunc("POST /v1/tasks/{id}/verify", e.withCallerAuth(func(w http.ResponseWriter, r *http.Request, caller model.CallerIdentity) {
+		raw, err := readRawIPCBody(r, false)
+		if err != nil {
+			writeIPCError(w, err.Status, err.Code, err.Message)
+			return
+		}
+		e.invokeHTTPAction(w, r, caller, model.ActionTaskVerify, r.PathValue("id"), raw, http.StatusOK, true)
 	}))
 }
