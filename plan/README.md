@@ -6,13 +6,13 @@
 |---|---|---|---|
 | 0 | [p0-design/](p0-design/) | 方案讨论：为什么做、做成什么样、不做什么（D1–D38） | 已完成 |
 | 1 | [p1-single-bot/](p1-single-bot/) | 第一个里程碑：单个 bot 的形态，包括主动性 | 已完成（原型验收通过） |
-| 2 | [p2-app-runtime/](p2-app-runtime/) | Dorothy Runtime（桃乐丝运行时）。单 Core、段拓扑与按段历史、`doro` 权限、反射与 App。[开发顺序](p2-app-runtime/delivery.md)（D70–D144、D159–D165，旧稿 D48–D69 已废止） | 设计草案（未施工） |
-| 3 | [p3-local-tasks/](p3-local-tasks/) | ACP 分叉委派、并发、挂起、工作副本与分层验收（D145–D148） | 已排期，未施工 |
-| 4 | [p4-workbench/](p4-workbench/) | 产物审阅、外部等待、协作编辑、浏览器与桌面交付（D149–D152） | 已排期，未施工 |
+| 2 | [p2-app-runtime/](p2-app-runtime/) | Dorothy Runtime（桃乐丝运行时）。单 Core、段拓扑与按段历史、`doro` 权限、反射与 App。[开发顺序](p2-app-runtime/delivery.md)（D70–D144、D159–D165，旧稿 D48–D69 已废止） | 实施中 |
+| 3 | [p3-local-tasks/](p3-local-tasks/) | ACP 分叉委派、并发、挂起、工作副本与分层验收（D145–D148） | 实施中 |
+| 4 | [p4-workbench/](p4-workbench/) | 产物审阅、外部等待、协作编辑、浏览器与桌面交付（D149–D152） | 实施中 |
 
 ## 从原型到日常使用
 
-**当前从 [#4 单 Core 启动](https://github.com/klarkxy/dorothy/issues/4) 开始。** [第二阶段总表](https://github.com/klarkxy/dorothy/issues/2) 包含 19 项工作与 78 个验收场景。[阶段 3 至 4 总表](https://github.com/klarkxy/dorothy/issues/25)再分为 11 项，沿用已有接口和生命循环。任务编号不随排期变化。测试直接用新环境，延续 D144。
+[第二阶段总表](https://github.com/klarkxy/dorothy/issues/2) 包含 19 项工作与 78 个验收场景。[阶段 3 至 4 总表](https://github.com/klarkxy/dorothy/issues/25)再分为 11 项，沿用已有接口和生命循环。任务编号不随排期变化。测试直接用新环境，延续 D144。
 
 | 交付节点 | 主人能完成的事 | 可以提前准备的工作 |
 |---|---|---|
@@ -22,6 +22,22 @@
 | [P4-05](https://github.com/klarkxy/dorothy/issues?q=is%3Aissue+in%3Atitle+%22P4-05%22) | 单机 ADE 交付闭环；日用结论需按平台补做实机验收 | 开发期先验证打包、首启路径和离线可演练的验收脚本 |
 
 各项按依赖排期，不预设日历工期。开发者可在前置任务完成后并行推进不同模块。**P4 是交付终点，不预留原生跨设备执行。** 新增范围只补足实际交付需要的能力。继续复用底座工具、标准 MCP 和 CLI，不新增插件体系、第二个调度器、全量编辑器或模型自动路由。
+
+## 生成式界面补充计划
+
+[设计与决策 D166–D171](p2-app-runtime/generated-views.md) · [施工总表 #80](https://github.com/klarkxy/dorothy/issues/80)
+
+主人可以把一次回答里的 DeepUI 卡片展开、固定、按需刷新，或单独授权一条长期反射。首个场景是最近七天失败任务汇总。主对话继续使用原生组件，侧边复用 WebView，业务事实与权限由 Core 核验。
+
+| 阶段 | 施工项 | 依赖与验收 |
+|---|---|---|
+| P2 | [GV-01](https://github.com/klarkxy/dorothy/issues/81) 来源与版本 | 先区分历史快照、展示修订和临时视图 |
+| P2 | [GV-02](https://github.com/klarkxy/dorothy/issues/82) 流式输入、[GV-04](https://github.com/klarkxy/dorothy/issues/84) 跨段引用 | 均依赖 GV-01，可并行。前者保留本地编辑，后者验证原对象与段可达性 |
+| P2 | [GV-03](https://github.com/klarkxy/dorothy/issues/83) 侧边展开 | 依赖 GV-02，展开不重查，返回不丢草稿 |
+| P4 | [GV-05](https://github.com/klarkxy/dorothy/issues/85) 固定、[GV-06](https://github.com/klarkxy/dorothy/issues/86) 手动刷新 | 均依赖 GV-03、04，可并行。重开不执行，刷新只走已核验的临时反射 |
+| P4 | [GV-07](https://github.com/klarkxy/dorothy/issues/87) 反射、[GV-08](https://github.com/klarkxy/dorothy/issues/88) 联调 | GV-05、06 完成后接入 GV-07，再做 GV-08。未固定时也可单独授权规则 |
+
+保留原 P2、P4 工作编号及其验收范围。新增项由 #80 单独跟踪，仍按 D158 分开记录模拟与实机证据。
 
 ## 当前范围与验收决定
 

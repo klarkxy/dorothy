@@ -47,6 +47,14 @@
 | [P4-04](https://github.com/klarkxy/dorothy/issues?q=is%3Aissue+in%3Atitle+%22P4-04%22) | 验证浏览器 App 与独立浏览器的协作边界 | [#16](https://github.com/klarkxy/dorothy/issues/16)、[#19](https://github.com/klarkxy/dorothy/issues/19)、[#20](https://github.com/klarkxy/dorothy/issues/20) |
 | [P4-05](https://github.com/klarkxy/dorothy/issues?q=is%3Aissue+in%3Atitle+%22P4-05%22) | 完成桌面首启、打包与单机日常使用验收 | [P3-06](https://github.com/klarkxy/dorothy/issues?q=is%3Aissue+in%3Atitle+%22P3-06%22)、[P4-01](https://github.com/klarkxy/dorothy/issues?q=is%3Aissue+in%3Atitle+%22P4-01%22)、[P4-02](https://github.com/klarkxy/dorothy/issues?q=is%3Aissue+in%3Atitle+%22P4-02%22)、[P4-03](https://github.com/klarkxy/dorothy/issues?q=is%3Aissue+in%3Atitle+%22P4-03%22)、[P4-04](https://github.com/klarkxy/dorothy/issues?q=is%3Aissue+in%3Atitle+%22P4-04%22)、[#17](https://github.com/klarkxy/dorothy/issues/17) |
 
+## 生成式 App 的联调
+
+[补充设计 D166–D171](../p2-app-runtime/generated-views.md) · [总表 #80](https://github.com/klarkxy/dorothy/issues/80)
+
+1. 接入 P2 的展开与段引用后，[GV-05](https://github.com/klarkxy/dorothy/issues/85) 验证固定和重开，[GV-06](https://github.com/klarkxy/dorothy/issues/86) 验证一次只读刷新。两项可以并行。
+2. [GV-07](https://github.com/klarkxy/dorothy/issues/87) 验证从一次失败汇总到定时通知的试跑与独立授权。固定入口不设定执行时间，未固定也可单独建立规则。
+3. [GV-08](https://github.com/klarkxy/dorothy/issues/88) 联调看板、P4-01 的产物版本和 P4-02 的旧批准失效场景。补齐回看不重放、切段不串对象、模型断开后规则照常执行和撤权即停的证据。缺少真实入口时标记模拟，不能用样本宣称已接通。
+
 ## 开发步骤与验收
 
 ### P4-01 · 从看板打开真实差异、验证结果和交付物
