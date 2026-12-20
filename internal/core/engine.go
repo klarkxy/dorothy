@@ -49,6 +49,7 @@ var (
 	ErrMessageNotWithdrawable = errors.New("core: message already delivered and cannot be withdrawn")
 	errStaleBeforeDispatch    = errors.New("core: stale driver epoch before dispatch")
 	errQueueItemCancelled     = errors.New("core: queue item cancelled")
+	errBackgroundSlotDeferred = errors.New("core: background slot saturated")
 )
 
 // EngineOptions configures a Dorothy Core Engine instance.
@@ -332,6 +333,7 @@ func NewEngine(opts EngineOptions) (*Engine, error) {
 		eventLogCap:              eventBufCap,
 	}
 	eng.driverEpoch.Store(1)
+	eng.concurrency.SetOnSlotFreed(eng.signalTurn)
 	return eng, nil
 }
 

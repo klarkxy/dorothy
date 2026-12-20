@@ -418,6 +418,8 @@ func (e *Engine) ForkSegmentLossless(
 			childSlot.attemptID = grant.AttemptID
 			childSlot.attemptToken = grant.Token
 			childSlot.pendingWakeupPrompt = ""
+			childSlot.harness = harnessCfg.Kind
+			childSlot.lastActiveAt = e.now().UTC()
 			childSlot.stateMu.Unlock()
 
 			if saved, sErr := e.store.SetSegmentACPSessionAtomic(childNode.SegmentID, forkedSessID); sErr == nil {
@@ -477,6 +479,8 @@ func (e *Engine) ForkSegmentLossless(
 	childSlot.attemptID = grant.AttemptID
 	childSlot.attemptToken = grant.Token
 	childSlot.pendingWakeupPrompt = wakeupPrompt
+	childSlot.harness = harnessCfg.Kind
+	childSlot.lastActiveAt = e.now().UTC()
 	childSlot.stateMu.Unlock()
 
 	if saved, sErr := e.store.SetSegmentACPSessionAtomic(childNode.SegmentID, newSessID); sErr == nil {
@@ -658,6 +662,9 @@ func (e *Engine) restoreOrFallbackCore(
 	if node.Model != "" {
 		harnessCfg.Model = node.Model
 	}
+	if node.Role == model.SegmentRoleTask && strings.TrimSpace(node.RequestedEffort) != "" {
+		harnessCfg.Effort = strings.TrimSpace(node.RequestedEffort)
+	}
 
 	// P2-08: Enforce live model policy BEFORE launching or restoring any ACP subprocess.
 	turnPurpose := segmentTurnPurpose(node)
@@ -731,6 +738,8 @@ func (e *Engine) restoreOrFallbackCore(
 			slot.acpSessionID = node.ACPSessionID
 			slot.attemptID = origGrant.AttemptID
 			slot.attemptToken = origGrant.Token
+			slot.harness = harnessCfg.Kind
+			slot.lastActiveAt = e.now().UTC()
 			slot.stateMu.Unlock()
 			outcome.Restored = true
 			outcome.Method = method
@@ -823,12 +832,15 @@ func (e *Engine) restoreOrFallbackCore(
 			e.acpMu.Unlock()
 		}
 	}
-	_ = e.closeSegmentSlot(sealedOld.SegmentID)
+	_ = e.closeSegmentSlotKeepLease(sealedOld.SegmentID, turnLeaseFromContext(ctx))
 	_ = e.store.ReleaseWorktreeLeasesForSegment(sealedOld.SegmentID, "segment_restore_rotated")
 
 	newSegID, idErr := e.store.NextSegmentID()
 	if idErr != nil {
 		return outcome, heldSlot, node, br, idErr
+	}
+	if heldLease := turnLeaseFromContext(ctx); heldLease != nil {
+		heldLease.SetSegmentID(newSegID)
 	}
 
 	// Propagate unconsumed ModelAuthGrant rebound to newSegID; never copy a consumed (TurnCount > 0)
@@ -967,6 +979,8 @@ func (e *Engine) restoreOrFallbackCore(
 	newSlot.acpSessionID = newSessID
 	newSlot.attemptID = newGrant.AttemptID
 	newSlot.attemptToken = newGrant.Token
+	newSlot.harness = harnessCfg.Kind
+	newSlot.lastActiveAt = e.now().UTC()
 	newSlot.stateMu.Unlock()
 
 	outcome.Restored = false

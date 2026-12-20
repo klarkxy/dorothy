@@ -1633,9 +1633,10 @@ func TestP303_RestartAfterDiskReplyBeforeTicketComplete_ZeroDuplicateTurns(t *te
 		t.Fatalf("append marker: %v", err)
 	}
 	dotReply, err := eng1.segDocs.AppendSegmentMessage(node, model.HistoryMessage{
-		Speaker:   model.SpeakerDot,
-		Text:      "confirmed-reply-before-crash",
-		SegmentID: segID,
+		Speaker:       model.SpeakerDot,
+		Text:          "confirmed-reply-before-crash",
+		SegmentID:     segID,
+		ResultSummary: waitWakeupConfirmTag(claimed.WakeupID),
 	})
 	if err != nil {
 		t.Fatalf("append dot reply: %v", err)
@@ -1714,4 +1715,313 @@ func TestP303_CancelTaskManaged_CancelsBoundWaitTickets(t *testing.T) {
 		t.Fatalf("cancelled task's wait ticket must never trigger a resume turn")
 	}
 	assertP303NoSlotLeaks(t, eng)
+}
+
+// =============================================================================
+// 9. Gemini App Review Regressions (PR #78 round 1: 3 blocking + 1 non-blocking)
+// =============================================================================
+
+func TestP303_ReviewRegressions_GeminiApp(t *testing.T) {
+	t.Run("EarlyReceiptDedupIncludesFields", func(t *testing.T) {
+		base := t.TempDir()
+		clock := newP303Clock(time.Date(2026, 12, 20, 18, 0, 0, 0, time.UTC))
+		spec := newP303DriverSpec(true, true)
+		eng := startP303Engine(t, filepath.Join(base, "data"), filepath.Join(base, "ws-main"), spec, clock, DefaultConcurrencyConfig())
+		defer eng.Close()
+
+		del := delegateP303Task(t, eng, filepath.Join(base, "ws-fields"), "task-fields-early", "Early Fields Waiter")
+
+		// Two early receipts WITHOUT ReceiptID, identical except for Fields!
+		d1, err := eng.DeliverWaitResult(context.Background(), model.WaitResultDelivery{
+			TargetKind:    model.WaitTargetExternalCheck,
+			TargetRef:     "ci/fields-check",
+			TargetVersion: "v1",
+			Status:        "update",
+			Fields:        map[string]string{"ci": "pending"},
+		})
+		if err != nil || !d1.BufferedEarly || d1.Duplicate {
+			t.Fatalf("early #1 expected buffered non-dup, got %+v err=%v", d1, err)
+		}
+		d2, err := eng.DeliverWaitResult(context.Background(), model.WaitResultDelivery{
+			TargetKind:    model.WaitTargetExternalCheck,
+			TargetRef:     "ci/fields-check",
+			TargetVersion: "v1",
+			Status:        "update",
+			Fields:        map[string]string{"ci": "green"},
+		})
+		if err != nil || !d2.BufferedEarly || d2.Duplicate {
+			t.Fatalf("early #2 with different Fields must NOT be dropped as duplicate, got %+v err=%v", d2, err)
+		}
+
+		// Register wait ticket requiring Fields["ci"] == "green" -> must pair & wake ONCE!
+		reg, err := eng.RegisterAndYieldWait(context.Background(), model.WaitTicketRegisterRequest{
+			TaskID:                del.Task.ID,
+			SegmentID:             del.Segment.SegmentID,
+			TargetKind:            model.WaitTargetExternalCheck,
+			TargetRef:             "ci/fields-check",
+			ExpectedTargetVersion: "v1",
+			DeadlineAt:            clock.Now().Add(10 * time.Minute),
+			Condition: model.WaitWakeupCondition{
+				ExpectedStatus: "update",
+				RequiredFields: map[string]string{"ci": "green"},
+			},
+			ResumePromptTemplate: "FIELDS_EARLY_RESUME",
+		}, nil)
+		if err != nil || !reg.PairedEarlyReceipt || !reg.TriggeredWakeup || reg.Ticket.Status != model.WaitTicketStatusFulfilled {
+			t.Fatalf("expected early receipt with ci=green to pair and trigger wakeup, got %+v err=%v", reg, err)
+		}
+
+		done, err := eng.AwaitWaitTicketResume(context.Background(), reg.Ticket.TicketID)
+		if err != nil || done.ResumeStatus != model.WaitResumeCompleted || done.ResumeTurnCount != 1 {
+			t.Fatalf("expected 1 completed resume turn, got %+v err=%v", done, err)
+		}
+		if spec.countContaining("FIELDS_EARLY_RESUME") != 1 {
+			t.Fatalf("expected exactly 1 resume prompt, got %d", spec.countContaining("FIELDS_EARLY_RESUME"))
+		}
+		assertP303NoSlotLeaks(t, eng)
+	})
+
+	t.Run("ReYieldDuringResumeMarksOldTicketCompletedNoDuplicateOnRestart", func(t *testing.T) {
+		base := t.TempDir()
+		dataDir := filepath.Join(base, "data")
+		wsMain := filepath.Join(base, "ws-main")
+		clock := newP303Clock(time.Date(2026, 12, 20, 18, 10, 0, 0, time.UTC))
+
+		spec1 := newP303DriverSpec(true, true)
+		concCfg := DefaultConcurrencyConfig()
+		concCfg.MaxBackgroundActiveTurns = 1
+		eng1 := startP303Engine(t, dataDir, wsMain, spec1, clock, concCfg)
+
+		del := delegateP303Task(t, eng1, filepath.Join(base, "ws-reyield"), "task-reyield", "Chained Waiter")
+		segID := del.Segment.SegmentID
+
+		var ticket2ID string
+		spec1.setAction("CHAIN_RESUME_STEP1", p303PromptAction{
+			onPromptFn: func(ctx context.Context, sessionID, text string) error {
+				reg2, rErr := eng1.RegisterAndYieldWait(ctx, model.WaitTicketRegisterRequest{
+					TaskID:                del.Task.ID,
+					SegmentID:             segID,
+					TargetKind:            model.WaitTargetExternalCheck,
+					TargetRef:             "step-2-check",
+					ExpectedTargetVersion: "v2",
+					DeadlineAt:            clock.Now().Add(30 * time.Minute),
+					ResumePromptTemplate:  "CHAIN_RESUME_STEP2",
+				}, nil)
+				if rErr != nil {
+					return rErr
+				}
+				ticket2ID = reg2.Ticket.TicketID
+				return ErrTurnYielded
+			},
+		})
+
+		reg1, err := eng1.RegisterAndYieldWait(context.Background(), model.WaitTicketRegisterRequest{
+			TaskID:                del.Task.ID,
+			SegmentID:             segID,
+			TargetKind:            model.WaitTargetExternalCheck,
+			TargetRef:             "step-1-check",
+			ExpectedTargetVersion: "v1",
+			DeadlineAt:            clock.Now().Add(30 * time.Minute),
+			ResumePromptTemplate:  "CHAIN_RESUME_STEP1",
+		}, nil)
+		if err != nil {
+			t.Fatalf("reg1: %v", err)
+		}
+
+		// Deliver step-1 result -> resumed turn registers ticket2 and yields via ErrTurnYielded!
+		if _, err := eng1.DeliverWaitResult(context.Background(), model.WaitResultDelivery{
+			TicketID:      reg1.Ticket.TicketID,
+			TargetVersion: "v1",
+			Status:        "passed",
+		}); err != nil {
+			t.Fatalf("deliver step-1: %v", err)
+		}
+
+		done1, err := eng1.AwaitWaitTicketResume(context.Background(), reg1.Ticket.TicketID)
+		if err != nil {
+			t.Fatalf("AwaitWaitTicketResume(1): %v", err)
+		}
+		if done1.ResumeStatus != model.WaitResumeCompleted || done1.ResumeTurnCount != 1 {
+			t.Fatalf("old ticket 1 must be marked completed after re-yield, got %+v", done1)
+		}
+		if ticket2ID == "" {
+			t.Fatal("expected ticket 2 registered during ticket 1's resumed turn")
+		}
+		// Ensure ticket 1 completion did NOT clear ticket 2's WaitingReason!
+		taskState, _, _ := eng1.store.GetTask(del.Task.ID)
+		if taskState.Status != "blocked" || !strings.Contains(taskState.WaitingReason, ticket2ID) {
+			t.Fatalf("expected task still blocked on %s, got status=%q reason=%q", ticket2ID, taskState.Status, taskState.WaitingReason)
+		}
+		assertP303NoSlotLeaks(t, eng1)
+
+		// Restart Core: ticket 1 MUST NOT re-dispatch; ticket 2 stays armed and resumes ONCE when delivered!
+		if err := eng1.Close(); err != nil {
+			t.Fatalf("eng1.Close: %v", err)
+		}
+		spec2 := newP303DriverSpec(true, true)
+		eng2 := startP303Engine(t, dataDir, wsMain, spec2, clock, concCfg)
+		defer eng2.Close()
+
+		if spec2.countContaining("CHAIN_RESUME_STEP1") != 0 {
+			t.Fatalf("re-yielded old ticket 1 must NOT re-dispatch after restart, got %d prompts", spec2.countContaining("CHAIN_RESUME_STEP1"))
+		}
+		t2, ok, _ := eng2.GetWaitTicket(ticket2ID)
+		if !ok || t2.Status != model.WaitTicketStatusArmed {
+			t.Fatalf("expected ticket 2 armed after restart, got ok=%v status=%s", ok, t2.Status)
+		}
+		if _, err := eng2.DeliverWaitResult(context.Background(), model.WaitResultDelivery{
+			TicketID:      ticket2ID,
+			TargetVersion: "v2",
+			Status:        "passed",
+		}); err != nil {
+			t.Fatalf("deliver step-2: %v", err)
+		}
+		done2, err := eng2.AwaitWaitTicketResume(context.Background(), ticket2ID)
+		if err != nil || done2.ResumeStatus != model.WaitResumeCompleted || done2.ResumeTurnCount != 1 {
+			t.Fatalf("expected ticket 2 completed once after restart, got %+v err=%v", done2, err)
+		}
+		if spec2.countContaining("CHAIN_RESUME_STEP2") != 1 {
+			t.Fatalf("expected exactly 1 step-2 prompt, got %d", spec2.countContaining("CHAIN_RESUME_STEP2"))
+		}
+		assertP303NoSlotLeaks(t, eng2)
+	})
+
+	t.Run("DiskConfirmRequiresBoundWakeupID", func(t *testing.T) {
+		base := t.TempDir()
+		dataDir := filepath.Join(base, "data")
+		wsMain := filepath.Join(base, "ws-main")
+		clock := newP303Clock(time.Date(2026, 12, 20, 18, 20, 0, 0, time.UTC))
+
+		spec1 := newP303DriverSpec(true, true)
+		eng1 := startP303Engine(t, dataDir, wsMain, spec1, clock, DefaultConcurrencyConfig())
+
+		del := delegateP303Task(t, eng1, filepath.Join(base, "ws-bound"), "task-bound-wakeup", "Bound Wakeup Confirm")
+		segID := del.Segment.SegmentID
+
+		eng1.SetWaitTicketAutoResume(false)
+		reg, err := eng1.RegisterAndYieldWait(context.Background(), model.WaitTicketRegisterRequest{
+			TaskID:                del.Task.ID,
+			SegmentID:             segID,
+			TargetKind:            model.WaitTargetExternalCheck,
+			TargetRef:             "bound-wakeup-target",
+			ExpectedTargetVersion: "v1",
+			DeadlineAt:            clock.Now().Add(30 * time.Minute),
+			ResumePromptTemplate:  "BOUND_WAKEUP_MUST_RUN",
+		}, nil)
+		if err != nil {
+			t.Fatalf("reg: %v", err)
+		}
+		dResp, err := eng1.DeliverWaitResult(context.Background(), model.WaitResultDelivery{
+			TicketID:      reg.Ticket.TicketID,
+			TargetVersion: "v1",
+			Status:        "passed",
+		})
+		if err != nil || !dResp.TriggeredWakeup {
+			t.Fatalf("deliver: %+v err=%v", dResp, err)
+		}
+
+		// Write the system wakeup marker (simulating a transient failure before Dot reply)
+		// followed by an UNRELATED SpeakerDot message (missing wait_wakeup=<wakeupID>)!
+		node, _, err := eng1.store.ResolveSegmentOrRef(segID)
+		if err != nil {
+			t.Fatalf("ResolveSegmentOrRef: %v", err)
+		}
+		if _, err := eng1.segDocs.AppendSegmentMessage(node, model.HistoryMessage{
+			Speaker:   model.SpeakerSystem,
+			Text:      waitWakeupMarker(dResp.Ticket.WakeupID) + " transient attempt",
+			SegmentID: segID,
+		}); err != nil {
+			t.Fatalf("append system marker: %v", err)
+		}
+		if _, err := eng1.segDocs.AppendSegmentMessage(node, model.HistoryMessage{
+			Speaker:       model.SpeakerDot,
+			Text:          "unrelated dot message from another turn",
+			SegmentID:     segID,
+			ResultSummary: "tools: other_tool",
+		}); err != nil {
+			t.Fatalf("append unrelated dot message: %v", err)
+		}
+
+		if err := eng1.Close(); err != nil {
+			t.Fatalf("eng1.Close: %v", err)
+		}
+
+		// Restart Core: the unrelated SpeakerDot message MUST NOT falsely confirm
+		// this wakeup — Core must execute the resume turn ONCE and tag its real Dot reply!
+		spec2 := newP303DriverSpec(true, true)
+		entered := spec2.setAction("BOUND_WAKEUP_MUST_RUN", p303PromptAction{replyText: "real-bound-wakeup-reply"})
+		eng2 := startP303Engine(t, dataDir, wsMain, spec2, clock, DefaultConcurrencyConfig())
+		defer eng2.Close()
+
+		select {
+		case <-entered:
+		case <-time.After(5 * time.Second):
+			t.Fatal("unrelated SpeakerDot message falsely skipped wakeup resume on restart!")
+		}
+		done, err := eng2.AwaitWaitTicketResume(context.Background(), reg.Ticket.TicketID)
+		if err != nil || done.ResumeStatus != model.WaitResumeCompleted || done.ResumeTurnCount != 1 {
+			t.Fatalf("expected bound wakeup resumed once, got %+v err=%v", done, err)
+		}
+		// Verify the confirmed reply written by ExecuteSegmentTurn carries the exact wakeup tag!
+		if confirmed, msgID := eng2.hasConfirmedWaitWakeupOnDisk(done); !confirmed || msgID != done.ResumeMsgID {
+			t.Fatalf("expected disk confirmation bound to exact msgID=%s, got confirmed=%v msgID=%s", done.ResumeMsgID, confirmed, msgID)
+		}
+		assertP303NoSlotLeaks(t, eng2)
+	})
+
+	t.Run("PendingArmPromotionSyncsCheckpointAndCancelClearsSegmentWaitingReason", func(t *testing.T) {
+		base := t.TempDir()
+		dataDir := filepath.Join(base, "data")
+		wsMain := filepath.Join(base, "ws-main")
+		clock := newP303Clock(time.Date(2026, 12, 20, 18, 30, 0, 0, time.UTC))
+
+		spec1 := newP303DriverSpec(true, true)
+		eng1 := startP303Engine(t, dataDir, wsMain, spec1, clock, DefaultConcurrencyConfig())
+		del := delegateP303Task(t, eng1, filepath.Join(base, "ws-sync"), "task-sync-wait", "Sync Waiter")
+		segID := del.Segment.SegmentID
+
+		prep, err := eng1.PrepareWaitTicket(model.WaitTicketRegisterRequest{
+			TaskID:                del.Task.ID,
+			SegmentID:             segID,
+			TargetKind:            model.WaitTargetExternalCheck,
+			TargetRef:             "sync-check-1",
+			ExpectedTargetVersion: "v1",
+			DeadlineAt:            clock.Now().Add(30 * time.Minute),
+			ResponsibilityNote:    "sync waiting reason check",
+		})
+		if err != nil {
+			t.Fatalf("PrepareWaitTicket: %v", err)
+		}
+		if err := eng1.Close(); err != nil {
+			t.Fatalf("eng1.Close: %v", err)
+		}
+
+		// Restart -> pending_arm promotes to armed AND syncs SegmentNode + ManagedTask WaitingReason!
+		spec2 := newP303DriverSpec(true, true)
+		eng2 := startP303Engine(t, dataDir, wsMain, spec2, clock, DefaultConcurrencyConfig())
+		defer eng2.Close()
+
+		segAfterPromo, ok, _ := eng2.store.GetSegmentNode(segID)
+		if !ok || !strings.Contains(segAfterPromo.WaitingReason, prep.TicketID) || segAfterPromo.Checkpoint == nil {
+			t.Fatalf("expected SegmentNode WaitingReason & Checkpoint synced on pending_arm promotion, got %+v", segAfterPromo)
+		}
+		taskAfterPromo, ok, _ := eng2.store.GetTask(del.Task.ID)
+		if !ok || taskAfterPromo.Status != "blocked" || !strings.Contains(taskAfterPromo.WaitingReason, prep.TicketID) {
+			t.Fatalf("expected ManagedTask blocked with ticket WaitingReason on promotion, got %+v", taskAfterPromo)
+		}
+
+		// CancelWaitTicket -> clears BOTH ManagedTask.WaitingReason AND SegmentNode.WaitingReason!
+		if _, err := eng2.CancelWaitTicket(prep.TicketID, "owner_cancel"); err != nil {
+			t.Fatalf("CancelWaitTicket: %v", err)
+		}
+		segAfterCancel, _, _ := eng2.store.GetSegmentNode(segID)
+		if segAfterCancel.WaitingReason != "" {
+			t.Fatalf("expected SegmentNode.WaitingReason cleared on CancelWaitTicket, got %q", segAfterCancel.WaitingReason)
+		}
+		taskAfterCancel, _, _ := eng2.store.GetTask(del.Task.ID)
+		if taskAfterCancel.WaitingReason != "" {
+			t.Fatalf("expected ManagedTask.WaitingReason cleared on CancelWaitTicket, got %q", taskAfterCancel.WaitingReason)
+		}
+		assertP303NoSlotLeaks(t, eng2)
+	})
 }
