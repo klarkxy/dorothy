@@ -1641,7 +1641,11 @@ func (e *Engine) DelegateTaskWithIsolatedWorkCopy(
 	e.syncAuthAttemptSeqFromStore()
 	forkRes, fErr := e.ForkSegmentLossless(ctx, caller, forkReq)
 	if fErr != nil {
-		waitCode, waitReason := e.classifyDelegationLaunchError(targetHarness, fErr)
+		waitCode, waitReason, isWaitable := e.classifyDelegationLaunchError(targetHarness, fErr)
+		if !isWaitable {
+			rollbackWorkCopy()
+			return DelegateWithWorkCopyResult{}, fErr
+		}
 		return recordWaiting(waitCode, waitReason)
 	}
 

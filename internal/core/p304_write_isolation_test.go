@@ -2,6 +2,7 @@ package core
 
 import (
 	"context"
+	"net/http"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -1199,5 +1200,56 @@ func TestP304_ReviewRegressions_StartupReconcileAndSpaceFilename(t *testing.T) {
 	reports, recErr := eng2.ReconcileWorkCopyLeasesOnStartup(ctx, func(pid int) bool { return false })
 	if recErr != nil || len(reports) != 1 || !reports[0].ExecutorProcessMissing || reports[0].Status != model.WorktreeLeaseNeedsVerification {
 		t.Fatalf("expected startup reconciliation to mark dead PID lease needs_verification, got err=%v reports=%+v", recErr, reports)
+	}
+}
+
+// TestP304_DelegateWithWorkCopy_NonWaitableLaunchErrorPropagatesAndRollsBack verifies that
+// non-waitable fork errors (e.g. 409 active_fork_cannot_replace_main) returned by
+// ForkSegmentLossless are propagated directly by DelegateTaskWithIsolatedWorkCopy rather than
+// swallowed into Waiting: true, roll back the provisional work copy lease/worktree, and never
+// poison harness availability.
+func TestP304_DelegateWithWorkCopy_NonWaitableLaunchErrorPropagatesAndRollsBack(t *testing.T) {
+	ctx := context.Background()
+	repoDir, _ := initP304TempGitRepo(t, map[string]string{
+		"main.go": "package main\n",
+	})
+	spec := &p301MockDriverSpec{
+		canFork:          true,
+		loginFingerprint: "fp-p304-nonwaitable",
+	}
+	eng := startP304TestEngine(t, "", spec)
+	masterCaller := model.CallerIdentity{Kind: model.CallerOwnerClient, ID: "cli-master"}
+
+	res, execErr := eng.DelegateTaskWithIsolatedWorkCopy(ctx, masterCaller, DelegateWithWorkCopyRequest{
+		Delegation: TaskDelegationRequest{
+			Title:        "Reject main branch ref replacement",
+			BranchRef:    "main",
+			WorkspaceDir: repoDir,
+			Harness:      model.HarnessClaude,
+			Model:        "claude-sonnet-4",
+		},
+	})
+	if execErr == nil || execErr.Status != http.StatusConflict || execErr.Code != "active_fork_cannot_replace_main" {
+		t.Fatalf("expected 409 active_fork_cannot_replace_main error directly, got res=%+v err=%+v", res, execErr)
+	}
+	if res.Delegation.Waiting || res.Delegation.Delegated {
+		t.Fatalf("non-waitable launch error must not return waiting or delegated result, got %+v", res.Delegation)
+	}
+	if avail, reason, ok := eng.GetHarnessAvailability(string(model.HarnessClaude)); ok && avail != model.AvailabilityAvailable {
+		t.Fatalf("non-waitable launch error must not poison harness availability, got avail=%q reason=%q", avail, reason)
+	}
+	leases, lErr := eng.ListWorkCopyLeases("", "")
+	if lErr != nil {
+		t.Fatalf("ListWorkCopyLeases: %v", lErr)
+	}
+	for _, lease := range leases {
+		if lease.Status == model.WorktreeLeaseActive {
+			t.Fatalf("expected provisional work copy lease to be rolled back, found active lease: %+v", lease)
+		}
+		if lease.WorkCopyPath != "" && lease.WorkCopyPath != lease.SourceRootPath {
+			if _, statErr := os.Stat(lease.WorkCopyPath); !os.IsNotExist(statErr) {
+				t.Fatalf("expected provisional isolated worktree %q to be cleaned up, statErr=%v", lease.WorkCopyPath, statErr)
+			}
+		}
 	}
 }
