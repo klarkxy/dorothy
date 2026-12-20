@@ -2461,3 +2461,440 @@ func TestP215_ReviewFix_BuildSystemAppProjectionCompletenessAndNonBlockingFixes(
 		t.Fatalf("expected recovery secret audit entry with app_id=recovery & source=native_recovery, got %+v", audit)
 	}
 }
+
+type p215CountingGrantBridge struct {
+	CoreBridge
+	mu      sync.Mutex
+	issued  int
+	revoked int
+}
+
+func (c *p215CountingGrantBridge) InvokeAction(ctx context.Context, caller model.CallerIdentity, req model.ActionInvokeRequest) (model.ActionInvokeResponse, error) {
+	return c.CoreBridge.(ActionBridge).InvokeAction(ctx, caller, req)
+}
+
+func (c *p215CountingGrantBridge) IssueSystemViewGrant(viewID, workspace string, allowedActions []model.ActionName, allowedObjects []string) (model.CallerIdentity, string, error) {
+	ident, tok, err := c.CoreBridge.(SystemViewGrantBridge).IssueSystemViewGrant(viewID, workspace, allowedActions, allowedObjects)
+	if err == nil {
+		c.mu.Lock()
+		c.issued++
+		c.mu.Unlock()
+	}
+	return ident, tok, err
+}
+
+func (c *p215CountingGrantBridge) RevokeSystemViewGrant(token string) {
+	if strings.TrimSpace(token) != "" {
+		c.mu.Lock()
+		c.revoked++
+		c.mu.Unlock()
+	}
+	c.CoreBridge.(SystemViewGrantBridge).RevokeSystemViewGrant(token)
+}
+
+// Margo inline review fixes:
+// 1. Stale remote view grant auto-reissued across Core restart + InspectRecoveryStatus CoreReachable=false when disconnected
+// 2. Crash-recovery RefreshSideApp embeds live non-empty ChannelToken in rendered HTML
+// 3. RefreshOpenSystemViews invokes in-place Eval DOM patch preserving focus/draft/scroll
+// 4. Non-config mutations (cognition.update) do NOT poison config echo-dedup version tracking
+// 5. ResumeReflexRule authorizes "reflex.resume" directly without requiring "reflex.enable"
+// 6. Concurrent ensureViewGrant never leaks unrevoked Core grants
+// 7. Interactive HTML script covers per-kind feedback, conditional secret clear, and allow-empty fields
+func TestP215_MargoFixes_RestartGrantRecoveryCrashTokenEvalPatchEchoFilterAndReflexResume(t *testing.T) {
+	// 1. Remote Core restart stale-grant recovery + disconnected CoreReachable=false.
+	t.Run("RemoteCoreRestartGrantReissueAndDisconnectedRecoveryStatus", func(t *testing.T) {
+		dataDir := t.TempDir()
+		ownerTok := strings.Repeat("b", 64)
+		eng1, _, err := core.StartLocal(context.Background(), core.LocalOptions{
+			DataDir:    dataDir,
+			Standalone: true,
+			OwnerToken: ownerTok,
+		})
+		if err != nil {
+			t.Fatalf("StartLocal eng1: %v", err)
+		}
+
+		rb, err := NewRemoteBridge(context.Background(), RemoteBridgeOptions{
+			Addr:              eng1.IPCInfo().Addr,
+			Token:             ownerTok,
+			Kind:              model.ClientKindDesktop,
+			ReconnectInterval: 30 * time.Millisecond,
+		})
+		if err != nil {
+			_ = eng1.Close()
+			t.Fatalf("NewRemoteBridge: %v", err)
+		}
+		defer func() { _ = rb.Close() }()
+
+		st := NewState(rb)
+		st.SetWebViewBackend(NewFakeWebViewBackend())
+		defer st.Shutdown()
+
+		if _, err := st.OpenSystemApp(SystemAppSettingsID); err != nil {
+			_ = eng1.Close()
+			t.Fatalf("OpenSystemApp settings: %v", err)
+		}
+		bSet, _ := st.Sidebar().BindingFor(SystemAppSettingsID)
+		fs16 := 16
+		res1, err := st.SystemApps().InvokeSystemAction(context.Background(), systemReqFromBinding(
+			bSet, model.ActionConfigSet, "", model.ConfigSetRequest{FontSize: &fs16},
+		))
+		if err != nil || !res1.Allowed {
+			_ = eng1.Close()
+			t.Fatalf("initial remote config.set failed: res=%+v err=%v", res1, err)
+		}
+
+		// Stop Core #1 -> verify InspectRecoveryStatus reports CoreReachable=false while disconnected.
+		if err := eng1.Close(); err != nil {
+			t.Fatalf("close eng1: %v", err)
+		}
+		deadlineOff := time.Now().Add(2 * time.Second)
+		for time.Now().Before(deadlineOff) && rb.Connected() {
+			time.Sleep(15 * time.Millisecond)
+		}
+		if rb.Connected() {
+			t.Fatal("expected RemoteBridge disconnected after Core #1 stopped")
+		}
+		recOff := st.SystemApps().InspectRecoveryStatus(context.Background())
+		if recOff.CoreReachable {
+			t.Fatal("expected InspectRecoveryStatus.CoreReachable=false when RemoteBridge is disconnected")
+		}
+
+		// Start Core #2 in same dataDir (new InstanceID, fresh AuthRegistry) with same ownerToken.
+		eng2, _, err := core.StartLocal(context.Background(), core.LocalOptions{
+			DataDir:    dataDir,
+			Standalone: true,
+			OwnerToken: ownerTok,
+		})
+		if err != nil {
+			t.Fatalf("StartLocal eng2: %v", err)
+		}
+		defer func() { _ = eng2.Close() }()
+
+		// Update RemoteBridge endpoint to Core #2 with ownerToken (simulating restart rediscovery).
+		rb.mu.Lock()
+		rb.addr = strings.TrimRight(eng2.IPCInfo().Addr, "/")
+		rb.token = ownerTok
+		rb.mu.Unlock()
+		deadlineOn := time.Now().Add(3 * time.Second)
+		for time.Now().Before(deadlineOn) && !rb.Connected() {
+			time.Sleep(20 * time.Millisecond)
+		}
+		if !rb.Connected() {
+			t.Fatal("expected RemoteBridge reconnected to Core #2")
+		}
+
+		// Invoke config.set from the SAME live settings view binding without manual refresh ->
+		// stale view grant MUST auto-reissue on Core #2 and succeed!
+		fs17 := 17
+		res2, err := st.SystemApps().InvokeSystemAction(context.Background(), systemReqFromBinding(
+			bSet, model.ActionConfigSet, "", model.ConfigSetRequest{FontSize: &fs17},
+		))
+		if err != nil || !res2.Allowed || eng2.Snapshot().Config.FontSize != 17 {
+			t.Fatalf("expected post-restart auto-reissued view grant to succeed, got res=%+v err=%v cfg=%+v", res2, err, eng2.Snapshot().Config)
+		}
+	})
+
+	// 2. Crash-recovery RefreshSideApp embeds live non-empty ChannelToken in rendered HTML.
+	t.Run("CrashRecoveryEmbedsFreshChannelToken", func(t *testing.T) {
+		eng := newP215Engine(t, true, nil)
+		st := NewState(eng)
+		fakeWV := NewFakeWebViewBackend()
+		st.SetWebViewBackend(fakeWV)
+		defer st.Shutdown()
+
+		if _, err := st.OpenSystemApp(SystemAppSettingsID); err != nil {
+			t.Fatalf("OpenSystemApp: %v", err)
+		}
+		inst1 := fakeWV.Instances()[0]
+		inst1.SimulateRenderCrash("renderer_oom")
+
+		bRevoked, ok := st.Sidebar().BindingFor(SystemAppSettingsID)
+		if !ok || !bRevoked.Revoked || bRevoked.ChannelToken != "" {
+			t.Fatalf("expected revoked empty token after crash, got %+v", bRevoked)
+		}
+
+		if _, err := st.RefreshSideApp(SystemAppSettingsID); err != nil {
+			t.Fatalf("RefreshSideApp after crash: %v", err)
+		}
+		bRec, ok := st.Sidebar().BindingFor(SystemAppSettingsID)
+		if !ok || bRec.Revoked || bRec.ChannelToken == "" {
+			t.Fatalf("expected recovered live binding with non-empty token, got %+v", bRec)
+		}
+		instances := fakeWV.Instances()
+		recInst := instances[len(instances)-1]
+		htmlDoc := recInst.HTML()
+		if !strings.Contains(htmlDoc, bRec.ChannelToken) {
+			t.Fatalf("recovered HTML does not contain freshly minted live ChannelToken %q", bRec.ChannelToken)
+		}
+		// Immediately invoking via SimulateMessage with the recovered binding succeeds!
+		msgRaw, _ := json.Marshal(SystemWebViewMessage{
+			Kind:         "action",
+			ViewID:       bRec.ViewID,
+			NavEpoch:     bRec.NavEpoch,
+			Origin:       bRec.Origin,
+			ChannelToken: bRec.ChannelToken,
+			Action:       model.ActionConfigGet,
+		})
+		replyRaw, err := recInst.SimulateMessage(string(msgRaw))
+		if err != nil {
+			t.Fatalf("SimulateMessage on recovered view failed: %v", err)
+		}
+		var rep SystemWebViewReply
+		_ = json.Unmarshal([]byte(replyRaw), &rep)
+		if !rep.OK {
+			t.Fatalf("expected recovered view dispatch OK, got %+v", rep)
+		}
+	})
+
+	// 3. RefreshOpenSystemViews uses non-destructive Eval in-place DOM patch when supported.
+	t.Run("LiveRefreshUsesInPlaceEvalPatchPreservingDraftAndScroll", func(t *testing.T) {
+		eng := newP215Engine(t, false, &p215CountingACPFactory{})
+		st := NewState(eng)
+		fakeWV := NewFakeWebViewBackend()
+		st.SetWebViewBackend(fakeWV)
+		defer st.Shutdown()
+
+		if _, err := st.OpenSystemApp(SystemAppSettingsID); err != nil {
+			t.Fatalf("OpenSystemApp: %v", err)
+		}
+		if err := st.SystemApps().RecordLocalEdit(SystemAppSettingsID, "未保存称呼草稿", 140); err != nil {
+			t.Fatalf("RecordLocalEdit: %v", err)
+		}
+		inst := fakeWV.Instances()[0]
+		initialHTML := inst.HTML()
+		inst.SetEvalHandler(func(script string) (any, error) {
+			return true, nil
+		})
+
+		evCh, unsub := eng.Subscribe()
+		defer unsub()
+		for len(evCh) > 0 {
+			<-evCh
+		}
+
+		fs18 := 18
+		rawPatch, _ := json.Marshal(model.ConfigSetRequest{FontSize: &fs18})
+		if _, err := eng.InvokeAction(context.Background(), model.CallerIdentity{Kind: model.CallerOwnerClient, ID: "cli"}, model.ActionInvokeRequest{
+			Action: model.ActionConfigSet,
+			Params: rawPatch,
+		}); err != nil {
+			t.Fatalf("external config.set: %v", err)
+		}
+		timer := time.NewTimer(2 * time.Second)
+		defer timer.Stop()
+		for {
+			select {
+			case ev := <-evCh:
+				st.ApplyEvent(ev)
+				if ev.Kind == model.EventConfigChanged {
+					goto checkedEval
+				}
+			case <-timer.C:
+				t.Fatal("timed out waiting for EventConfigChanged")
+			}
+		}
+	checkedEval:
+		evals := inst.EvalHistory()
+		if len(evals) == 0 || !strings.Contains(evals[len(evals)-1], "__dorothySystemApplyUpdate") {
+			t.Fatalf("expected in-place __dorothySystemApplyUpdate Eval call, got %v", evals)
+		}
+		if !strings.Contains(evals[len(evals)-1], "未保存称呼草稿") {
+			t.Fatalf("expected preserved local_draft embedded in Eval boot payload, got %s", evals[len(evals)-1])
+		}
+		if inst.HTML() != initialHTML {
+			t.Fatal("expected non-destructive Eval patch to avoid full LoadHTML teardown when Eval returned true")
+		}
+	})
+
+	// 4. Non-config mutations (cognition.update) MUST NOT poison config echo-dedup version tracking.
+	t.Run("NonConfigVersionsDoNotPoisonConfigEchoDedup", func(t *testing.T) {
+		eng := newP215Engine(t, false, &p215CountingACPFactory{})
+		st := NewState(eng)
+		st.SetWebViewBackend(NewFakeWebViewBackend())
+		defer st.Shutdown()
+
+		if _, err := st.OpenSystemApp(SystemAppSettingsID); err != nil {
+			t.Fatalf("OpenSystemApp settings: %v", err)
+		}
+		if _, err := st.OpenSystemApp(SystemAppMemoryID); err != nil {
+			t.Fatalf("OpenSystemApp memory: %v", err)
+		}
+		bMem, _ := st.Sidebar().BindingFor(SystemAppMemoryID)
+
+		addRes, err := st.SystemApps().InvokeSystemAction(context.Background(), systemReqFromBinding(
+			bMem, model.ActionCognitionAdd, "", model.CognitionAddRequest{Text: "初版认知"},
+		))
+		if err != nil {
+			t.Fatalf("cognition.add: %v", err)
+		}
+		var cog model.Cognition
+		rawC, _ := json.Marshal(addRes.Data)
+		_ = json.Unmarshal(rawC, &cog)
+		for i := 1; i <= 3; i++ {
+			if _, err := st.SystemApps().InvokeSystemAction(context.Background(), systemReqFromBinding(
+				bMem, model.ActionCognitionUpdate, cog.ID, model.CognitionUpdateRequest{Text: fmt.Sprintf("修订认知 %d", i)},
+			)); err != nil {
+				t.Fatalf("cognition.update %d: %v", i, err)
+			}
+		}
+
+		// Now mutate config externally (config version becomes 2, which is <= cognition version 4!).
+		evCh, unsub := eng.Subscribe()
+		defer unsub()
+		for len(evCh) > 0 {
+			<-evCh
+		}
+		fs17 := 17
+		rawCfg, _ := json.Marshal(model.ConfigSetRequest{FontSize: &fs17})
+		if _, err := eng.InvokeAction(context.Background(), model.CallerIdentity{Kind: model.CallerOwnerClient, ID: "cli-owner"}, model.ActionInvokeRequest{
+			Action: model.ActionConfigSet,
+			Params: rawCfg,
+		}); err != nil {
+			t.Fatalf("external config.set: %v", err)
+		}
+		timer := time.NewTimer(2 * time.Second)
+		defer timer.Stop()
+		for {
+			select {
+			case ev := <-evCh:
+				if ev.Kind == model.EventConfigChanged {
+					out := st.SystemApps().HandleCoreEvent(ev)
+					if out.EchoSkipped {
+						t.Fatalf("cognition version updates poisoned config echo-dedup! event=%+v out=%+v", ev.ConfigChange, out)
+					}
+					if len(out.ViewsRefreshed) == 0 || out.ViewsRefreshed[0] != SystemAppSettingsID {
+						t.Fatalf("expected system-settings refreshed on external config change, got %+v", out)
+					}
+					return
+				}
+			case <-timer.C:
+				t.Fatal("timed out waiting for EventConfigChanged")
+			}
+		}
+	})
+
+	// 5. ResumeReflexRule authorizes "reflex.resume" directly without requiring "reflex.enable".
+	t.Run("ResumeReflexRuleAcceptsResumeOnlyViewGrant", func(t *testing.T) {
+		eng := newP215Engine(t, true, nil)
+		owner := model.CallerIdentity{Kind: model.CallerOwnerClient, ID: "owner"}
+		grantRaw, _ := json.Marshal(model.ReflexGrantCreateRequest{
+			Basis:          "owner grant for resume check",
+			AllowedActions: []model.ActionName{model.ActionTaskList},
+		})
+		gResp, execErr := eng.ExecuteAction(context.Background(), owner, model.ActionInvokeRequest{
+			Action: model.ActionReflexGrantManage,
+			Params: grantRaw,
+		})
+		if execErr != nil {
+			t.Fatalf("create grant: %v", execErr)
+		}
+		var grant model.ReflexAuthGrant
+		rawG, _ := json.Marshal(gResp.Data)
+		_ = json.Unmarshal(rawG, &grant)
+
+		saveRaw, _ := json.Marshal(model.ReflexRuleCreateRequest{
+			Name:    "resume-only-check",
+			GrantID: grant.ID,
+			Trigger: model.ReflexTriggerSpec{Kind: model.ReflexTriggerSchedule, CronExpr: "0 8 * * *", Timezone: "UTC"},
+			Scope:   model.ReflexScopeSpec{AllowedActions: []model.ActionName{model.ActionTaskList}},
+			Plan:    model.TemporaryReflexRequest{Mode: model.ReflexModeBatch, Steps: []model.ReflexStep{{ID: "s1", Action: model.ActionTaskList}}},
+		})
+		rResp, execErr := eng.ExecuteAction(context.Background(), owner, model.ActionInvokeRequest{
+			Action: model.ActionReflexSave,
+			Params: saveRaw,
+		})
+		if execErr != nil {
+			t.Fatalf("save rule: %v", execErr)
+		}
+		var rule model.ReflexRule
+		rawR, _ := json.Marshal(rResp.Data)
+		_ = json.Unmarshal(rawR, &rule)
+
+		enRaw, _ := json.Marshal(model.ReflexRuleEnableRequest{GrantID: grant.ID})
+		if _, execErr := eng.ExecuteAction(context.Background(), owner, model.ActionInvokeRequest{Action: model.ActionReflexEnable, TargetID: rule.ID, Params: enRaw}); execErr != nil {
+			t.Fatalf("enable rule: %v", execErr)
+		}
+		if _, execErr := eng.ExecuteAction(context.Background(), owner, model.ActionInvokeRequest{Action: model.ActionReflexPause, TargetID: rule.ID}); execErr != nil {
+			t.Fatalf("pause rule: %v", execErr)
+		}
+
+		// Issue a view grant with ONLY reflex.resume (NO reflex.enable!).
+		resumeOnlyGrant, err := eng.Auth().IssueViewGrant("system-schedule/v-resume-only", "", []model.ActionName{model.ActionReflexResume}, nil)
+		if err != nil {
+			t.Fatalf("IssueViewGrant: %v", err)
+		}
+		if _, execErr := eng.ExecuteAction(context.Background(), resumeOnlyGrant.Identity, model.ActionInvokeRequest{
+			Action:   model.ActionReflexResume,
+			TargetID: rule.ID,
+		}); execErr != nil {
+			t.Fatalf("expected resume-only view grant to succeed on reflex.resume, got %v", execErr)
+		}
+	})
+
+	// 6. Concurrent ensureViewGrant calls MUST NOT leak unrevoked Core tokens.
+	t.Run("ConcurrentEnsureViewGrantZeroTokenLeak", func(t *testing.T) {
+		eng := newP215Engine(t, false, nil)
+		countingBridge := &p215CountingGrantBridge{CoreBridge: eng}
+		st := NewState(countingBridge)
+		st.SetWebViewBackend(NewFakeWebViewBackend())
+		defer st.Shutdown()
+
+		if _, err := st.OpenSystemApp(SystemAppSettingsID); err != nil {
+			t.Fatalf("OpenSystemApp: %v", err)
+		}
+		bSet, _ := st.Sidebar().BindingFor(SystemAppSettingsID)
+
+		var wg sync.WaitGroup
+		errs := make(chan error, 8)
+		for i := 0; i < 8; i++ {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				_, err := st.SystemApps().InvokeSystemAction(context.Background(), systemReqFromBinding(
+					bSet, model.ActionConfigGet, "", nil,
+				))
+				if err != nil {
+					errs <- err
+				}
+			}()
+		}
+		wg.Wait()
+		close(errs)
+		for err := range errs {
+			t.Fatalf("concurrent InvokeSystemAction failed: %v", err)
+		}
+
+		countingBridge.mu.Lock()
+		liveWhileOpen := countingBridge.issued - countingBridge.revoked
+		countingBridge.mu.Unlock()
+		if liveWhileOpen != 1 {
+			t.Fatalf("expected exactly 1 live grant while view open (redundant concurrent grants revoked), got %d", liveWhileOpen)
+		}
+
+		st.Sidebar().CloseApp(SystemAppSettingsID)
+		countingBridge.mu.Lock()
+		liveAfterClose := countingBridge.issued - countingBridge.revoked
+		countingBridge.mu.Unlock()
+		if liveAfterClose != 0 {
+			t.Fatalf("expected 0 live grants after CloseApp, got %d", liveAfterClose)
+		}
+	})
+
+	// 7. Interactive HTML script includes per-kind feedback, conditional password clear, and allow-empty inputs.
+	t.Run("InteractiveHTMLFeedbackAndFormFixes", func(t *testing.T) {
+		htmlDoc := RenderSystemAppHTML(SystemAppSettingsID, SystemAppProjection{}, false)
+		for _, want := range []string{
+			"window.__dorothySystemApplyUpdate",
+			"renderReplyFeedback",
+			"原话核验通过",
+			"试跑完成",
+			"res && res.ok === true",
+			`data-doro-allow-empty="1"`,
+		} {
+			if !strings.Contains(htmlDoc, want) {
+				t.Fatalf("Settings interactive HTML missing %q", want)
+			}
+		}
+	})
+}

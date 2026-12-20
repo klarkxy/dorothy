@@ -460,11 +460,13 @@ type SystemAppMetrics struct {
 // and controls can authenticate back to SystemAppHost.HandleWebViewMessage.
 // It NEVER contains IPC endpoints, bearer tokens, or user credentials.
 type SystemViewBootstrap struct {
-	AppID        string `json:"app_id"`
-	ViewID       string `json:"view_id"`
-	NavEpoch     uint64 `json:"nav_epoch"`
-	Origin       string `json:"origin"`
-	ChannelToken string `json:"channel_token"`
+	AppID        string  `json:"app_id"`
+	ViewID       string  `json:"view_id"`
+	NavEpoch     uint64  `json:"nav_epoch"`
+	Origin       string  `json:"origin"`
+	ChannelToken string  `json:"channel_token"`
+	LocalDraft   string  `json:"local_draft,omitempty"`
+	ScrollY      float64 `json:"scroll_y,omitempty"`
 }
 
 // SystemWebViewMessage is the controlled JSON message envelope sent from a
@@ -752,16 +754,88 @@ func (h *SystemAppHost) ensureViewGrant(spec SystemAppSpec, binding ViewBinding)
 	if err != nil {
 		return model.CallerIdentity{}, err
 	}
+
+	// Verify the view is still live at the exact same epoch and handle concurrent
+	// grant issuance without leaking an unrevoked Core token.
+	liveBinding, stillExists := h.sidebar.BindingForViewID(binding.ViewID)
+	if !stillExists || liveBinding.Revoked || liveBinding.NavEpoch != binding.NavEpoch {
+		gb.RevokeSystemViewGrant(tok)
+		return model.CallerIdentity{}, ErrViewChannelRevoked
+	}
+
+	var toRevoke string
 	h.mu.Lock()
-	h.grants[binding.ViewID] = &activeViewGrant{
-		appID:    spec.AppID,
-		viewID:   binding.ViewID,
-		navEpoch: binding.NavEpoch,
-		identity: ident,
-		token:    tok,
+	if cur, exists := h.grants[binding.ViewID]; exists && cur != nil {
+		if cur.navEpoch == binding.NavEpoch && cur.appID == spec.AppID {
+			// Another concurrent goroutine already installed a grant for this epoch;
+			// reuse it and revoke our redundant token outside the lock.
+			ident = cur.identity
+			toRevoke = tok
+		} else {
+			toRevoke = cur.token
+			h.grants[binding.ViewID] = &activeViewGrant{
+				appID:    spec.AppID,
+				viewID:   binding.ViewID,
+				navEpoch: binding.NavEpoch,
+				identity: ident,
+				token:    tok,
+			}
+		}
+	} else {
+		h.grants[binding.ViewID] = &activeViewGrant{
+			appID:    spec.AppID,
+			viewID:   binding.ViewID,
+			navEpoch: binding.NavEpoch,
+			identity: ident,
+			token:    tok,
+		}
 	}
 	h.mu.Unlock()
+	if toRevoke != "" {
+		gb.RevokeSystemViewGrant(toRevoke)
+	}
 	return ident, nil
+}
+
+func (h *SystemAppHost) invalidateViewGrant(viewID, grantID string) {
+	h.mu.Lock()
+	g := h.grants[viewID]
+	var toRevoke string
+	if g != nil && (grantID == "" || g.identity.GrantID == grantID) {
+		toRevoke = g.token
+		delete(h.grants, viewID)
+	}
+	bridge := h.bridge
+	h.mu.Unlock()
+	if toRevoke != "" {
+		if gb, ok := bridge.(SystemViewGrantBridge); ok && gb != nil {
+			gb.RevokeSystemViewGrant(toRevoke)
+		}
+	}
+}
+
+func isStaleViewGrantAuthErr(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, ErrViewChannelRevoked) {
+		return true
+	}
+	var rbErr *RemoteBridgeError
+	if errors.As(err, &rbErr) && rbErr.StatusCode == 401 {
+		return true
+	}
+	msg := strings.ToLower(err.Error())
+	return strings.Contains(msg, "(401 ") || strings.Contains(msg, "unauthorized")
+}
+
+func isConfigMutatingAction(action model.ActionName) bool {
+	switch action {
+	case model.ActionConfigSet, model.ActionConfigReset, model.ActionConfigRollback:
+		return true
+	default:
+		return false
+	}
 }
 
 // InvokeSystemAction validates that req originates from a live, unrevoked,
@@ -859,6 +933,19 @@ func (h *SystemAppHost) InvokeSystemAction(ctx context.Context, req SystemAppAct
 
 	evClass := ClassifyActionEvent(req.Action)
 	resp, invokeErr := ab.InvokeAction(ctx, caller, invokeReq)
+	if invokeErr != nil && isStaleViewGrantAuthErr(invokeErr) {
+		// If a remote Core restarted and wiped its in-memory AuthRegistry while
+		// the local WebView binding is still live and matching, re-issue the
+		// scoped view grant once and retry cleanly.
+		if live, okLive := h.sidebar.BindingForViewID(req.ViewID); okLive && !live.Revoked &&
+			live.NavEpoch == req.NavEpoch && constantTimeTokenEqual(req.ChannelToken, live.ChannelToken) {
+			h.invalidateViewGrant(req.ViewID, caller.GrantID)
+			if freshCaller, gErr := h.ensureViewGrant(spec, live); gErr == nil {
+				caller = freshCaller
+				resp, invokeErr = ab.InvokeAction(ctx, caller, invokeReq)
+			}
+		}
+	}
 	if invokeErr != nil {
 		// Detect optimistic version conflict -> preserve user's draft without silent overwrite (Issue #17, V2-09).
 		if isVersionConflictErr(invokeErr) {
@@ -947,10 +1034,12 @@ func (h *SystemAppHost) InvokeSystemAction(ctx context.Context, req SystemAppAct
 	}
 	if resp.Changed {
 		h.rememberEchoOpLocked(reqID)
-		if cfgVer := extractConfigVersion(resp.Data); cfgVer > 0 {
-			h.rememberEchoOpLocked(fmt.Sprintf("config:v%d", cfgVer))
-			if cfgVer > h.lastCfgVer {
-				h.lastCfgVer = cfgVer
+		if isConfigMutatingAction(req.Action) {
+			if cfgVer := extractConfigVersion(resp.Data); cfgVer > 0 {
+				h.rememberEchoOpLocked(fmt.Sprintf("config:v%d", cfgVer))
+				if cfgVer > h.lastCfgVer {
+					h.lastCfgVer = cfgVer
+				}
 			}
 		}
 	}
@@ -1245,6 +1334,11 @@ func (h *SystemAppHost) HandleCoreEvent(ev model.Event) SystemAppEventOutcome {
 	if ev.InstanceID != "" && h.lastInstanceID != "" && ev.InstanceID != h.lastInstanceID {
 		h.lastSeq = 0
 		h.lastCfgVer = 0
+		h.seenOps = make(map[string]struct{})
+		h.seenOpOrder = nil
+		// Previous Core instance's in-memory AuthRegistry is gone; drop stale cached grants
+		// so the next system App action mints a fresh view grant on the new Core instance.
+		h.grants = make(map[string]*activeViewGrant)
 	}
 	if ev.InstanceID != "" {
 		h.lastInstanceID = ev.InstanceID
@@ -1356,7 +1450,11 @@ func (h *SystemAppHost) InspectRecoveryStatus(ctx context.Context) MinimalRecove
 		return st
 	}
 	snap := bridge.Snapshot()
-	st.CoreReachable = true
+	reachable := true
+	if connBridge, ok := bridge.(interface{ Connected() bool }); ok {
+		reachable = connBridge.Connected()
+	}
+	st.CoreReachable = reachable
 	st.SavedHarness = snap.Config.Harness.Kind
 	st.SavedModel = snap.Config.Harness.Model
 	st.ActualHarness = snap.Status.ActualHarness

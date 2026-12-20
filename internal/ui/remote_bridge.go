@@ -659,6 +659,9 @@ func (b *RemoteBridge) streamLoop() {
 		// Re-attach on reconnect so Core knows this client is reachable again.
 		if attachResp, aErr := b.attach(b.ctx); aErr == nil {
 			b.mu.Lock()
+			if attachResp.InstanceID != "" && b.instanceID != "" && attachResp.InstanceID != b.instanceID {
+				b.viewTokens = make(map[string]string)
+			}
 			b.clientID = attachResp.ClientID
 			b.attachInfo = attachResp
 			b.mu.Unlock()
@@ -760,6 +763,9 @@ func (b *RemoteBridge) handleIncomingEvent(ev model.Event) {
 			newInst = ev.Snapshot.InstanceID
 		}
 		instanceChanged := newInst != "" && b.instanceID != "" && newInst != b.instanceID
+		if instanceChanged {
+			b.viewTokens = make(map[string]string)
+		}
 		if newInst != "" {
 			b.instanceID = newInst
 		}
@@ -781,6 +787,9 @@ func (b *RemoteBridge) handleIncomingEvent(ev model.Event) {
 		b.mu.Unlock()
 		if snap, err := b.fetchSnapshot(b.ctx); err == nil {
 			b.mu.Lock()
+			if snap.InstanceID != "" && b.instanceID != "" && snap.InstanceID != b.instanceID {
+				b.viewTokens = make(map[string]string)
+			}
 			b.lastSnap = snap
 			b.instanceID = snap.InstanceID
 			b.lastEventSeq = snap.LastEventSeq
@@ -830,8 +839,13 @@ func (b *RemoteBridge) tryRediscoverEndpoint() {
 		return
 	}
 	b.mu.Lock()
-	b.addr = strings.TrimRight(strings.TrimSpace(info.Addr), "/")
-	b.token = strings.TrimSpace(info.Token)
+	nextAddr := strings.TrimRight(strings.TrimSpace(info.Addr), "/")
+	nextTok := strings.TrimSpace(info.Token)
+	if (nextAddr != "" && nextAddr != b.addr) || (nextTok != "" && nextTok != b.token) {
+		b.viewTokens = make(map[string]string)
+	}
+	b.addr = nextAddr
+	b.token = nextTok
 	b.mu.Unlock()
 }
 

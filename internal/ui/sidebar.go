@@ -3,6 +3,7 @@ package ui
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"image/png"
@@ -355,9 +356,12 @@ func (m *SidebarManager) VerifyNativePageForView(viewID string, page *mygo.Page)
 	return false
 }
 
-// RefreshOpenSystemViews re-renders and pushes fresh offline HTML into every
-// mounted built-in system WebView App listed in appIDs without rotating
-// NavEpoch or clobbering LocalDraft/ScrollY (Blocking 2: live Core event sync).
+// RefreshOpenSystemViews re-renders and pushes fresh state into every mounted
+// built-in system WebView App listed in appIDs without rotating NavEpoch or
+// clobbering live user edits, focus, or ScrollY (Blocking 2: live Core event sync).
+// In real WebViews it first attempts an in-place DOM update via Eval so focus,
+// caret, unsaved [data-doro-draft] inputs, and scroll survive intact; otherwise
+// it falls back to LoadHTML with LocalDraft/ScrollY embedded in the bootstrap.
 func (m *SidebarManager) RefreshOpenSystemViews(appIDs []string, proj ViewSnapshotProjection, dark bool) int {
 	refreshed := 0
 	for _, appID := range appIDs {
@@ -377,6 +381,8 @@ func (m *SidebarManager) RefreshOpenSystemViews(appIDs []string, proj ViewSnapsh
 			NavEpoch:     panel.Binding.NavEpoch,
 			Origin:       panel.Binding.Origin,
 			ChannelToken: panel.Binding.ChannelToken,
+			LocalDraft:   panel.LocalDraft,
+			ScrollY:      panel.ScrollY,
 		}
 		origin := panel.Binding.Origin
 		inst := panel.instance
@@ -386,7 +392,25 @@ func (m *SidebarManager) RefreshOpenSystemViews(appIDs []string, proj ViewSnapsh
 		if htmlDoc == "" {
 			continue
 		}
-		if err := inst.LoadHTML(htmlDoc, origin+"/"); err == nil {
+		applied := false
+		if innerBody, okBody := extractSystemAppRootHTML(htmlDoc); okBody {
+			bodyJSON, errB := json.Marshal(innerBody)
+			bootJSON, errBoot := json.Marshal(boot)
+			if errB == nil && errBoot == nil {
+				script := fmt.Sprintf("(function(){ return typeof window.__dorothySystemApplyUpdate === 'function' ? Boolean(window.__dorothySystemApplyUpdate(%s, %s)) : false; })()", string(bodyJSON), string(bootJSON))
+				if res, err := inst.Eval(script); err == nil {
+					if okFlag, isBool := res.(bool); isBool && okFlag {
+						applied = true
+					}
+				}
+			}
+		}
+		if !applied {
+			if err := inst.LoadHTML(htmlDoc, origin+"/"); err == nil {
+				applied = true
+			}
+		}
+		if applied {
 			m.mu.Lock()
 			if cur, still := m.panels[appID]; still && cur.Binding.ViewID == boot.ViewID {
 				cur.LastRefreshedAt = m.nowLocked()
@@ -399,6 +423,21 @@ func (m *SidebarManager) RefreshOpenSystemViews(appIDs []string, proj ViewSnapsh
 		m.notifyInvalidate()
 	}
 	return refreshed
+}
+
+func extractSystemAppRootHTML(htmlDoc string) (string, bool) {
+	const openTag = `<div id="doro-app-root">`
+	const closeMarker = `</div>` + "\n" + `<script>`
+	start := strings.Index(htmlDoc, openTag)
+	if start < 0 {
+		return "", false
+	}
+	bodyStart := start + len(openTag)
+	end := strings.Index(htmlDoc[bodyStart:], closeMarker)
+	if end < 0 {
+		return "", false
+	}
+	return htmlDoc[bodyStart : bodyStart+end], true
 }
 
 func (m *SidebarManager) renderHTMLOutsideLock(desc SideAppDescriptor, proj ViewSnapshotProjection, boot *SystemViewBootstrap, dark bool) string {
@@ -1080,12 +1119,25 @@ func (m *SidebarManager) RefreshApp(appID string, proj ViewSnapshotProjection, d
 	panel.LastRefreshedAt = now
 	m.refreshCount++
 
+	// Pre-allocate a candidate token when recovering a revoked local HTML view
+	// so the freshly rendered page carries the exact live ChannelToken once
+	// recovery commits, while keeping m.bindings revoked/empty until LoadHTML
+	// or backend.Create actually succeeds.
+	pendingRecoveryToken := ""
+	bootToken := panel.Binding.ChannelToken
+	if panel.Binding.Revoked && !urlBacked && (recoveringCrash || (inst != nil && !inst.IsDestroyed())) {
+		pendingRecoveryToken = generateChannelToken()
+		bootToken = pendingRecoveryToken
+	}
+
 	refreshBoot := &SystemViewBootstrap{
 		AppID:        desc.AppID,
 		ViewID:       panel.Binding.ViewID,
 		NavEpoch:     panel.Binding.NavEpoch,
 		Origin:       panel.Binding.Origin,
-		ChannelToken: panel.Binding.ChannelToken,
+		ChannelToken: bootToken,
+		LocalDraft:   panel.LocalDraft,
+		ScrollY:      panel.ScrollY,
 	}
 	backend := m.backend
 	snap := m.panelSnapshotLocked(panel)
@@ -1117,7 +1169,11 @@ func (m *SidebarManager) RefreshApp(appID string, proj ViewSnapshotProjection, d
 						if appID == SampleAppBoardID || appID == SystemAppBoardID {
 							cur.Binding.GrantedObjects = syncBoardTaskGrants(cur.Binding.GrantedObjects, proj.Tasks)
 						}
-						cur.Binding.ChannelToken = generateChannelToken()
+						if pendingRecoveryToken != "" {
+							cur.Binding.ChannelToken = pendingRecoveryToken
+						} else {
+							cur.Binding.ChannelToken = generateChannelToken()
+						}
 						bc := cur.Binding.Clone()
 						m.bindings[cur.Binding.ViewID] = &bc
 					}
@@ -1201,7 +1257,11 @@ func (m *SidebarManager) RefreshApp(appID string, proj ViewSnapshotProjection, d
 				if appID == SampleAppBoardID || appID == SystemAppBoardID {
 					cur.Binding.GrantedObjects = syncBoardTaskGrants(cur.Binding.GrantedObjects, proj.Tasks)
 				}
-				cur.Binding.ChannelToken = generateChannelToken()
+				if pendingRecoveryToken != "" {
+					cur.Binding.ChannelToken = pendingRecoveryToken
+				} else {
+					cur.Binding.ChannelToken = generateChannelToken()
+				}
 				bc := cur.Binding.Clone()
 				m.bindings[cur.Binding.ViewID] = &bc
 			}

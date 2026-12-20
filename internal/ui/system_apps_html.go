@@ -82,7 +82,7 @@ func RenderSystemAppHTML(appID string, proj SystemAppProjection, dark bool) stri
 </head>
 <body data-system-app="%s" data-offline="true">
 <div id="doro-feedback" class="status-banner" role="status" aria-live="polite"></div>
-%s
+<div id="doro-app-root">%s</div>
 <script>
 (function() {
   var boot = %s;
@@ -93,10 +93,100 @@ func RenderSystemAppHTML(appID string, proj SystemAppProjection, dark bool) stri
     feedback.textContent = text;
     feedback.className = isErr ? "status-banner visible warn" : "status-banner visible";
   }
+  function restoreDraftAndScroll(b) {
+    if (!b) return;
+    if (b.local_draft) {
+      var draftEl = document.querySelector("[data-doro-draft]");
+      if (draftEl && "value" in draftEl) draftEl.value = b.local_draft;
+    }
+    if (typeof b.scroll_y === "number" && b.scroll_y > 0) {
+      try { window.scrollTo(0, b.scroll_y); } catch (e) {}
+    }
+  }
+  restoreDraftAndScroll(boot);
+
+  // In-place live refresh hook called by SidebarManager.RefreshOpenSystemViews
+  // so Core state updates never wipe active typing, focus, caret, or scroll.
+  window.__dorothySystemApplyUpdate = function(nextBodyHTML, nextBoot) {
+    var root = document.getElementById("doro-app-root");
+    if (!root) return false;
+    var savedScrollY = window.scrollY || 0;
+    var activeEl = document.activeElement;
+    var activeName = activeEl && activeEl.getAttribute ? activeEl.getAttribute("name") : "";
+    var activeVal = activeEl && ("value" in activeEl) ? activeEl.value : null;
+    var selStart = activeEl && typeof activeEl.selectionStart === "number" ? activeEl.selectionStart : null;
+    var selEnd = activeEl && typeof activeEl.selectionEnd === "number" ? activeEl.selectionEnd : null;
+    var draftValues = {};
+    var draftNodes = root.querySelectorAll("[data-doro-draft]");
+    for (var i = 0; i < draftNodes.length; i++) {
+      var dn = draftNodes[i];
+      var key = dn.getAttribute("name") || ("idx:" + i);
+      if ("value" in dn) draftValues[key] = dn.value;
+    }
+    if (nextBoot) {
+      boot = nextBoot;
+      window.__dorothySystemView = boot;
+    }
+    root.innerHTML = nextBodyHTML;
+    var newDraftNodes = root.querySelectorAll("[data-doro-draft]");
+    for (var j = 0; j < newDraftNodes.length; j++) {
+      var ndn = newDraftNodes[j];
+      var nkey = ndn.getAttribute("name") || ("idx:" + j);
+      if (Object.prototype.hasOwnProperty.call(draftValues, nkey) && "value" in ndn) {
+        ndn.value = draftValues[nkey];
+      }
+    }
+    if (activeName) {
+      var restored = root.querySelector('[name="' + activeName.replace(/"/g, '\\"') + '"]');
+      if (restored) {
+        if (activeVal !== null && "value" in restored) restored.value = activeVal;
+        if (typeof restored.focus === "function") restored.focus();
+        if (selStart !== null && selEnd !== null && typeof restored.setSelectionRange === "function") {
+          try { restored.setSelectionRange(selStart, selEnd); } catch (e) {}
+        }
+      }
+    }
+    try { window.scrollTo(0, savedScrollY); } catch (e) {}
+    return true;
+  };
+
+  function renderReplyFeedback(envelope, parsed) {
+    if (!parsed) return;
+    var kind = (envelope && envelope.kind) || parsed.kind || "action";
+    if (kind === "local_draft") {
+      if (!parsed.ok) {
+        showFeedback("草稿暂存失败：" + (parsed.error || "通道未就绪"), true);
+      }
+      return;
+    }
+    if (kind === "verify_agreement") {
+      var prov = parsed.provenance;
+      if (parsed.ok && prov && prov.verified) {
+        showFeedback("原话核验通过（" + (prov.source_msg_id || "") + "）：" + (prov.original_text || ""), false);
+      } else {
+        var reason = (prov && prov.failure_reason) || parsed.error || "未能核验为主人原话";
+        showFeedback("原话核验未通过：" + reason, true);
+      }
+      return;
+    }
+    if (parsed.ok && ((envelope && envelope.action === "reflex.test_run") || parsed.action === "reflex.test_run")) {
+      var d = parsed.data || {};
+      var msg = "试跑完成 · 命中=" + String(Boolean(d.eligible)) + " · 授权=" + String(d.auth_ok !== false);
+      if (d.skip_reason) msg += " · 原因：" + d.skip_reason;
+      showFeedback(msg, false);
+      return;
+    }
+    if (parsed.ok) {
+      showFeedback("已确认 · " + (parsed.effective || "immediate") + (parsed.source ? " · 来源 " + parsed.source : ""), false);
+    } else {
+      showFeedback("操作未提交：" + (parsed.error || "请求被拒绝"), true);
+    }
+  }
+
   async function invokeHost(envelope) {
     if (!boot || !boot.view_id || !boot.channel_token) {
       showFeedback("视图尚未绑定有效通道，请刷新重试。", true);
-      return null;
+      return { ok: false, error: "channel_not_bound" };
     }
     var payload = Object.assign({
       view_id: boot.view_id,
@@ -109,11 +199,7 @@ func RenderSystemAppHTML(appID string, proj SystemAppProjection, dark bool) stri
       try {
         var resStr = await window.mygo.call("dorothySystem.Dispatch", raw);
         var parsed = typeof resStr === "string" ? JSON.parse(resStr) : resStr;
-        if (parsed && parsed.ok) {
-          showFeedback("已确认 · " + (parsed.effective || "immediate") + (parsed.source ? " · 来源 " + parsed.source : ""), false);
-        } else if (parsed && parsed.error) {
-          showFeedback("操作未提交：" + parsed.error, true);
-        }
+        renderReplyFeedback(envelope, parsed);
         return parsed;
       } catch (err) {
         var msg = (err && err.message) ? err.message : String(err);
@@ -122,10 +208,12 @@ func RenderSystemAppHTML(appID string, proj SystemAppProjection, dark bool) stri
       }
     }
     if (window.__dorothySystemBridge && typeof window.__dorothySystemBridge.dispatch === "function") {
-      return await window.__dorothySystemBridge.dispatch(raw);
+      var bRes = await window.__dorothySystemBridge.dispatch(raw);
+      renderReplyFeedback(envelope, bRes);
+      return bRes;
     }
     showFeedback("当前预览环境未挂载原生桥接。", true);
-    return null;
+    return { ok: false, error: "no_bridge" };
   }
   window.__dorothySystemInvoke = invokeHost;
 
@@ -159,9 +247,11 @@ func RenderSystemAppHTML(appID string, proj SystemAppProjection, dark bool) stri
     if (kind === "protected_secret") {
       var sk = String(fd.get("secret_key") || "").trim();
       var sv = String(fd.get("secret_value") || "");
-      invokeHost({ kind: "protected_secret", secret_key: sk, secret_value: sv }).then(function() {
-        var pw = form.querySelector('input[type="password"]');
-        if (pw) pw.value = "";
+      invokeHost({ kind: "protected_secret", secret_key: sk, secret_value: sv }).then(function(res) {
+        if (res && res.ok === true) {
+          var pw = form.querySelector('input[type="password"]');
+          if (pw) pw.value = "";
+        }
       });
       return;
     }
@@ -169,7 +259,9 @@ func RenderSystemAppHTML(appID string, proj SystemAppProjection, dark bool) stri
     fd.forEach(function(val, key) {
       if (key === "_expected_version" || key === "_user_draft") return;
       var s = String(val);
-      if (s === "") return;
+      var fieldEl = form.elements && form.elements.namedItem ? form.elements.namedItem(key) : null;
+      var allowEmpty = Boolean(fieldEl && fieldEl.getAttribute && fieldEl.getAttribute("data-doro-allow-empty") === "1");
+      if (s === "" && !allowEmpty) return;
       if (key === "font_size") {
         params[key] = parseInt(s, 10);
       } else {
@@ -293,10 +385,10 @@ func renderSystemSettingsBody(b *strings.Builder, proj SystemAppProjection) {
     <option value="dark"%s>深色</option>
   </select></div>
   <div class="row"><label>字号（%d-%d）</label><input type="number" name="font_size" min="%d" max="%d" value="%d"></div>
-  <div class="row"><label>称呼</label><input type="text" name="address" value="%s" data-doro-draft="true"></div>
+  <div class="row"><label>称呼</label><input type="text" name="address" value="%s" data-doro-draft="true" data-doro-allow-empty="1"></div>
   <div class="row"><label>主线底座</label><input type="text" name="harness" value="%s"></div>
   <div class="row"><label>主线模型</label><input type="text" name="model" value="%s"></div>
-  <div class="row"><label>思考强度</label><input type="text" name="effort" value="%s"></div>
+  <div class="row"><label>思考强度</label><input type="text" name="effort" value="%s" data-doro-allow-empty="1"></div>
   <div class="actions"><button type="submit" class="primary">保存设置</button></div>
 </form>`,
 		ver,
