@@ -315,6 +315,14 @@ func (e *Engine) authorizeBodyWorkspace(caller model.CallerIdentity, action mode
 		if found && !e.callerAllowsWorkspace(caller, strings.TrimSpace(existing.WorkspaceID)) {
 			return &ActionExecError{Status: http.StatusForbidden, Code: "workspace_out_of_scope", Message: "existing branch workspace is outside caller scope"}
 		}
+	case model.ActionViewPin,
+		model.ActionViewUnpin,
+		model.ActionViewPinList,
+		model.ActionViewPinRename,
+		model.ActionViewPinReorder,
+		model.ActionViewPinReopen,
+		model.ActionViewPinCleanup:
+		return authorizePinBodyWorkspace(caller, headerWS, rawParams, action == model.ActionViewPinCleanup, e.callerAllowsWorkspace)
 	}
 	return nil
 }
@@ -1676,6 +1684,15 @@ func (e *Engine) executeAuthorizedAction(
 
 	case model.ActionViewRefresh:
 		return e.executeViewRefreshAction(ctx, caller, req, targetID)
+
+	case model.ActionViewPin,
+		model.ActionViewUnpin,
+		model.ActionViewPinList,
+		model.ActionViewPinRename,
+		model.ActionViewPinReorder,
+		model.ActionViewPinReopen,
+		model.ActionViewPinCleanup:
+		return e.executeGeneratedViewPinAction(ctx, caller, req, targetID, targetWS)
 
 	default:
 		return model.ActionInvokeResponse{}, &ActionExecError{Status: http.StatusBadRequest, Code: "unknown_action", Message: string(req.Action)}

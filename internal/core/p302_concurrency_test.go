@@ -160,14 +160,23 @@ func (r *p302BlockingRunner) Prompt(ctx context.Context, sessionID, text string,
 
 	r.spec.mu.Lock()
 	r.spec.sessionIDsSeen[sessionID]++
+	bestIdx := -1
 	for tok, b := range r.spec.behaviors {
-		if strings.Contains(text, tok) {
+		idx := strings.LastIndex(text, tok)
+		if idx < 0 {
+			continue
+		}
+		if idx > bestIdx ||
+			(idx == bestIdx && len(tok) > len(matchedKey)) ||
+			(idx == bestIdx && len(tok) == len(matchedKey) && tok < matchedKey) {
+			bestIdx = idx
 			matchedKey = tok
 			beh = b
-			r.spec.promptsByKey[tok]++
-			enteredCh = r.spec.enteredChByKey[tok]
-			break
 		}
+	}
+	if matchedKey != "" {
+		r.spec.promptsByKey[matchedKey]++
+		enteredCh = r.spec.enteredChByKey[matchedKey]
 	}
 	defaultReply := r.spec.defaultReply
 	r.spec.mu.Unlock()

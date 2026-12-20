@@ -216,7 +216,8 @@ func (e *Engine) RefreshGeneratedView(
 	}
 
 	// Early fencing for obviously stale attempt epochs or generations before querying.
-	if req.AttemptEpoch > 0 && lastEpoch > 0 && req.AttemptEpoch < lastEpoch {
+	// Once a non-zero epoch/generation is published, even 0 cannot bypass monotonic fencing.
+	if lastEpoch > 0 && req.AttemptEpoch < lastEpoch {
 		snapCopy := resolved.Snapshot
 		ptrCopy := ptrBefore
 		resp := baseResp(model.RefreshStatusStaleDiscarded)
@@ -231,7 +232,7 @@ func (e *Engine) RefreshGeneratedView(
 		resp.FailureReason = fmt.Sprintf("attempt epoch %d is older than published epoch %d", req.AttemptEpoch, lastEpoch)
 		return resp, nil
 	}
-	if req.RefreshGeneration > 0 && lastGen > 0 && req.RefreshGeneration < lastGen {
+	if lastGen > 0 && req.RefreshGeneration < lastGen {
 		snapCopy := resolved.Snapshot
 		ptrCopy := ptrBefore
 		resp := baseResp(model.RefreshStatusStaleDiscarded)
@@ -256,6 +257,12 @@ func (e *Engine) RefreshGeneratedView(
 		mgr.mu.Lock()
 		if cached, ok := mgr.dedup[dedupKey]; ok {
 			mgr.mu.Unlock()
+			// Re-verify object-level revocations on the cached snapshot itself before replaying.
+			if cached.resp.Snapshot != nil {
+				if secResp, secErr := e.verifyGV06SnapshotObjectsNotRevoked(caller, defID, resolved.SourceKey.WorkspaceID, *cached.resp.Snapshot, baseResp); secErr != nil {
+					return secResp, secErr
+				}
+			}
 			out := cached.resp
 			out.Deduplicated = true
 			return out, nil
@@ -272,9 +279,14 @@ func (e *Engine) RefreshGeneratedView(
 				resp.FailureReason = ctx.Err().Error()
 				return resp, mapContextOrActionError(ctx.Err())
 			}
-			// Re-verify live auth/revocation after waiting so a revoked caller never reads cached data.
+			// Re-verify live auth/revocation on both existing state AND newly returned Snapshot.Objects.
 			if secResp, secErr := e.verifyGV06RefreshAuthorization(caller, defID, viewerSegID, resolved.SourceKey, resolved.Snapshot, baseResp); secErr != nil {
 				return secResp, secErr
+			}
+			if existingFlight.resp.Snapshot != nil {
+				if secResp, secErr := e.verifyGV06SnapshotObjectsNotRevoked(caller, defID, resolved.SourceKey.WorkspaceID, *existingFlight.resp.Snapshot, baseResp); secErr != nil {
+					return secResp, secErr
+				}
 			}
 			out := existingFlight.resp
 			out.Deduplicated = true
@@ -291,8 +303,9 @@ func (e *Engine) RefreshGeneratedView(
 			inFlightHandle.err = execErr
 			mgr.mu.Lock()
 			delete(mgr.inFlight, dedupKey)
-			// Cache terminal non-revoked, non-timeout results for RequestID deduplication.
-			if execErr == nil && resp.Status != model.RefreshStatusRevoked && resp.Status != model.RefreshStatusOutOfScope {
+			// Cache ONLY confirmed verified terminal results so transient timeouts,
+			// failures, partial reads, and revocations can always be cleanly retried.
+			if execErr == nil && resp.Status == model.RefreshStatusVerified {
 				if _, existed := mgr.dedup[dedupKey]; !existed {
 					mgr.dedupOrder = append(mgr.dedupOrder, dedupKey)
 				}
@@ -533,7 +546,7 @@ func (e *Engine) RefreshGeneratedView(
 			resp.FailureReason = "presentation revision changed during refresh; stale result discarded"
 			return resp, nil
 		}
-		if req.RefreshGeneration > 0 && trackNow.LastPublishedGen > 0 && req.RefreshGeneration < trackNow.LastPublishedGen {
+		if trackNow.LastPublishedGen > 0 && req.RefreshGeneration < trackNow.LastPublishedGen {
 			snapCopy := curSnap
 			ptrCopy := ptrNow
 			resp := baseResp(model.RefreshStatusStaleDiscarded)
@@ -549,7 +562,7 @@ func (e *Engine) RefreshGeneratedView(
 			resp.FailureReason = fmt.Sprintf("late refresh generation %d discarded in favor of published generation %d", req.RefreshGeneration, trackNow.LastPublishedGen)
 			return resp, nil
 		}
-		if req.AttemptEpoch > 0 && trackNow.LastPublishedEpoch > 0 && req.AttemptEpoch < trackNow.LastPublishedEpoch {
+		if trackNow.LastPublishedEpoch > 0 && req.AttemptEpoch < trackNow.LastPublishedEpoch {
 			snapCopy := curSnap
 			ptrCopy := ptrNow
 			resp := baseResp(model.RefreshStatusStaleDiscarded)
@@ -713,6 +726,32 @@ func (e *Engine) verifyGV06RefreshAuthorization(
 		resp.FailureCode = "object_out_of_scope"
 		resp.FailureReason = err.Error()
 		return resp, &ActionExecError{Status: http.StatusForbidden, Code: resp.FailureCode, Message: resp.FailureReason}
+	}
+	return model.GeneratedViewRefreshResponse{}, nil
+}
+
+func (e *Engine) verifyGV06SnapshotObjectsNotRevoked(
+	caller model.CallerIdentity,
+	defID string,
+	workspaceID string,
+	snap model.GeneratedViewResultSnapshot,
+	baseResp func(model.RefreshOutcomeStatus) model.GeneratedViewRefreshResponse,
+) (model.GeneratedViewRefreshResponse, *ActionExecError) {
+	if err := e.verifyNotRevoked(caller, caller.GrantID, defID, snap.SnapshotID, "", workspaceID); err != nil {
+		resp := baseResp(model.RefreshStatusRevoked)
+		resp.HideCachedData = true
+		resp.FailureCode = "access_revoked"
+		resp.FailureReason = err.Error()
+		return resp, &ActionExecError{Status: http.StatusForbidden, Code: resp.FailureCode, Message: resp.FailureReason}
+	}
+	for _, obj := range snap.Objects {
+		if err := e.verifyNotRevoked(caller, caller.GrantID, defID, snap.SnapshotID, obj.ObjectID, workspaceID); err != nil {
+			resp := baseResp(model.RefreshStatusRevoked)
+			resp.HideCachedData = true
+			resp.FailureCode = "access_revoked"
+			resp.FailureReason = err.Error()
+			return resp, &ActionExecError{Status: http.StatusForbidden, Code: resp.FailureCode, Message: resp.FailureReason}
+		}
 	}
 	return model.GeneratedViewRefreshResponse{}, nil
 }

@@ -131,8 +131,8 @@ Commands:
   doro app remove <connection>
   doro app <connection> <operation> [--object <ref>] [--revision <rev>] [--stdin | --json-stdin | --file <path>] [-- <args...>]
 
-  doro view bind --execution <run-id> --step <step-id> --block <block-id> --fields <f1,f2,...> [--window-days <n>] [--group-by <field>]
-  doro view refresh --id <def-id> [--request-id <req-id>] [--generation <n>] [--presentation-rev <n>]
+  doro view bind --execution <run-id> --step <step-id> --block <block-id> --fields <f1,f2,...> [--segment <seg-id>] [--turn <turn-id>] [--block-index <n>] [--window-days <n>] [--window-label <l>] [--time-field <f>] [--group-by <field>] [--unknown-label <l>] [--json-stdin | --file <path>]
+  doro view refresh --id <def-id> [--request-id <req-id>] [--segment <seg-id>] [--generation <n>] [--attempt-epoch <n>] [--presentation-rev <n>]
 `
 
 type parsedFlags struct {

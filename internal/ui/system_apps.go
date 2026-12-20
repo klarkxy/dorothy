@@ -554,6 +554,7 @@ type MinimalRecoveryStatus struct {
 	ActualModel       string                   `json:"actual_model,omitempty"`
 	WaitingReason     string                   `json:"waiting_reason,omitempty"`
 	ActiveReminders   int                      `json:"active_reminders"`
+	ActiveReflexes    int                      `json:"active_reflexes"`
 	PendingQueue      int                      `json:"pending_queue"`
 	RollbackVersions  []int64                  `json:"rollback_versions,omitempty"`
 	CLICommands       []string                 `json:"cli_commands"`
@@ -1512,6 +1513,15 @@ func (h *SystemAppHost) InspectRecoveryStatus(ctx context.Context) MinimalRecove
 				}
 			}
 		}
+		if resp, err := ab.InvokeAction(ctx, owner, model.ActionInvokeRequest{Action: model.ActionReflexList}); err == nil {
+			if rules, okR := decodeReflexRules(resp.Data); okR {
+				for _, r := range rules {
+					if r.Status == model.ReflexRuleEnabled {
+						st.ActiveReflexes++
+					}
+				}
+			}
+		}
 	}
 	return st
 }
@@ -1533,6 +1543,8 @@ func (h *SystemAppHost) ExecuteRecoveryAction(ctx context.Context, action model.
 		model.ActionConfigRollback: true,
 		model.ActionHarnessList:    true,
 		model.ActionHarnessStatus:  true,
+		model.ActionHarnessProbe:   true,
+		model.ActionModelPolicySet: true,
 		model.ActionReminderList:   true,
 	}
 	if !allowed[action] {
@@ -1796,6 +1808,24 @@ func decodeHistoryMessage(data any) (model.HistoryMessage, bool) {
 	var out model.HistoryMessage
 	if err := json.Unmarshal(raw, &out); err != nil {
 		return model.HistoryMessage{}, false
+	}
+	return out, true
+}
+
+func decodeReflexRules(data any) ([]model.ReflexRule, bool) {
+	if data == nil {
+		return nil, false
+	}
+	if v, ok := data.([]model.ReflexRule); ok {
+		return v, true
+	}
+	raw, err := json.Marshal(data)
+	if err != nil {
+		return nil, false
+	}
+	var out []model.ReflexRule
+	if err := json.Unmarshal(raw, &out); err != nil {
+		return nil, false
 	}
 	return out, true
 }
