@@ -235,26 +235,30 @@ type cardControlInfo struct {
 // DeepViewCardSnapshot is a read-only inspection view of one card's local state
 // used by tests and diagnostics.
 type DeepViewCardSnapshot struct {
-	CardKey        string
-	WorkspaceID    string
-	SegmentID      string
-	TurnID         string
-	SourceKey      *model.GeneratedViewSourceKey
-	StreamKey      *model.GeneratedViewStreamKey
-	Streaming      bool
-	Aborted        bool
-	Degraded       bool
-	DegradeReason  string
-	Dirty          bool
-	Values         map[string]deepui.Value
-	Edited         map[string]bool
-	Invalidated    map[string]InvalidatedControlInput
-	SelectedRows   map[string]DeepViewRowRef
-	TableFilterCol map[string]string
-	TableFilterVal map[string]string
-	SortCol        map[string]int
-	SortAsc        map[string]bool
-	TabSelected    map[string]int
+	CardKey         string
+	WorkspaceID     string
+	SegmentID       string
+	TurnID          string
+	GeneratedViewID string
+	SnapshotID      string
+	PresentationRev int64
+	ObservedAt      time.Time
+	SourceKey       *model.GeneratedViewSourceKey
+	StreamKey       *model.GeneratedViewStreamKey
+	Streaming       bool
+	Aborted         bool
+	Degraded        bool
+	DegradeReason   string
+	Dirty           bool
+	Values          map[string]deepui.Value
+	Edited          map[string]bool
+	Invalidated     map[string]InvalidatedControlInput
+	SelectedRows    map[string]DeepViewRowRef
+	TableFilterCol  map[string]string
+	TableFilterVal  map[string]string
+	SortCol         map[string]int
+	SortAsc         map[string]bool
+	TabSelected     map[string]int
 }
 
 func newDeepViewCardState() *deepViewCardState {
@@ -354,8 +358,52 @@ func (st *deepViewCardState) recordUserEdit(controlID string, v deepui.Value) {
 	st.values[controlID] = v
 	st.edited[controlID] = true
 	st.dirty = true
+	st.localStateVersion++
 	delete(st.invalidated, controlID)
 	st.syncWidgetPointers(controlID, v)
+}
+
+func (st *deepViewCardState) effectiveGeneratedViewID() string {
+	if st == nil {
+		return ""
+	}
+	if strings.TrimSpace(st.generatedViewID) != "" {
+		return strings.TrimSpace(st.generatedViewID)
+	}
+	if st.resultSnapshot != nil && strings.TrimSpace(st.resultSnapshot.DefinitionID) != "" {
+		return strings.TrimSpace(st.resultSnapshot.DefinitionID)
+	}
+	return deriveGeneratedViewID(st.cardKey, st.sourceKey)
+}
+
+func (st *deepViewCardState) effectiveSnapshotID() string {
+	if st == nil {
+		return ""
+	}
+	if st.resultSnapshot != nil && strings.TrimSpace(st.resultSnapshot.SnapshotID) != "" {
+		return strings.TrimSpace(st.resultSnapshot.SnapshotID)
+	}
+	if strings.TrimSpace(st.snapshotID) != "" {
+		return strings.TrimSpace(st.snapshotID)
+	}
+	return deriveStaticSnapshotID(st.effectiveGeneratedViewID(), st.src)
+}
+
+func (st *deepViewCardState) effectivePresentationRev() int64 {
+	if st == nil || st.presentationRev < 1 {
+		return 1
+	}
+	return st.presentationRev
+}
+
+func (st *deepViewCardState) effectiveObservedAt() time.Time {
+	if st == nil {
+		return time.Time{}
+	}
+	if st.resultSnapshot != nil && !st.resultSnapshot.ObservedAt.IsZero() {
+		return st.resultSnapshot.ObservedAt
+	}
+	return st.observedAt
 }
 
 func (st *deepViewCardState) actionsDisabled(streaming bool) bool {
@@ -448,6 +496,8 @@ func (s *deepViewStore) cardStateWithScope(cardKey, src string, scope DeepViewCa
 	st := s.cards[cardKey]
 	if st == nil {
 		st = newDeepViewCardState()
+		st.observedAt = s.now()
+		st.presentationRev = 1
 		s.cards[cardKey] = st
 	}
 	st.cardKey = cardKey
@@ -1450,6 +1500,7 @@ func (s *deepViewStore) SetTableFilter(cardKey, tableKey, colKey, value string) 
 	if st.tableFilterVal[tableKey] != "" {
 		st.tableFilterOpen[tableKey] = true
 	}
+	st.localStateVersion++
 	s.touchCard(st)
 	return true
 }
@@ -1466,8 +1517,108 @@ func (s *deepViewStore) SetTableSort(cardKey, tableKey string, colIdx int, asc b
 	st.ensureMaps()
 	st.sortCol[tableKey] = colIdx
 	st.sortAsc[tableKey] = asc
+	st.localStateVersion++
 	s.touchCard(st)
 	return true
+}
+
+// AttachSnapshot binds an immutable GV-01 factual ResultSnapshot to cardKey so
+// both the inline card and expanded side App share exact GeneratedViewID,
+// SnapshotID, ObservedAt, Coverage, TrustLevel, and row object references.
+func (s *deepViewStore) AttachSnapshot(cardKey string, snap model.GeneratedViewResultSnapshot, presentationRev int64, fieldMappings []model.FieldMapping) bool {
+	if s == nil {
+		return false
+	}
+	st := s.cards[cardKey]
+	if st == nil {
+		return false
+	}
+	cp := snap
+	if len(snap.Objects) > 0 {
+		cp.Objects = slices.Clone(snap.Objects)
+	}
+	if len(snap.ApprovedFields) > 0 {
+		cp.ApprovedFields = slices.Clone(snap.ApprovedFields)
+	}
+	if len(snap.ProjectedRows) > 0 {
+		cp.ProjectedRows = make([]map[string]model.ProjectedValue, len(snap.ProjectedRows))
+		for i, row := range snap.ProjectedRows {
+			clonedRow := make(map[string]model.ProjectedValue, len(row))
+			for k, v := range row {
+				clonedRow[k] = v.Clone()
+			}
+			cp.ProjectedRows[i] = clonedRow
+		}
+	}
+	st.resultSnapshot = &cp
+	if strings.TrimSpace(cp.DefinitionID) != "" {
+		st.generatedViewID = strings.TrimSpace(cp.DefinitionID)
+	}
+	if strings.TrimSpace(cp.SnapshotID) != "" {
+		st.snapshotID = strings.TrimSpace(cp.SnapshotID)
+	}
+	if !cp.ObservedAt.IsZero() {
+		st.observedAt = cp.ObservedAt
+	}
+	if presentationRev >= 1 {
+		st.presentationRev = presentationRev
+	} else if st.presentationRev < 1 && cp.CompatiblePresentationRev >= 1 {
+		st.presentationRev = cp.CompatiblePresentationRev
+	}
+	if len(cp.Objects) > 0 {
+		st.rowObjectRefs = make(map[int]model.GeneratedViewObjectRef, len(cp.Objects))
+		for i, obj := range cp.Objects {
+			st.rowObjectRefs[i] = obj
+		}
+	}
+	if len(fieldMappings) > 0 {
+		st.fieldMappings = slices.Clone(fieldMappings)
+	}
+	st.localStateVersion++
+	s.touchCard(st)
+	return true
+}
+
+// ApplyPresentationRevision reconciles a new presentation layout revision onto
+// cardKey while keeping any attached factual ResultSnapshot 100% immutable (D167).
+func (s *deepViewStore) ApplyPresentationRevision(cardKey, newSrc string, nextRev int64) bool {
+	if s == nil {
+		return false
+	}
+	st := s.cards[cardKey]
+	if st == nil {
+		return false
+	}
+	// Preserve existing snapshotID & resultSnapshot verbatim before reconciling layout.
+	if st.snapshotID == "" {
+		st.snapshotID = st.effectiveSnapshotID()
+	}
+	if st.generatedViewID == "" {
+		st.generatedViewID = st.effectiveGeneratedViewID()
+	}
+	scope := DeepViewCardScope{
+		WorkspaceID:   st.workspaceID,
+		SegmentID:     st.segmentID,
+		BlockIndex:    st.blockIndex,
+		SchemaVersion: st.schemaVersion,
+		Streaming:     false,
+		FenceOpen:     false,
+	}
+	if st.sourceKey != nil {
+		scope.WorkspaceID = st.sourceKey.WorkspaceID
+		scope.SegmentID = st.sourceKey.SegmentID
+		scope.MessageID = st.sourceKey.MessageID
+		scope.BlockID = st.sourceKey.BlockID
+	}
+	s.reconcileCardState(st, newSrc, scope)
+	if nextRev > st.presentationRev {
+		st.presentationRev = nextRev
+	} else {
+		st.presentationRev = st.effectivePresentationRev() + 1
+	}
+	st.localStateVersion++
+	s.touchCard(st)
+	return !st.degraded
 }
 
 // Snapshot returns a read-only copy of the card state at cardKey for tests and diagnostics.
@@ -1480,24 +1631,28 @@ func (s *deepViewStore) Snapshot(cardKey string) (DeepViewCardSnapshot, bool) {
 		return DeepViewCardSnapshot{}, false
 	}
 	snap := DeepViewCardSnapshot{
-		CardKey:        cardKey,
-		WorkspaceID:    st.workspaceID,
-		SegmentID:      st.segmentID,
-		TurnID:         st.turnID,
-		Streaming:      st.streaming,
-		Aborted:        st.aborted,
-		Degraded:       st.degraded,
-		DegradeReason:  st.degradeReason,
-		Dirty:          st.dirty,
-		Values:         make(map[string]deepui.Value, len(st.values)),
-		Edited:         make(map[string]bool, len(st.edited)),
-		Invalidated:    make(map[string]InvalidatedControlInput, len(st.invalidated)),
-		SelectedRows:   make(map[string]DeepViewRowRef, len(st.selectedRowRefs)),
-		TableFilterCol: make(map[string]string, len(st.tableFilterCol)),
-		TableFilterVal: make(map[string]string, len(st.tableFilterVal)),
-		SortCol:        make(map[string]int, len(st.sortCol)),
-		SortAsc:        make(map[string]bool, len(st.sortAsc)),
-		TabSelected:    make(map[string]int, len(st.tabSelected)),
+		CardKey:         cardKey,
+		WorkspaceID:     st.workspaceID,
+		SegmentID:       st.segmentID,
+		TurnID:          st.turnID,
+		GeneratedViewID: st.effectiveGeneratedViewID(),
+		SnapshotID:      st.effectiveSnapshotID(),
+		PresentationRev: st.effectivePresentationRev(),
+		ObservedAt:      st.effectiveObservedAt(),
+		Streaming:       st.streaming,
+		Aborted:         st.aborted,
+		Degraded:        st.degraded,
+		DegradeReason:   st.degradeReason,
+		Dirty:           st.dirty,
+		Values:          make(map[string]deepui.Value, len(st.values)),
+		Edited:          make(map[string]bool, len(st.edited)),
+		Invalidated:     make(map[string]InvalidatedControlInput, len(st.invalidated)),
+		SelectedRows:    make(map[string]DeepViewRowRef, len(st.selectedRowRefs)),
+		TableFilterCol:  make(map[string]string, len(st.tableFilterCol)),
+		TableFilterVal:  make(map[string]string, len(st.tableFilterVal)),
+		SortCol:         make(map[string]int, len(st.sortCol)),
+		SortAsc:         make(map[string]bool, len(st.sortAsc)),
+		TabSelected:     make(map[string]int, len(st.tabSelected)),
 	}
 	if st.sourceKey != nil {
 		cp := *st.sourceKey

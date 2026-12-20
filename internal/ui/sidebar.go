@@ -36,17 +36,23 @@ const (
 // SideAppDescriptor defines a side App entry that can be opened or pinned in
 // Dorothy's shared side container (apps.md §1, §3).
 type SideAppDescriptor struct {
-	AppID          string
-	Title          string
-	Subtitle       string
-	Trust          AppTrustLevel
-	Origin         string
-	InitialURL     string
-	ReadOnly       bool
-	AllowedActions map[ViewAction]bool
-	GrantedObjects map[string]bool
-	DetailSummary  string // populated for read-only history/deepui detail cards
-	CustomHTML     string // optional host-sanitized HTML for standard MCP Apps views
+	AppID           string
+	Title           string
+	Subtitle        string
+	Trust           AppTrustLevel
+	Origin          string
+	InitialURL      string
+	ReadOnly        bool
+	AllowedActions  map[ViewAction]bool
+	GrantedObjects  map[string]bool
+	DetailSummary   string                        // populated for read-only history/deepui detail cards
+	CustomHTML      string                        // optional host-sanitized HTML for standard MCP Apps views
+	GeneratedViewID string                        // GV-03 host-assigned GeneratedViewID (DefinitionID)
+	SnapshotID      string                        // GV-03 immutable factual SnapshotID
+	PresentationRev int64                         // GV-03 current presentation revision
+	DeepViewCardKey string                        // GV-03 backing cardKey in deepViewStore
+	DataTrust       model.GeneratedViewTrustLevel // GV-03 factual data trust badge
+	ObservedAt      time.Time                     // GV-03 factual snapshot observation time
 }
 
 func (d SideAppDescriptor) clone() SideAppDescriptor {
@@ -120,6 +126,12 @@ type SideAppSnapshot struct {
 	LastRefreshedAt time.Time
 	DetailSummary   string
 	NativeView      ui.NativeWebView
+	GeneratedViewID string
+	SnapshotID      string
+	PresentationRev int64
+	DeepViewCardKey string
+	DataTrust       model.GeneratedViewTrustLevel
+	ObservedAt      time.Time
 }
 
 // SidebarMetrics summarizes host-level side container counters for testing
@@ -210,33 +222,35 @@ func BuiltinSampleApps() []SideAppDescriptor {
 // Lock invariant: SidebarManager never acquires State.mu, preventing lock-order
 // inversions when platform WebView callbacks fire asynchronously.
 type SidebarManager struct {
-	mu                sync.Mutex
-	backend           WebViewBackend
-	nextViewSeq       uint64
-	catalog           map[string]SideAppDescriptor
-	catalogOrder      []string
-	panels            map[string]*SideAppPanel
-	openOrder         []string
-	pinned            []PinnedAppEntry
-	bindings          map[string]*ViewBinding
-	activeAppID       string
-	narrowShowingSide bool
-	wideLayoutMode    bool
-	drawerOpen        bool
-	activeSelection   *ViewSelectionRef
-	pendingDraftQuote *ViewSelectionRef
-	expandedWindow    bool
-	preExpandWidth    int
-	preExpandHeight   int
-	refreshCount      int
-	wakeCount         int
-	auditLog             []ViewAuditEntry
-	onInvalidate         func()
-	systemHTMLRenderer   func(appID string, proj ViewSnapshotProjection, boot *SystemViewBootstrap, dark bool) string
-	systemMessageHandler func(ctx context.Context, rawJSON string) (string, error)
-	lifecycleListeners   []func(event, viewID, appID string, epoch uint64)
-	nowFn                func() time.Time
-	observer             *WebViewObserver
+	mu                     sync.Mutex
+	backend                WebViewBackend
+	nextViewSeq            uint64
+	catalog                map[string]SideAppDescriptor
+	catalogOrder           []string
+	panels                 map[string]*SideAppPanel
+	openOrder              []string
+	pinned                 []PinnedAppEntry
+	bindings               map[string]*ViewBinding
+	activeAppID            string
+	narrowShowingSide      bool
+	wideLayoutMode         bool
+	drawerOpen             bool
+	activeSelection        *ViewSelectionRef
+	pendingDraftQuote      *ViewSelectionRef
+	expandedWindow         bool
+	preExpandWidth         int
+	preExpandHeight        int
+	refreshCount           int
+	wakeCount              int
+	auditLog               []ViewAuditEntry
+	onInvalidate           func()
+	systemHTMLRenderer     func(appID string, proj ViewSnapshotProjection, boot *SystemViewBootstrap, dark bool) string
+	systemMessageHandler   func(ctx context.Context, rawJSON string) (string, error)
+	deepViewHTMLRenderer   func(appID string, boot *SystemViewBootstrap, dark bool) string
+	deepViewMessageHandler func(ctx context.Context, rawJSON string) (string, error)
+	lifecycleListeners     []func(event, viewID, appID string, epoch uint64)
+	nowFn                  func() time.Time
+	observer               *WebViewObserver
 }
 
 // NewSidebarManager creates a SidebarManager initialized with the built-in
@@ -314,7 +328,34 @@ func (m *SidebarManager) SetSystemMessageHandler(fn func(ctx context.Context, ra
 	m.mu.Unlock()
 }
 
+// SetDeepViewHTMLRenderer registers the controlled offline HTML renderer for
+// expanded GV-03 DeepUI side Apps (isolated from SystemAppHost).
+func (m *SidebarManager) SetDeepViewHTMLRenderer(fn func(appID string, boot *SystemViewBootstrap, dark bool) string) {
+	m.mu.Lock()
+	m.deepViewHTMLRenderer = fn
+	m.mu.Unlock()
+}
+
+// SetDeepViewMessageHandler registers the strictly scoped typed-control message
+// handler for expanded GV-03 DeepUI side Apps (never routed to SystemAppHost).
+func (m *SidebarManager) SetDeepViewMessageHandler(fn func(ctx context.Context, rawJSON string) (string, error)) {
+	m.mu.Lock()
+	m.deepViewMessageHandler = fn
+	m.mu.Unlock()
+}
+
 func (m *SidebarManager) makeSystemOnMessage(appID string) func(string) (string, error) {
+	if IsDeepViewSideAppID(appID) {
+		return func(rawJSON string) (string, error) {
+			m.mu.Lock()
+			fn := m.deepViewMessageHandler
+			m.mu.Unlock()
+			if fn == nil {
+				return "", ErrDeepViewActionForbidden
+			}
+			return fn(context.Background(), rawJSON)
+		}
+	}
 	if _, isSys := LookupSystemAppSpec(appID); !isSys {
 		return nil
 	}
@@ -327,6 +368,29 @@ func (m *SidebarManager) makeSystemOnMessage(appID string) func(string) (string,
 		}
 		return fn(context.Background(), rawJSON)
 	}
+}
+
+// VerifyNativeDeepViewPage verifies that a live mygo.Page RPC caller matches
+// the exact mounted GV-03 DeepUI side WebView instance for viewID.
+func (m *SidebarManager) VerifyNativeDeepViewPage(viewID string, page *mygo.Page) bool {
+	if page == nil || strings.TrimSpace(viewID) == "" {
+		return false
+	}
+	m.mu.Lock()
+	panel := m.findPanelByViewIDLocked(strings.TrimSpace(viewID))
+	if panel == nil || panel.Binding.Revoked || !IsDeepViewSideAppID(panel.Descriptor.AppID) {
+		m.mu.Unlock()
+		return false
+	}
+	inst := panel.instance
+	m.mu.Unlock()
+	if inst == nil || inst.IsDestroyed() {
+		return false
+	}
+	if mwv, ok := inst.NativeView().(*mygo.WebView); ok && mwv != nil {
+		return mwv.Page() == page
+	}
+	return false
 }
 
 // VerifyNativePageForView verifies that a live mygo.Page RPC caller matches
@@ -443,6 +507,16 @@ func extractSystemAppRootHTML(htmlDoc string) (string, bool) {
 func (m *SidebarManager) renderHTMLOutsideLock(desc SideAppDescriptor, proj ViewSnapshotProjection, boot *SystemViewBootstrap, dark bool) string {
 	if desc.CustomHTML != "" {
 		return desc.CustomHTML
+	}
+	if IsDeepViewSideAppID(desc.AppID) {
+		m.mu.Lock()
+		fn := m.deepViewHTMLRenderer
+		m.mu.Unlock()
+		if fn != nil {
+			if doc := fn(desc.AppID, boot, dark); doc != "" {
+				return doc
+			}
+		}
 	}
 	if _, isSys := LookupSystemAppSpec(desc.AppID); isSys {
 		m.mu.Lock()
@@ -566,7 +640,7 @@ func (m *SidebarManager) OpenExternalApp(desc SideAppDescriptor, proj ViewSnapsh
 	if appID == "" {
 		return nil, errors.New("external app_id is required")
 	}
-	if strings.HasPrefix(strings.ToLower(appID), "detail:") {
+	if strings.HasPrefix(strings.ToLower(appID), "detail:") || IsDeepViewSideAppID(appID) {
 		m.recordAudit("", appID, 0, desc.Origin, ViewActionUpgradePrivilege, "", false, ErrUntrustedSystemClaim.Error())
 		return nil, ErrUntrustedSystemClaim
 	}
@@ -760,6 +834,89 @@ func (m *SidebarManager) OpenReadOnlyDetail(cardKey, title, summary string, proj
 		return m.RefreshApp(appID, proj, dark)
 	}
 	return m.OpenApp(appID, proj, dark)
+}
+
+// OpenDeepViewApp opens or activates a host-controlled GV-03 expanded DeepUI
+// side WebView panel in the shared single-active-panel container without
+// duplicating an already-open view for the same (GeneratedViewID, SnapshotID).
+func (m *SidebarManager) OpenDeepViewApp(desc SideAppDescriptor, proj ViewSnapshotProjection, dark bool) (*SideAppSnapshot, error) {
+	if !IsDeepViewSideAppID(desc.AppID) {
+		return nil, ErrDeepViewActionForbidden
+	}
+	cleanDesc := desc.clone()
+	cleanDesc.Origin = DeepViewSideAppOrigin
+	cleanDesc.Trust = AppTrustSystem
+	cleanDesc.InitialURL = ""
+
+	m.mu.Lock()
+	m.catalog[cleanDesc.AppID] = cleanDesc
+	if existing, open := m.panels[cleanDesc.AppID]; open && existing != nil {
+		sameSnapshot := existing.Descriptor.GeneratedViewID == cleanDesc.GeneratedViewID &&
+			existing.Descriptor.SnapshotID == cleanDesc.SnapshotID
+		existing.Descriptor.Title = cleanDesc.Title
+		existing.Descriptor.Subtitle = cleanDesc.Subtitle
+		existing.Descriptor.PresentationRev = cleanDesc.PresentationRev
+		existing.Descriptor.DetailSummary = cleanDesc.DetailSummary
+		existing.Descriptor.DataTrust = cleanDesc.DataTrust
+		existing.Descriptor.ObservedAt = cleanDesc.ObservedAt
+		if len(cleanDesc.GrantedObjects) > 0 {
+			existing.Descriptor.GrantedObjects = cleanDesc.GrantedObjects
+			if !existing.Binding.Revoked {
+				existing.Binding.GrantedObjects = cleanDesc.GrantedObjects
+				bc := existing.Binding.Clone()
+				m.bindings[existing.Binding.ViewID] = &bc
+			}
+		}
+		m.activeAppID = cleanDesc.AppID
+		m.narrowShowingSide = true
+		m.drawerOpen = false
+		m.syncActiveSelectionLocked(existing)
+		if sameSnapshot {
+			snap := m.panelSnapshotLocked(existing)
+			m.mu.Unlock()
+			return &snap, nil
+		}
+		existing.Descriptor.GeneratedViewID = cleanDesc.GeneratedViewID
+		existing.Descriptor.SnapshotID = cleanDesc.SnapshotID
+		m.mu.Unlock()
+		return m.RefreshApp(cleanDesc.AppID, proj, dark)
+	}
+	m.mu.Unlock()
+	return m.OpenApp(cleanDesc.AppID, proj, dark)
+}
+
+// UpdateDeepViewDescriptorMeta keeps an open DeepUI side panel's host-drawn
+// header title, presentation revision, and read-only fallback summary synced
+// without rotating NavEpoch or recreating the WebView.
+func (m *SidebarManager) UpdateDeepViewDescriptorMeta(appID, title string, presentationRev int64, summary string) {
+	if !IsDeepViewSideAppID(appID) {
+		return
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if desc, ok := m.catalog[appID]; ok {
+		if strings.TrimSpace(title) != "" {
+			desc.Title = strings.TrimSpace(title)
+		}
+		if presentationRev >= 1 {
+			desc.PresentationRev = presentationRev
+		}
+		if strings.TrimSpace(summary) != "" {
+			desc.DetailSummary = strings.TrimSpace(summary)
+		}
+		m.catalog[appID] = desc
+	}
+	if panel, ok := m.panels[appID]; ok && panel != nil {
+		if strings.TrimSpace(title) != "" {
+			panel.Descriptor.Title = strings.TrimSpace(title)
+		}
+		if presentationRev >= 1 {
+			panel.Descriptor.PresentationRev = presentationRev
+		}
+		if strings.TrimSpace(summary) != "" {
+			panel.Descriptor.DetailSummary = strings.TrimSpace(summary)
+		}
+	}
 }
 
 func syncBoardTaskGrants(granted map[string]bool, tasks []ViewTaskProjection) map[string]bool {
@@ -2100,6 +2257,12 @@ func (m *SidebarManager) panelSnapshotLocked(p *SideAppPanel) SideAppSnapshot {
 		LastRefreshedAt: p.LastRefreshedAt,
 		DetailSummary:   p.Descriptor.DetailSummary,
 		NativeView:      nativeWV,
+		GeneratedViewID: p.Descriptor.GeneratedViewID,
+		SnapshotID:      p.Descriptor.SnapshotID,
+		PresentationRev: p.Descriptor.PresentationRev,
+		DeepViewCardKey: p.Descriptor.DeepViewCardKey,
+		DataTrust:       p.Descriptor.DataTrust,
+		ObservedAt:      p.Descriptor.ObservedAt,
 	}
 }
 
@@ -2216,161 +2379,183 @@ func (s *State) renderSideAppContainer(c *ui.Context, colors palette, sb Sidebar
 	proj := s.sanitizedViewProjectionLocked()
 	dark := colors.Dark
 
-	ui.Column(c.Key("side-app-container")).
+	container := ui.Column(c.Key("side-app-container")).
 		Fill().
-		Background(colors.Canvas).
-		Children(func() {
-			// Unified Side App Header Bar
-			ui.Row(c.Key("side-app-header")).
-				FillWidth().
-				Height(52).
-				Background(colors.Canvas).
-				BorderWidth(0, 0, 1, 0).
-				BorderColor(colors.Line).
-				Padding(0, 10, 0, 12).
-				Gap(6).
-				AlignItems(ui.Center).
-				Shrink(0).
-				Children(func() {
-					if narrow {
-						backBtn := uiButton(c, "side-back-chat", "返回对话", iconArrowLeft, btnGhost, colors, false)
-						if backBtn.Clicked() {
-							s.restoreChatScrollPending = true
-							s.restoreComposerFocus = true
-							if s.sidebar != nil {
-								s.sidebar.BackToChat()
-							}
+		Background(colors.Canvas)
+	if narrow && container.OverlayShortcut(0, ui.KeyEscape) {
+		s.restoreChatScrollPending = true
+		s.restoreComposerFocus = true
+		if s.sidebar != nil {
+			s.sidebar.BackToChat()
+		}
+	}
+	container.Children(func() {
+		// Unified Side App Header Bar
+		ui.Row(c.Key("side-app-header")).
+			FillWidth().
+			Height(52).
+			Background(colors.Canvas).
+			BorderWidth(0, 0, 1, 0).
+			BorderColor(colors.Line).
+			Padding(0, 10, 0, 12).
+			Gap(6).
+			AlignItems(ui.Center).
+			Shrink(0).
+			Children(func() {
+				if narrow {
+					backBtn := uiButton(c, "side-back-chat", "返回对话", iconArrowLeft, btnGhost, colors, false)
+					if backBtn.Clicked() {
+						s.restoreChatScrollPending = true
+						s.restoreComposerFocus = true
+						if s.sidebar != nil {
+							s.sidebar.BackToChat()
 						}
 					}
+				}
 
-					ui.Column(c).Grow(1).MinWidth(0).Gap(1).Children(func() {
-						ui.Row(c).Gap(6).AlignItems(ui.Center).Children(func() {
-							ui.Text(c, panel.Title).
-								Font(fontDisplay).
-								FontSize(14).
-								FontWeight(600).
-								TextColor(colors.Text).
-								MaxLines(1).
-								Ellipsis("…")
-							trustText := "系统 App"
-							if strings.HasPrefix(panel.AppID, "sample-") {
-								trustText = "系统样例"
-							}
-							trustBg := colors.AccentSoft
-							trustFg := colors.Accent
-							if panel.Trust == AppTrustExternal {
-								trustText = "外部来源"
+				ui.Column(c).Grow(1).MinWidth(0).Gap(1).Children(func() {
+					ui.Row(c).Gap(6).AlignItems(ui.Center).Children(func() {
+						ui.Text(c, panel.Title).
+							Font(fontDisplay).
+							FontSize(14).
+							FontWeight(600).
+							TextColor(colors.Text).
+							MaxLines(1).
+							Ellipsis("…")
+						trustText := "系统 App"
+						if strings.HasPrefix(panel.AppID, "sample-") {
+							trustText = "系统样例"
+						}
+						trustBg := colors.AccentSoft
+						trustFg := colors.Accent
+						if IsDeepViewSideAppID(panel.AppID) {
+							trustText = humanizeDeepViewTrust(panel.DataTrust)
+							if panel.DataTrust != model.ViewTrustHostVerified {
 								trustBg = colors.Surface2
 								trustFg = colors.Text2
 							}
-							ui.Box(c).Padding(1, 6).Radius(6).Background(trustBg).Shrink(0).Children(func() {
-								ui.Text(c, trustText).FontSize(10.5).FontWeight(500).TextColor(trustFg).NoWrap()
-							})
+						} else if panel.Trust == AppTrustExternal {
+							trustText = "外部来源"
+							trustBg = colors.Surface2
+							trustFg = colors.Text2
+						}
+						ui.Box(c).Padding(1, 6).Radius(6).Background(trustBg).Shrink(0).Children(func() {
+							ui.Text(c, trustText).FontSize(10.5).FontWeight(500).TextColor(trustFg).NoWrap()
 						})
-						statusText := fmt.Sprintf("%s · epoch %d", panel.ViewID, panel.NavEpoch)
-						if panel.Status == ViewStatusDegraded {
-							statusText = "WebView 不可用 · 原生降级"
-						}
-						ui.Text(c, statusText).FontSize(11).TextColor(colors.Text3).MaxLines(1).Ellipsis("…")
 					})
-
-					pinLabel := "固定"
-					if panel.Pinned {
-						pinLabel = "已固定"
-					}
-					if uiIconButton(c, "side-pin", pinLabel, iconPin, iconBtnBar, colors, panel.Pinned).Clicked() {
-						if s.sidebar != nil {
-							s.sidebar.TogglePin(panel.AppID)
+					statusText := fmt.Sprintf("%s · epoch %d", panel.ViewID, panel.NavEpoch)
+					if IsDeepViewSideAppID(panel.AppID) {
+						obs := "—"
+						if !panel.ObservedAt.IsZero() {
+							obs = panel.ObservedAt.UTC().Format("2006-01-02 15:04 UTC")
 						}
+						statusText = fmt.Sprintf("%s · %s · v%d · %s", panel.GeneratedViewID, panel.SnapshotID, max(int64(1), panel.PresentationRev), obs)
 					}
-
-					if uiIconButton(c, "side-refresh", "刷新视图", iconRefresh, iconBtnBar, colors, false).Clicked() {
-						if s.sidebar != nil {
-							appID := panel.AppID
-							deferAction(func() {
-								_, _ = s.sidebar.RefreshApp(appID, proj, dark)
-							})
-						}
+					if panel.Status == ViewStatusDegraded {
+						statusText = "WebView 不可用 · 原生降级"
 					}
-
-					if uiIconButton(c, "side-close", "关闭侧边 App", iconX, iconBtnBar, colors, false).Clicked() {
-						if s.sidebar != nil {
-							appID := panel.AppID
-							controls := s.windowControls
-							if narrow && len(sb.OpenTabs) <= 1 {
-								s.restoreChatScrollPending = true
-								s.restoreComposerFocus = true
-							}
-							deferAction(func() {
-								s.sidebar.CloseApp(appID)
-								if controls != nil && controls.Resize != nil {
-									if w, h, ok := s.sidebar.PlanWindowRestore(); ok {
-										controls.Resize(w, h)
-									}
-								}
-							})
-						}
-					}
+					ui.Text(c, statusText).FontSize(11).TextColor(colors.Text3).MaxLines(1).Ellipsis("…")
 				})
 
-			// Shared Tab & Pin Strip (pinned shortcuts + open panels)
-			if len(sb.OpenTabs) > 1 || len(sb.Pinned) > 0 {
-				ui.Row(c.Key("side-app-tabs")).
-					FillWidth().
-					Padding(6, 12).
-					Gap(6).
-					Background(colors.Surface).
-					BorderWidth(0, 0, 1, 0).
-					BorderColor(colors.Line).
-					Wrap().
-					Shrink(0).
-					Children(func() {
-						shown := make(map[string]bool)
-						for _, pin := range sb.Pinned {
-							shown[pin.AppID] = true
-							active := pin.AppID == panel.AppID
-							pinID := pin.AppID
-							if uiQChip(c, "side-tab-"+pinID, pin.Title, iconPin, active, colors).Clicked() {
-								if s.sidebar != nil {
-									deferAction(func() {
-										_, _ = s.sidebar.SwitchApp(pinID, proj, dark)
-									})
-								}
-							}
-						}
-						for _, tab := range sb.OpenTabs {
-							if shown[tab.AppID] {
-								continue
-							}
-							active := tab.AppID == panel.AppID
-							tabID := tab.AppID
-							if uiQChip(c, "side-tab-"+tabID, tab.Title, nil, active, colors).Clicked() {
-								if s.sidebar != nil {
-									deferAction(func() {
-										_, _ = s.sidebar.SwitchApp(tabID, proj, dark)
-									})
-								}
-							}
-						}
-					})
-			}
+				pinLabel := "固定"
+				if panel.Pinned {
+					pinLabel = "已固定"
+				}
+				if uiIconButton(c, "side-pin", pinLabel, iconPin, iconBtnBar, colors, panel.Pinned).Clicked() {
+					if s.sidebar != nil {
+						s.sidebar.TogglePin(panel.AppID)
+					}
+				}
 
-			// Body: native WebView surface, degraded fallback, or offline container preview
-			ui.Column(c.Key("side-app-body")).
+				// Static DeepUI cards have no verified refreshable data source (generated-views.md §6).
+				showRefresh := !IsDeepViewSideAppID(panel.AppID) || panel.DataTrust == model.ViewTrustHostVerified
+				if showRefresh && uiIconButton(c, "side-refresh", "刷新视图", iconRefresh, iconBtnBar, colors, false).Clicked() {
+					if s.sidebar != nil {
+						appID := panel.AppID
+						deferAction(func() {
+							_, _ = s.sidebar.RefreshApp(appID, proj, dark)
+						})
+					}
+				}
+
+				if uiIconButton(c, "side-close", "关闭侧边 App", iconX, iconBtnBar, colors, false).Clicked() {
+					if s.sidebar != nil {
+						appID := panel.AppID
+						controls := s.windowControls
+						if narrow && len(sb.OpenTabs) <= 1 {
+							s.restoreChatScrollPending = true
+							s.restoreComposerFocus = true
+						}
+						deferAction(func() {
+							s.sidebar.CloseApp(appID)
+							if controls != nil && controls.Resize != nil {
+								if w, h, ok := s.sidebar.PlanWindowRestore(); ok {
+									controls.Resize(w, h)
+								}
+							}
+						})
+					}
+				}
+			})
+
+		// Shared Tab & Pin Strip (pinned shortcuts + open panels)
+		if len(sb.OpenTabs) > 1 || len(sb.Pinned) > 0 {
+			ui.Row(c.Key("side-app-tabs")).
 				FillWidth().
-				Grow(1).
-				MinHeight(0).
+				Padding(6, 12).
+				Gap(6).
+				Background(colors.Surface).
+				BorderWidth(0, 0, 1, 0).
+				BorderColor(colors.Line).
+				Wrap().
+				Shrink(0).
 				Children(func() {
-					switch {
-					case panel.Status == ViewStatusDegraded:
-						s.renderSideDegradedFallback(c, colors, panel, proj)
-					case panel.NativeView != nil:
-						ui.WebView(c, panel.NativeView).FillWidth().Grow(1)
-					default:
-						s.renderSideSimulatedPreview(c, colors, panel, proj)
+					shown := make(map[string]bool)
+					for _, pin := range sb.Pinned {
+						shown[pin.AppID] = true
+						active := pin.AppID == panel.AppID
+						pinID := pin.AppID
+						if uiQChip(c, "side-tab-"+pinID, pin.Title, iconPin, active, colors).Clicked() {
+							if s.sidebar != nil {
+								deferAction(func() {
+									_, _ = s.sidebar.SwitchApp(pinID, proj, dark)
+								})
+							}
+						}
+					}
+					for _, tab := range sb.OpenTabs {
+						if shown[tab.AppID] {
+							continue
+						}
+						active := tab.AppID == panel.AppID
+						tabID := tab.AppID
+						if uiQChip(c, "side-tab-"+tabID, tab.Title, nil, active, colors).Clicked() {
+							if s.sidebar != nil {
+								deferAction(func() {
+									_, _ = s.sidebar.SwitchApp(tabID, proj, dark)
+								})
+							}
+						}
 					}
 				})
-		})
+		}
+
+		// Body: native WebView surface, degraded fallback, or offline container preview
+		ui.Column(c.Key("side-app-body")).
+			FillWidth().
+			Grow(1).
+			MinHeight(0).
+			Children(func() {
+				switch {
+				case panel.Status == ViewStatusDegraded:
+					s.renderSideDegradedFallback(c, colors, panel, proj)
+				case panel.NativeView != nil:
+					ui.WebView(c, panel.NativeView).FillWidth().Grow(1)
+				default:
+					s.renderSideSimulatedPreview(c, colors, panel, proj)
+				}
+			})
+	})
 }
 
 func (s *State) renderSideDegradedFallback(c *ui.Context, colors palette, panel SideAppSnapshot, proj ViewSnapshotProjection) {
@@ -2393,6 +2578,27 @@ func (s *State) renderSideDegradedFallback(c *ui.Context, colors palette, panel 
 				}
 				ui.Text(c, reason).FontSize(12.5).LineHeight(1.5).TextColor(colors.Text)
 			})
+
+		if panel.DetailSummary != "" {
+			ui.Column(c).
+				FillWidth().
+				Padding(14).
+				Gap(6).
+				Radius(12).
+				Background(colors.Surface).
+				Border(1, colors.Line).
+				Children(func() {
+					ui.Text(c, "只读摘要（离线降级可读）").FontSize(13).FontWeight(600).TextColor(colors.Text)
+					ui.Text(c, panel.DetailSummary).Font(fontMono).FontSize(11.5).LineHeight(1.5).TextColor(colors.Text2).Selectable()
+					if uiButton(c, "degraded-back-chat", "返回对话继续", iconArrowLeft, btnPrimary, colors, false).Clicked() {
+						s.restoreChatScrollPending = true
+						s.restoreComposerFocus = true
+						if s.sidebar != nil {
+							s.sidebar.BackToChat()
+						}
+					}
+				})
+		}
 
 		ui.Column(c).
 			FillWidth().
@@ -2527,8 +2733,12 @@ func (s *State) renderSideSimulatedPreview(c *ui.Context, colors palette, panel 
 			})
 		default:
 			if panel.DetailSummary != "" {
+				heading := "只读详情摘要"
+				if IsDeepViewSideAppID(panel.AppID) {
+					heading = "交互式生成视图（离线模拟预览）"
+				}
 				ui.Column(c).FillWidth().Padding(14).Gap(6).Radius(12).Background(colors.Surface).Border(1, colors.Line).Children(func() {
-					ui.Text(c, "只读详情摘要").FontSize(13).FontWeight(600).TextColor(colors.Text)
+					ui.Text(c, heading).FontSize(13).FontWeight(600).TextColor(colors.Text)
 					ui.Text(c, panel.DetailSummary).FontSize(12.5).LineHeight(1.5).TextColor(colors.Text2).Selectable()
 				})
 			}

@@ -484,6 +484,7 @@ func (b *MyGoWebViewBackend) Create(opts WebViewCreateOptions) (WebViewInstance,
 	}
 
 	isBuiltinSystem := opts.Trust == AppTrustSystem && IsBuiltinSystemAppID(opts.AppID)
+	isDeepViewSide := opts.Trust == AppTrustSystem && IsDeepViewSideAppID(opts.AppID) && opts.Origin == DeepViewSideAppOrigin
 	pageOpts := mygo.PageOptions{
 		// External pages ALWAYS run Untrusted at the mygo layer so they can never
 		// invoke window.mygo.window, bound Go methods, or Broadcast events.
@@ -491,10 +492,13 @@ func (b *MyGoWebViewBackend) Create(opts WebViewCreateOptions) (WebViewInstance,
 		// run strictly scoped to their own dorothy-app:// origin so their offline views
 		// can call the narrow dorothySystem.Dispatch / dorothyKanban.Dispatch RPCs
 		// (each re-verifying CallerPage + live ViewBinding).
-		Untrusted:  !isBuiltinSystem,
+		// GV-03 expanded DeepUI side views run strictly on dorothy-app://deepui-view
+		// and can ONLY call dorothyDeepView.Dispatch (verified by VerifyNativeDeepViewPage;
+		// both dorothySystem.Dispatch and dorothyKanban.Dispatch reject them).
+		Untrusted:  !(isBuiltinSystem || isDeepViewSide),
 		ZoomFactor: opts.ZoomFactor,
 	}
-	if isBuiltinSystem && opts.Origin != "" {
+	if (isBuiltinSystem || isDeepViewSide) && opts.Origin != "" {
 		pageOpts.TrustedOrigins = []string{opts.Origin}
 	}
 	if pageOpts.ZoomFactor <= 0 {
