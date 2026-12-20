@@ -55,6 +55,7 @@ const (
 	KanbanPhaseNeedsVerification KanbanDisplayPhase = "needs_verification"
 	KanbanPhaseWaitingJudge      KanbanDisplayPhase = "waiting_judge"
 	KanbanPhaseBlocked           KanbanDisplayPhase = "blocked"
+	KanbanPhaseFailed            KanbanDisplayPhase = "failed"
 	KanbanPhaseCompleted         KanbanDisplayPhase = "completed"
 	KanbanPhaseCancelled         KanbanDisplayPhase = "cancelled"
 )
@@ -76,6 +77,8 @@ func (p KanbanDisplayPhase) LabelZH() string {
 		return "等待桃乐丝判断"
 	case KanbanPhaseBlocked:
 		return "阻塞"
+	case KanbanPhaseFailed:
+		return "已失败"
 	case KanbanPhaseCompleted:
 		return "已完成"
 	case KanbanPhaseCancelled:
@@ -649,8 +652,14 @@ func (k *KanbanApp) Open(ctx context.Context, dark bool) (*SideAppSnapshot, erro
 	}
 
 	k.mu.Lock()
+	reusedPanel := k.activeViewID != "" && k.activeViewID == snap.ViewID
 	k.activeViewID = snap.ViewID
-	k.selectedTaskID = "" // V2-14: newly opened view never inherits stale selection
+	if !reusedPanel {
+		// V2-14: newly opened view never inherits stale selection.
+		k.selectedTaskID = ""
+	} else if snap.Selection != nil && strings.TrimSpace(snap.Selection.ObjectID) != "" {
+		k.selectedTaskID = strings.TrimSpace(snap.Selection.ObjectID)
+	}
 	k.mu.Unlock()
 
 	k.syncLivePanelGrantsAndHTML(proj.Tasks, htmlDoc, false)
@@ -874,12 +883,29 @@ func (k *KanbanApp) SyncFromCore(ctx context.Context) ([]KanbanCard, error) {
 
 	seen := make(map[string]bool, len(allTasks))
 	for _, t := range allTasks {
+		if k.workspace != "" && strings.TrimSpace(t.Workspace) != k.workspace {
+			continue
+		}
 		seen[t.ID] = true
 		var detail *model.TaskAttemptsResponse
 		if d, ok := attemptsByTask[t.ID]; ok {
 			detail = &d
 		}
 		k.reconcileTaskLocked(t, detail)
+	}
+	if k.workspace != "" {
+		for id, card := range k.cards {
+			if strings.TrimSpace(card.Workspace) != k.workspace {
+				delete(k.cards, id)
+			}
+		}
+		filteredOrder := k.cardOrder[:0]
+		for _, id := range k.cardOrder {
+			if _, ok := k.cards[id]; ok {
+				filteredOrder = append(filteredOrder, id)
+			}
+		}
+		k.cardOrder = filteredOrder
 	}
 	// Preserve stable order sorted by CreatedAt then TaskID (no duplicate cards).
 	k.rebuildOrderLocked()
@@ -1034,6 +1060,11 @@ func (k *KanbanApp) projectCardLocked(task model.ManagedTask, detail *model.Task
 	if len(avail) == 0 {
 		avail = model.ComputeTaskAvailableActions(task)
 	}
+	if task.Status == "failed" {
+		// Legacy or externally persisted failed tasks expose failure-recovery actions,
+		// never active-task report/complete controls.
+		avail = []string{"inspect", "retry", "takeover"}
+	}
 	// If awaiting cancel confirmation locally, never advertise premature cancelled or duplicate cancel.
 	if confirmPending {
 		avail = []string{"verify"}
@@ -1114,6 +1145,8 @@ func computeDisplayPhase(task model.ManagedTask, localCancelling, steeringInterr
 		return KanbanPhaseWaitingJudge
 	case "blocked":
 		return KanbanPhaseBlocked
+	case "failed":
+		return KanbanPhaseFailed
 	}
 	if localCancelling || task.Cancelling {
 		return KanbanPhaseCancelling
@@ -1132,7 +1165,7 @@ func computeSegmentActions(task model.ManagedTask, seg model.SegmentNode, hasSeg
 		return nil
 	}
 	actions := []string{"view_segment"}
-	if task.Status == "completed" || task.Status == "cancelled" || (hasSeg && seg.IsTerminal()) {
+	if task.Status == "completed" || task.Status == "cancelled" || task.Status == "failed" || (hasSeg && seg.IsTerminal()) {
 		return actions
 	}
 	if takenOver {
@@ -1208,19 +1241,56 @@ func (k *KanbanApp) ApplyEvent(ev model.Event) (bool, string) {
 	switch ev.Kind {
 	case model.EventTaskChanged:
 		if ev.Task != nil {
+			if k.workspace != "" && strings.TrimSpace(ev.Task.Workspace) != k.workspace {
+				rejectedReason = "workspace_filtered"
+				break
+			}
 			applied, rejectedReason = k.reconcileTaskLocked(*ev.Task, nil)
 		}
 	case model.EventSegmentChanged, model.EventSegmentControlChanged, model.EventSegmentSteered:
 		if ev.Segment != nil {
 			seg := *ev.Segment
+			if k.workspace != "" && strings.TrimSpace(seg.WorkspaceID) != "" && strings.TrimSpace(seg.WorkspaceID) != k.workspace {
+				rejectedReason = "workspace_filtered"
+				break
+			}
+			if prevSeg, hasPrev := k.segments[seg.SegmentID]; hasPrev {
+				if seg.ControlVersion > 0 && prevSeg.ControlVersion > 0 && seg.ControlVersion < prevSeg.ControlVersion {
+					rejectedReason = fmt.Sprintf("stale_segment_control_version: incoming v%d < current v%d", seg.ControlVersion, prevSeg.ControlVersion)
+					k.metrics.StaleReceiptsRejected++
+					k.recordAuditLocked(KanbanEventStateSync, "stale_segment_event_rejected", seg.TaskID, "segment_event", false, rejectedReason)
+					break
+				}
+				if prevSeg.IsTerminal() && !seg.IsTerminal() && seg.ControlVersion <= prevSeg.ControlVersion {
+					rejectedReason = fmt.Sprintf("stale_terminal_segment_regression: %s cannot regress to %s", prevSeg.Status, seg.Status)
+					k.metrics.StaleReceiptsRejected++
+					k.recordAuditLocked(KanbanEventStateSync, "stale_segment_event_rejected", seg.TaskID, "segment_event", false, rejectedReason)
+					break
+				}
+			}
+			// Also fence against any branch head or card that already holds a higher ControlVersion.
+			staleAgainstCard := false
+			for _, card := range k.cards {
+				if card.ActiveSegmentID == seg.SegmentID && seg.ControlVersion > 0 && card.ControlVersion > 0 && seg.ControlVersion < card.ControlVersion {
+					rejectedReason = fmt.Sprintf("stale_segment_control_version: incoming v%d < card v%d", seg.ControlVersion, card.ControlVersion)
+					k.recordStaleReceiptLocked(card.TaskID, string(seg.Status), int(seg.ControlVersion), int(card.ControlVersion), rejectedReason)
+					staleAgainstCard = true
+				}
+			}
+			if staleAgainstCard {
+				break
+			}
+
 			k.segments[seg.SegmentID] = seg
 			if br, ok := k.branches[seg.Ref]; ok && br.HeadSegmentID == seg.SegmentID {
-				br.Controller = seg.Controller
-				br.TakenOver = seg.TakenOver
-				if seg.ControlVersion > br.ControlVersion {
-					br.ControlVersion = seg.ControlVersion
+				if seg.ControlVersion == 0 || seg.ControlVersion >= br.ControlVersion {
+					br.Controller = seg.Controller
+					br.TakenOver = seg.TakenOver
+					if seg.ControlVersion > br.ControlVersion {
+						br.ControlVersion = seg.ControlVersion
+					}
+					k.branches[seg.Ref] = br
 				}
-				k.branches[seg.Ref] = br
 			}
 			for id, card := range k.cards {
 				if card.ActiveSegmentID == seg.SegmentID {
@@ -1261,6 +1331,16 @@ func (k *KanbanApp) ApplyEvent(ev model.Event) (bool, string) {
 	case model.EventBranchHeadChanged:
 		if ev.BranchChange != nil {
 			bc := *ev.BranchChange
+			if k.workspace != "" && strings.TrimSpace(bc.WorkspaceID) != "" && strings.TrimSpace(bc.WorkspaceID) != k.workspace {
+				rejectedReason = "workspace_filtered"
+				break
+			}
+			if prevBr, ok := k.branches[bc.BranchRef]; ok && bc.RefVersion > 0 && prevBr.RefVersion > 0 && bc.RefVersion < prevBr.RefVersion {
+				rejectedReason = fmt.Sprintf("stale_branch_ref_version: incoming v%d < current v%d", bc.RefVersion, prevBr.RefVersion)
+				k.metrics.StaleReceiptsRejected++
+				k.recordAuditLocked(KanbanEventStateSync, "stale_branch_event_rejected", bc.BranchRef, "branch_event", false, rejectedReason)
+				break
+			}
 			br := k.branches[bc.BranchRef]
 			br.Ref = bc.BranchRef
 			br.HeadSegmentID = bc.NewSegmentID
@@ -1495,6 +1575,9 @@ func (k *KanbanApp) ResolveQueryRef(requestID string) (KanbanQueryContext, error
 	if ref.Released {
 		return KanbanQueryContext{}, ErrKanbanRefReleased
 	}
+	if ref.Invalidated {
+		return KanbanQueryContext{}, ErrKanbanRefExpired
+	}
 
 	// Refresh lightweight card status from current Core projection if still present,
 	// without ever changing ref.TaskID or reading unrelated payloads.
@@ -1554,19 +1637,35 @@ func (k *KanbanApp) CancelTaskFromKanban(ctx context.Context, taskID string, exp
 // CancelTaskFromChat cancels the exact task captured in a send-time frozen
 // KanbanTaskRef through the EXACT SAME Core ActionTaskCancel validation path as
 // Kanban UI cancellations (V2-20). Switching the Kanban selection after freeze
-// never redirects this cancellation!
+// never redirects this cancellation, while closing/refreshing the view invalidates
+// the frozen ref cleanly with ErrKanbanRefExpired (V2-14).
 func (k *KanbanApp) CancelTaskFromChat(ctx context.Context, ref *KanbanTaskRef, reason string) (KanbanCancelOutcome, error) {
-	if ref == nil || strings.TrimSpace(ref.TaskID) == "" {
+	if ref == nil || strings.TrimSpace(ref.TaskID) == "" || strings.TrimSpace(ref.RequestID) == "" {
 		return KanbanCancelOutcome{}, ErrKanbanRefNotFound
 	}
+	reqID := strings.TrimSpace(ref.RequestID)
 	k.mu.RLock()
-	released := k.releasedRefs[ref.RequestID]
+	released := k.releasedRefs[reqID]
+	stored, exists := k.frozenRefs[reqID]
+	var storedCopy *KanbanTaskRef
+	if exists && stored != nil {
+		storedCopy = stored.clone()
+	}
 	k.mu.RUnlock()
 	if released || ref.Released {
 		return KanbanCancelOutcome{}, ErrKanbanRefReleased
 	}
-	ver := ref.ExpectedVersion
-	return k.executeManagedCancel(ctx, "chat", ref.TaskID, &ver, reason)
+	if storedCopy == nil {
+		return KanbanCancelOutcome{}, ErrKanbanRefNotFound
+	}
+	if storedCopy.Invalidated || ref.Invalidated {
+		return KanbanCancelOutcome{}, ErrKanbanRefExpired
+	}
+	if storedCopy.TaskID != ref.TaskID || storedCopy.ExpectedVersion != ref.ExpectedVersion {
+		return KanbanCancelOutcome{}, ErrKanbanRefExpired
+	}
+	ver := storedCopy.ExpectedVersion
+	return k.executeManagedCancel(ctx, "chat", storedCopy.TaskID, &ver, reason)
 }
 
 // executeManagedCancel is the single shared cancellation path for BOTH Kanban UI
@@ -1601,6 +1700,7 @@ func (k *KanbanApp) executeManagedCancel(
 	var ws string
 	var prevStatus string
 	var prevPhase KanbanDisplayPhase
+	var prevAvail []string
 	var prevHadCard bool
 
 	k.mu.Lock()
@@ -1608,6 +1708,7 @@ func (k *KanbanApp) executeManagedCancel(
 		prevHadCard = true
 		prevStatus = card.Status
 		prevPhase = card.DisplayPhase
+		prevAvail = slices.Clone(card.AvailableActions)
 		ws = card.Workspace
 		if expectedVersion != nil {
 			v := *expectedVersion
@@ -1678,6 +1779,7 @@ func (k *KanbanApp) executeManagedCancel(
 					cur.ConfirmPending = false
 					cur.DisplayPhase = prevPhase
 					cur.StatusLabelZH = prevPhase.LabelZH()
+					cur.AvailableActions = slices.Clone(prevAvail)
 					k.cards[id] = cur
 				}
 			}
@@ -1687,6 +1789,7 @@ func (k *KanbanApp) executeManagedCancel(
 				cur.ConfirmPending = false
 				cur.DisplayPhase = prevPhase
 				cur.StatusLabelZH = prevPhase.LabelZH()
+				cur.AvailableActions = slices.Clone(prevAvail)
 				k.cards[id] = cur
 			}
 			outcome.ErrorMessage = err.Error()
@@ -1800,6 +1903,149 @@ func (k *KanbanApp) VerifyPendingOp(ctx context.Context, taskID string, req mode
 	k.mu.Lock()
 	k.reconcileTaskLocked(out.Task, nil)
 	k.recordAuditLocked(KanbanEventControlFast, "verify_pending_op", taskID, "kanban", true, out.Reason)
+	k.mu.Unlock()
+	k.pushRenderedDOM()
+	return out, nil
+}
+
+// InspectTask fetches authoritative task + ordered attempts + pending ops + stale
+// receipts via ActionTaskAttempts without mutating state or waking any model.
+func (k *KanbanApp) InspectTask(ctx context.Context, taskID string) (model.TaskAttemptsResponse, error) {
+	if k.gateway == nil {
+		return model.TaskAttemptsResponse{}, ErrKanbanGatewayUnavailable
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	id := strings.TrimSpace(taskID)
+	resp, err := k.gateway.InvokeAction(ctx, k.owner, model.ActionInvokeRequest{
+		Action:    model.ActionTaskAttempts,
+		TargetID:  id,
+		Workspace: k.workspace,
+	})
+	if err != nil {
+		return model.TaskAttemptsResponse{}, err
+	}
+	out, dErr := decodeActionData[model.TaskAttemptsResponse](resp.Data)
+	if dErr != nil {
+		return model.TaskAttemptsResponse{}, dErr
+	}
+	k.mu.Lock()
+	if k.workspace == "" || strings.TrimSpace(out.Task.Workspace) == k.workspace {
+		k.reconcileTaskLocked(out.Task, &out)
+	}
+	k.recordAuditLocked(KanbanEventStateSync, "inspect_task", id, "kanban", true, out.Task.Status)
+	k.mu.Unlock()
+	k.pushRenderedDOM()
+	return out, nil
+}
+
+// RetryTask submits Core's bounded original-combo retry via ActionTaskRetry.
+func (k *KanbanApp) RetryTask(ctx context.Context, taskID string, req model.TaskRetryRequest) (model.TaskRetryResponse, error) {
+	if k.gateway == nil {
+		return model.TaskRetryResponse{}, ErrKanbanGatewayUnavailable
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	id := strings.TrimSpace(taskID)
+	paramsRaw, _ := json.Marshal(req)
+	var exp64 *int64
+	if req.ExpectedVersion != nil {
+		v := int64(*req.ExpectedVersion)
+		exp64 = &v
+	}
+	resp, err := k.gateway.InvokeAction(ctx, k.owner, model.ActionInvokeRequest{
+		Action:          model.ActionTaskRetry,
+		TargetID:        id,
+		Workspace:       k.workspace,
+		ExpectedVersion: exp64,
+		Params:          paramsRaw,
+	})
+	if err != nil {
+		return model.TaskRetryResponse{}, err
+	}
+	out, dErr := decodeActionData[model.TaskRetryResponse](resp.Data)
+	if dErr != nil {
+		return model.TaskRetryResponse{}, dErr
+	}
+	k.mu.Lock()
+	k.reconcileTaskLocked(out.Task, nil)
+	k.metrics.ImmediateControlCount++
+	k.recordAuditLocked(KanbanEventControlFast, "retry_task", id, "kanban", out.Retried, out.BlockingReason)
+	k.mu.Unlock()
+	k.pushRenderedDOM()
+	return out, nil
+}
+
+// ReportTaskProgress submits progress/evidence via Core's managed ActionTaskReport.
+func (k *KanbanApp) ReportTaskProgress(ctx context.Context, taskID string, req model.TaskReportRequest) (model.ManagedTask, error) {
+	if k.gateway == nil {
+		return model.ManagedTask{}, ErrKanbanGatewayUnavailable
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	id := strings.TrimSpace(taskID)
+	paramsRaw, _ := json.Marshal(req)
+	var exp64 *int64
+	if req.ExpectedVersion != nil {
+		v := int64(*req.ExpectedVersion)
+		exp64 = &v
+	}
+	resp, err := k.gateway.InvokeAction(ctx, k.owner, model.ActionInvokeRequest{
+		Action:          model.ActionTaskReport,
+		TargetID:        id,
+		Workspace:       k.workspace,
+		ExpectedVersion: exp64,
+		Params:          paramsRaw,
+	})
+	if err != nil {
+		return model.ManagedTask{}, err
+	}
+	out, dErr := decodeActionData[model.ManagedTask](resp.Data)
+	if dErr != nil {
+		return model.ManagedTask{}, dErr
+	}
+	k.mu.Lock()
+	k.reconcileTaskLocked(out, nil)
+	k.recordAuditLocked(KanbanEventStateSync, "report_task", id, "kanban", true, out.ProgressNote)
+	k.mu.Unlock()
+	k.pushRenderedDOM()
+	return out, nil
+}
+
+// CompleteTask submits task acceptance/completion via Core's managed ActionTaskComplete.
+func (k *KanbanApp) CompleteTask(ctx context.Context, taskID string, expectedVersion *int) (model.ManagedTask, error) {
+	if k.gateway == nil {
+		return model.ManagedTask{}, ErrKanbanGatewayUnavailable
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	id := strings.TrimSpace(taskID)
+	var exp64 *int64
+	if expectedVersion != nil {
+		v := int64(*expectedVersion)
+		exp64 = &v
+	}
+	resp, err := k.gateway.InvokeAction(ctx, k.owner, model.ActionInvokeRequest{
+		Action:          model.ActionTaskComplete,
+		TargetID:        id,
+		Workspace:       k.workspace,
+		ExpectedVersion: exp64,
+	})
+	if err != nil {
+		return model.ManagedTask{}, err
+	}
+	out, dErr := decodeActionData[model.ManagedTask](resp.Data)
+	if dErr != nil {
+		return model.ManagedTask{}, dErr
+	}
+	k.mu.Lock()
+	k.reconcileTaskLocked(out, nil)
+	k.metrics.ImmediateControlCount++
+	k.recordAuditLocked(KanbanEventControlFast, "complete_task", id, "kanban", true, out.Status)
 	k.mu.Unlock()
 	k.pushRenderedDOM()
 	return out, nil
@@ -2366,7 +2612,14 @@ func (k *KanbanApp) HandleViewCommand(ctx context.Context, cmd KanbanViewCommand
 	switch act {
 	case "select":
 		return k.SelectCard(cmd.TaskID)
+	case "inspect":
+		return k.InspectTask(ctx, cmd.TaskID)
 	case "refresh":
+		if id := strings.TrimSpace(cmd.TaskID); id != "" {
+			if card, exists := k.Card(id); exists && card.Kind == model.TaskKindExternalWorkflow {
+				return k.RefreshExternalTask(ctx, id)
+			}
+		}
 		k.mu.RLock()
 		dark := k.darkTheme
 		k.mu.RUnlock()
@@ -2380,7 +2633,25 @@ func (k *KanbanApp) HandleViewCommand(ctx context.Context, cmd KanbanViewCommand
 			UseRemoteVerifier: true,
 			ExpectedVersion:   cmd.ExpectedVersion,
 		})
-	case "inspect_segment":
+	case "retry":
+		return k.RetryTask(ctx, cmd.TaskID, model.TaskRetryRequest{
+			ErrorText:       strings.TrimSpace(cmd.Reason),
+			ExpectedVersion: cmd.ExpectedVersion,
+		})
+	case "takeover", "cross_harness_takeover":
+		return k.RequestCrossHarnessTakeover(ctx, cmd.TaskID, model.TaskTakeoverRequest{
+			Reason:          strings.TrimSpace(cmd.Reason),
+			ExpectedVersion: cmd.ExpectedVersion,
+		})
+	case "report":
+		return k.ReportTaskProgress(ctx, cmd.TaskID, model.TaskReportRequest{
+			ProgressNote:    strings.TrimSpace(cmd.Text),
+			Evidence:        strings.TrimSpace(cmd.Reason),
+			ExpectedVersion: cmd.ExpectedVersion,
+		})
+	case "complete":
+		return k.CompleteTask(ctx, cmd.TaskID, cmd.ExpectedVersion)
+	case "view_segment", "inspect_segment":
 		return k.InspectTaskSegment(ctx, cmd.TaskID)
 	case "steer_soft":
 		return k.SteerTaskSegment(ctx, cmd.TaskID, cmd.Text, false, cmd.ExpectedControlVersion)
