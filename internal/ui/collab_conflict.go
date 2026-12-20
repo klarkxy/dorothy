@@ -787,7 +787,22 @@ type CollabSuggestionCard struct {
 	Actions             []CollabActionButton `json:"actions,omitempty"`
 }
 
-const externalSandboxSafetyCopy = "外部沙箱页面 · 桃乐丝仅按需读取已锁定选区，写入前核对文档版本，绝不静默覆盖你的本地草稿。"
+const (
+	externalSandboxSafetyCopy = "外部沙箱页面 · 桃乐丝仅按需读取已锁定选区，写入前核对文档版本，绝不静默覆盖你的本地草稿。"
+	mcpAppSafetyCopy          = "MCP App 视图 · 经宿主校验的协作通道，写入前核对文档版本，绝不静默覆盖你的本地草稿。"
+	systemAppSafetyCopy       = "系统 App 视图 · 本地可信协作，写入前仍核对草稿版本，绝不静默覆盖你的未保存内容。"
+)
+
+func collabSafetyCopyForDomain(domain WorkbenchTrustDomain) string {
+	switch domain {
+	case TrustDomainSystem:
+		return systemAppSafetyCopy
+	case TrustDomainMCP:
+		return mcpAppSafetyCopy
+	default:
+		return externalSandboxSafetyCopy
+	}
+}
 
 // BuildCollabSuggestionCard builds a Screen 03-aligned suggestion/conflict card
 // from a CollabApplyResult, defaulting fail-closed to external sandbox read-only
@@ -800,12 +815,13 @@ func BuildCollabSuggestionCard(res *CollabApplyResult, domain WorkbenchTrustDoma
 	if domain == TrustDomainExternalSandbox {
 		trustBadge = TrustDomainBadgeText(TrustDomainExternalSandbox, "只读观察")
 	}
+	safetyCopy := collabSafetyCopyForDomain(domain)
 
 	if res == nil {
 		return CollabSuggestionCard{
 			TrustDomain:         domain,
 			TrustBadge:          trustBadge,
-			SafetyBanner:        externalSandboxSafetyCopy,
+			SafetyBanner:        safetyCopy,
 			ModeBadge:           "非覆盖模式",
 			Title:               "外部沙箱只读观察",
 			Status:              CollabStatusSuggestionOnly,
@@ -818,7 +834,7 @@ func BuildCollabSuggestionCard(res *CollabApplyResult, domain WorkbenchTrustDoma
 	card := CollabSuggestionCard{
 		TrustDomain:      domain,
 		TrustBadge:       trustBadge,
-		SafetyBanner:     externalSandboxSafetyCopy,
+		SafetyBanner:     safetyCopy,
 		Status:           res.Status,
 		ConflictID:       res.ConflictID,
 		ConflictReason:   res.ConflictReason,
@@ -896,16 +912,21 @@ func buildCollabActionButtons(opts []CollabResolutionAction) []CollabActionButto
 }
 
 // RenderCollabSuggestionCardHTML renders a self-contained, XSS-safe HTML card
-// styled with Stage A dual-theme tokens for Screen 03's external sandbox
+// styled with Stage A dual-theme tokens matched to card.TrustDomain for Screen 03's
 // non-overwrite suggestion & version-conflict presentation.
 func RenderCollabSuggestionCardHTML(card CollabSuggestionCard, dark bool) string {
 	p := paletteFor(dark)
+	trustTok := trustDomainTokensForPalette(card.TrustDomain, p)
 	sbxTok := trustDomainTokensForPalette(TrustDomainExternalSandbox, p)
 	selTok := selectionAccentTokensForPalette(p)
 
 	modeBg, modeFg := colorToCSS(p.SuccessSoft), colorToCSS(p.Success)
 	if card.Status == CollabStatusConflict || card.Status == CollabStatusTargetInvalid {
 		modeBg, modeFg = colorToCSS(sbxTok.Background), colorToCSS(sbxTok.Foreground)
+	}
+	badgeBorder := trustTok.Border
+	if badgeBorder.A == 0 {
+		badgeBorder = trustTok.BannerBorder
 	}
 
 	var b strings.Builder
@@ -920,15 +941,15 @@ func RenderCollabSuggestionCardHTML(card CollabSuggestionCard, dark bool) string
 		colorToCSS(p.Text),
 	)
 
-	// Warm-amber external sandbox safety strip (Screen 03).
+	// Trust-domain-aligned safety strip (warm-amber for External Sandbox, rose for MCP, emerald for System).
 	fmt.Fprintf(&b, `<div data-collab-safety-strip="true" style="background:%s;border-bottom:1px solid %s;color:%s;padding:8px 14px;font-size:12px;display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap"><span>%s</span><span style="background:%s;border:1px solid %s;color:%s;padding:2px 8px;border-radius:9999px;font-size:11px;font-weight:500">%s</span></div>`,
-		colorToCSS(sbxTok.BannerBg),
-		colorToCSS(sbxTok.BannerBorder),
-		colorToCSS(sbxTok.Foreground),
+		colorToCSS(trustTok.BannerBg),
+		colorToCSS(trustTok.BannerBorder),
+		colorToCSS(trustTok.Foreground),
 		html.EscapeString(card.SafetyBanner),
-		colorToCSS(sbxTok.Background),
-		colorToCSS(sbxTok.Border),
-		colorToCSS(sbxTok.Foreground),
+		colorToCSS(trustTok.Background),
+		colorToCSS(badgeBorder),
+		colorToCSS(trustTok.Foreground),
 		html.EscapeString(card.TrustBadge),
 	)
 

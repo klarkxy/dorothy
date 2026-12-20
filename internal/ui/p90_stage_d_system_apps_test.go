@@ -630,3 +630,187 @@ func TestP90StageD_Screen03_ExternalSandboxNonOverwriteCollabCards(t *testing.T)
 		}
 	}
 }
+
+func TestP90StageD_GeminiReviewRegressions(t *testing.T) {
+	// 1. CoreOffline=true & CoreReachable=false MUST render honest Core-unreachable alert,
+	//    NEVER claiming "Core 运行中", "Core 生命循环正常运行", or "4 项核心能力均在线".
+	t.Run("CoreOfflineAndUnreachableHonestDiagnostics", func(t *testing.T) {
+		settingsDoc := RenderSystemAppHTML(SystemAppSettingsID, SystemAppProjection{
+			Base: ViewSnapshotProjection{
+				CoreOffline: true,
+				Theme:       "light",
+				FontSize:    14,
+			},
+		}, false)
+		for _, want := range []string{
+			`data-core-offline="true"`,
+			`data-core-reachable="false"`,
+			`role="alert"`,
+			`Core 暂不可达 · 本地只读诊断`,
+			`Core 连接已断开`,
+			`等待 Core 重连后核实`,
+		} {
+			if !strings.Contains(settingsDoc, want) {
+				t.Fatalf("CoreOffline Settings HTML missing %q", want)
+			}
+		}
+		for _, forbid := range []string{
+			`Core 运行中`,
+			`Core 生命循环正常运行`,
+			`4 项核心能力均在线`,
+		} {
+			if strings.Contains(settingsDoc, forbid) {
+				t.Fatalf("CoreOffline Settings HTML must not falsely display %q", forbid)
+			}
+		}
+
+		recDoc := RenderOfflineRecoveryHTML(MinimalRecoveryStatus{
+			CoreReachable: false,
+			LastError:     "ipc dial refused",
+			CLICommands:   []string{"doro status"},
+		}, true)
+		for _, want := range []string{
+			`data-core-offline="true"`,
+			`data-core-reachable="false"`,
+			`role="alert"`,
+			`Core 暂不可达 · 本地只读诊断`,
+			`ipc dial refused`,
+			`doro status`,
+		} {
+			if !strings.Contains(recDoc, want) {
+				t.Fatalf("CoreReachable=false recovery HTML missing %q", want)
+			}
+		}
+		for _, forbid := range []string{
+			`Core 运行中`,
+			`Core 生命循环正常运行`,
+			`4 项核心能力均在线`,
+		} {
+			if strings.Contains(recDoc, forbid) {
+				t.Fatalf("CoreReachable=false recovery HTML must not falsely display %q", forbid)
+			}
+		}
+	})
+
+	// 2. Reflex rule action buttons align with rule.Status (revoked disables all 4 actions;
+	//    enabled disables resume; paused disables pause).
+	t.Run("ReflexRuleActionsRespectStatus", func(t *testing.T) {
+		doc := RenderSystemAppHTML(SystemAppScheduleID, SystemAppProjection{
+			ReflexRules: []model.ReflexRule{
+				{ID: "r-revoked", Name: "已撤销规则", Status: model.ReflexRuleRevoked, Version: 1, Trigger: model.ReflexTriggerSpec{Kind: model.ReflexTriggerSchedule}},
+				{ID: "r-enabled", Name: "运行中规则", Status: model.ReflexRuleEnabled, Version: 1, Trigger: model.ReflexTriggerSpec{Kind: model.ReflexTriggerSchedule}},
+				{ID: "r-paused", Name: "已暂停规则", Status: model.ReflexRulePaused, Version: 1, Trigger: model.ReflexTriggerSpec{Kind: model.ReflexTriggerSchedule}},
+			},
+		}, false)
+
+		for _, want := range []string{
+			`<button type="button" disabled aria-disabled="true" data-doro-action="reflex.test_run" data-doro-target="r-revoked">`,
+			`<button type="button" disabled aria-disabled="true" data-doro-action="reflex.pause" data-doro-target="r-revoked">`,
+			`<button type="button" disabled aria-disabled="true" data-doro-action="reflex.resume" data-doro-target="r-revoked">`,
+			`<button type="button" disabled aria-disabled="true" data-doro-action="reflex.revoke" data-doro-target="r-revoked">`,
+			`data-rule-terminal="true"`,
+			`<button type="button" data-doro-action="reflex.pause" data-doro-target="r-enabled">`,
+			`<button type="button" disabled aria-disabled="true" data-doro-action="reflex.resume" data-doro-target="r-enabled">`,
+			`<button type="button" disabled aria-disabled="true" data-doro-action="reflex.pause" data-doro-target="r-paused">`,
+			`<button type="button" data-doro-action="reflex.resume" data-doro-target="r-paused">`,
+		} {
+			if !strings.Contains(doc, want) {
+				t.Fatalf("Schedule HTML missing expected status-gated action button %q", want)
+			}
+		}
+	})
+
+	// 3. In-place DOM update script preserves active segmented tab selection across refreshes.
+	t.Run("InPlaceUpdatePreservesActiveTab", func(t *testing.T) {
+		doc := RenderSystemAppHTML(SystemAppSettingsID, SystemAppProjection{}, false)
+		for _, want := range []string{
+			`var activeTabIDs = [];`,
+			`root.querySelectorAll('[role="tab"][aria-selected="true"]')`,
+			`var savedTab = document.getElementById(activeTabIDs[ti]);`,
+		} {
+			if !strings.Contains(doc, want) {
+				t.Fatalf("in-place update script missing active-tab preservation hook %q", want)
+			}
+		}
+	})
+
+	// 4. Summary Spine orders segments chronologically when CreatedAt timestamps are out of order.
+	t.Run("SummarySpineChronologicalOrdering", func(t *testing.T) {
+		t0 := time.Date(2026, 12, 18, 10, 0, 0, 0, time.UTC)
+		doc := RenderSystemAppHTML(SystemAppMemoryID, SystemAppProjection{
+			Segments: []model.SegmentNode{
+				{SegmentID: "seg-newest", Ref: "main", Status: model.SegmentStatusActive, CreatedAt: t0.Add(3 * time.Hour)},
+				{SegmentID: "seg-oldest", Ref: "main", Status: model.SegmentStatusSealed, CreatedAt: t0},
+				{SegmentID: "seg-mid-2", Ref: "main", Status: model.SegmentStatusSealed, CreatedAt: t0.Add(2 * time.Hour)},
+				{SegmentID: "seg-mid-1", Ref: "main", Status: model.SegmentStatusSealed, CreatedAt: t0.Add(1 * time.Hour)},
+			},
+		}, false)
+		if strings.Contains(doc, `data-spine-segment="seg-oldest"`) {
+			t.Fatal("oldest segment should be outside the 3-node chronological Summary Spine window")
+		}
+		i1 := strings.Index(doc, `data-spine-segment="seg-mid-1"`)
+		i2 := strings.Index(doc, `data-spine-segment="seg-mid-2"`)
+		i3 := strings.Index(doc, `data-spine-segment="seg-newest"`)
+		if i1 < 0 || i2 < 0 || i3 < 0 || !(i1 < i2 && i2 < i3) {
+			t.Fatalf("expected chronological spine order seg-mid-1 < seg-mid-2 < seg-newest, got indices %d, %d, %d", i1, i2, i3)
+		}
+	})
+
+	// 5. Positive assertions for ExecuteRecoveryAction(ActionModelPolicySet & ActionHarnessProbe).
+	t.Run("ExecuteRecoveryActionAllowsModelPolicySetAndHarnessProbe", func(t *testing.T) {
+		eng := newP215Engine(t, false, &p215CountingACPFactory{})
+		st := NewState(eng)
+		st.SetWebViewBackend(UnavailableWebViewBackend{Reason: "webview unavailable for recovery test"})
+		defer st.Shutdown()
+
+		allowUse := true
+		allowAuto := false
+		resp, err := st.SystemApps().ExecuteRecoveryAction(context.Background(), model.ActionModelPolicySet, model.ModelPolicySetRequest{
+			HarnessID:       string(model.HarnessClaude),
+			ModelID:         "claude-opus-4-6",
+			AllowUse:        &allowUse,
+			AllowAutonomous: &allowAuto,
+		}, nil)
+		if err != nil || !resp.Changed {
+			t.Fatalf("ExecuteRecoveryAction(model.policy.set) failed: resp=%+v err=%v", resp, err)
+		}
+
+		// ActionHarnessProbe is permitted by recovery allowlist (must not return ErrViewActionForbidden).
+		_, probeErr := st.SystemApps().ExecuteRecoveryAction(context.Background(), model.ActionHarnessProbe, map[string]string{
+			"harness_id": string(model.HarnessClaude),
+		}, nil)
+		if errors.Is(probeErr, ErrViewActionForbidden) {
+			t.Fatalf("ExecuteRecoveryAction(harness.probe) must not be forbidden, got %v", probeErr)
+		}
+	})
+
+	// 6. BuildCollabSuggestionCard & RenderCollabSuggestionCardHTML align copy & palette with TrustDomain.
+	t.Run("CollabSuggestionCardMatchesTrustDomain", func(t *testing.T) {
+		mcpCard := BuildCollabSuggestionCard(&CollabApplyResult{
+			Status:          CollabStatusSuggestionOnly,
+			DraftPreserved:  true,
+			CurrentRevision: "v8",
+		}, TrustDomainMCP)
+		if !strings.Contains(mcpCard.SafetyBanner, "MCP App") {
+			t.Fatalf("expected MCP safety banner copy, got %q", mcpCard.SafetyBanner)
+		}
+		mcpHTML := RenderCollabSuggestionCardHTML(mcpCard, false)
+		mcpTok := TrustDomainTokensFor(TrustDomainMCP, false)
+		if !strings.Contains(mcpHTML, colorToCSS(mcpTok.BannerBg)) || !strings.Contains(mcpHTML, colorToCSS(mcpTok.Foreground)) {
+			t.Fatalf("expected MCP trust colors (%s / %s) in rendered card", colorToCSS(mcpTok.BannerBg), colorToCSS(mcpTok.Foreground))
+		}
+
+		sysCard := BuildCollabSuggestionCard(&CollabApplyResult{
+			Status:         CollabStatusSuggestionOnly,
+			DraftPreserved: true,
+		}, TrustDomainSystem)
+		if !strings.Contains(sysCard.SafetyBanner, "系统 App") {
+			t.Fatalf("expected System App safety banner copy, got %q", sysCard.SafetyBanner)
+		}
+		sysHTML := RenderCollabSuggestionCardHTML(sysCard, false)
+		sysTok := TrustDomainTokensFor(TrustDomainSystem, false)
+		if !strings.Contains(sysHTML, colorToCSS(sysTok.BannerBg)) || !strings.Contains(sysHTML, colorToCSS(sysTok.Foreground)) {
+			t.Fatalf("expected System App trust colors (%s / %s) in rendered card", colorToCSS(sysTok.BannerBg), colorToCSS(sysTok.Foreground))
+		}
+	})
+}

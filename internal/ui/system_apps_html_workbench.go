@@ -312,7 +312,17 @@ button:disabled, button[aria-disabled="true"] { opacity: 0.55; cursor: not-allow
 .guard-dot { width: 8px; height: 8px; border-radius: 9999px; display: inline-block; flex-shrink: 0; }
 .dot-success { background: var(--doro-success); }
 .dot-warning { background: var(--doro-warning); }
+.dot-danger { background: var(--doro-danger); }
 .dot-muted { background: var(--doro-text-subtle); }
+.danger-banner {
+  background: var(--doro-danger-soft);
+  color: var(--doro-danger);
+  border: 1px solid var(--doro-danger);
+  border-radius: 12px;
+  padding: 12px 14px;
+  margin-bottom: 12px;
+  font-size: 12.5px;
+}
 .harness-group {
   border: 1px solid var(--doro-line);
   border-radius: 10px;
@@ -516,10 +526,31 @@ func isSystemOfflineModelFree(proj SystemAppProjection) bool {
 }
 
 // renderOfflineRecoverySection renders Screen 08's calm warm-amber offline
-// model-free recovery banner, one-click harness switch controls, and 2x2
-// Core Life Loop capability guard grid inside the Settings system App.
+// model-free recovery banner when Core is running without models, or an honest
+// Core-unreachable diagnostic alert when proj.Base.CoreOffline is true.
 func renderOfflineRecoverySection(b *strings.Builder, proj SystemAppProjection, ver int64, savedHarness, waitingReason string) {
 	if !isSystemOfflineModelFree(proj) {
+		return
+	}
+	if proj.Base.CoreOffline {
+		reasonText := strings.TrimSpace(waitingReason)
+		if reasonText == "" {
+			reasonText = "与本地 Core 守护进程的连接已断开，当前仅展示缓存状态。定时提醒、持久反射及配置写入需等待 Core 重连后恢复。"
+		}
+		b.WriteString(`<section class="danger-banner" data-section="offline-recovery" data-core-offline="true" data-core-reachable="false" role="alert">`)
+		b.WriteString(`<div class="row">`)
+		b.WriteString(`<div class="inline-group"><span class="guard-dot dot-danger" aria-hidden="true"></span><strong>Core 暂不可达 · 本地只读诊断</strong></div>`)
+		b.WriteString(`<span class="badge-danger">Core 连接已断开 · 待重连</span>`)
+		b.WriteString(`</div>`)
+		fmt.Fprintf(b, `<p style="margin:6px 0 10px 0">%s</p>`, html.EscapeString(reasonText))
+		b.WriteString(`<div class="card" style="margin:8px 0 0 0" data-section="offline-core-guards">`)
+		b.WriteString(`<div class="row"><strong>Core 能力状态（当前未连通）</strong><span class="badge-danger">等待 Core 重连后核实</span></div>`)
+		b.WriteString(`<div class="guard-grid">`)
+		b.WriteString(`<div class="guard-tile"><div class="inline-group"><span class="guard-dot dot-muted" aria-hidden="true"></span><strong>定时提醒调度</strong></div><span class="subtle">Core 未连接 · 无法核实实时调度</span></div>`)
+		b.WriteString(`<div class="guard-tile"><div class="inline-group"><span class="guard-dot dot-muted" aria-hidden="true"></span><strong>持久反射规则</strong></div><span class="subtle">Core 未连接 · 无法核实实时运行态</span></div>`)
+		b.WriteString(`<div class="guard-tile"><div class="inline-group"><span class="guard-dot dot-muted" aria-hidden="true"></span><strong>按段历史落盘</strong></div><span class="subtle">本地只读缓存可见 · 写操作需等待重连</span></div>`)
+		b.WriteString(`<div class="guard-tile"><div class="inline-group"><span class="guard-dot dot-warning" aria-hidden="true"></span><strong>离线诊断指引</strong></div><span class="subtle">可运行 <code>doro status</code> 检查并重启本地 Core</span></div>`)
+		b.WriteString(`</div></div></section>`)
 		return
 	}
 	reasonText := strings.TrimSpace(waitingReason)
@@ -542,7 +573,7 @@ func renderOfflineRecoverySection(b *strings.Builder, proj SystemAppProjection, 
 		}
 	}
 
-	b.WriteString(`<section class="amber-banner" data-section="offline-recovery" data-offline-lifeloop="true" role="status">`)
+	b.WriteString(`<section class="amber-banner" data-section="offline-recovery" data-offline-lifeloop="true" data-core-reachable="true" role="status">`)
 	b.WriteString(`<div class="row">`)
 	b.WriteString(`<div class="inline-group"><span class="guard-dot dot-warning" aria-hidden="true"></span><strong>Core 运行中 · 暂无可用模型（离线生命循环恢复）</strong></div>`)
 	fmt.Fprintf(b, `<span class="badge-amber">已安全落盘 · 待处理留言 (%d) · 保留原话</span>`, pendingQueue)
@@ -749,17 +780,47 @@ func renderHarnessModelPolicySection(b *strings.Builder, harnesses []model.Harne
 
 // renderMemorySummarySpine renders Screen 05's recent Summary Spine sliding window
 // and dream cursor footer from the Segment DAG projection (read-only inspection).
+// When segment timestamps are present, segments are stably ordered chronologically
+// (CreatedAt ascending) before taking the last 3 nodes; zero-timestamp inputs keep
+// their caller-provided ascending order.
 func renderMemorySummarySpine(b *strings.Builder, segments []model.SegmentNode, dream model.DreamState) {
 	b.WriteString(`<section id="panel-memory-spine" role="tabpanel" aria-labelledby="tab-memory-spine" class="card" data-section="summary-spine" data-readonly="true">`)
 	b.WriteString(`<div class="row"><strong>近期摘要主干（Summary Spine · 零推理滑窗）</strong><span class="badge-muted">只读巡检</span></div>`)
 	if len(segments) == 0 {
 		b.WriteString(`<p class="subtle">暂无按段交接记录；主线旋转或封存后将自动生成零推理交接块。</p>`)
 	} else {
-		start := len(segments) - 3
+		ordered := make([]model.SegmentNode, len(segments))
+		copy(ordered, segments)
+		hasTimestamp := false
+		for _, s := range ordered {
+			if !s.CreatedAt.IsZero() {
+				hasTimestamp = true
+				break
+			}
+		}
+		if hasTimestamp {
+			slices.SortStableFunc(ordered, func(a, b model.SegmentNode) int {
+				switch {
+				case a.CreatedAt.IsZero() && b.CreatedAt.IsZero():
+					return 0
+				case a.CreatedAt.IsZero():
+					return -1
+				case b.CreatedAt.IsZero():
+					return 1
+				case a.CreatedAt.Before(b.CreatedAt):
+					return -1
+				case a.CreatedAt.After(b.CreatedAt):
+					return 1
+				default:
+					return 0
+				}
+			})
+		}
+		start := len(ordered) - 3
 		if start < 0 {
 			start = 0
 		}
-		window := segments[start:]
+		window := ordered[start:]
 		b.WriteString(`<div class="spine-track">`)
 		for i, seg := range window {
 			if i > 0 {
@@ -870,26 +931,51 @@ func RenderOfflineRecoveryHTML(status MinimalRecoveryStatus, dark bool) string {
 	b.WriteString(`<div class="page-header"><div>`)
 	b.WriteString(`<div class="page-kicker"><span class="badge-trust-system">系统 App · 本地可信</span><span>离线韧性与底座恢复</span></div>`)
 	b.WriteString(`<h1 class="page-title">底座连接恢复</h1></div>`)
-	b.WriteString(`<span class="badge-trust-system">Core 生命循环正常运行</span></div>`)
+	if status.CoreReachable {
+		b.WriteString(`<span class="badge-trust-system" data-core-reachable="true">Core 生命循环正常运行</span></div>`)
 
-	b.WriteString(`<section class="amber-banner" data-section="offline-recovery" data-offline-lifeloop="true" role="status">`)
-	b.WriteString(`<div class="row"><div class="inline-group"><span class="guard-dot dot-warning" aria-hidden="true"></span><strong>Core 运行中 · 暂无可用模型</strong></div>`)
-	fmt.Fprintf(&b, `<span class="badge-amber">已安全落盘 · 待处理留言 (%d)</span></div>`, status.PendingQueue)
-	fmt.Fprintf(&b, `<p style="margin:6px 0 0 0">%s</p>`, html.EscapeString(reason))
-	fmt.Fprintf(&b, `<div class="row row-divider"><span>已保存底座 / 模型：<code>%s / %s</code></span><span>实际生效：<code>%s / %s</code></span></div>`,
-		html.EscapeString(string(status.SavedHarness)), html.EscapeString(status.SavedModel),
-		html.EscapeString(string(status.ActualHarness)), html.EscapeString(status.ActualModel),
-	)
-	b.WriteString(`</section>`)
+		b.WriteString(`<section class="amber-banner" data-section="offline-recovery" data-offline-lifeloop="true" data-core-reachable="true" role="status">`)
+		b.WriteString(`<div class="row"><div class="inline-group"><span class="guard-dot dot-warning" aria-hidden="true"></span><strong>Core 运行中 · 暂无可用模型</strong></div>`)
+		fmt.Fprintf(&b, `<span class="badge-amber">已安全落盘 · 待处理留言 (%d)</span></div>`, status.PendingQueue)
+		fmt.Fprintf(&b, `<p style="margin:6px 0 0 0">%s</p>`, html.EscapeString(reason))
+		fmt.Fprintf(&b, `<div class="row row-divider"><span>已保存底座 / 模型：<code>%s / %s</code></span><span>实际生效：<code>%s / %s</code></span></div>`,
+			html.EscapeString(string(status.SavedHarness)), html.EscapeString(status.SavedModel),
+			html.EscapeString(string(status.ActualHarness)), html.EscapeString(status.ActualModel),
+		)
+		b.WriteString(`</section>`)
 
-	b.WriteString(`<section class="card" data-section="offline-core-guards">`)
-	b.WriteString(`<div class="row"><strong>无模型期间仍在守护的 Core 能力</strong><span class="badge-trust-system">4 项核心能力均在线</span></div>`)
-	b.WriteString(`<div class="guard-grid">`)
-	fmt.Fprintf(&b, `<div class="guard-tile"><div class="inline-group"><span class="guard-dot dot-success" aria-hidden="true"></span><strong>定时提醒调度</strong></div><span class="subtle">正常运行 · 活跃提醒 %d 条</span></div>`, status.ActiveReminders)
-	fmt.Fprintf(&b, `<div class="guard-tile"><div class="inline-group"><span class="guard-dot dot-success" aria-hidden="true"></span><strong>持久反射规则</strong></div><span class="subtle">%d 条运行中 · 免模型执行</span></div>`, status.ActiveReflexes)
-	fmt.Fprintf(&b, `<div class="guard-tile"><div class="inline-group"><span class="guard-dot dot-success" aria-hidden="true"></span><strong>按段历史落盘</strong></div><span class="subtle">只读归档完好 · 排队留言 %d 条已持久化</span></div>`, status.PendingQueue)
-	b.WriteString(`<div class="guard-tile"><div class="inline-group"><span class="guard-dot dot-success" aria-hidden="true"></span><strong>本地系统 App</strong></div><span class="subtle">记忆、反射与设置均支持离线查阅与修复</span></div>`)
-	b.WriteString(`</div></section>`)
+		b.WriteString(`<section class="card" data-section="offline-core-guards">`)
+		b.WriteString(`<div class="row"><strong>无模型期间仍在守护的 Core 能力</strong><span class="badge-trust-system">4 项核心能力均在线</span></div>`)
+		b.WriteString(`<div class="guard-grid">`)
+		fmt.Fprintf(&b, `<div class="guard-tile"><div class="inline-group"><span class="guard-dot dot-success" aria-hidden="true"></span><strong>定时提醒调度</strong></div><span class="subtle">正常运行 · 活跃提醒 %d 条</span></div>`, status.ActiveReminders)
+		fmt.Fprintf(&b, `<div class="guard-tile"><div class="inline-group"><span class="guard-dot dot-success" aria-hidden="true"></span><strong>持久反射规则</strong></div><span class="subtle">%d 条运行中 · 免模型执行</span></div>`, status.ActiveReflexes)
+		fmt.Fprintf(&b, `<div class="guard-tile"><div class="inline-group"><span class="guard-dot dot-success" aria-hidden="true"></span><strong>按段历史落盘</strong></div><span class="subtle">只读归档完好 · 排队留言 %d 条已持久化</span></div>`, status.PendingQueue)
+		b.WriteString(`<div class="guard-tile"><div class="inline-group"><span class="guard-dot dot-success" aria-hidden="true"></span><strong>本地系统 App</strong></div><span class="subtle">记忆、反射与设置均支持离线查阅与修复</span></div>`)
+		b.WriteString(`</div></section>`)
+	} else {
+		if strings.TrimSpace(status.WaitingReason) == "" && strings.TrimSpace(status.UnavailableReason) == "" {
+			reason = "与本地 Core 守护进程的连接暂不可达，请先检查 Core 状态或通过下方 CLI 命令排查恢复。"
+		}
+		b.WriteString(`<span class="badge-danger" data-core-reachable="false">Core 暂不可达 · 等待重连</span></div>`)
+
+		b.WriteString(`<section class="danger-banner" data-section="offline-recovery" data-core-offline="true" data-core-reachable="false" role="alert">`)
+		b.WriteString(`<div class="row"><div class="inline-group"><span class="guard-dot dot-danger" aria-hidden="true"></span><strong>Core 暂不可达 · 本地只读诊断</strong></div>`)
+		b.WriteString(`<span class="badge-danger">Core 连接已断开</span></div>`)
+		fmt.Fprintf(&b, `<p style="margin:6px 0 0 0">%s</p>`, html.EscapeString(reason))
+		if strings.TrimSpace(status.LastError) != "" {
+			fmt.Fprintf(&b, `<div class="row row-divider"><span>最近错误：<code>%s</code></span></div>`, html.EscapeString(status.LastError))
+		}
+		b.WriteString(`</section>`)
+
+		b.WriteString(`<section class="card" data-section="offline-core-guards">`)
+		b.WriteString(`<div class="row"><strong>Core 能力状态（当前未连通）</strong><span class="badge-danger">等待 Core 重连后核实</span></div>`)
+		b.WriteString(`<div class="guard-grid">`)
+		b.WriteString(`<div class="guard-tile"><div class="inline-group"><span class="guard-dot dot-muted" aria-hidden="true"></span><strong>定时提醒调度</strong></div><span class="subtle">Core 未连接 · 无法核实实时调度</span></div>`)
+		b.WriteString(`<div class="guard-tile"><div class="inline-group"><span class="guard-dot dot-muted" aria-hidden="true"></span><strong>持久反射规则</strong></div><span class="subtle">Core 未连接 · 无法核实实时运行态</span></div>`)
+		b.WriteString(`<div class="guard-tile"><div class="inline-group"><span class="guard-dot dot-muted" aria-hidden="true"></span><strong>按段历史落盘</strong></div><span class="subtle">需待 Core 恢复连接后读写</span></div>`)
+		b.WriteString(`<div class="guard-tile"><div class="inline-group"><span class="guard-dot dot-warning" aria-hidden="true"></span><strong>离线恢复通道</strong></div><span class="subtle">可使用下方 CLI 命令检查并恢复 Core</span></div>`)
+		b.WriteString(`</div></section>`)
+	}
 
 	if len(status.CLICommands) > 0 {
 		b.WriteString(`<section class="card" data-section="offline-cli-commands"><strong>离线 CLI 恢复命令</strong><div class="stack" style="margin-top:8px">`)
