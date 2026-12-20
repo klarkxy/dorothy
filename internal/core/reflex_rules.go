@@ -1432,10 +1432,13 @@ func (e *Engine) previewPlanActionsReadOnly(
 
 	// If sampleTasks are supplied, preview purely in-memory over sampleTasks.
 	if len(sampleTasks) > 0 {
-		for _, st := range rule.Plan.Steps {
+		resolvedPlan := resolvePlanRelativeWindow(rule.Plan, rule.Scope.RelativeWindow, e.now().UTC())
+		curTasks := sampleTasks
+		for _, st := range resolvedPlan.Steps {
 			kind := st.ResolvedKind()
 			if kind == model.ReflexStepKindTransform && st.Transform != nil {
-				summaryPreview = summarizeTasksInMemory(sampleTasks, rule.Scope.Workspace, st.Transform)
+				summaryPreview = summarizeTasksInMemory(curTasks, rule.Scope.Workspace, st.Transform)
+				curTasks = filterTasksInMemory(curTasks, rule.Scope.Workspace, st.Transform)
 			}
 		}
 	} else if allowLiveReadPreview && len(rule.Plan.Steps) > 0 && !planHasMutatingSteps(rule.Plan) {
@@ -1592,8 +1595,23 @@ func summarizeTasksInMemory(tasks []model.ManagedTask, workspace string, spec *m
 	}
 }
 
+func filterTasksInMemory(tasks []model.ManagedTask, workspace string, spec *model.ReflexTransformSpec) []model.ManagedTask {
+	ws := strings.TrimSpace(workspace)
+	out := make([]model.ManagedTask, 0, len(tasks))
+	for _, t := range tasks {
+		if ws != "" && strings.TrimSpace(t.Workspace) != ws {
+			continue
+		}
+		if spec != nil && spec.Filter != nil && !matchReflexFilterMap(taskToRecordMap(t), *spec.Filter) {
+			continue
+		}
+		out = append(out, t)
+	}
+	return out
+}
+
 func taskToRecordMap(t model.ManagedTask) map[string]any {
-	return map[string]any{
+	m := map[string]any{
 		"id":             t.ID,
 		"workspace":      t.Workspace,
 		"parent_task_id": t.ParentTaskID,
@@ -1605,6 +1623,13 @@ func taskToRecordMap(t model.ManagedTask) map[string]any {
 		"updated_by":     t.UpdatedBy,
 		"version":        t.Version,
 	}
+	if !t.UpdatedAt.IsZero() {
+		m["updated_at"] = t.UpdatedAt.UTC().Format(time.RFC3339Nano)
+	}
+	if !t.CreatedAt.IsZero() {
+		m["created_at"] = t.CreatedAt.UTC().Format(time.RFC3339Nano)
+	}
+	return m
 }
 
 // --- Schedule Engine Integration (Reusing P2-05 Schedule Engine) ---

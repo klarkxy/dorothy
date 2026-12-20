@@ -2671,6 +2671,18 @@ func evalReflexFilter(item map[string]any, f *model.ReflexFilter) bool {
 }
 
 func compareOrdered(a, b string) int {
+	ta, eaT := time.Parse(time.RFC3339Nano, strings.TrimSpace(a))
+	tb, ebT := time.Parse(time.RFC3339Nano, strings.TrimSpace(b))
+	if eaT == nil && ebT == nil {
+		switch {
+		case ta.Before(tb):
+			return -1
+		case ta.After(tb):
+			return 1
+		default:
+			return 0
+		}
+	}
 	fa, ea := strconv.ParseFloat(strings.TrimSpace(a), 64)
 	fb, eb := strconv.ParseFloat(strings.TrimSpace(b), 64)
 	if ea == nil && eb == nil {
