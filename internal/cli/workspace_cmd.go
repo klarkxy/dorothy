@@ -83,7 +83,7 @@ func handleWorkspace(ctx context.Context, args []string, global ClientConfig, st
 
 func handleTask(ctx context.Context, args []string, global ClientConfig, stdout, stderr io.Writer) int {
 	if len(args) == 0 {
-		return usageErr(stderr, errors.New("task requires a subcommand: list, create, get, update, report, complete, or cancel"))
+		return usageErr(stderr, errors.New("task requires a subcommand: list, create, get, update, report, complete, cancel, attempts, retry, takeover, or verify"))
 	}
 	sub := args[0]
 	rest := args[1:]
@@ -256,7 +256,7 @@ func handleTask(ctx context.Context, args []string, global ClientConfig, stdout,
 		}
 		return callAndPrint(ctx, global, http.MethodPost, "/v1/tasks/"+url.PathEscape(id)+"/report", req, stdout, stderr)
 
-	case "complete", "cancel":
+	case "complete":
 		pf, help, err := parseFlags(rest, nil, map[string]bool{"id": true}, &global)
 		if err != nil {
 			return usageErr(stderr, err)
@@ -265,11 +265,158 @@ func handleTask(ctx context.Context, args []string, global ClientConfig, stdout,
 			_, _ = io.WriteString(stdout, helpText)
 			return 0
 		}
-		id, err := resolveIDArg(pf, "task "+sub)
+		id, err := resolveIDArg(pf, "task complete")
 		if err != nil {
 			return usageErr(stderr, err)
 		}
-		return callAndPrint(ctx, global, http.MethodPost, "/v1/tasks/"+url.PathEscape(id)+"/"+sub, nil, stdout, stderr)
+		return callAndPrint(ctx, global, http.MethodPost, "/v1/tasks/"+url.PathEscape(id)+"/complete", nil, stdout, stderr)
+
+	case "cancel":
+		pf, help, err := parseFlags(rest, nil, map[string]bool{"id": true, "reason": true}, &global)
+		if err != nil {
+			return usageErr(stderr, err)
+		}
+		if help {
+			_, _ = io.WriteString(stdout, helpText)
+			return 0
+		}
+		id, err := resolveIDArg(pf, "task cancel")
+		if err != nil {
+			return usageErr(stderr, err)
+		}
+		var body any
+		if pf.has("reason") || strings.TrimSpace(global.ExpectedVersion) != "" {
+			req := model.TaskCancelRequest{
+				Reason: strings.TrimSpace(pf.strVal("reason")),
+			}
+			if strings.TrimSpace(global.ExpectedVersion) != "" {
+				v, pErr := strconv.Atoi(strings.TrimSpace(global.ExpectedVersion))
+				if pErr != nil {
+					return usageErr(stderr, fmt.Errorf("invalid --expected-version %q", global.ExpectedVersion))
+				}
+				req.ExpectedVersion = &v
+			}
+			body = req
+		}
+		return callAndPrint(ctx, global, http.MethodPost, "/v1/tasks/"+url.PathEscape(id)+"/cancel", body, stdout, stderr)
+
+	case "attempts":
+		pf, help, err := parseFlags(rest, nil, map[string]bool{"id": true}, &global)
+		if err != nil {
+			return usageErr(stderr, err)
+		}
+		if help {
+			_, _ = io.WriteString(stdout, helpText)
+			return 0
+		}
+		id, err := resolveIDArg(pf, "task attempts")
+		if err != nil {
+			return usageErr(stderr, err)
+		}
+		return callAndPrint(ctx, global, http.MethodGet, "/v1/tasks/"+url.PathEscape(id)+"/attempts", nil, stdout, stderr)
+
+	case "retry":
+		pf, help, err := parseFlags(rest, map[string]bool{"dispatched": true, "cancel": true}, map[string]bool{
+			"id": true, "attempt": true, "error": true, "retry-after": true,
+		}, &global)
+		if err != nil {
+			return usageErr(stderr, err)
+		}
+		if help {
+			_, _ = io.WriteString(stdout, helpText)
+			return 0
+		}
+		id, err := resolveIDArg(pf, "task retry")
+		if err != nil {
+			return usageErr(stderr, err)
+		}
+		req := model.TaskRetryRequest{
+			AttemptID:      strings.TrimSpace(pf.strVal("attempt")),
+			ErrorText:      strings.TrimSpace(pf.strVal("error")),
+			Dispatched:     pf.boolVal("dispatched"),
+			ExplicitCancel: pf.boolVal("cancel"),
+		}
+		if pf.has("retry-after") {
+			n, pErr := strconv.Atoi(strings.TrimSpace(pf.strVal("retry-after")))
+			if pErr != nil || n < 0 {
+				return usageErr(stderr, fmt.Errorf("invalid --retry-after %q", pf.strVal("retry-after")))
+			}
+			req.RetryAfterSec = n
+		}
+		if strings.TrimSpace(global.ExpectedVersion) != "" {
+			v, pErr := strconv.Atoi(strings.TrimSpace(global.ExpectedVersion))
+			if pErr != nil {
+				return usageErr(stderr, fmt.Errorf("invalid --expected-version %q", global.ExpectedVersion))
+			}
+			req.ExpectedVersion = &v
+		}
+		return callAndPrint(ctx, global, http.MethodPost, "/v1/tasks/"+url.PathEscape(id)+"/retry", req, stdout, stderr)
+
+	case "takeover":
+		pf, help, err := parseFlags(rest, nil, map[string]bool{
+			"id": true, "harness": true, "model": true, "worktree": true, "reason": true, "login-fp": true,
+		}, &global)
+		if err != nil {
+			return usageErr(stderr, err)
+		}
+		if help {
+			_, _ = io.WriteString(stdout, helpText)
+			return 0
+		}
+		id, err := resolveIDArg(pf, "task takeover")
+		if err != nil {
+			return usageErr(stderr, err)
+		}
+		req := model.TaskTakeoverRequest{
+			TargetHarness:       model.HarnessKind(strings.TrimSpace(pf.strVal("harness"))),
+			TargetModel:         strings.TrimSpace(pf.strVal("model")),
+			WorktreePath:        strings.TrimSpace(pf.strVal("worktree")),
+			LoginEnvFingerprint: strings.TrimSpace(pf.strVal("login-fp")),
+			Reason:              strings.TrimSpace(pf.strVal("reason")),
+		}
+		if strings.TrimSpace(global.ExpectedVersion) != "" {
+			v, pErr := strconv.Atoi(strings.TrimSpace(global.ExpectedVersion))
+			if pErr != nil {
+				return usageErr(stderr, fmt.Errorf("invalid --expected-version %q", global.ExpectedVersion))
+			}
+			req.ExpectedVersion = &v
+		}
+		return callAndPrint(ctx, global, http.MethodPost, "/v1/tasks/"+url.PathEscape(id)+"/takeover", req, stdout, stderr)
+
+	case "verify":
+		pf, help, err := parseFlags(rest, map[string]bool{"remote": true, "local-stopped": true}, map[string]bool{
+			"id": true, "op": true, "status": true, "result-ref": true, "evidence": true,
+		}, &global)
+		if err != nil {
+			return usageErr(stderr, err)
+		}
+		if help {
+			_, _ = io.WriteString(stdout, helpText)
+			return 0
+		}
+		id, err := resolveIDArg(pf, "task verify")
+		if err != nil {
+			return usageErr(stderr, err)
+		}
+		req := model.TaskExternalOpVerifyRequest{
+			OpID:              strings.TrimSpace(pf.strVal("op")),
+			Status:            model.PendingOpStatus(strings.TrimSpace(pf.strVal("status"))),
+			ResultRef:         strings.TrimSpace(pf.strVal("result-ref")),
+			Evidence:          strings.TrimSpace(pf.strVal("evidence")),
+			UseRemoteVerifier: pf.boolVal("remote"),
+		}
+		if pf.has("local-stopped") {
+			v := pf.boolVal("local-stopped")
+			req.LocalProcessStopped = &v
+		}
+		if strings.TrimSpace(global.ExpectedVersion) != "" {
+			v, pErr := strconv.Atoi(strings.TrimSpace(global.ExpectedVersion))
+			if pErr != nil {
+				return usageErr(stderr, fmt.Errorf("invalid --expected-version %q", global.ExpectedVersion))
+			}
+			req.ExpectedVersion = &v
+		}
+		return callAndPrint(ctx, global, http.MethodPost, "/v1/tasks/"+url.PathEscape(id)+"/verify", req, stdout, stderr)
 
 	default:
 		return usageErr(stderr, fmt.Errorf("unknown task subcommand %q", sub))
