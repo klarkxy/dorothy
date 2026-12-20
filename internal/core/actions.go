@@ -1679,6 +1679,12 @@ func (e *Engine) executeAuthorizedAction(
 		model.ActionWorkflowCancel:
 		return e.executeWorkflowAction(ctx, caller, req, targetID, targetWS)
 
+	case model.ActionViewBind:
+		return e.executeViewBindAction(ctx, caller, req, targetWS)
+
+	case model.ActionViewRefresh:
+		return e.executeViewRefreshAction(ctx, caller, req, targetID)
+
 	case model.ActionViewPin,
 		model.ActionViewUnpin,
 		model.ActionViewPinList,

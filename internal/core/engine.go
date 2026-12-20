@@ -208,6 +208,7 @@ type Engine struct {
 	reflexWriteVerifier   ReflexWriteVerifier
 	reflexAfterMutateHook ReflexDispatchHook
 	reflexActionObserver  ReflexActionObserver
+	gv06                  *gv06Manager
 
 	subMu       sync.RWMutex
 	subsClosed  bool

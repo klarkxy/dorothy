@@ -130,6 +130,9 @@ Commands:
   doro app revoke <connection> <operation> [--reason <r>]
   doro app remove <connection>
   doro app <connection> <operation> [--object <ref>] [--revision <rev>] [--stdin | --json-stdin | --file <path>] [-- <args...>]
+
+  doro view bind --execution <run-id> --step <step-id> --block <block-id> --fields <f1,f2,...> [--segment <seg-id>] [--turn <turn-id>] [--block-index <n>] [--window-days <n>] [--window-label <l>] [--time-field <f>] [--group-by <field>] [--unknown-label <l>] [--json-stdin | --file <path>]
+  doro view refresh --id <def-id> [--request-id <req-id>] [--segment <seg-id>] [--generation <n>] [--attempt-epoch <n>] [--presentation-rev <n>]
 `
 
 type parsedFlags struct {
@@ -437,6 +440,8 @@ func dispatch(ctx context.Context, cmd string, args []string, global ClientConfi
 		return handleReflex(ctx, args, global, stdin, stdout, stderr)
 	case "app":
 		return handleApp(ctx, args, global, stdin, stdout, stderr)
+	case "view":
+		return handleViewCmd(ctx, args, global, stdin, stdout, stderr)
 	default:
 		fmt.Fprintf(stderr, "doro: unknown command %q (run `doro --help` for usage)\n", cmd)
 		return 2
