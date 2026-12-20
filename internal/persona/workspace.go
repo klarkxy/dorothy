@@ -91,6 +91,8 @@ const agentsMDBaseBody = `
   - ` + "`doro browser screenshot [--out <path>] [--full-page] [--scale css|device]`" + `
   - ` + "`doro browser eval (--script <js> | --stdin | --file <path>)`" + `
 - 维护：` + "`doro segment rotate [--reason <r>] [--force]`" + ` | ` + "`doro dream trigger`" + `
+- 生成视图绑定（仅限本轮已核验只读任务查询，宿主单次消费；绝不传入查询脚本）：
+  - ` + "`doro view bind --execution <run-id> --step <step-id> --block <block-id> --fields id,title,status,failure_reason,updated_at --window-days 7 --group-by failure_reason`" + `
 `
 
 const agentsMDDeepUISection = `
