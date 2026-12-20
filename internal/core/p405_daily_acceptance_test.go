@@ -755,13 +755,16 @@ func TestP405_V405_DailyUseSimulatedHarnessTasksDeliverablesRestartAndExitBounda
 	}
 
 	runtime.ReadMemStats(&memAfter)
-	t.Logf("P4-05 core telemetry: elapsed=%s acp_starts=%d acp_prompts=%d reminder_triggers=%d rebuilt_segments=%d heap_alloc_kb=%d",
+	heapDeltaKB := (int64(memAfter.HeapAlloc) - int64(memBefore.HeapAlloc)) / 1024
+	t.Logf("P4-05 core telemetry: elapsed=%s acp_starts=%d acp_prompts=%d reminder_triggers=%d rebuilt_segments=%d heap_before_kb=%d heap_after_kb=%d heap_delta_kb=%d",
 		time.Since(startTime).Round(time.Millisecond),
 		simACP.startCount.Load(),
 		simACP.promptCount.Load(),
 		len(trigList),
 		rebuilt,
+		memBefore.HeapAlloc/1024,
 		memAfter.HeapAlloc/1024,
+		heapDeltaKB,
 	)
 }
 

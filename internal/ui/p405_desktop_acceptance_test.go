@@ -389,14 +389,34 @@ func TestP405_V405_BrowserFallbackDegradationAndOffscreenPNGLayoutMatrix(t *test
 		outDir := t.TempDir()
 		start := time.Now()
 
-		// A. 1440x900 Light 3-pane workbench (with Board side app).
+		// A. 1440x900 Light 3-pane workbench (with Board side app) + zero topbar overlap assertion.
+		stLight := NewState(newFakeBridge(p90WorkbenchSnapshot(false)))
+		stLight.SetWebViewBackend(NewFakeWebViewBackend())
+		defer stLight.Shutdown()
+		if _, err := stLight.OpenSystemApp(SystemAppBoardID); err != nil {
+			t.Fatalf("OpenSystemApp board light: %v", err)
+		}
+		ttLight := ui.NewTester(stLight.Render, WorkbenchReferenceWidth, WorkbenchReferenceHeight)
+		ttLight.Frame()
+		assertNoPairwiseOverlap(t, ttLight, []string{"桃乐丝", "应用目录", "收起目录", "刷新", "固定", "关闭当前视图", "最小化", "最大化或还原", "收起到托盘"}, WorkbenchReferenceWidth, TopBarHeight)
+
 		p3PaneLight := filepath.Join(outDir, "p405-3pane-light-1440x900.png")
 		if err := RenderSideAppPNG(p90WorkbenchSnapshot(false), SystemAppBoardID, NewFakeWebViewBackend(), WorkbenchReferenceWidth, WorkbenchReferenceHeight, p3PaneLight); err != nil {
 			t.Fatalf("RenderSideAppPNG 3-pane light: %v", err)
 		}
 		assertValidNonBlankPNG(t, p3PaneLight, WorkbenchReferenceWidth, WorkbenchReferenceHeight)
 
-		// B. 1440x900 Dark 3-pane workbench (Kanban).
+		// B. 1440x900 Dark 3-pane workbench (Kanban) + zero topbar overlap assertion.
+		stDark := NewState(newFakeBridge(p90WorkbenchSnapshot(true)))
+		stDark.SetWebViewBackend(NewFakeWebViewBackend())
+		defer stDark.Shutdown()
+		if _, err := stDark.OpenSystemApp(SystemAppBoardID); err != nil {
+			t.Fatalf("OpenSystemApp board dark: %v", err)
+		}
+		ttDark := ui.NewTester(stDark.Render, WorkbenchReferenceWidth, WorkbenchReferenceHeight)
+		ttDark.Frame()
+		assertNoPairwiseOverlap(t, ttDark, []string{"桃乐丝", "应用目录", "收起目录", "刷新", "固定", "关闭当前视图", "最小化", "最大化或还原", "收起到托盘"}, WorkbenchReferenceWidth, TopBarHeight)
+
 		p3PaneDark := filepath.Join(outDir, "p405-3pane-dark-1440x900.png")
 		if err := RenderSideAppPNG(p90WorkbenchSnapshot(true), SystemAppBoardID, NewFakeWebViewBackend(), WorkbenchReferenceWidth, WorkbenchReferenceHeight, p3PaneDark); err != nil {
 			t.Fatalf("RenderSideAppPNG 3-pane dark: %v", err)
