@@ -413,6 +413,32 @@ func TestP90StageB_ThreeTierTrustDomainNonEscalation(t *testing.T) {
 	}); err == nil {
 		t.Fatal("expected ErrUntrustedSystemClaim for dorothy-app:// external claim")
 	}
+	// Regression (Gemini P2 #2): IsMCPApp:true with empty origin MUST be rejected fail-closed.
+	if err := sb.RegisterExternalCatalogApp(SideAppDescriptor{
+		AppID:    "spoof-mcp-empty",
+		Title:    "空源伪造 MCP",
+		Trust:    AppTrustExternal,
+		Origin:   "",
+		IsMCPApp: true,
+	}); err == nil {
+		t.Fatal("expected ErrViewOriginMismatch for IsMCPApp:true with empty origin")
+	}
+	// Regression (Gemini P2 #2): IsMCPApp:true with non-MCP origin MUST rewrite IsMCPApp=false -> External Sandbox.
+	if err := sb.RegisterExternalCatalogApp(SideAppDescriptor{
+		AppID:    "spoof-mcp-ext",
+		Title:    "外部伪造 MCP",
+		Trust:    AppTrustExternal,
+		Origin:   "https://spoof-mcp.example.com",
+		IsMCPApp: true,
+	}); err != nil {
+		t.Fatalf("register non-MCP origin: %v", err)
+	}
+	// Regression (Gemini P2 #1): Long URLs sharing a 40+ char prefix MUST produce distinct externalWebAppIDs.
+	idA := externalWebAppID("https://docs.very-long-enterprise-domain.example.com/workspace/project/doc-alpha")
+	idB := externalWebAppID("https://docs.very-long-enterprise-domain.example.com/workspace/project/doc-beta")
+	if idA == idB || !strings.HasPrefix(idA, "web-") || !strings.HasPrefix(idB, "web-") {
+		t.Fatalf("expected distinct collision-resistant web AppIDs, got idA=%q idB=%q", idA, idB)
+	}
 
 	// Legitimate MCP App and External Web App are strictly separated into their respective tiers.
 	mcpOrigin := MCPAppSandboxOrigin("linear", "ui://board/1")
@@ -441,17 +467,20 @@ func TestP90StageB_ThreeTierTrustDomainNonEscalation(t *testing.T) {
 			t.Fatalf("non-system app leaked into SystemItems: %+v", sysItem)
 		}
 	}
-	if len(cat.MCPItems) != 1 || cat.MCPItems[0].TrustDomain != TrustDomainMCP {
-		t.Fatalf("expected mcp-linear in MCPItems with TrustDomainMCP, got %+v", cat.MCPItems)
+	if len(cat.MCPItems) != 1 || cat.MCPItems[0].TrustDomain != TrustDomainMCP || cat.MCPItems[0].AppID != "mcp-linear" {
+		t.Fatalf("expected only verified mcp-linear in MCPItems with TrustDomainMCP, got %+v", cat.MCPItems)
 	}
-	foundNotion := false
+	foundNotion, foundSpoofAsSandbox := false, false
 	for _, ext := range cat.ExternalItems {
 		if ext.AppID == "ext-notion" && ext.TrustDomain == TrustDomainExternalSandbox {
 			foundNotion = true
 		}
+		if ext.AppID == "spoof-mcp-ext" && ext.TrustDomain == TrustDomainExternalSandbox {
+			foundSpoofAsSandbox = true
+		}
 	}
-	if !foundNotion {
-		t.Fatalf("expected ext-notion in ExternalItems as TrustDomainExternalSandbox, got %+v", cat.ExternalItems)
+	if !foundNotion || !foundSpoofAsSandbox {
+		t.Fatalf("expected ext-notion and downgraded spoof-mcp-ext in ExternalItems, got %+v", cat.ExternalItems)
 	}
 
 	// MCP origin drift downgrades fail-closed to External Sandbox.
@@ -549,6 +578,13 @@ func TestP90StageC_BackgroundForkStripSummarySyncAndSelectionChips(t *testing.T)
 	syncAppOnly := VerifySummaryCardSync(SummaryCardTarget{AppID: "mcp-github-pr61"}, sbSnap, true)
 	if syncAppOnly.ExpandedInRightPane || syncAppOnly.ShowLocateButton || syncAppOnly.MismatchReason != "target_identity_insufficient" {
 		t.Fatalf("AppID-only target must never claim expanded, got %+v", syncAppOnly)
+	}
+	// Regression (Gemini P3 #4): NavEpoch == 0 MUST fail-closed when panel.NavEpoch > 0.
+	noEpochTarget := target
+	noEpochTarget.NavEpoch = 0
+	syncNoEpoch := VerifySummaryCardSync(noEpochTarget, sbSnap, true)
+	if syncNoEpoch.ExpandedInRightPane || syncNoEpoch.ShowLocateButton || syncNoEpoch.MismatchReason != "nav_epoch_missing" {
+		t.Fatalf("NavEpoch==0 target must fail-closed, got %+v", syncNoEpoch)
 	}
 
 	// 3. Object switched on SAME AppID -> MUST NOT claim "已在右侧展开" or show "定位到 ...".
@@ -778,12 +814,41 @@ func TestP90StageBC_RenderViewPNGOffscreenAndZeroClippingOverlap(t *testing.T) {
 		assertValidNonBlankPNG(t, outPath, CompactWidth, CompactHeight)
 	})
 
-	// 7. <760px Narrow Overlay
+	// 7. <760px Narrow Overlay (plus draft-close does not prematurely set restore flags)
 	t.Run("640x780_NarrowOverlay", func(t *testing.T) {
+		st := NewState(newFakeBridge(p90WorkbenchSnapshot(false)))
+		st.SetWebViewBackend(NewFakeWebViewBackend())
+		defer st.Shutdown()
+		_, _ = st.OpenSideApp(SampleAppExternalID)
+		_ = st.Sidebar().SetPanelDraft(SampleAppExternalID, "窄屏未存草稿")
+		tt := ui.NewTester(st.Render, 640, 780)
+		tt.Frame()
+		if err := tt.Click("关闭当前视图"); err != nil {
+			t.Fatalf("narrow click 关闭当前视图: %v", err)
+		}
+		tt.Frame()
+		st.mu.Lock()
+		premature := st.restoreChatScrollPending || st.restoreComposerFocus
+		st.mu.Unlock()
+		if premature || st.Sidebar().PendingCloseConfirm() == nil {
+			t.Fatalf("narrow close-confirm must not set restore flags prematurely: premature=%v pending=%+v", premature, st.Sidebar().PendingCloseConfirm())
+		}
 		outPath := filepath.Join(outDir, "09-narrow-overlay-640x780.png")
 		if err := RenderSideAppPNG(p90WorkbenchSnapshot(false), SampleAppExternalID, NewFakeWebViewBackend(), 640, 780, outPath); err != nil {
 			t.Fatalf("RenderSideAppPNG narrow: %v", err)
 		}
 		assertValidNonBlankPNG(t, outPath, 640, 780)
+	})
+
+	// 8. Exact 760px wide split breakpoint zero-clipping & zero-overlap verification (Gemini P3 #5)
+	t.Run("760x780_WideBreakpointZeroClipping", func(t *testing.T) {
+		st := NewState(newFakeBridge(p90WorkbenchSnapshot(false)))
+		st.SetWebViewBackend(NewFakeWebViewBackend())
+		defer st.Shutdown()
+		_, _ = st.OpenSystemApp(SystemAppBoardID)
+		tt := ui.NewTester(st.Render, NarrowBreakpoint, CompactHeight)
+		tt.Frame()
+		assertNoPairwiseOverlap(t, tt, []string{"桃乐丝", "应用目录", "刷新", "固定", "关闭当前视图", "最小化", "最大化或还原", "收起到托盘"}, NarrowBreakpoint, TopBarHeight)
+		renderStatePNG(st, NarrowBreakpoint, CompactHeight, "10-wide-breakpoint-760x780.png")
 	})
 }

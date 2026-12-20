@@ -110,7 +110,13 @@ func VerifySummaryCardSync(target SummaryCardTarget, sb SidebarSnapshot, wideLay
 			MismatchReason:    "view_id_mismatch",
 		}
 	}
-	if target.NavEpoch > 0 && panel.NavEpoch != target.NavEpoch {
+	if target.NavEpoch == 0 {
+		return SummaryCardSyncState{
+			FallbackOpenLabel: fallbackOpen,
+			MismatchReason:    "nav_epoch_missing",
+		}
+	}
+	if panel.NavEpoch != target.NavEpoch {
 		return SummaryCardSyncState{
 			FallbackOpenLabel: fallbackOpen,
 			MismatchReason:    "nav_epoch_stale",
@@ -578,7 +584,11 @@ func (s *State) renderStreamSummaryCards(c *ui.Context, colors palette, sb Sideb
 				objID := target.ObjectID
 				deferAction(func() {
 					if !s.sidebar.ShowSidePane() && appID != "" {
-						_, _ = s.OpenSideApp(appID)
+						if _, isSys := LookupSystemAppSpec(appID); isSys {
+							_, _ = s.OpenSystemApp(appID)
+						} else {
+							_, _ = s.OpenSideApp(appID)
+						}
 					}
 					if objID != "" && appID != "" {
 						_ = s.sidebar.SetPanelObject(appID, objID)
