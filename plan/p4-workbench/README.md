@@ -130,3 +130,5 @@
 ## 交付记录
 
 在对应 Issue 中记录构建版本、环境、复现条件、已授权范围、预期和实际结果。实机通过、仅模拟、失败和未验证分别登记。关键证据使用脱敏引用，不提交原始主人记忆、登录材料或第三方私人文件。
+
+- **阶段 4 开发期整体验收报告（P4-05 / V4-01 ～ V4-05）**：见 [acceptance.md](acceptance.md)（构建与打包说明见 [docs/build-packaging.md](../../docs/build-packaging.md)，一键复现脚本见 [scripts/verify-p405.ps1](../../scripts/verify-p405.ps1)；实机项全部按 D158 单列标为「待实测」）。
