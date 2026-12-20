@@ -102,11 +102,12 @@ func Run(bridge CoreBridge, opts RunOptions) error {
 		}
 
 		st.SetWindowControls(&WindowControls{
-			Minimize:   win.Minimize,
-			Close:      win.Close,
-			Resize:     win.SetSize,
-			Size:       win.Size,
-			Invalidate: win.Invalidate,
+			Minimize:       win.Minimize,
+			ToggleMaximize: win.ToggleMaximize,
+			Close:          win.Close,
+			Resize:         win.SetSize,
+			Size:           win.Size,
+			Invalidate:     win.Invalidate,
 			PickImages: func(onPick func([]string)) {
 				pickAsync(mygo.OpenDialogOptions{
 					Title:    "选择图片",

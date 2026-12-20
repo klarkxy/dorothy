@@ -53,6 +53,9 @@ type SideAppDescriptor struct {
 	DeepViewCardKey string                        // GV-03 backing cardKey in deepViewStore
 	DataTrust       model.GeneratedViewTrustLevel // GV-03 factual data trust badge
 	ObservedAt      time.Time                     // GV-03 factual snapshot observation time
+	WorkspaceID     string                        // optional workspace affinity for catalog scope filtering
+	ServerLabel     string                        // optional MCP server name shown in trust pill
+	IsMCPApp        bool                          // marks verified MCP App catalog entries
 }
 
 func (d SideAppDescriptor) clone() SideAppDescriptor {
@@ -132,6 +135,9 @@ type SideAppSnapshot struct {
 	DeepViewCardKey string
 	DataTrust       model.GeneratedViewTrustLevel
 	ObservedAt      time.Time
+	WorkspaceID     string
+	ServerLabel     string
+	IsMCPApp        bool
 }
 
 // SidebarMetrics summarizes host-level side container counters for testing
@@ -149,18 +155,21 @@ type SidebarMetrics struct {
 // SidebarSnapshot is a lock-free snapshot of the sidebar shell used during
 // rendering and test inspection.
 type SidebarSnapshot struct {
-	ActiveAppID       string
-	NarrowShowingSide bool
-	DrawerOpen        bool
-	BackendName       string
-	BackendAvailable  bool
-	UnavailableReason string
-	Pinned            []PinnedAppEntry
-	OpenTabs          []SideAppSnapshot
-	ActivePanel       *SideAppSnapshot
-	ActiveSelection   *ViewSelectionRef
-	PendingDraftQuote *ViewSelectionRef
-	Metrics           SidebarMetrics
+	ActiveAppID         string
+	NarrowShowingSide   bool
+	DrawerOpen          bool
+	CatalogCollapsed    bool
+	CatalogCount        int
+	PendingCloseConfirm *PendingCloseConfirm
+	BackendName         string
+	BackendAvailable    bool
+	UnavailableReason   string
+	Pinned              []PinnedAppEntry
+	OpenTabs            []SideAppSnapshot
+	ActivePanel         *SideAppSnapshot
+	ActiveSelection     *ViewSelectionRef
+	PendingDraftQuote   *ViewSelectionRef
+	Metrics             SidebarMetrics
 }
 
 // BuiltinSampleApps returns the built-in P2-14 sample App descriptors.
@@ -251,6 +260,17 @@ type SidebarManager struct {
 	lifecycleListeners     []func(event, viewID, appID string, epoch uint64)
 	nowFn                  func() time.Time
 	observer               *WebViewObserver
+
+	// Issue #90 Stage B collapsible 236px App Directory & draft-protected close state
+	catalogCollapsed      bool
+	catalogScope          WorkbenchCatalogScope
+	catalogQuery          string
+	catalogFocusSearch    bool
+	catalogGroupsExpanded map[string]bool
+	catalogShowMore       map[string]bool
+	pendingCloseConfirm   *PendingCloseConfirm
+	cachedDrafts          map[string]string
+	connectPopoverOpen    bool
 }
 
 // NewSidebarManager creates a SidebarManager initialized with the built-in
@@ -678,6 +698,9 @@ func (m *SidebarManager) OpenExternalApp(desc SideAppDescriptor, proj ViewSnapsh
 		AllowedActions: make(map[ViewAction]bool),
 		GrantedObjects: make(map[string]bool),
 		CustomHTML:     desc.CustomHTML,
+		WorkspaceID:    strings.TrimSpace(desc.WorkspaceID),
+		ServerLabel:    strings.TrimSpace(desc.ServerLabel),
+		IsMCPApp:       isMCPAppSandboxOrigin(normOrigin),
 	}
 	if sanitized.Title == "" {
 		sanitized.Title = normOrigin
@@ -1010,11 +1033,19 @@ func (m *SidebarManager) OpenApp(appID string, proj ViewSnapshotProjection, dark
 		initialURL = normOrigin + "/"
 	}
 
+	cachedDraft := ""
+	if m.cachedDrafts != nil {
+		if d, okDraft := m.cachedDrafts[appID]; okDraft {
+			cachedDraft = d
+			delete(m.cachedDrafts, appID)
+		}
+	}
 	panel := &SideAppPanel{
 		Descriptor:      desc,
 		Binding:         binding,
 		Status:          ViewStatusMounting,
 		CurrentURL:      initialURL,
+		LocalDraft:      cachedDraft,
 		LastRefreshedAt: now,
 		OpenedAt:        now,
 	}
@@ -1046,6 +1077,7 @@ func (m *SidebarManager) OpenApp(appID string, proj ViewSnapshotProjection, dark
 		NavEpoch:     binding.NavEpoch,
 		Origin:       binding.Origin,
 		ChannelToken: binding.ChannelToken,
+		LocalDraft:   cachedDraft,
 	}
 	m.mu.Unlock()
 
@@ -1221,6 +1253,8 @@ func (m *SidebarManager) RestorePinnedApps(entries []PinnedAppEntry) {
 	}
 	m.activeSelection = nil
 	m.pendingDraftQuote = nil
+	m.pendingCloseConfirm = nil
+	m.connectPopoverOpen = false
 }
 
 // PinnedApps returns a copy of the pinned entries in display order.
@@ -1520,6 +1554,9 @@ func (m *SidebarManager) CloseApp(appID string) bool {
 	if m.pendingDraftQuote != nil && m.pendingDraftQuote.ViewID == viewID {
 		m.pendingDraftQuote = nil
 	}
+	if m.pendingCloseConfirm != nil && m.pendingCloseConfirm.AppID == appID {
+		m.pendingCloseConfirm = nil
+	}
 	m.mu.Unlock()
 
 	if inst != nil {
@@ -1561,6 +1598,8 @@ func (m *SidebarManager) CloseAll() {
 	m.drawerOpen = false
 	m.activeSelection = nil
 	m.pendingDraftQuote = nil
+	m.pendingCloseConfirm = nil
+	m.connectPopoverOpen = false
 	if m.observer != nil {
 		m.observer.clearAllEphemeral()
 	}
@@ -2283,6 +2322,9 @@ func (m *SidebarManager) panelSnapshotLocked(p *SideAppPanel) SideAppSnapshot {
 		DeepViewCardKey: p.Descriptor.DeepViewCardKey,
 		DataTrust:       p.Descriptor.DataTrust,
 		ObservedAt:      p.Descriptor.ObservedAt,
+		WorkspaceID:     p.Descriptor.WorkspaceID,
+		ServerLabel:     p.Descriptor.ServerLabel,
+		IsMCPApp:        p.Descriptor.IsMCPApp || isMCPAppSandboxOrigin(p.Binding.Origin),
 	}
 }
 
@@ -2295,8 +2337,14 @@ func (m *SidebarManager) Snapshot() SidebarSnapshot {
 		ActiveAppID:       m.activeAppID,
 		NarrowShowingSide: m.narrowShowingSide,
 		DrawerOpen:        m.drawerOpen,
+		CatalogCollapsed:  m.catalogCollapsed,
+		CatalogCount:      len(m.catalog),
 		Pinned:            make([]PinnedAppEntry, len(m.pinned)),
 		OpenTabs:          make([]SideAppSnapshot, 0, len(m.openOrder)),
+	}
+	if m.pendingCloseConfirm != nil {
+		cp := *m.pendingCloseConfirm
+		snap.PendingCloseConfirm = &cp
 	}
 	copy(snap.Pinned, m.pinned)
 	if m.backend != nil {
@@ -2670,6 +2718,18 @@ func (s *State) renderSideSimulatedPreview(c *ui.Context, colors palette, panel 
 					Font(fontMono).FontSize(11).TextColor(colors.Text3)
 				if panel.ActiveObjectID != "" {
 					ui.Text(c, "当前对象："+panel.ActiveObjectID).FontSize(12).FontWeight(500).TextColor(colors.Accent)
+				}
+				if panel.Selection != nil {
+					uiSelectionAccentRow(c, "side-preview-selection", colors, func() {
+						ui.Row(c).FillWidth().AlignItems(ui.Center).Justify(ui.SpaceBetween).Gap(8).Children(func() {
+							selText := strings.TrimSpace(panel.Selection.TextPreview)
+							if selText == "" {
+								selText = strings.TrimSpace(panel.Selection.ObjectID)
+							}
+							ui.Text(c, selText).FontSize(12).TextColor(colors.OnAccentSoft).MaxLines(2).Ellipsis("…").Grow(1).MinWidth(0)
+							uiSelectionReferencedBadge(c, panel.Selection.RangeLabel, colors)
+						})
+					})
 				}
 				if panel.LocalDraft != "" {
 					ui.Text(c, "面板草稿："+panel.LocalDraft).FontSize(12).TextColor(colors.Text2)

@@ -68,14 +68,15 @@ const (
 // WindowControls binds the frameless header's minimal window buttons, native
 // OS path pickers, and responsive side-pane resize hooks to the host window.
 type WindowControls struct {
-	Minimize   func()
-	Close      func()
-	Resize     func(width, height int)
-	Size       func() (width, height int)
-	Invalidate func()
-	PickImages func(onPick func([]string))
-	PickFiles  func(onPick func([]string))
-	PickFolder func(onPick func([]string))
+	Minimize       func()
+	ToggleMaximize func()
+	Close          func()
+	Resize         func(width, height int)
+	Size           func() (width, height int)
+	Invalidate     func()
+	PickImages     func(onPick func([]string))
+	PickFiles      func(onPick func([]string))
+	PickFolder     func(onPick func([]string))
 }
 
 // RunOptions configures the desktop application window, data isolation,

@@ -841,7 +841,7 @@ func TestP214_WindowExpandRestoreAndDeepViewSideDetail(t *testing.T) {
 	// Close the last side panel -> window restores to original compact width.
 	ttWide := ui.NewTester(st.Render, winW, winH)
 	ttWide.Frame()
-	if err := ttWide.Click("关闭侧边 App"); err != nil {
+	if err := ttWide.Click("关闭当前视图"); err != nil {
 		t.Fatalf("click close side app: %v", err)
 	}
 	ttWide.Frame()
