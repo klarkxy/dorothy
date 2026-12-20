@@ -62,11 +62,14 @@ func (e *Engine) deliverTurn(ctx context.Context, triggerKind, msgID, text strin
 	//    e.acpMu while waiting for a saturated background slot (requeueing cleanly until a
 	//    background slot frees up).
 	preCfg := e.getConfig()
-	preSegID := e.currentSegmentID()
-	if preSegID == "" && e.store != nil {
-		if br, ok, bErr := e.store.GetBranch("main"); bErr == nil && ok {
-			preSegID = br.HeadSegmentID
+	preSegID := ""
+	if e.store != nil {
+		if br, ok, bErr := e.store.GetBranch("main"); bErr == nil && ok && strings.TrimSpace(br.HeadSegmentID) != "" {
+			preSegID = strings.TrimSpace(br.HeadSegmentID)
 		}
+	}
+	if preSegID == "" {
+		preSegID = e.currentSegmentID()
 	}
 	queueID := ""
 	if queueSeq != 0 {
@@ -76,16 +79,17 @@ func (e *Engine) deliverTurn(ctx context.Context, triggerKind, msgID, text strin
 	var turnLease *TurnLease
 	if triggerKind == "master" {
 		lease, leaseErr := e.Concurrency().AcquireTurnSlot(ctx, TurnAcquireRequest{
-			QueueID:     queueID,
-			RefID:       strings.TrimSpace(msgID),
-			SegmentID:   preSegID,
-			BranchRef:   "main",
-			Harness:     preCfg.Harness.Kind,
-			SlotClass:   TurnSlotForeground,
-			WakeupRole:  model.WakeupRoleMaster,
-			EventSource: "master",
-			Priority:    PriorityUrgent,
-			AllowQueue:  true,
+			QueueID:          queueID,
+			RefID:            strings.TrimSpace(msgID),
+			SegmentID:        preSegID,
+			BranchRef:        "main",
+			Harness:          preCfg.Harness.Kind,
+			SlotClass:        TurnSlotForeground,
+			WakeupRole:       model.WakeupRoleMaster,
+			EventSource:      "master",
+			Priority:         PriorityUrgent,
+			AllowQueue:       true,
+			FollowBranchHead: true,
 			OnQueued: func(_ QueuedTurnInfo) {
 				e.emitStatusChanged()
 			},
@@ -152,7 +156,7 @@ func (e *Engine) deliverTurn(ctx context.Context, triggerKind, msgID, text strin
 		e.emitError(fmt.Sprintf("load segment state: %v", err))
 		return err
 	}
-	if seg.SegmentID != "" {
+	if turnLease.SegmentID() == "" && seg.SegmentID != "" {
 		turnLease.SetSegmentID(seg.SegmentID)
 	}
 
