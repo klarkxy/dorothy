@@ -115,7 +115,7 @@ func (s *State) Render(c *ui.Context) {
 			s.renderSettingsPage(c, colors, enqueue)
 		default:
 			renderChatColumn := func() {
-				s.renderHeaderBar(c, colors, sbSnap)
+				s.renderHeaderBar(c, colors, sbSnap, proj, dark, deferAction)
 				s.renderInlineBanners(c, colors, enqueue)
 				s.renderChatStream(c, colors, &s.md, enqueue)
 				s.renderComposer(c, colors, sbSnap, enqueue, deferAction)
@@ -164,7 +164,7 @@ func (s *State) Render(c *ui.Context) {
 	}
 }
 
-func (s *State) renderHeaderBar(c *ui.Context, colors palette, sb SidebarSnapshot) {
+func (s *State) renderHeaderBar(c *ui.Context, colors palette, sb SidebarSnapshot, proj ViewSnapshotProjection, dark bool, deferAction func(func())) {
 	busy := s.status.Busy || s.streamingActive || s.status.AgentStarting
 	remCount := s.activeReminderCountLocked()
 
@@ -230,13 +230,50 @@ func (s *State) renderHeaderBar(c *ui.Context, colors palette, sb SidebarSnapsho
 				s.sidebar.SetDrawerOpen(!sb.DrawerOpen)
 			}
 
-			if uiIconButton(c, "hdr-memory", "记忆", iconBookOpen, iconBtnBar, colors, false).Clicked() {
-				s.activeOverlay = OverlayMemory
+			// Redirect legacy Settings, Memory, and Schedule entries into their
+			// built-in local System WebView Apps when WebView is available (Issue #17, D105, V2-44).
+			// When WebView is unavailable, preserve the minimal native fallback recovery path.
+			openOrFallback := func(systemAppID string, fallbackOverlay OverlayKind) {
+				if sb.BackendAvailable && s.sidebar != nil {
+					controls := s.windowControls
+					sysApps := s.systemApps
+					sidebar := s.sidebar
+					deferAction(func() {
+						if controls != nil && controls.Size != nil && controls.Resize != nil {
+							curW, curH := controls.Size()
+							if newW, newH, ok := sidebar.PlanWindowExpand(curW, curH); ok {
+								controls.Resize(newW, newH)
+							}
+						}
+						var openErr error
+						if sysApps != nil {
+							_, openErr = sysApps.OpenSystemApp(systemAppID, proj, dark)
+						} else {
+							_, openErr = sidebar.OpenApp(systemAppID, proj, dark)
+						}
+						if openErr != nil {
+							s.mu.Lock()
+							s.errorBanner = fmt.Sprintf("打开系统 App (%s) 失败：%v", systemAppID, openErr)
+							s.mu.Unlock()
+						}
+					})
+					return
+				}
+				s.activeOverlay = fallbackOverlay
+				if fallbackOverlay == OverlaySettings {
+					s.settingsSaved = ""
+				}
 			}
 
+			memActive := sb.ActiveAppID == SystemAppMemoryID
+			if uiIconButton(c, "hdr-memory", "记忆", iconBookOpen, iconBtnBar, colors, memActive).Clicked() {
+				openOrFallback(SystemAppMemoryID, OverlayMemory)
+			}
+
+			schedActive := sb.ActiveAppID == SystemAppScheduleID
 			ui.Box(c).Size(32, 32).Shrink(0).Children(func() {
-				if uiIconButton(c, "hdr-reminders", "提醒", iconBell, iconBtnBar, colors, false).Clicked() {
-					s.activeOverlay = OverlayReminders
+				if uiIconButton(c, "hdr-reminders", "提醒", iconBell, iconBtnBar, colors, schedActive).Clicked() {
+					openOrFallback(SystemAppScheduleID, OverlayReminders)
 				}
 				if remCount > 0 {
 					badgeText := fmt.Sprintf("%d", remCount)
@@ -267,9 +304,9 @@ func (s *State) renderHeaderBar(c *ui.Context, colors palette, sb SidebarSnapsho
 				}
 			})
 
-			if uiIconButton(c, "hdr-settings", "设置", iconSettings, iconBtnBar, colors, false).Clicked() {
-				s.activeOverlay = OverlaySettings
-				s.settingsSaved = ""
+			setActive := sb.ActiveAppID == SystemAppSettingsID
+			if uiIconButton(c, "hdr-settings", "设置", iconSettings, iconBtnBar, colors, setActive).Clicked() {
+				openOrFallback(SystemAppSettingsID, OverlaySettings)
 			}
 
 			uiVSep(c, colors)
