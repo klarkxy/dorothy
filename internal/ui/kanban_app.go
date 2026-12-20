@@ -601,6 +601,29 @@ type KanbanApp struct {
 	steeringInterrupt      map[string]bool
 	metrics                KanbanMetrics
 	auditLog               []KanbanAuditEntry
+	deliverables           *KanbanDeliverablesController
+}
+
+// AttachDeliverables binds a P4-01 KanbanDeliverablesController to this KanbanApp
+// so desktop WebView renders and dorothyKanban.Dispatch commands seamlessly
+// reuse the same side WebView for real diffs, failed checks, and deliverables.
+func (k *KanbanApp) AttachDeliverables(d *KanbanDeliverablesController) {
+	if k == nil {
+		return
+	}
+	k.mu.Lock()
+	k.deliverables = d
+	k.mu.Unlock()
+}
+
+// Deliverables returns the P4-01 deliverables controller bound to this KanbanApp, if any.
+func (k *KanbanApp) Deliverables() *KanbanDeliverablesController {
+	if k == nil {
+		return nil
+	}
+	k.mu.RLock()
+	defer k.mu.RUnlock()
+	return k.deliverables
 }
 
 // BuiltinKanbanDescriptor returns the authoritative system SideAppDescriptor for
@@ -924,6 +947,11 @@ func (k *KanbanApp) renderFromBootstrap(boot *SystemViewBootstrap, dark bool) st
 				}
 			}
 			k.mu.Unlock()
+		}
+	}
+	if d := k.Deliverables(); d != nil && d.IsDeliverablesSubViewActive() {
+		if htmlDoc := d.renderFromBootstrap(boot, dark); htmlDoc != "" {
+			return htmlDoc
 		}
 	}
 	return RenderKanbanDocument(k.Cards(), k.SelectedTaskID(), draft, viewID, navEpoch, origin, dark)
@@ -3488,7 +3516,23 @@ func (k *KanbanApp) HandleNativeWebViewMessage(ctx context.Context, rawJSON stri
 	}
 	// Populate secret ChannelToken strictly host-side; page DOM never holds it.
 	cmd.ChannelToken = binding.ChannelToken
-	res, err := k.HandleViewCommand(ctx, cmd)
+	var (
+		res any
+	)
+	if isDeliverablesAction(cmd.Action) {
+		d := k.Deliverables()
+		if d == nil {
+			return "", ErrDeliverableNotOpen
+		}
+		var dCmd DeliverablesViewCommand
+		if err := json.Unmarshal([]byte(rawJSON), &dCmd); err != nil {
+			return "", fmt.Errorf("kanban deliverables: decode native command: %w", err)
+		}
+		dCmd.ChannelToken = binding.ChannelToken
+		res, err = d.HandleViewCommand(ctx, dCmd)
+	} else {
+		res, err = k.HandleViewCommand(ctx, cmd)
+	}
 	if err != nil {
 		return "", err
 	}
@@ -3573,6 +3617,10 @@ func (k *KanbanApp) SubscribeToCore(ctx context.Context, bridge CoreBridge) func
 }
 
 func (k *KanbanApp) pushRenderedDOM() {
+	if d := k.Deliverables(); d != nil && d.IsDeliverablesSubViewActive() {
+		d.pushDeliverablesDOM()
+		return
+	}
 	k.mu.RLock()
 	cards := k.cardsSliceLocked()
 	selID := k.selectedTaskID
