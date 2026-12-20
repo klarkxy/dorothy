@@ -22,6 +22,7 @@ const appHelpText = `doro app - Explicitly managed external CLI & standard MCP c
 Usage:
   doro app list [--all]
   doro app register (--json-stdin | --file <path>)
+  doro app import-plugin <local-dir> [--dry-run] [--yes] [--json] [--overwrite] [--rename <server>=<alias>[,...]]
   doro app remove <connection>
   doro app probe <connection>
   doro app revoke <connection> <operation> [--reason <r>]
@@ -68,6 +69,9 @@ func handleApp(ctx context.Context, args []string, global ClientConfig, stdin io
 
 	case "register":
 		return handleAppJSONPost(ctx, rest, global, stdin, stdout, stderr, "/v1/apps/register", "app register", &model.CapabilityConnectionConfig{})
+
+	case "import-plugin":
+		return handleAppImportPlugin(ctx, rest, global, stdin, stdout, stderr)
 
 	case "remove":
 		pf, help, err := parseFlags(rest, nil, nil, &global)
