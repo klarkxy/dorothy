@@ -93,16 +93,18 @@ func (e *Engine) extractVerifiedQueryFromDefinition(
 	mgr.mu.Unlock()
 
 	if !hasRecipe {
-		// Reconstruct declarative read-only recipe from durable verified snapshot metadata
-		// so promotion still works cleanly after a Core restart without copying snapshot rows!
-		windowDays := 0
-		if resolved.Snapshot.Coverage.WindowStart != nil && resolved.Snapshot.Coverage.WindowEnd != nil {
+		// Reconstruct declarative read-only recipe strictly from durable verified
+		// SnapshotBindingSpec metadata without EVER inferring StatusFilter from rows
+		// or silently defaulting to "failed" on empty/unfiltered historical snapshots.
+		b := resolved.Snapshot.Binding
+		windowDays := b.WindowDays
+		if windowDays <= 0 && resolved.Snapshot.Coverage.WindowStart != nil && resolved.Snapshot.Coverage.WindowEnd != nil {
 			days := int(math.Round(resolved.Snapshot.Coverage.WindowEnd.Sub(*resolved.Snapshot.Coverage.WindowStart).Hours() / 24.0))
 			if days > 0 && days <= 365 {
 				windowDays = days
 			}
 		}
-		fields := slices.Clone(resolved.Snapshot.Binding.AllowedFields)
+		fields := slices.Clone(b.AllowedFields)
 		if len(fields) == 0 {
 			fields = slices.Clone(resolved.Snapshot.ApprovedFields)
 		}
@@ -112,15 +114,15 @@ func (e *Engine) extractVerifiedQueryFromDefinition(
 		recipe = model.ManagedTaskQueryRecipe{
 			ActionName:    model.ActionTaskList,
 			WorkspaceID:   wsID,
-			StatusFilter:  inferStatusFilterFromSnapshot(resolved.Snapshot),
+			StatusFilter:  strings.TrimSpace(b.StatusFilter),
 			WindowDays:    windowDays,
 			WindowLabel:   resolved.Snapshot.Coverage.WindowLabel,
-			TimeField:     "updated_at",
-			GroupBy:       "failure_reason",
-			UnknownLabel:  "未知",
+			TimeField:     firstNonEmpty(b.TimeField, "updated_at"),
+			GroupBy:       strings.TrimSpace(b.GroupBy),
+			UnknownLabel:  firstNonEmpty(b.UnknownLabel, "未知"),
 			AllowedFields: fields,
-			SourceStepID:  resolved.Snapshot.Binding.ResultStepID,
-			SourceRunID:   resolved.Snapshot.Binding.SourceExecutionID,
+			SourceStepID:  b.ResultStepID,
+			SourceRunID:   b.SourceExecutionID,
 		}
 	}
 
@@ -440,6 +442,11 @@ func buildGV07ReviewDiff(
 		fmt.Sprintf("触发方式：%s", trigSummary),
 		fmt.Sprintf("新增受管主人通知（接收者：%s）", firstNonEmpty(cand.Scope.Recipient, "master")),
 	}
+	if statusF := strings.TrimSpace(src.Recipe.StatusFilter); statusF != "" {
+		changes = append(changes, fmt.Sprintf("任务状态筛选：status = %s", statusF))
+	} else {
+		changes = append(changes, "任务状态范围：全部状态（未限定 status 筛选）")
+	}
 	if cand.Scope.RelativeWindow != "" {
 		changes = append(changes, fmt.Sprintf("相对时间窗：%s（不复用旧快照）", cand.Scope.RelativeWindow))
 	}
@@ -547,22 +554,72 @@ func extractProvenanceRef(prov []model.ReflexProvenance, kind string) string {
 	return ""
 }
 
-func inferStatusFilterFromSnapshot(snap model.GeneratedViewResultSnapshot) string {
-	if len(snap.ProjectedRows) == 0 {
-		return "failed"
+func grantStrictlyScopedToWorkspace(g model.ReflexAuthGrant, wantWS string) bool {
+	wantWS = strings.TrimSpace(wantWS)
+	if wantWS == "" {
+		return false
 	}
-	common := ""
-	for _, row := range snap.ProjectedRows {
-		v, ok := row["status"]
-		if !ok || v.Kind != model.ProjectedValString || strings.TrimSpace(v.Str) == "" {
-			return ""
+	gws := strings.TrimSpace(g.Workspace)
+	if len(g.AllowedWorkspaces) > 0 {
+		if len(g.AllowedWorkspaces) != 1 || strings.TrimSpace(g.AllowedWorkspaces[0]) != wantWS {
+			return false
 		}
-		st := strings.TrimSpace(v.Str)
-		if common == "" {
-			common = st
-		} else if !strings.EqualFold(common, st) {
-			return ""
+		return gws == "" || gws == wantWS
+	}
+	return gws == wantWS
+}
+
+func extractRecipeSummaryFromCandidate(cand model.ReflexCandidate) model.ManagedTaskQueryRecipe {
+	var rec model.ManagedTaskQueryRecipe
+	rec.ActionName = model.ActionTaskList
+	rec.WorkspaceID = strings.TrimSpace(cand.Scope.Workspace)
+	for _, st := range cand.Plan.Steps {
+		if st.ID == "fetch_tasks" && len(st.Params) > 0 {
+			var p model.TaskListRequest
+			if err := json.Unmarshal(st.Params, &p); err == nil {
+				rec.StatusFilter = strings.TrimSpace(p.Status)
+			}
+		}
+		if st.ID == "summarize_tasks" && st.Transform != nil {
+			rec.GroupBy = strings.TrimSpace(st.Transform.GroupBy)
+			rec.UnknownLabel = strings.TrimSpace(st.Transform.UnknownLabel)
 		}
 	}
-	return common
+	return rec
+}
+
+func extractExplicitFiltersFromCandidate(cand model.ReflexCandidate) []model.GeneratedViewReflexFilter {
+	var out []model.GeneratedViewReflexFilter
+	add := func(rf *model.ReflexFilter) {
+		if rf == nil || strings.TrimSpace(rf.Field) == "" {
+			return
+		}
+		gf := model.GeneratedViewReflexFilter{
+			Field:  strings.TrimSpace(rf.Field),
+			Op:     strings.ToLower(strings.TrimSpace(rf.Op)),
+			Value:  strings.TrimSpace(rf.Value),
+			Values: slices.Clone(rf.Values),
+		}
+		for _, existing := range out {
+			if existing.Field == gf.Field && existing.Op == gf.Op && existing.Value == gf.Value && slices.Equal(existing.Values, gf.Values) {
+				return
+			}
+		}
+		out = append(out, gf)
+	}
+	for _, st := range cand.Plan.Steps {
+		if st.Transform == nil || st.Transform.Filter == nil {
+			continue
+		}
+		if st.ID == "filter_window" {
+			continue
+		}
+		add(st.Transform.Filter)
+	}
+	if cand.Condition != nil && cand.Condition.Kind == model.ReflexConditionFieldMatch {
+		for i := range cand.Condition.Filters {
+			add(&cand.Condition.Filters[i])
+		}
+	}
+	return out
 }
