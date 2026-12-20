@@ -293,6 +293,8 @@ type TurnLease struct {
 	mu            sync.RWMutex
 	class         TurnSlotClass
 	demotedFromFG bool
+	onDemoted     func()
+	demoteOne     sync.Once
 	released      bool
 	releaseReason LeaseReleaseReason
 }
@@ -356,6 +358,35 @@ func (l *TurnLease) DemotedFromForeground() bool {
 	l.mu.RLock()
 	defer l.mu.RUnlock()
 	return l.demotedFromFG
+}
+
+// SetOnDemoted registers a one-shot callback invoked if (or immediately when already)
+// this lease is demoted from foreground to background under D163 preemption.
+func (l *TurnLease) SetOnDemoted(fn func()) {
+	if l == nil || fn == nil {
+		return
+	}
+	l.mu.Lock()
+	alreadyDemoted := l.demotedFromFG
+	if !alreadyDemoted {
+		l.onDemoted = fn
+	}
+	l.mu.Unlock()
+	if alreadyDemoted {
+		l.demoteOne.Do(fn)
+	}
+}
+
+func (l *TurnLease) notifyDemoted() {
+	if l == nil {
+		return
+	}
+	l.mu.RLock()
+	fn := l.onDemoted
+	l.mu.RUnlock()
+	if fn != nil {
+		l.demoteOne.Do(fn)
+	}
 }
 
 // StartedAt returns the UTC timestamp when the lease was acquired.
@@ -786,9 +817,9 @@ func (cm *ConcurrencyManager) DemoteForegroundToBackgroundWithNewHead(oldSegment
 	newHead := strings.TrimSpace(newHeadSegmentID)
 
 	cm.mu.Lock()
-	defer cm.mu.Unlock()
 
 	demotedAny := false
+	var demotedLeases []*TurnLease
 	for _, lease := range cm.active {
 		if lease == nil || lease.SegmentID() != segID {
 			continue
@@ -798,6 +829,7 @@ func (cm *ConcurrencyManager) DemoteForegroundToBackgroundWithNewHead(oldSegment
 			lease.class = TurnSlotBackground
 			lease.demotedFromFG = true
 			demotedAny = true
+			demotedLeases = append(demotedLeases, lease)
 		}
 		lease.mu.Unlock()
 	}
@@ -826,12 +858,37 @@ func (cm *ConcurrencyManager) DemoteForegroundToBackgroundWithNewHead(oldSegment
 	}
 
 	if !demotedAny && !updatedQueued {
+		cm.mu.Unlock()
 		return false
 	}
 	cm.metrics.ForegroundDemotions++
 	cm.updatePeaksLocked(cm.now())
 	cm.dispatchLocked()
+	cm.mu.Unlock()
+
+	for _, lease := range demotedLeases {
+		lease.notifyDemoted()
+	}
 	return true
+}
+
+// ActiveLeaseForSegment returns an active (unreleased) lease bound to segmentID, if any.
+func (cm *ConcurrencyManager) ActiveLeaseForSegment(segmentID string) *TurnLease {
+	if cm == nil {
+		return nil
+	}
+	segID := strings.TrimSpace(segmentID)
+	if segID == "" {
+		return nil
+	}
+	cm.mu.Lock()
+	defer cm.mu.Unlock()
+	for _, lease := range cm.active {
+		if lease != nil && !lease.Released() && lease.SegmentID() == segID {
+			return lease
+		}
+	}
+	return nil
 }
 
 func (cm *ConcurrencyManager) cancelQueuedEntry(target *queuedTurnEntry) bool {
@@ -1564,6 +1621,22 @@ func (cm *ConcurrencyManager) Snapshot(activeProcs, idleProcs int, procInfos []R
 
 type ctxKeyTurnLease struct{}
 type ctxKeyTurnPriority struct{}
+type ctxKeyTurnDemotedNotify struct{}
+
+func withTurnDemotedNotify(ctx context.Context, fn func()) context.Context {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	return context.WithValue(ctx, ctxKeyTurnDemotedNotify{}, fn)
+}
+
+func turnDemotedNotifyFromContext(ctx context.Context) func() {
+	if ctx == nil {
+		return nil
+	}
+	fn, _ := ctx.Value(ctxKeyTurnDemotedNotify{}).(func())
+	return fn
+}
 
 func withHeldTurnLease(ctx context.Context, lease *TurnLease) context.Context {
 	if ctx == nil {
@@ -2353,4 +2426,161 @@ func (e *Engine) reapIdleSegmentSlotsInternal(now time.Time, checkTimeout bool) 
 		e.emitStatusChanged()
 	}
 	return reaped
+}
+
+// detachMainForegroundToBackgroundSlot moves the legacy continuous main ACP runner and
+// in-flight turn handles off Engine's main foreground fields into demotedSegID's dedicated
+// segmentSlot so a newly forked foreground main segment (S2) can immediately start its own
+// ACP session and run on the reserved foreground slot without blocking on S1 (D146, D163).
+func (e *Engine) detachMainForegroundToBackgroundSlot(demotedSegID string) {
+	segID := strings.TrimSpace(demotedSegID)
+	if e == nil || segID == "" {
+		return
+	}
+
+	e.acpMu.Lock()
+	client := e.acpClient
+	if client != nil {
+		e.acpClient = nil
+		e.acpClientEpoch = 0
+	}
+	e.acpMu.Unlock()
+
+	e.turnMu.Lock()
+	activeClient := e.activeClient
+	sessID := e.activeSessionID
+	turnCancel := e.turnCancel
+	turnPhase := e.turnPhase
+	e.busy = false
+	e.turnPhase = model.TurnPhaseIdle
+	e.activeClient = nil
+	e.activeSessionID = ""
+	e.activeMsgID = ""
+	e.activeTurnEpoch = 0
+	e.activeTurnToken = 0
+	e.turnCancel = nil
+	e.turnMu.Unlock()
+
+	if client == nil {
+		client = activeClient
+	}
+	if client == nil && turnCancel == nil {
+		return
+	}
+
+	slot := e.getOrCreateSlot(segID)
+	slot.stateMu.Lock()
+	if !slot.inFlight {
+		if turnPhase == "" || turnPhase == model.TurnPhaseIdle {
+			turnPhase = model.TurnPhaseConstructing
+		}
+		slot.inFlight = true
+		slot.turnPhase = turnPhase
+		if client != nil {
+			slot.acpClient = client
+		}
+		if strings.TrimSpace(sessID) != "" {
+			slot.acpSessionID = strings.TrimSpace(sessID)
+		}
+		if turnCancel != nil {
+			slot.turnCancel = turnCancel
+		}
+		if lease := e.Concurrency().ActiveLeaseForSegment(segID); lease != nil {
+			slot.activeLease = lease
+		}
+		if slot.harness == "" {
+			slot.harness = e.getConfig().Harness.Kind
+		}
+		slot.lastActiveAt = e.now().UTC()
+	}
+	slot.stateMu.Unlock()
+}
+
+// tryPreemptMainForegroundForMaster performs D163 passive preemptive fork when a master
+// UI message (CmdSendMessage) arrives on main while the current foreground head segment
+// is actively constructing (running tools), smoothly moving S1 to a background slot and
+// advancing HEAD(main) to fresh foreground segment S2.
+func (e *Engine) tryPreemptMainForegroundForMaster(segID, _ string) (string, bool) {
+	if e == nil || e.standalone || e.store == nil {
+		return "", false
+	}
+	segID = strings.TrimSpace(segID)
+	if segID == "" {
+		return "", false
+	}
+	initialNode, initialBr, err := e.store.ResolveSegmentOrRef(segID)
+	if err != nil {
+		return "", false
+	}
+	if initialBr.Ref != "main" || initialBr.HeadSegmentID != initialNode.SegmentID || initialNode.Background || initialBr.TakenOver || initialNode.IsTerminal() {
+		return "", false
+	}
+
+	slot := e.getOrCreateSlot(initialNode.SegmentID)
+	slot.ctrlMu.Lock()
+	defer slot.ctrlMu.Unlock()
+
+	node, br, err := e.store.ResolveSegmentOrRef(initialNode.SegmentID)
+	if err != nil {
+		return "", false
+	}
+	if br.Ref != "main" || br.HeadSegmentID != node.SegmentID || node.Background || br.TakenOver || node.IsTerminal() {
+		return "", false
+	}
+	if e.getSegmentTurnPhase(node.SegmentID) != model.TurnPhaseConstructing {
+		return "", false
+	}
+
+	demoted, newHead, _, change, pErr := e.store.PreemptForegroundSegmentAtomic(
+		"main",
+		model.SegmentNode{},
+		node.WorkspaceID,
+		"master_interrupt_during_construction",
+	)
+	if pErr != nil {
+		return "", false
+	}
+
+	if e.segDocs != nil {
+		if path, docErr := e.segDocs.EnsureSegmentFile(newHead); docErr == nil && path != "" {
+			if saved, sErr := e.store.SetSegmentMarkdownPathAtomic(newHead.SegmentID, path); sErr == nil {
+				newHead = saved
+			}
+		}
+		notice := fmt.Sprintf(
+			"Background construction segment %s continues in background (write_lease_held=%v). Do not duplicate its prior construction work; respond directly to master's new message.",
+			demoted.SegmentID, demoted.WriteLeaseHeld,
+		)
+		_, _ = e.segDocs.AppendSegmentMessage(newHead, model.HistoryMessage{
+			Speaker:         model.SpeakerSystem,
+			Text:            notice,
+			SegmentID:       newHead.SegmentID,
+			SourceSegmentID: demoted.SegmentID,
+		})
+	}
+
+	_, _ = e.updateSegmentState(func(st *model.SegmentState) {
+		st.SegmentID = newHead.SegmentID
+		st.ACPSessionID = ""
+		st.TurnCount = 0
+		st.EstimatedTokens = 0
+		st.NeedsRotation = false
+		st.RotationReason = ""
+		st.TurnPhase = model.TurnPhaseIdle
+	})
+	e.detachMainForegroundToBackgroundSlot(demoted.SegmentID)
+	e.Concurrency().DemoteForegroundToBackgroundWithNewHead(demoted.SegmentID, newHead.SegmentID)
+
+	changeCopy := change
+	e.broadcast(model.Event{
+		Kind:         model.EventBranchHeadChanged,
+		Timestamp:    e.now().UTC(),
+		BranchRef:    change.BranchRef,
+		SegmentID:    change.NewSegmentID,
+		RefVersion:   change.RefVersion,
+		WorkspaceID:  change.WorkspaceID,
+		BranchChange: &changeCopy,
+	})
+
+	return newHead.SegmentID, true
 }

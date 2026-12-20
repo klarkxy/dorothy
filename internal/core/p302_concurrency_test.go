@@ -2327,8 +2327,187 @@ func TestP302_ReviewRegressions_ReleaseReasonsReminderHOLRotateCancelAndSegmentB
 		waitUntil(t, 3*time.Second, "demoted S1 deliverTurn finished", func() bool {
 			return eng.ConcurrencySnapshot().TotalActiveTurns == 0
 		})
+		// Fencing check: demoted S1 finishing must NOT write S1's turn onto S2's SegmentState!
+		stAfterS1, stErr := eng.store.GetSegmentState()
+		if stErr != nil {
+			t.Fatalf("GetSegmentState after S1: %v", stErr)
+		}
+		if stAfterS1.SegmentID != s2ID || stAfterS1.TurnCount != 0 {
+			t.Fatalf("demoted S1 mutated S2 SegmentState! expected seg=%q turnCount=0, got seg=%q turnCount=%d",
+				s2ID, stAfterS1.SegmentID, stAfterS1.TurnCount)
+		}
+		s1After, okS1, nErr := eng.store.GetSegmentNode(s1Node.SegmentID)
+		if nErr != nil || !okS1 || s1After.Checkpoint == nil || s1After.Checkpoint.SegmentID != s1Node.SegmentID || s1After.TurnCount < 1 {
+			t.Fatalf("expected demoted S1 completion persisted onto S1 itself, got node=%+v err=%v", s1After, nErr)
+		}
 		snapEnd := eng.ConcurrencySnapshot()
 		if snapEnd.Metrics.ReleasedByProcessExit != 0 || snapEnd.Metrics.ReleasedByError != 0 {
+			t.Fatalf("expected 0 error/process_exit releases, got err=%d exit=%d",
+				snapEnd.Metrics.ReleasedByError, snapEnd.Metrics.ReleasedByProcessExit)
+		}
+		assertZeroSlotLeaks(t, eng)
+	})
+
+	t.Run("CmdSendMessagePreemptsDeliverTurnAndFencesDemotedCompletionToS1", func(t *testing.T) {
+		spec := newP302BlockingDriverSpec()
+		eng := startP302TestEngine(t, spec, nil)
+		evCh, unsub := eng.Subscribe()
+		defer unsub()
+
+		s1Node, _, err := eng.store.ResolveSegmentOrRef("main")
+		if err != nil {
+			t.Fatalf("resolve main: %v", err)
+		}
+		s1ID := s1Node.SegmentID
+
+		s1Block := make(chan struct{})
+		s1Entered := spec.setBehavior("CMD_PREEMPT_S1_TOK", p302TurnBehavior{
+			blockCh:       s1Block,
+			emitToolStart: true,
+			replyText:     "cmd-s1-bg-done",
+		})
+		spec.setBehavior("CMD_PREEMPT_S2_TOK", p302TurnBehavior{
+			replyText: "cmd-s2-instant",
+		})
+
+		// 1. Old turn enters via CmdSendMessage (legacy UI entry point) and enters TurnPhaseConstructing on S1.
+		if err := eng.Send(model.Command{Kind: model.CmdSendMessage, Text: "CMD_PREEMPT_S1_TOK"}); err != nil {
+			t.Fatalf("CmdSendMessage S1: %v", err)
+		}
+		waitForSignal(t, s1Entered, "CmdSendMessage S1 entered deliverTurn prompt")
+		// Clear S1 token behavior once S1 is in-flight so S2's wakeup prompt (which includes recent history)
+		// deterministically matches CMD_PREEMPT_S2_TOK rather than map-order matching CMD_PREEMPT_S1_TOK.
+		spec.clearBehavior("CMD_PREEMPT_S1_TOK")
+		waitUntil(t, 3*time.Second, "S1 reached TurnPhaseConstructing", func() bool {
+			return eng.TurnPhase() == model.TurnPhaseConstructing
+		})
+		s1StateBefore, err := eng.store.GetSegmentState()
+		if err != nil {
+			t.Fatalf("GetSegmentState S1: %v", err)
+		}
+		if s1StateBefore.SegmentID != s1ID || s1StateBefore.ACPSessionID == "" {
+			t.Fatalf("expected active S1 state before preemption, got %+v", s1StateBefore)
+		}
+
+		// 2. Interrupting new turn ALSO enters via CmdSendMessage while S1 is still blocked in Prompt!
+		if err := eng.Send(model.Command{Kind: model.CmdSendMessage, Text: "CMD_PREEMPT_S2_TOK"}); err != nil {
+			t.Fatalf("CmdSendMessage S2 interrupt: %v", err)
+		}
+
+		// HEAD(main) must immediately advance S1 -> S2 without waiting for S1 to finish.
+		mainBr, okBr, brErr := eng.store.GetBranch("main")
+		if brErr != nil || !okBr || mainBr.HeadSegmentID == "" || mainBr.HeadSegmentID == s1ID {
+			t.Fatalf("expected HEAD(main) advanced from %q to new S2, got %+v err=%v", s1ID, mainBr, brErr)
+		}
+		s2ID := mainBr.HeadSegmentID
+
+		// 3. S2's CmdSendMessage MUST complete immediately on the reserved foreground slot WHILE S1 stays blocked!
+		var s2DotMsg model.HistoryMessage
+		deadline := time.NewTimer(5 * time.Second)
+		defer deadline.Stop()
+		for s2DotMsg.ID == "" {
+			select {
+			case ev := <-evCh:
+				if ev.Kind == model.EventMessageAdded && ev.Message != nil &&
+					ev.Message.Speaker == model.SpeakerDot && strings.Contains(ev.Message.Text, "cmd-s2-instant") {
+					s2DotMsg = *ev.Message
+				}
+			case <-deadline.C:
+				t.Fatalf("timed out waiting for S2 CmdSendMessage to complete while S1 is blocked; snap=%+v", eng.ConcurrencySnapshot())
+			}
+		}
+		if s2DotMsg.SegmentID != s2ID {
+			t.Fatalf("expected S2 dot reply tagged with %q, got %q", s2ID, s2DotMsg.SegmentID)
+		}
+
+		// Wait until S2's foreground lease is released while S1 is STILL running in background (fg=0, bg=1).
+		waitUntil(t, 3*time.Second, "S2 foreground turn finished while S1 still blocked in bg", func() bool {
+			s := eng.ConcurrencySnapshot()
+			return s.ForegroundActive == 0 && s.BackgroundActive == 1
+		})
+		snapMid := eng.ConcurrencySnapshot()
+		if len(snapMid.ActiveTurns) != 1 || snapMid.ActiveTurns[0].SegmentID != s1ID || !snapMid.ActiveTurns[0].DemotedFromFG {
+			t.Fatalf("expected only demoted S1 active in background while S2 already finished, got %+v", snapMid.ActiveTurns)
+		}
+
+		// Capture S2's committed SegmentState & SegmentCheckpoint before S1 completes.
+		s2StateBeforeS1Done, err := eng.store.GetSegmentState()
+		if err != nil {
+			t.Fatalf("GetSegmentState S2: %v", err)
+		}
+		if s2StateBeforeS1Done.SegmentID != s2ID || s2StateBeforeS1Done.TurnCount != 1 || s2StateBeforeS1Done.LastConfirmedMsgID != s2DotMsg.ID {
+			t.Fatalf("unexpected S2 SegmentState before S1 finishes: %+v", s2StateBeforeS1Done)
+		}
+		if s2StateBeforeS1Done.ACPSessionID == "" || s2StateBeforeS1Done.ACPSessionID == s1StateBefore.ACPSessionID {
+			t.Fatalf("expected S2 to have its own fresh ACPSessionID distinct from S1 (%q), got %q",
+				s1StateBefore.ACPSessionID, s2StateBeforeS1Done.ACPSessionID)
+		}
+		s2NodeBeforeS1Done, okS2, err := eng.store.GetSegmentNode(s2ID)
+		if err != nil || !okS2 || s2NodeBeforeS1Done.Checkpoint == nil || s2NodeBeforeS1Done.Checkpoint.LastConfirmedMsgID != s2DotMsg.ID {
+			t.Fatalf("expected S2 checkpoint recorded for %q before S1 finishes, got node=%+v err=%v", s2DotMsg.ID, s2NodeBeforeS1Done, err)
+		}
+
+		// 4. Unblock S1 so the demoted background deliverTurn completes.
+		close(s1Block)
+
+		var s1DotMsg model.HistoryMessage
+		s1Deadline := time.NewTimer(5 * time.Second)
+		defer s1Deadline.Stop()
+		for s1DotMsg.ID == "" {
+			select {
+			case ev := <-evCh:
+				if ev.Kind == model.EventMessageAdded && ev.Message != nil &&
+					ev.Message.Speaker == model.SpeakerDot && strings.Contains(ev.Message.Text, "cmd-s1-bg-done") {
+					s1DotMsg = *ev.Message
+				}
+			case <-s1Deadline.C:
+				t.Fatalf("timed out waiting for demoted S1 dot reply; snap=%+v", eng.ConcurrencySnapshot())
+			}
+		}
+		if s1DotMsg.SegmentID != s1ID {
+			t.Fatalf("expected demoted S1 reply tagged with %q, got %q", s1ID, s1DotMsg.SegmentID)
+		}
+		waitUntil(t, 3*time.Second, "all active turns drained after S1 completion", func() bool {
+			return eng.ConcurrencySnapshot().TotalActiveTurns == 0
+		})
+
+		// 5. Verify strict fencing: S2's SegmentState & S2's checkpoint MUST be completely untouched by S1!
+		s2StateAfterS1Done, err := eng.store.GetSegmentState()
+		if err != nil {
+			t.Fatalf("GetSegmentState S2 after S1: %v", err)
+		}
+		if s2StateAfterS1Done.SegmentID != s2ID ||
+			s2StateAfterS1Done.TurnCount != s2StateBeforeS1Done.TurnCount ||
+			s2StateAfterS1Done.EstimatedTokens != s2StateBeforeS1Done.EstimatedTokens ||
+			s2StateAfterS1Done.LastConfirmedMsgID != s2DotMsg.ID ||
+			s2StateAfterS1Done.LastHistoryMsgID != s2DotMsg.ID {
+			t.Fatalf("demoted S1 clobbered S2 SegmentState! before=%+v after=%+v", s2StateBeforeS1Done, s2StateAfterS1Done)
+		}
+		s2NodeAfterS1Done, okS2After, err := eng.store.GetSegmentNode(s2ID)
+		if err != nil || !okS2After || s2NodeAfterS1Done.Checkpoint == nil ||
+			s2NodeAfterS1Done.Checkpoint.LastConfirmedMsgID != s2DotMsg.ID ||
+			s2NodeAfterS1Done.Checkpoint.EstimatedTokens != s2NodeBeforeS1Done.Checkpoint.EstimatedTokens {
+			t.Fatalf("demoted S1 clobbered S2 checkpoint! before=%+v after=%+v err=%v",
+				s2NodeBeforeS1Done.Checkpoint, s2NodeAfterS1Done.Checkpoint, err)
+		}
+
+		// 6. Verify demoted S1 persisted its own completion metadata & checkpoint onto S1 itself!
+		s1NodeAfter, okS1After, err := eng.store.GetSegmentNode(s1ID)
+		if err != nil || !okS1After {
+			t.Fatalf("GetSegmentNode S1 after completion: ok=%v err=%v", okS1After, err)
+		}
+		if !s1NodeAfter.Background || s1NodeAfter.TurnCount < 1 || s1NodeAfter.EstimatedTokens <= 0 {
+			t.Fatalf("expected demoted S1 node to persist background completion counters, got %+v", s1NodeAfter)
+		}
+		if s1NodeAfter.Checkpoint == nil ||
+			s1NodeAfter.Checkpoint.SegmentID != s1ID ||
+			s1NodeAfter.Checkpoint.LastConfirmedMsgID != s1DotMsg.ID ||
+			s1NodeAfter.Checkpoint.EstimatedTokens <= 0 {
+			t.Fatalf("expected demoted S1 checkpoint updated with %q, got %+v", s1DotMsg.ID, s1NodeAfter.Checkpoint)
+		}
+
+		snapEnd := eng.ConcurrencySnapshot()
+		if snapEnd.Metrics.ReleasedByError != 0 || snapEnd.Metrics.ReleasedByProcessExit != 0 {
 			t.Fatalf("expected 0 error/process_exit releases, got err=%d exit=%d",
 				snapEnd.Metrics.ReleasedByError, snapEnd.Metrics.ReleasedByProcessExit)
 		}
