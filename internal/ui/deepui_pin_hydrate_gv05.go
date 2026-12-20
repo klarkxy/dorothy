@@ -44,22 +44,29 @@ func FormatPinnedViewFallbackSummary(reopened model.ReopenedPinnedViewResult, pr
 }
 
 func hydrateCardStateFromReopenedPinLocked(store *deepViewStore, cardKey string, reopened model.ReopenedPinnedViewResult) *deepViewCardState {
-	scope := DeepViewCardScope{
+	// Always start from a clean hydrated card state keyed strictly by the
+	// pinned cardKey ("pinned:<ws>:<pinID>") so reopening a pinned entry NEVER
+	// collides with or mutates a live inline card at sourceKey.CanonicalKey(),
+	// and never carries over stale edits, filters, sorts, or selections (D167, D169, GV-05).
+	delete(store.cards, cardKey)
+
+	// Omit MessageID/TurnID in parseScope so cardStateWithScope keeps our
+	// isolated cardKey instead of rewriting it to sourceKey.CanonicalKey().
+	parseScope := DeepViewCardScope{
 		WorkspaceID:   reopened.Entry.WorkspaceID,
 		SegmentID:     reopened.Entry.SourceKey.SegmentID,
-		MessageID:     reopened.Entry.SourceKey.MessageID,
-		BlockID:       reopened.Entry.SourceKey.BlockID,
 		SchemaVersion: reopened.Resolved.Presentation.SchemaVersion,
 	}
 	rawSrc := strings.TrimSpace(reopened.Resolved.Presentation.RawSource)
 	var card *deepViewCardState
 	if rawSrc != "" {
-		card = store.cardStateWithScope(cardKey, rawSrc, scope)
+		card = store.cardStateWithScope(cardKey, rawSrc, parseScope)
 	} else {
 		card = newDeepViewCardState()
 		card.cardKey = cardKey
 		card.workspaceID = reopened.Entry.WorkspaceID
 		card.segmentID = reopened.Entry.SourceKey.SegmentID
+		card.schemaVersion = reopened.Resolved.Presentation.SchemaVersion
 		card.doc = synthesizeDocFromLayout(reopened.Entry.Label, reopened.Resolved.Presentation.Layout)
 		store.cards[cardKey] = card
 		store.touchCard(card)
@@ -79,27 +86,28 @@ func hydrateCardStateFromReopenedPinLocked(store *deepViewStore, cardKey string,
 	card.aborted = false
 	card.degraded = false
 
-	// Apply ONLY allowlisted non-sensitive display preferences; never restore
-	// prior selections, drafts, or channel tokens.
+	// Apply ONLY allowlisted non-sensitive display preferences using the exact
+	// same stable node keys (id:/decl:/path:) consumed by ComputeDeepViewProjection
+	// and native renderers; never restore prior selections, drafts, or channel tokens.
 	prefs := reopened.Entry.Preferences
 	if card.doc != nil && card.doc.Root != nil {
-		tableKey := firstTableKeyInDoc(card.doc.Root)
-		if tableKey != "" {
+		if tableKey, tableNode := firstTableStateKeyInDoc(card.doc); tableKey != "" {
 			if prefs.FilterColumn != "" || prefs.FilterValue != "" {
 				card.tableFilterCol[tableKey] = prefs.FilterColumn
 				card.tableFilterVal[tableKey] = prefs.FilterValue
 			}
 			if prefs.SortColumn != "" {
-				if colIdx := findTableColIndexInDoc(card.doc.Root, prefs.SortColumn); colIdx >= 0 {
+				if colIdx := findTableColIndexInNode(tableNode, prefs.SortColumn); colIdx >= 0 {
 					card.sortCol[tableKey] = colIdx
 					card.sortAsc[tableKey] = prefs.SortAsc
 				}
 			}
 		}
 		if prefs.ActiveTab > 0 {
-			tabKey := "tabs:0"
-			v := prefs.ActiveTab
-			card.tabSelected[tabKey] = &v
+			if tabKey := firstTabsStateKeyInDoc(card.doc); tabKey != "" {
+				v := prefs.ActiveTab
+				card.tabSelected[tabKey] = &v
+			}
 		}
 	}
 	card.localStateVersion++
@@ -132,48 +140,93 @@ func synthesizeDocFromLayout(fallbackTitle string, layout model.NormalizedViewLa
 	}
 }
 
-func firstTableKeyInDoc(root *deepui.Node) string {
-	idx := 0
-	var walk func(n *deepui.Node) string
-	walk = func(n *deepui.Node) string {
+// firstTableStateKeyInDoc traverses doc.Root with the exact same relPath scheme
+// as ComputeDeepViewProjection and native renderers ("root", "/s%d", "/r%d", "/t%d")
+// and returns stableNodeStateKey(doc, tableNode, relPath).
+func firstTableStateKeyInDoc(doc *deepui.Doc) (string, *deepui.Node) {
+	if doc == nil || doc.Root == nil {
+		return "", nil
+	}
+	var walk func(n *deepui.Node, relPath string) (string, *deepui.Node)
+	walk = func(n *deepui.Node, relPath string) (string, *deepui.Node) {
+		if n == nil {
+			return "", nil
+		}
+		switch n.Type {
+		case deepui.TypeTable:
+			return stableNodeStateKey(doc, n, relPath), n
+		case deepui.TypeStack:
+			for i, ch := range n.Children {
+				if k, tn := walk(ch, fmt.Sprintf("%s/s%d", relPath, i)); k != "" {
+					return k, tn
+				}
+			}
+		case deepui.TypeRow:
+			for i, ch := range n.Children {
+				if k, tn := walk(ch, fmt.Sprintf("%s/r%d", relPath, i)); k != "" {
+					return k, tn
+				}
+			}
+		case deepui.TypeTabs:
+			for i, ch := range n.Children {
+				if k, tn := walk(ch, fmt.Sprintf("%s/t%d", relPath, i)); k != "" {
+					return k, tn
+				}
+			}
+		}
+		return "", nil
+	}
+	return walk(doc.Root, "root")
+}
+
+// firstTabsStateKeyInDoc returns the stable state key for the first Tabs node
+// using the same relPath scheme as renderDeepTabs.
+func firstTabsStateKeyInDoc(doc *deepui.Doc) string {
+	if doc == nil || doc.Root == nil {
+		return ""
+	}
+	var walk func(n *deepui.Node, relPath string) string
+	walk = func(n *deepui.Node, relPath string) string {
 		if n == nil {
 			return ""
 		}
-		if n.Type == deepui.TypeTable {
-			return fmt.Sprintf("table:%d", idx)
-		}
-		for _, ch := range n.Children {
-			if k := walk(ch); k != "" {
-				return k
+		switch n.Type {
+		case deepui.TypeTabs:
+			return stableNodeStateKey(doc, n, relPath)
+		case deepui.TypeStack:
+			for i, ch := range n.Children {
+				if k := walk(ch, fmt.Sprintf("%s/s%d", relPath, i)); k != "" {
+					return k
+				}
+			}
+		case deepui.TypeRow:
+			for i, ch := range n.Children {
+				if k := walk(ch, fmt.Sprintf("%s/r%d", relPath, i)); k != "" {
+					return k
+				}
 			}
 		}
 		return ""
 	}
-	return walk(root)
+	return walk(doc.Root, "root")
 }
 
-func findTableColIndexInDoc(root *deepui.Node, colKey string) int {
-	var walk func(n *deepui.Node) int
-	walk = func(n *deepui.Node) int {
-		if n == nil {
-			return -1
-		}
-		if n.Type == deepui.TypeTable {
-			for i, col := range n.Columns {
-				if strings.EqualFold(col.Key, colKey) || strings.EqualFold(col.Label, colKey) {
-					return i
-				}
-			}
-			return -1
-		}
-		for _, ch := range n.Children {
-			if idx := walk(ch); idx >= 0 {
-				return idx
-			}
-		}
+func findTableColIndexInNode(tableNode *deepui.Node, colKey string) int {
+	if tableNode == nil || tableNode.Type != deepui.TypeTable {
 		return -1
 	}
-	return walk(root)
+	needle := strings.TrimSpace(colKey)
+	if needle == "" {
+		return -1
+	}
+	for i, col := range tableNode.Columns {
+		if strings.EqualFold(strings.TrimSpace(col.Key), needle) ||
+			strings.EqualFold(strings.TrimSpace(col.Label), needle) ||
+			strings.EqualFold(tableColKey(col, i), needle) {
+			return i
+		}
+	}
+	return -1
 }
 
 func extractAllowlistedCardPreferencesLocked(card *deepViewCardState) model.PinnedViewPreferences {
