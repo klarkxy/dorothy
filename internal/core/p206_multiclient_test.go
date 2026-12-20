@@ -78,8 +78,8 @@ func TestV245HeadlessCoreTwoCLIsAndDetachVsStop(t *testing.T) {
 	if err := json.Unmarshal(raw, &list); err != nil {
 		t.Fatalf("decode client list: %v", err)
 	}
-	if list.ConnectedClients != 3 || list.NotifiableClients != 3 {
-		t.Fatalf("expected 3 connected/notifiable clients, got %+v", list)
+	if list.ConnectedClients != 3 || list.NotifiableClients != 0 {
+		t.Fatalf("expected 3 connected passive clients and 0 live notifiable streams, got %+v", list)
 	}
 
 	// Detaching desktop-1 and cli-1 must NOT stop Core.
@@ -850,4 +850,259 @@ func TestP206VerifierRegressions(t *testing.T) {
 	if err != nil || len(notifs) != 1 || !notifs[0].PendingView || notifs[0].Delivered {
 		t.Fatalf("expected PendingView=true Delivered=false when only segment-filtered and crashed clients exist, got %+v (err=%v)", notifs, err)
 	}
+}
+
+// TestP206GeminiReviewRegressions locks down all 4 inline findings from Gemini App review 6413558533:
+// 1. Main branch head pointer advances & broadcasts EventBranchHeadChanged on segment rotation + startup drift recovery.
+// 3. Passive /clients/attach sessions without an active SSE stream do NOT count as delivered for V2-46 reminders.
+// 4. Idempotency ledger is isolated by authenticated caller principal and checks body workspace before replay.
+func TestP206GeminiReviewRegressions(t *testing.T) {
+	// --- 1. Main branch head sync across segment rotation and startup drift recovery ---
+	t.Run("MainBranchHeadSyncOnRotationAndStartupRecovery", func(t *testing.T) {
+		dir := t.TempDir()
+		cfg := model.DefaultConfig(dir)
+		cfg.Dream.Enabled = false
+		factory := newFakeACPFactory()
+
+		eng, err := NewEngine(EngineOptions{
+			Config:         cfg,
+			NewACPClient:   factory.New,
+			DiscoverAgents: func([]model.CustomAgentConfig) []model.DiscoveredAgent { return nil },
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := eng.Start(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+
+		evCh, unsub := eng.Subscribe()
+		var branchEvents []model.BranchHeadChange
+		var mu sync.Mutex
+		doneWatch := make(chan struct{})
+		go func() {
+			defer close(doneWatch)
+			for ev := range evCh {
+				if ev.Kind == model.EventBranchHeadChanged && ev.BranchChange != nil {
+					mu.Lock()
+					branchEvents = append(branchEvents, *ev.BranchChange)
+					mu.Unlock()
+				}
+			}
+		}()
+
+		// Turn 1 initializes seg-001.
+		if err := eng.Send(model.Command{Kind: model.CmdSendMessage, Text: "turn 1"}); err != nil {
+			t.Fatal(err)
+		}
+		deadline := time.Now().Add(4 * time.Second)
+		for time.Now().Before(deadline) {
+			if seg, err := eng.store.GetSegmentState(); err == nil && seg.SegmentID != "" && seg.TurnCount >= 1 {
+				break
+			}
+			time.Sleep(20 * time.Millisecond)
+		}
+		seg1, _ := eng.store.GetSegmentState()
+		br1, ok, _ := eng.store.GetBranch("main")
+		if !ok || br1.HeadSegmentID != seg1.SegmentID {
+			t.Fatalf("after turn 1: main.HeadSegmentID=%q, want %q", br1.HeadSegmentID, seg1.SegmentID)
+		}
+
+		// Force rotate + Turn 2 allocates seg-002 -> main.HeadSegmentID must advance to seg-002!
+		if _, err := eng.RotateNow(context.Background(), "manual_test_rotate", true); err != nil {
+			t.Fatal(err)
+		}
+		if err := eng.Send(model.Command{Kind: model.CmdSendMessage, Text: "turn 2"}); err != nil {
+			t.Fatal(err)
+		}
+		deadline = time.Now().Add(4 * time.Second)
+		for time.Now().Before(deadline) {
+			if seg, err := eng.store.GetSegmentState(); err == nil && seg.SegmentID != seg1.SegmentID && seg.TurnCount >= 1 {
+				break
+			}
+			time.Sleep(20 * time.Millisecond)
+		}
+		seg2, _ := eng.store.GetSegmentState()
+		br2, _, _ := eng.store.GetBranch("main")
+		if seg2.SegmentID == seg1.SegmentID || br2.HeadSegmentID != seg2.SegmentID {
+			t.Fatalf("after rotation: seg1=%q seg2=%q main.HeadSegmentID=%q", seg1.SegmentID, seg2.SegmentID, br2.HeadSegmentID)
+		}
+
+		// Subsequent AttachClient and CmdSendMessage must bind to seg2, not old sealed seg1.
+		att := eng.AttachClient(model.ClientAttachRequest{ClientID: "cli-post-rot", Kind: model.ClientKindCLI})
+		if att.HeadSegmentID != seg2.SegmentID {
+			t.Fatalf("AttachClient returned stale HeadSegmentID=%q, want %q", att.HeadSegmentID, seg2.SegmentID)
+		}
+
+		unsub()
+		<-doneWatch
+		mu.Lock()
+		sawSeg2Broadcast := false
+		for _, bc := range branchEvents {
+			if bc.BranchRef == "main" && bc.NewSegmentID == seg2.SegmentID {
+				sawSeg2Broadcast = true
+			}
+		}
+		mu.Unlock()
+		if !sawSeg2Broadcast {
+			t.Fatalf("expected EventBranchHeadChanged broadcast for main -> %q, got %+v", seg2.SegmentID, branchEvents)
+		}
+
+		// Simulate crash drift where main.HeadSegmentID lags behind SegmentState.SegmentID, then restart.
+		if _, _, err := eng.store.AdvanceBranchHead(model.BranchAdvanceRequest{
+			BranchRef:    "main",
+			NewSegmentID: seg1.SegmentID,
+			Reason:       "simulated_crash_drift",
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if err := eng.Close(); err != nil {
+			t.Fatal(err)
+		}
+
+		restarted, err := NewEngine(EngineOptions{
+			Config:         cfg,
+			NewACPClient:   factory.New,
+			DiscoverAgents: func([]model.CustomAgentConfig) []model.DiscoveredAgent { return nil },
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := restarted.Start(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+		defer restarted.Close()
+
+		brRecovered, _, _ := restarted.store.GetBranch("main")
+		if brRecovered.HeadSegmentID != seg2.SegmentID {
+			t.Fatalf("startup recovery failed to reconcile main.HeadSegmentID=%q with SegmentState=%q", brRecovered.HeadSegmentID, seg2.SegmentID)
+		}
+	})
+
+	// --- 3. Passive /clients/attach without SSE stream must NOT suppress PendingView ---
+	t.Run("PassiveAttachWithoutStreamRecordsPendingView", func(t *testing.T) {
+		dir := t.TempDir()
+		now := time.Date(2026, 12, 18, 10, 0, 0, 0, time.UTC)
+		var nowMu sync.Mutex
+		clock := func() time.Time {
+			nowMu.Lock()
+			defer nowMu.Unlock()
+			return now
+		}
+		cfg := model.DefaultConfig(dir)
+		cfg.Dream.Enabled = false
+		eng, err := NewEngine(EngineOptions{
+			Config:            cfg,
+			SchedulerInterval: 24 * time.Hour,
+			Now:               clock,
+			DiscoverAgents:    func([]model.CustomAgentConfig) []model.DiscoveredAgent { return nil },
+			NewACPClient:      newFakeACPFactory().New,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		eng.standalone = true
+		eng.ownerToken = strings.Repeat("d", 64)
+		if err := eng.Start(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+		defer eng.Close()
+
+		info := eng.IPCInfo()
+		// Client attaches with Notifiable: true but NEVER opens /v1/events/stream.
+		notifTrue := true
+		ipcDoWithToken(t, info.Addr, info.Token, http.MethodPost, "/v1/clients/attach", model.ClientAttachRequest{
+			ClientID:   "passive-cli",
+			Kind:       model.ClientKindCLI,
+			Notifiable: &notifTrue,
+		}, nil)
+
+		due := now.Add(time.Minute)
+		if _, err := eng.store.AddReminder("Passive-only reminder", due, ""); err != nil {
+			t.Fatal(err)
+		}
+		nowMu.Lock()
+		now = now.Add(2 * time.Minute)
+		nowMu.Unlock()
+		eng.runSchedulerTick(context.Background())
+
+		notifs, err := eng.store.ListPendingNotifications(true)
+		if err != nil || len(notifs) != 1 || !notifs[0].PendingView || notifs[0].Delivered {
+			t.Fatalf("passive /attach without SSE stream must record PendingView=true Delivered=false, got %+v (err=%v)", notifs, err)
+		}
+	})
+
+	// --- 4. Principal-scoped idempotency ledger prevents cross-workspace replay & key squatting ---
+	t.Run("PrincipalScopedIdempotencyAndPreLedgerBodyAuth", func(t *testing.T) {
+		dir := t.TempDir()
+		cfg := model.DefaultConfig(dir)
+		cfg.Dream.Enabled = false
+		eng, err := NewEngine(EngineOptions{
+			Config:         cfg,
+			DiscoverAgents: func([]model.CustomAgentConfig) []model.DiscoveredAgent { return nil },
+			NewACPClient:   newFakeACPFactory().New,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := eng.Start(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+		defer eng.Close()
+
+		info := eng.IPCInfo()
+		wsDirA := filepath.Join(t.TempDir(), "ws-alpha")
+		wsDirB := filepath.Join(t.TempDir(), "ws-beta")
+		_ = os.MkdirAll(wsDirA, 0o755)
+		_ = os.MkdirAll(wsDirB, 0o755)
+		wsA, _, _ := eng.ResolveOrCreateWorkspace(model.WorkspaceResolveRequest{RootPath: wsDirA})
+		wsB, _, _ := eng.ResolveOrCreateWorkspace(model.WorkspaceResolveRequest{RootPath: wsDirB})
+
+		// Local client creates a task in wsB using (cli-shared, req-1).
+		reqBodyB := model.TaskCreateRequest{Title: "Secret wsB task", WorkspaceID: wsB.ID}
+		rB, rawB := ipcDoWithToken(t, info.Addr, info.Token, http.MethodPost, "/v1/tasks", reqBodyB, map[string]string{
+			"X-Doro-Client-ID":  "cli-shared",
+			"X-Doro-Request-ID": "req-1",
+		})
+		if rB.StatusCode != http.StatusCreated {
+			t.Fatalf("local client create wsB task: %d %s", rB.StatusCode, string(rawB))
+		}
+
+		// Restricted branch segment bound ONLY to wsA tries to replay the EXACT same (cli-shared, req-1) + body for wsB.
+		branchScopeA := model.DefaultSegmentScope(model.SegmentRoleBranch, wsA.ID, "")
+		grantA, err := eng.Auth().IssueSegmentAttempt("seg-branch-alpha", "att-1", branchScopeA)
+		if err != nil {
+			t.Fatal(err)
+		}
+		rReplay, rawReplay := ipcDoWithToken(t, info.Addr, grantA.Token, http.MethodPost, "/v1/tasks", reqBodyB, map[string]string{
+			"X-Doro-Client-ID":  "cli-shared",
+			"X-Doro-Request-ID": "req-1",
+		})
+		if rReplay.StatusCode != http.StatusForbidden {
+			t.Fatalf("expected 403 workspace_out_of_scope for wsA segment replaying wsB idempotency key, got %d %s", rReplay.StatusCode, string(rawReplay))
+		}
+
+		// Restricted segment squats on (cli-shared, req-squat) in its own wsA -> must NOT block local client from using (cli-shared, req-squat) in wsB!
+		rSquat, rawSquat := ipcDoWithToken(t, info.Addr, grantA.Token, http.MethodPost, "/v1/tasks", model.TaskCreateRequest{
+			Title:       "Segment wsA task",
+			WorkspaceID: wsA.ID,
+		}, map[string]string{
+			"X-Doro-Client-ID":  "cli-shared",
+			"X-Doro-Request-ID": "req-squat",
+		})
+		if rSquat.StatusCode != http.StatusCreated {
+			t.Fatalf("segment create own wsA task: %d %s", rSquat.StatusCode, string(rawSquat))
+		}
+
+		rLocal, rawLocal := ipcDoWithToken(t, info.Addr, info.Token, http.MethodPost, "/v1/tasks", model.TaskCreateRequest{
+			Title:       "Local wsB task with same client/req id",
+			WorkspaceID: wsB.ID,
+		}, map[string]string{
+			"X-Doro-Client-ID":  "cli-shared",
+			"X-Doro-Request-ID": "req-squat",
+		})
+		if rLocal.StatusCode != http.StatusCreated {
+			t.Fatalf("local client should not suffer key squatting from restricted segment, got %d %s", rLocal.StatusCode, string(rawLocal))
+		}
+	})
 }

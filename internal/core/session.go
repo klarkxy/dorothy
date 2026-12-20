@@ -160,7 +160,8 @@ func (e *Engine) deliverTurn(ctx context.Context, triggerKind, msgID, text strin
 		return errStaleBeforeDispatch
 	}
 
-	// Branch 2: Rotate into a fresh ACP segment with 3-tense wakeup and D165 Summary Spine.
+	// Branch 2: Rotate into a fresh ACP segment with 3-tense wakeup and D165 Summary Spine
+	// (or bind ACP session directly onto a pre-seeded 0-turn head such as initial boot or rotate_merge join head).
 	if shouldRotate {
 		prevSegID := strings.TrimSpace(seg.SegmentID)
 		adoptingEmptyHead := prevSegID != "" && strings.TrimSpace(seg.ACPSessionID) == "" && seg.TurnCount == 0 && !seg.NeedsRotation
@@ -188,7 +189,7 @@ func (e *Engine) deliverTurn(ctx context.Context, triggerKind, msgID, text strin
 
 		// Revoke active attempt credentials on prevSegID before closing the old process,
 		// deferring irreversible SealSegment until newSegID is durably committed.
-		if prevSegID != "" && e.auth != nil {
+		if !adoptingEmptyHead && prevSegID != "" && e.auth != nil {
 			e.auth.RevokeAttempt(prevSegID, "")
 		}
 		_ = e.closeACPClientLocked()
@@ -197,12 +198,10 @@ func (e *Engine) deliverTurn(ctx context.Context, triggerKind, msgID, text strin
 			return errStaleBeforeDispatch
 		}
 
-		// On the very first turn of an empty workspace, adopt the root main head segment ID
-		// allocated by EnsureMainSegmentGraph when available so refs/heads/main stays unified.
+		// On the very first turn of an empty workspace or after a rotate_merge join head,
+		// adopt the already-allocated active main head without double-rotating or sealing it.
 		var newSegID string
 		if adoptingEmptyHead {
-			// Already-allocated active head awaiting its initial ACP session (e.g. a rotate_merge join head):
-			// bind the newly started ACP session directly onto prevSegID without double-rotating or sealing it.
 			newSegID = prevSegID
 		} else if prevSegID == "" {
 			if mainBr, okMain, bErr := e.store.GetBranch("main"); bErr == nil && okMain && strings.TrimSpace(mainBr.HeadSegmentID) != "" {
@@ -311,7 +310,6 @@ func (e *Engine) deliverTurn(ctx context.Context, triggerKind, msgID, text strin
 		if prevSegID != "" && prevSegID != newSegID && e.auth != nil {
 			e.auth.SealSegment(prevSegID)
 		}
-
 		// Sync Segment DAG + per-segment Markdown archives & broadcast branch head advance (D160, D162).
 		var prevHandoff *model.SegmentHandoff
 		if prevSegID != "" && prevSegID != newSegID {
@@ -338,15 +336,19 @@ func (e *Engine) deliverTurn(ctx context.Context, triggerKind, msgID, text strin
 		if dagErr == nil {
 			if e.segDocs != nil {
 				if sealedPrev != nil && prevHandoff != nil {
-					_, _ = e.segDocs.WriteSegmentHandoffAndSeal(*sealedPrev, *prevHandoff)
+					if pPath, wErr := e.segDocs.WriteSegmentHandoffAndSeal(*sealedPrev, *prevHandoff); wErr == nil && pPath != "" {
+						_, _ = e.store.SetSegmentMarkdownPathAtomic(sealedPrev.SegmentID, pPath)
+					}
 				}
-				if path, docErr := e.segDocs.EnsureSegmentFile(newDAGNode); docErr == nil && path != "" && newDAGNode.MarkdownPath != path {
-					newDAGNode.MarkdownPath = path
-					_, _ = e.store.SaveSegmentNode(newDAGNode)
+				if nPath, docErr := e.segDocs.EnsureSegmentFile(newDAGNode); docErr == nil && nPath != "" && newDAGNode.MarkdownPath != nPath {
+					_, _ = e.store.SetSegmentMarkdownPathAtomic(newDAGNode.SegmentID, nPath)
 				}
 			}
 			if branchChange != nil {
 				chCopy := *branchChange
+				if strings.TrimSpace(reason) != "" {
+					chCopy.Reason = reason
+				}
 				e.broadcast(model.Event{
 					Kind:         model.EventBranchHeadChanged,
 					Timestamp:    e.now().UTC(),
@@ -357,8 +359,9 @@ func (e *Engine) deliverTurn(ctx context.Context, triggerKind, msgID, text strin
 					BranchChange: &chCopy,
 				})
 			}
+		} else {
+			e.emitError(fmt.Sprintf("sync main rotation to segment graph (%s): %v", newSegID, dagErr))
 		}
-
 		isFreshSegment = true
 
 		// Record a segment divider only when rotating after at least one prior segment.

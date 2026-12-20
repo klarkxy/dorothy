@@ -86,6 +86,8 @@ func (e *Engine) listAgents() []model.DiscoveredAgent {
 }
 
 func (e *Engine) addCustomAgent(in model.CustomAgentConfig) error {
+	e.configWriteMu.Lock()
+	defer e.configWriteMu.Unlock()
 	validated, err := acpclient.ValidateCustomAgent(in)
 	if err != nil {
 		return fmt.Errorf("core: invalid custom agent: %w", err)
@@ -110,6 +112,8 @@ func (e *Engine) addCustomAgent(in model.CustomAgentConfig) error {
 }
 
 func (e *Engine) removeCustomAgent(targetID string) error {
+	e.configWriteMu.Lock()
+	defer e.configWriteMu.Unlock()
 	id := strings.TrimSpace(targetID)
 	if id == "" {
 		return fmt.Errorf("core: custom agent id is required")
