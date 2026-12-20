@@ -778,20 +778,15 @@ func (e *Engine) executeSegmentAction(
 		return model.ActionInvokeResponse{ID: req.ID, Action: req.Action, Source: source, Data: res}, nil
 
 	case model.ActionSegmentRead:
-		idOrRef := strings.TrimSpace(targetID)
-		if idOrRef == "" {
-			var p struct {
-				SegmentID string `json:"segment_id"`
-				BranchRef string `json:"branch_ref"`
-			}
-			_ = decodeRawParams(req.Params, &p, false)
-			idOrRef = strings.TrimSpace(p.SegmentID)
-			if idOrRef == "" {
-				idOrRef = strings.TrimSpace(p.BranchRef)
-			}
+		var p struct {
+			SegmentID string `json:"segment_id"`
+			BranchRef string `json:"branch_ref"`
 		}
-		if idOrRef == "" {
-			idOrRef = "main"
+		_ = decodeRawParams(req.Params, &p, false)
+		bodyRef := firstNonEmptySegRef(p.SegmentID, p.BranchRef)
+		idOrRef, bindErr := e.verifySegmentActionTarget(caller, targetID, bodyRef, "main")
+		if bindErr != nil {
+			return model.ActionInvokeResponse{}, bindErr
 		}
 		view, execErr := e.ViewSegment(caller, idOrRef)
 		if execErr != nil {
@@ -818,8 +813,13 @@ func (e *Engine) executeSegmentAction(
 		if err := decodeRawParams(req.Params, &in, true); err != nil {
 			return model.ActionInvokeResponse{}, err
 		}
+		bodyRef := firstNonEmptySegRef(in.SegmentID, in.BranchRef)
+		resolved, bindErr := e.verifySegmentActionTarget(caller, targetID, bodyRef, "main")
+		if bindErr != nil {
+			return model.ActionInvokeResponse{}, bindErr
+		}
 		if in.SegmentID == "" && in.BranchRef == "" {
-			in.SegmentID = targetID
+			in.SegmentID = resolved
 		}
 		if in.ExpectedVersion == nil && req.ExpectedVersion != nil {
 			v := *req.ExpectedVersion
@@ -836,8 +836,13 @@ func (e *Engine) executeSegmentAction(
 		if err := decodeRawParams(req.Params, &in, true); err != nil {
 			return model.ActionInvokeResponse{}, err
 		}
+		bodyRef := firstNonEmptySegRef(in.TargetSegmentID, in.TargetRef)
+		resolved, bindErr := e.verifySegmentActionTarget(caller, targetID, bodyRef, "")
+		if bindErr != nil {
+			return model.ActionInvokeResponse{}, bindErr
+		}
 		if in.TargetSegmentID == "" && in.TargetRef == "" {
-			in.TargetSegmentID = targetID
+			in.TargetSegmentID = resolved
 		}
 		if in.ExpectedVersion == nil && req.ExpectedVersion != nil {
 			v := *req.ExpectedVersion
@@ -854,8 +859,13 @@ func (e *Engine) executeSegmentAction(
 		if err := decodeRawParams(req.Params, &in, false); err != nil {
 			return model.ActionInvokeResponse{}, err
 		}
+		bodyRef := firstNonEmptySegRef(in.SegmentID, in.BranchRef)
+		resolved, bindErr := e.verifySegmentActionTarget(caller, targetID, bodyRef, "")
+		if bindErr != nil {
+			return model.ActionInvokeResponse{}, bindErr
+		}
 		if in.SegmentID == "" && in.BranchRef == "" {
-			in.SegmentID = targetID
+			in.SegmentID = resolved
 		}
 		if in.ExpectedVersion == nil && req.ExpectedVersion != nil {
 			v := *req.ExpectedVersion
@@ -875,8 +885,13 @@ func (e *Engine) executeSegmentAction(
 		if err := decodeRawParams(req.Params, &in, false); err != nil {
 			return model.ActionInvokeResponse{}, err
 		}
+		bodyRef := firstNonEmptySegRef(in.SegmentID, in.BranchRef)
+		resolved, bindErr := e.verifySegmentActionTarget(caller, targetID, bodyRef, "")
+		if bindErr != nil {
+			return model.ActionInvokeResponse{}, bindErr
+		}
 		if in.SegmentID == "" && in.BranchRef == "" {
-			in.SegmentID = targetID
+			in.SegmentID = resolved
 		}
 		if in.ExpectedVersion == nil && req.ExpectedVersion != nil {
 			v := *req.ExpectedVersion
@@ -893,8 +908,13 @@ func (e *Engine) executeSegmentAction(
 		if err := decodeRawParams(req.Params, &in, false); err != nil {
 			return model.ActionInvokeResponse{}, err
 		}
+		bodyRef := firstNonEmptySegRef(in.SegmentID, in.BranchRef)
+		resolved, bindErr := e.verifySegmentActionTarget(caller, targetID, bodyRef, "")
+		if bindErr != nil {
+			return model.ActionInvokeResponse{}, bindErr
+		}
 		if in.SegmentID == "" && in.BranchRef == "" {
-			in.SegmentID = targetID
+			in.SegmentID = resolved
 		}
 		if in.ExpectedVersion == nil && req.ExpectedVersion != nil {
 			v := *req.ExpectedVersion
@@ -911,8 +931,13 @@ func (e *Engine) executeSegmentAction(
 		if err := decodeRawParams(req.Params, &in, false); err != nil {
 			return model.ActionInvokeResponse{}, err
 		}
+		bodyRef := firstNonEmptySegRef(in.SegmentID, in.BranchRef)
+		resolved, bindErr := e.verifySegmentActionTarget(caller, targetID, bodyRef, "")
+		if bindErr != nil {
+			return model.ActionInvokeResponse{}, bindErr
+		}
 		if in.SegmentID == "" && in.BranchRef == "" {
-			in.SegmentID = targetID
+			in.SegmentID = resolved
 		}
 		if in.ExpectedVersion == nil && req.ExpectedVersion != nil {
 			v := *req.ExpectedVersion
@@ -929,8 +954,13 @@ func (e *Engine) executeSegmentAction(
 		if err := decodeRawParams(req.Params, &in, false); err != nil {
 			return model.ActionInvokeResponse{}, err
 		}
+		bodyRef := firstNonEmptySegRef(in.SegmentID, in.BranchRef)
+		resolved, bindErr := e.verifySegmentActionTarget(caller, targetID, bodyRef, "")
+		if bindErr != nil {
+			return model.ActionInvokeResponse{}, bindErr
+		}
 		if in.SegmentID == "" && in.BranchRef == "" {
-			in.SegmentID = targetID
+			in.SegmentID = resolved
 		}
 		if in.ExpectedVersion == nil && req.ExpectedVersion != nil {
 			v := *req.ExpectedVersion
@@ -947,8 +977,12 @@ func (e *Engine) executeSegmentAction(
 		if err := decodeRawParams(req.Params, &in, false); err != nil {
 			return model.ActionInvokeResponse{}, err
 		}
+		resolved, bindErr := e.verifySegmentActionTarget(caller, targetID, in.SegmentID, "")
+		if bindErr != nil {
+			return model.ActionInvokeResponse{}, bindErr
+		}
 		if in.SegmentID == "" {
-			in.SegmentID = targetID
+			in.SegmentID = resolved
 		}
 		if in.ExpectedVersion == nil && req.ExpectedVersion != nil {
 			v := *req.ExpectedVersion
@@ -965,8 +999,16 @@ func (e *Engine) executeSegmentAction(
 		if err := decodeRawParams(req.Params, &in, false); err != nil {
 			return model.ActionInvokeResponse{}, err
 		}
+		resolvedSrc, bindErr := e.verifySegmentActionTarget(caller, targetID, in.SourceSegmentID, "")
+		if bindErr != nil {
+			return model.ActionInvokeResponse{}, bindErr
+		}
 		if in.SourceSegmentID == "" {
-			in.SourceSegmentID = targetID
+			in.SourceSegmentID = resolvedSrc
+		}
+		// Always verify effective TargetRef (defaulting to "main") against AllowedObjects.
+		if _, dstErr := e.verifySegmentActionTarget(caller, "", in.TargetRef, "main"); dstErr != nil {
+			return model.ActionInvokeResponse{}, dstErr
 		}
 		if in.ExpectedVersion == nil && req.ExpectedVersion != nil {
 			v := *req.ExpectedVersion
@@ -981,6 +1023,52 @@ func (e *Engine) executeSegmentAction(
 	default:
 		return model.ActionInvokeResponse{}, &ActionExecError{Status: http.StatusBadRequest, Code: "unknown_action", Message: string(req.Action)}
 	}
+}
+
+func firstNonEmptySegRef(a, b string) string {
+	if s := strings.TrimSpace(a); s != "" {
+		return s
+	}
+	return strings.TrimSpace(b)
+}
+
+// verifySegmentActionTarget prevents AllowedObjects bypass on segment.* actions:
+// 1. Rejects mismatched top-level targetID vs JSON body segment/branch identifier.
+// 2. Re-verifies caller.AllowedObjects against the resolved canonical SegmentID and branch Ref.
+func (e *Engine) verifySegmentActionTarget(caller model.CallerIdentity, topTargetID, bodyTarget, fallback string) (string, *ActionExecError) {
+	top := strings.TrimSpace(topTargetID)
+	body := strings.TrimSpace(bodyTarget)
+	if top != "" && body != "" && top != body {
+		return "", &ActionExecError{
+			Status:  http.StatusBadRequest,
+			Code:    "target_mismatch",
+			Message: fmt.Sprintf("request target_id %q does not match body target %q", top, body),
+		}
+	}
+	effective := body
+	if effective == "" {
+		effective = top
+	}
+	if effective == "" {
+		effective = fallback
+	}
+	if (caller.Kind == model.CallerAppView || caller.Kind == model.CallerReflexRule) && len(caller.AllowedObjects) > 0 && effective != "" {
+		node, br, err := e.store.ResolveSegmentOrRef(effective)
+		if err != nil {
+			return "", translateStorageError(err)
+		}
+		allowed := slices.Contains(caller.AllowedObjects, effective) ||
+			slices.Contains(caller.AllowedObjects, node.SegmentID) ||
+			(br.Ref != "" && slices.Contains(caller.AllowedObjects, br.Ref))
+		if !allowed {
+			return "", &ActionExecError{
+				Status:  http.StatusForbidden,
+				Code:    "target_out_of_scope",
+				Message: fmt.Sprintf("segment target %q (%s) is not in %s allowed objects", effective, node.SegmentID, caller.SourceLabel()),
+			}
+		}
+	}
+	return effective, nil
 }
 
 // ListSegmentsForCaller lists branch refs and SegmentNodes visible to caller's scope (V2-69).
@@ -1203,6 +1291,7 @@ func (e *Engine) ForkSegmentWithGrant(
 	wsID := strings.TrimSpace(req.WorkspaceID)
 	wsDir := strings.TrimSpace(req.WorkspaceDir)
 	taskID := strings.TrimSpace(req.TaskID)
+	isOwnUnboundTask := false
 
 	// Always load and authorize req.TaskID whenever provided so a caller can never hijack
 	// another workspace's or another task's binding by supplying a matching req.WorkspaceID!
@@ -1219,7 +1308,8 @@ func (e *Engine) ForkSegmentWithGrant(
 			return model.SegmentForkResponse{}, SegmentAttemptGrant{}, translateStorageError(tErr)
 		}
 		if found {
-			if !e.callerAllowsWorkspace(caller, task.Workspace) {
+			isOwnUnboundTask = caller.Kind == model.CallerSegmentAttempt && caller.Scope.TaskID != "" && caller.Scope.TaskID == taskID && strings.TrimSpace(task.Workspace) == "" && strings.TrimSpace(parentNode.WorkspaceID) == ""
+			if !isOwnUnboundTask && !e.callerAllowsWorkspace(caller, task.Workspace) {
 				return model.SegmentForkResponse{}, SegmentAttemptGrant{}, &ActionExecError{
 					Status:  http.StatusForbidden,
 					Code:    "workspace_out_of_scope",
@@ -1258,14 +1348,14 @@ func (e *Engine) ForkSegmentWithGrant(
 	}
 
 	// Enforce workspace boundaries for BOTH segment attempts and non-segment restricted callers (V2-69).
-	if !e.callerAllowsWorkspace(caller, wsID) {
+	if !(isOwnUnboundTask && wsID == "") && !e.callerAllowsWorkspace(caller, wsID) {
 		return model.SegmentForkResponse{}, SegmentAttemptGrant{}, &ActionExecError{
 			Status:  http.StatusForbidden,
 			Code:    "workspace_out_of_scope",
 			Message: fmt.Sprintf("cannot fork into workspace %q outside caller scope", wsID),
 		}
 	}
-	if effectiveParentScope.IsProjectRestricted() && !effectiveParentScope.AllowsProject(wsID) {
+	if !(isOwnUnboundTask && wsID == "") && effectiveParentScope.IsProjectRestricted() && !effectiveParentScope.AllowsProject(wsID) {
 		return model.SegmentForkResponse{}, SegmentAttemptGrant{}, &ActionExecError{
 			Status:  http.StatusForbidden,
 			Code:    "workspace_out_of_scope",
@@ -1440,8 +1530,7 @@ func (e *Engine) ForkSegmentWithGrant(
 
 	if e.segDocs != nil {
 		if path, docErr := e.segDocs.EnsureSegmentFile(createdNode); docErr == nil && path != "" {
-			createdNode.MarkdownPath = path
-			if saved, sErr := e.store.SaveSegmentNode(createdNode); sErr == nil {
+			if saved, sErr := e.store.SetSegmentMarkdownPathAtomic(createdNode.SegmentID, path); sErr == nil {
 				createdNode = saved
 			}
 		}

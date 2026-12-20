@@ -22,14 +22,22 @@ const helpText = `Tip: For text containing quotes, newlines, backslashes, or JSO
 doro - Dorothy Core CLI (localhost HTTP IPC)
 
 Global Flags:
-  --data-dir <dir>   Dorothy data directory (default: $DORO_HOME, $DOROTHY_HOME, or ~/.dorothy)
-  --addr <url>       Override Core IPC address (default: $DORO_ADDR or <data-dir>/ipc.json)
-  --token <token>    Override Bearer token (default: $DORO_TOKEN or <data-dir>/ipc.json)
-  -h, --help         Show this help message
+  --data-dir <dir>         Dorothy data directory (default: $DORO_HOME, $DOROTHY_HOME, or ~/.dorothy)
+  --addr <url>             Override Core IPC address (default: $DORO_ADDR or <data-dir>/ipc.json)
+  --token <token>          Override Bearer token (default: $DORO_TOKEN or <data-dir>/ipc.json)
+  --workspace <ws-id>      Target workspace ID header (X-Doro-Workspace)
+  --client-id <id>         Stable local client ID for idempotency/tracking (X-Doro-Client-ID)
+  --request-id <id>        Idempotent request key paired with --client-id (X-Doro-Request-ID)
+  --expected-version <n>   Optimistic lock version for updates (X-Doro-Expected-Version)
+  -h, --help               Show this help message
 
 Commands:
   doro serve
   doro status
+  doro clients
+  doro events [--after-seq N] [--limit N] [--branch <ref>] [--segment <id>] [--instance-id <id>]
+  doro notifications list [--all]
+  doro notifications ack --id <id>
   doro actions
   doro config list|describe|get|set|reset|history|rollback
   doro harness list|status|probe|use|policy get|policy set
@@ -38,6 +46,17 @@ Commands:
   doro settings [list|describe|get|set|reset|history|rollback]
   doro message (--text <text> | --stdin | --file <path>)
   doro message withdraw --id <msg-id>
+  doro workspace list
+  doro workspace get --id <ws-id>
+  doro workspace resolve --path <dir> [--name <name>] [--repo-hint <hint>]
+  doro branch list
+  doro task list [--workspace <ws-id>]
+  doro task create --title <title> [--workspace <ws-id>] [--path <dir>] [--branch <ref>]
+  doro task get --id <task-id>
+  doro task update --id <task-id> [--expected-version <n>] [--title <t>] [--status <s>] [--note <n>] [--evidence <e>]
+  doro task report --id <task-id> [--expected-version <n>] --note <n> [--evidence <e>]
+  doro task complete --id <task-id> [--expected-version <n>]
+  doro task cancel --id <task-id> [--expected-version <n>]
   doro agreement list [--all]
   doro agreement add --source-msg <id> (--text <text> | --stdin | --file <path> | --json-stdin)
   doro agreement remove --id <id>
@@ -54,10 +73,12 @@ Commands:
   doro history read --segment <id>
 
   doro reminder list [--all]
-  doro reminder add (--when <time> | --cron <expr>) (--text <text> | --stdin | --file <path> | --json-stdin)
+  doro reminder add (--when <time> | --cron <expr>) [--tz <iana>] [--missed-policy coalesce|skip|catch_up] (--text <text> | --stdin | --file <path> | --json-stdin)
   doro reminder pause --id <id>
   doro reminder resume --id <id>
   doro reminder delete --id <id>
+  doro reminder triggers [--reminder <id>] [--pending-view]
+  doro reminder ack --id <trigger-id>
 
   doro browser navigate <url>
   doro browser snapshot
@@ -83,6 +104,31 @@ Commands:
   doro segment merge --segment <id> [--target <ref>]
   doro segment rotate [--reason <r>] [--force]
   doro dream trigger
+
+  doro batch (--file <path> | --json-stdin | --stdin) [--request-id <id>] [--continue-independent] [--dry-run]
+  doro reflex run (--file <path> | --json-stdin | --stdin) [--request-id <id>] [--continue-independent] [--dry-run]
+  doro reflex status --request-id <id>
+  doro reflex list [--all]
+  doro reflex show --id <rule-id>
+  doro reflex save (--file <path> | --json-stdin | --stdin)
+  doro reflex test-run --id <rule-id> [--grant <grant-id>] [--file <path> | --json-stdin]
+  doro reflex enable --id <rule-id> [--grant <grant-id>]
+  doro reflex update --id <rule-id> (--file <path> | --json-stdin | --stdin)
+  doro reflex pause|resume|revoke --id <rule-id> [--reason <r>]
+  doro reflex rollback --id <rule-id> --version <n> [--reason <r>]
+  doro reflex runs [--rule <rule-id>]
+  doro reflex candidate (list | add | test-run | promote) ...
+  doro reflex grant (list | add | narrow | revoke) ...
+  doro reflex emit (--file <path> | --json-stdin | --stdin)
+  doro reflex judgments [--rule <rule-id>]
+  doro task list [--workspace <ws>] [--status <s>] [--page <n>] [--page-size <n>]
+
+  doro app list [--all]
+  doro app register (--json-stdin | --file <path>)
+  doro app probe <connection>
+  doro app revoke <connection> <operation> [--reason <r>]
+  doro app remove <connection>
+  doro app <connection> <operation> [--object <ref>] [--revision <rev>] [--stdin | --json-stdin | --file <path>] [-- <args...>]
 `
 
 type parsedFlags struct {
@@ -384,6 +430,12 @@ func dispatch(ctx context.Context, cmd string, args []string, global ClientConfi
 		return handleSegmentCmd(ctx, args, global, stdin, stdout, stderr)
 	case "dream":
 		return handleDream(ctx, args, global, stdout, stderr)
+	case "batch":
+		return handleBatch(ctx, args, global, stdin, stdout, stderr)
+	case "reflex":
+		return handleReflex(ctx, args, global, stdin, stdout, stderr)
+	case "app":
+		return handleApp(ctx, args, global, stdin, stdout, stderr)
 	default:
 		fmt.Fprintf(stderr, "doro: unknown command %q (run `doro --help` for usage)\n", cmd)
 		return 2
@@ -748,7 +800,7 @@ func handleHistory(ctx context.Context, args []string, global ClientConfig, stdo
 
 func handleReminder(ctx context.Context, args []string, global ClientConfig, stdin io.Reader, stdout, stderr io.Writer) int {
 	if len(args) == 0 {
-		return usageErr(stderr, errors.New("reminder requires a subcommand: list, add, pause, resume, or delete"))
+		return usageErr(stderr, errors.New("reminder requires a subcommand: list, add, pause, resume, delete, triggers, or ack"))
 	}
 	sub := args[0]
 	rest := args[1:]
@@ -775,7 +827,7 @@ func handleReminder(ctx context.Context, args []string, global ClientConfig, std
 	case "add":
 		pf, help, err := parseFlags(rest,
 			map[string]bool{"stdin": true, "json-stdin": true},
-			map[string]bool{"when": true, "cron": true, "text": true, "file": true},
+			map[string]bool{"when": true, "cron": true, "text": true, "file": true, "tz": true, "timezone": true, "missed-policy": true},
 			&global,
 		)
 		if err != nil {
@@ -810,6 +862,16 @@ func handleReminder(ctx context.Context, args []string, global ClientConfig, std
 		if body.CronExpr == "" && pf.has("cron") {
 			body.CronExpr = strings.TrimSpace(pf.strVal("cron"))
 		}
+		if body.Timezone == "" {
+			if pf.has("tz") {
+				body.Timezone = strings.TrimSpace(pf.strVal("tz"))
+			} else if pf.has("timezone") {
+				body.Timezone = strings.TrimSpace(pf.strVal("timezone"))
+			}
+		}
+		if body.MissedPolicy == "" && pf.has("missed-policy") {
+			body.MissedPolicy = model.ReminderMissedPolicy(strings.TrimSpace(pf.strVal("missed-policy")))
+		}
 		if strings.TrimSpace(body.When) == "" && body.FireAt == nil && strings.TrimSpace(body.CronExpr) == "" {
 			return usageErr(stderr, errors.New("reminder add requires --when <time> or --cron <expr>"))
 		}
@@ -832,6 +894,57 @@ func handleReminder(ctx context.Context, args []string, global ClientConfig, std
 			return usageErr(stderr, err)
 		}
 		return callAndPrint(ctx, global, http.MethodPost, "/v1/reminders/"+url.PathEscape(id)+"/"+sub, nil, stdout, stderr)
+
+	case "triggers":
+		pf, help, err := parseFlags(rest, map[string]bool{"pending-view": true}, map[string]bool{"reminder": true, "id": true, "limit": true}, &global)
+		if err != nil {
+			return usageErr(stderr, err)
+		}
+		if help {
+			_, _ = io.WriteString(stdout, helpText)
+			return 0
+		}
+		if len(pf.positionals) > 0 {
+			return usageErr(stderr, fmt.Errorf("unexpected arguments for reminder triggers: %v", pf.positionals))
+		}
+		params := url.Values{}
+		remID := strings.TrimSpace(pf.strVal("reminder"))
+		if remID == "" {
+			remID = strings.TrimSpace(pf.strVal("id"))
+		}
+		if remID != "" {
+			params.Set("reminder_id", remID)
+		}
+		if pf.boolVal("pending-view") {
+			params.Set("pending_view", "true")
+		}
+		if pf.has("limit") {
+			limit, err := parsePositiveInt(pf.strVal("limit"), "limit")
+			if err != nil {
+				return usageErr(stderr, err)
+			}
+			params.Set("limit", strconv.Itoa(limit))
+		}
+		path := "/v1/reminders/triggers"
+		if encoded := params.Encode(); encoded != "" {
+			path += "?" + encoded
+		}
+		return callAndPrint(ctx, global, http.MethodGet, path, nil, stdout, stderr)
+
+	case "ack":
+		pf, help, err := parseFlags(rest, nil, map[string]bool{"id": true}, &global)
+		if err != nil {
+			return usageErr(stderr, err)
+		}
+		if help {
+			_, _ = io.WriteString(stdout, helpText)
+			return 0
+		}
+		id, err := resolveIDArg(pf, "reminder ack")
+		if err != nil {
+			return usageErr(stderr, err)
+		}
+		return callAndPrint(ctx, global, http.MethodPost, "/v1/reminders/triggers/"+url.PathEscape(id)+"/ack", nil, stdout, stderr)
 
 	default:
 		return usageErr(stderr, fmt.Errorf("unknown reminder subcommand %q", sub))

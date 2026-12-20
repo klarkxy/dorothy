@@ -226,40 +226,8 @@ func (e *Engine) registerIPCRoutes(mux *http.ServeMux) {
 		}
 		writeIPCJSON(w, http.StatusOK, resp)
 	}))
-	mux.HandleFunc("POST /v1/actions/batch", e.withCallerAuth(func(w http.ResponseWriter, r *http.Request, caller model.CallerIdentity) {
-		hdrCaller := r.Header.Get("X-Doro-Caller")
-		hdrSegment := r.Header.Get("X-Doro-Segment")
-		hdrWorkspace := strings.TrimSpace(r.Header.Get("X-Doro-Workspace"))
-		hdrClientID := strings.TrimSpace(r.Header.Get("X-Doro-Client-ID"))
-		if spoofErr := e.auth.VerifyIdentityClaims(caller, hdrCaller, hdrSegment); spoofErr != nil {
-			writeIPCError(w, spoofErr.Status, spoofErr.Code, spoofErr.Message)
-			return
-		}
-		var req struct {
-			Steps           []model.ActionInvokeRequest `json:"steps"`
-			ContinueOnError bool                        `json:"continue_on_error"`
-		}
-		if err := decodeIPCJSON(r, &req); err != nil {
-			writeIPCError(w, http.StatusBadRequest, "invalid_json", err.Error())
-			return
-		}
-		for i := range req.Steps {
-			if req.Steps[i].ClaimedCaller == "" {
-				req.Steps[i].ClaimedCaller = hdrCaller
-			}
-			if req.Steps[i].ClaimedSegment == "" {
-				req.Steps[i].ClaimedSegment = hdrSegment
-			}
-			if strings.TrimSpace(req.Steps[i].Workspace) == "" && hdrWorkspace != "" {
-				req.Steps[i].Workspace = hdrWorkspace
-			}
-			if strings.TrimSpace(req.Steps[i].ClientID) == "" && hdrClientID != "" {
-				req.Steps[i].ClientID = hdrClientID
-			}
-		}
-		results := e.ExecuteActionSteps(r.Context(), caller, req.Steps, req.ContinueOnError)
-		writeIPCJSON(w, http.StatusOK, results)
-	}))
+	e.registerReflexRoutes(mux)
+	e.registerReflexRuleRoutes(mux)
 
 	mux.HandleFunc("GET /v1/status", e.withCallerAuth(func(w http.ResponseWriter, r *http.Request, caller model.CallerIdentity) {
 		e.invokeHTTPAction(w, r, caller, model.ActionStatusGet, "", nil, http.StatusOK, true)
@@ -360,6 +328,17 @@ func (e *Engine) registerIPCRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("POST /v1/reminders/{id}/delete", e.withCallerAuth(func(w http.ResponseWriter, r *http.Request, caller model.CallerIdentity) {
 		e.invokeHTTPAction(w, r, caller, model.ActionReminderDelete, r.PathValue("id"), nil, http.StatusOK, true)
 	}))
+	mux.HandleFunc("GET /v1/reminders/triggers", e.withCallerAuth(func(w http.ResponseWriter, r *http.Request, caller model.CallerIdentity) {
+		remID := strings.TrimSpace(r.URL.Query().Get("reminder_id"))
+		e.invokeHTTPAction(w, r, caller, model.ActionReminderTriggers, remID, map[string]any{
+			"reminder_id":  remID,
+			"pending_view": parseBoolQuery(r, "pending_view"),
+			"limit":        parseLimitQuery(r, 0),
+		}, http.StatusOK, true)
+	}))
+	mux.HandleFunc("POST /v1/reminders/triggers/{id}/ack", e.withCallerAuth(func(w http.ResponseWriter, r *http.Request, caller model.CallerIdentity) {
+		e.invokeHTTPAction(w, r, caller, model.ActionReminderAck, r.PathValue("id"), nil, http.StatusOK, true)
+	}))
 
 	mux.HandleFunc("GET /v1/tasks/{id}", e.withCallerAuth(func(w http.ResponseWriter, r *http.Request, caller model.CallerIdentity) {
 		e.invokeHTTPAction(w, r, caller, model.ActionTaskGet, r.PathValue("id"), nil, http.StatusOK, true)
@@ -412,6 +391,8 @@ func (e *Engine) registerIPCRoutes(mux *http.ServeMux) {
 			e.invokeHTTPAction(w, r, caller, model.ActionDreamTrigger, "", nil, http.StatusOK, true)
 		}))
 	}
+
+	e.registerCapabilityRoutes(mux)
 }
 
 func (e *Engine) handleIPCHealth(w http.ResponseWriter, r *http.Request) {

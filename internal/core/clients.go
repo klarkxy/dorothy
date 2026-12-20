@@ -163,28 +163,10 @@ func (e *Engine) markClientStreamClosed(clientID string) {
 	e.clientsMu.Unlock()
 }
 
-func (e *Engine) countNotifiableClientsMerged(deliveredStreamClients, undeliveredStreamClients map[string]struct{}) int {
-	e.clientsMu.RLock()
-	defer e.clientsMu.RUnlock()
-
-	seen := make(map[string]struct{}, len(deliveredStreamClients)+len(e.clients))
-	for cid := range deliveredStreamClients {
-		seen[cid] = struct{}{}
-	}
-	for cid, sess := range e.clients {
-		if !sess.Notifiable {
-			continue
-		}
-		if _, excluded := undeliveredStreamClients[cid]; excluded {
-			continue
-		}
-		seen[cid] = struct{}{}
-	}
-	return len(seen)
-}
-
-// ClientCounts returns (connectedClients, notifiableClients), accounting for both
-// in-process UI subscribers and attached remote CLI/desktop clients without double counting.
+// ClientCounts returns (connectedClients, notifiableClients).
+// ConnectedClients includes both live subscribers and attached client sessions, while
+// NotifiableClients counts strictly live in-process subscribers and active notifiable
+// SSE streams that can actually receive push notifications right now (V2-46).
 func (e *Engine) ClientCounts() (connected int, notifiable int) {
 	inProcConn := 0
 	inProcNotif := 0
@@ -208,11 +190,8 @@ func (e *Engine) ClientCounts() (connected int, notifiable int) {
 	e.subMu.RUnlock()
 
 	e.clientsMu.RLock()
-	for cid, sess := range e.clients {
+	for cid := range e.clients {
 		streamAll[cid] = struct{}{}
-		if sess.Notifiable {
-			streamNotif[cid] = struct{}{}
-		}
 	}
 	e.clientsMu.RUnlock()
 
@@ -339,6 +318,7 @@ func (e *Engine) registerClientAndSyncRoutes(mux *http.ServeMux) {
 
 		rawCmd, _ := json.Marshal(cmd)
 		result, status, replayed, execErr := e.executeIdempotent(
+			caller,
 			cmd.ClientID,
 			cmd.RequestID,
 			"command:"+string(cmd.Kind),

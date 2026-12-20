@@ -1,10 +1,10 @@
 # 外部能力接入
 
-[阶段 2 总览](README.md) · [系统运行闭环](runtime.md) · [App 展示](apps.md) · [验证](validation.md)
+[阶段 2 总览](README.md) · [Life Loop](runtime.md) · [App 展示](apps.md) · [验证](validation.md)
 
 主人说「用我已经装好的工具查一下这个 PR」。如果当前 Agent 已能直接完成查询，桃乐丝就直接使用。Dorothy 只维护 `doro` 动作及其调用范围。直接使用外部工具时，无需在 Dorothy 登记、授权或同步工具目录。下文的「受管」仅指 Dorothy 明确提供的某个入口，例如 `doro app github list-pr`。权限只覆盖这条路径。
 
-Core Loop 可在没有 Agent 的情况下，通过已有业务接口调用已明确配置的工具。以 PR 跟踪为例，Core 按[已启用的反射](reflex.md)读取指定仓库的结构化结果，目标、参数与权限都来自有效规则。工具不可用时等待恢复。命令行入口只负责转交操作，不承载调度和等待状态。内置命令和外部名称的划分见[统一业务操作](operations.md)。
+Life Loop 可在没有 Agent 的情况下，通过已有业务接口调用已明确配置的工具。以 PR 跟踪为例，Core 按[已启用的反射](reflex.md)读取指定仓库的结构化结果，目标、参数与权限都来自有效规则。工具不可用时等待恢复。命令行入口只负责转交操作，不承载调度和等待状态。内置命令和外部名称的划分见[统一业务操作](operations.md)。
 
 ## 1. 先选现成入口
 

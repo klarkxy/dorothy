@@ -40,11 +40,42 @@ func (s *State) Render(c *ui.Context) {
 	fontSize := float32(model.ClampFontSize(s.config.FontSize))
 	fontStack := resolveChatFontStack(s.config.FontFamily)
 	s.md.Theme = buildMarkdownTheme(colors, fontSize, fontStack)
+
+	var pending []model.Command
+	enqueue := func(cmd model.Command) {
+		pending = append(pending, cmd)
+	}
+	var postUnlock []func()
+	deferAction := func(fn func()) {
+		if fn != nil {
+			postUnlock = append(postUnlock, fn)
+		}
+	}
+
+	if s.sidebar == nil {
+		s.sidebar = NewSidebarManager(UnavailableWebViewBackend{})
+	}
+	sbSnap := s.sidebar.Snapshot()
+	proj := s.sanitizedViewProjectionLocked()
+
 	if s.config.EnableDeepUI {
 		if s.deepView == nil {
 			s.deepView = newDeepViewStore()
 		}
 		s.deepView.workspaceDir = s.config.WorkspaceDir
+		s.deepView.onOpenSideDetail = func(cardKey, title, summary string) {
+			sb := s.sidebar
+			controls := s.windowControls
+			deferAction(func() {
+				if controls != nil && controls.Size != nil && controls.Resize != nil {
+					curW, curH := controls.Size()
+					if newW, newH, ok := sb.PlanWindowExpand(curW, curH); ok {
+						controls.Resize(newW, newH)
+					}
+				}
+				_, _ = sb.OpenReadOnlyDetail(cardKey, title, summary, proj, dark)
+			})
+		}
 		s.md.Code = map[string]func(*ui.Context, *markdown.CodeBlockView){
 			"deepui": func(mc *ui.Context, b *markdown.CodeBlockView) {
 				cardKey := fmt.Sprintf("%s#dv-%d", s.deepViewMsgKey, b.Index)
@@ -57,16 +88,12 @@ func (s *State) Render(c *ui.Context) {
 		s.md.Code = nil
 	}
 
-	var pending []model.Command
-	enqueue := func(cmd model.Command) {
-		pending = append(pending, cmd)
+	winW, _ := c.Size()
+	wideMode := winW >= wideSplitBreakpoint
+	if s.sidebar != nil {
+		s.sidebar.SetWideLayoutMode(wideMode)
 	}
-	var postUnlock []func()
-	deferAction := func(fn func()) {
-		if fn != nil {
-			postUnlock = append(postUnlock, fn)
-		}
-	}
+	hasSidePanel := sbSnap.ActivePanel != nil
 
 	ui.Themed(c, buildDorothyTheme(dark, fontSize, fontStack)).Fill().Background(colors.Canvas).Children(func() {
 		page := s.activeOverlay
@@ -81,12 +108,35 @@ func (s *State) Render(c *ui.Context) {
 		case OverlaySettings:
 			s.renderSettingsPage(c, colors, enqueue)
 		default:
-			ui.Column(c).Fill().Background(colors.Canvas).Children(func() {
-				s.renderHeaderBar(c, colors)
+			renderChatColumn := func() {
+				s.renderHeaderBar(c, colors, sbSnap)
 				s.renderInlineBanners(c, colors, enqueue)
 				s.renderChatStream(c, colors, &s.md, enqueue)
-				s.renderComposer(c, colors, enqueue, deferAction)
-			})
+				s.renderComposer(c, colors, sbSnap, enqueue, deferAction)
+			}
+			switch {
+			case wideMode && hasSidePanel:
+				ui.Row(c.Key("split-shell")).Fill().Background(colors.Canvas).Children(func() {
+					chatCol := ui.Column(c.Key("chat-column")).FillHeight().Background(colors.Canvas)
+					if winW >= defaultWidth+360 {
+						chatCol.Width(defaultWidth).Shrink(0)
+					} else {
+						chatCol.Grow(1).MinWidth(360)
+					}
+					chatCol.Children(renderChatColumn)
+					ui.Box(c).Width(1).FillHeight().Background(colors.Line).Shrink(0)
+					ui.Column(c.Key("side-column")).Grow(1).MinWidth(320).FillHeight().Background(colors.Canvas).Children(func() {
+						s.renderSideAppContainer(c, colors, sbSnap, false, deferAction)
+					})
+				})
+			case !wideMode && hasSidePanel && sbSnap.NarrowShowingSide:
+				s.renderSideAppContainer(c, colors, sbSnap, true, deferAction)
+			default:
+				ui.Column(c).Fill().Background(colors.Canvas).Children(renderChatColumn)
+			}
+		}
+		if sbSnap.DrawerOpen {
+			s.renderAppsDrawerPopover(c, colors, sbSnap, deferAction)
 		}
 		if s.activeOverlay == OverlayAgentPicker {
 			s.renderAgentPickerPopover(c, colors, enqueue)
@@ -100,7 +150,7 @@ func (s *State) Render(c *ui.Context) {
 	}
 }
 
-func (s *State) renderHeaderBar(c *ui.Context, colors palette) {
+func (s *State) renderHeaderBar(c *ui.Context, colors palette, sb SidebarSnapshot) {
 	busy := s.status.Busy || s.streamingActive || s.status.AgentStarting
 	remCount := s.activeReminderCountLocked()
 
@@ -160,7 +210,12 @@ func (s *State) renderHeaderBar(c *ui.Context, colors palette) {
 				})
 			})
 
-			// Right: icon buttons (记忆 / 提醒 with count badge / 设置) + vsep + window controls
+			// Right: icon buttons (侧边 App / 记忆 / 提醒 with count badge / 设置) + vsep + window controls
+			appsActive := sb.DrawerOpen || sb.ActivePanel != nil
+			if uiIconButton(c, "hdr-apps", "侧边 App", iconGlobe, iconBtnBar, colors, appsActive).Clicked() && s.sidebar != nil {
+				s.sidebar.SetDrawerOpen(!sb.DrawerOpen)
+			}
+
 			if uiIconButton(c, "hdr-memory", "记忆", iconBookOpen, iconBtnBar, colors, false).Clicked() {
 				s.activeOverlay = OverlayMemory
 			}
@@ -325,7 +380,33 @@ func (s *State) renderChatStream(c *ui.Context, colors palette, mdOpts *markdown
 		maxBubbleW = 420
 	}
 
-	s.chatList.FollowEnd = true
+	firstVis, lastVis := s.chatList.Visible()
+	if s.restoreChatScrollPending {
+		s.restoreChatScrollPending = false
+		if !s.chatFollowEnd && s.chatScrollSavedRow >= 0 && len(rows) > 0 {
+			targetRow := s.chatScrollSavedRow
+			if targetRow >= len(rows) {
+				targetRow = len(rows) - 1
+			}
+			s.chatList.FollowEnd = false
+			s.chatList.ScrollTo(targetRow, ui.Start)
+			s.chatList.HoldPlace()
+		} else {
+			s.chatFollowEnd = true
+			s.chatList.FollowEnd = true
+		}
+	} else {
+		if lastVis >= 0 {
+			atEnd := s.chatList.AtEnd()
+			s.chatFollowEnd = atEnd
+			if !atEnd {
+				s.chatScrollSavedRow = firstVis
+			} else {
+				s.chatScrollSavedRow = -1
+			}
+		}
+		s.chatList.FollowEnd = s.chatFollowEnd
+	}
 	s.chatList.Key = func(i int) any {
 		if i >= 0 && i < len(rows) {
 			return rows[i].key
@@ -351,6 +432,9 @@ func (s *State) renderChatStream(c *ui.Context, colors palette, mdOpts *markdown
 			ui.Box(c).Absolute().Bottom(8).Right(18).Radius(16).Background(colors.Surface).
 				Border(1, colors.Line).Shadow(0, 3, 10, 0, colors.ShadowPop).Children(func() {
 				if uiButton(c, "jump-latest", "回到最新", iconChevronDown, btnGhost, colors, false).Clicked() {
+					s.chatFollowEnd = true
+					s.chatScrollSavedRow = -1
+					s.chatList.FollowEnd = true
 					s.chatList.ScrollToEnd()
 				}
 			})
@@ -520,7 +604,7 @@ func (s *State) renderStreamingReply(c *ui.Context, colors palette, mdOpts *mark
 	})
 }
 
-func (s *State) renderComposer(c *ui.Context, colors palette, enqueue func(model.Command), deferAction func(func())) {
+func (s *State) renderComposer(c *ui.Context, colors palette, sb SidebarSnapshot, enqueue func(model.Command), deferAction func(func())) {
 	busy := s.status.Busy || s.streamingActive
 	winW, winH := c.Size()
 	agentName, modelName := s.currentAgentChipPartsLocked()
@@ -554,6 +638,9 @@ func (s *State) renderComposer(c *ui.Context, colors palette, enqueue func(model
 				borderCol = colors.Accent
 			}
 			card.Children(func() {
+				if sb.ActiveSelection != nil || sb.PendingDraftQuote != nil {
+					s.renderSideSelectionBar(c, colors, sb)
+				}
 				if len(s.attachments) > 0 {
 					ui.Scroll(c.Key("composer-paths")).FillWidth().MaxHeight(64).Children(func() {
 						ui.Row(c).
@@ -574,11 +661,29 @@ func (s *State) renderComposer(c *ui.Context, colors palette, enqueue func(model
 										ic = iconFolder
 									}
 									base := filepath.Base(item.Path)
-									if base == "" || base == "." || base == string(filepath.Separator) {
-										base = item.Path
-									}
-									if item.Kind == attachFolder {
-										base += "/"
+									tooltip := item.Path
+									if item.Kind == attachExternal {
+										base = strings.TrimSpace(item.Title)
+										if base == "" {
+											base = strings.TrimSpace(item.Preview)
+										}
+										if base == "" {
+											base = item.SourceOrigin
+										}
+										if item.SourceOrigin != "" {
+											base = "外部 · " + base
+										}
+										tooltip = strings.TrimSpace(item.SourceOrigin + " " + item.Preview)
+										if tooltip == "" {
+											tooltip = base
+										}
+									} else {
+										if base == "" || base == "." || base == string(filepath.Separator) {
+											base = item.Path
+										}
+										if item.Kind == attachFolder {
+											base += "/"
+										}
 									}
 									ui.Row(c.Key(fmt.Sprintf("att-chip-%d", i))).
 										Height(26).
@@ -588,7 +693,7 @@ func (s *State) renderComposer(c *ui.Context, colors palette, enqueue func(model
 										Radius(7).
 										Background(colors.Surface2).
 										Border(1, colors.Line).
-										Tooltip(item.Path).
+										Tooltip(tooltip).
 										Children(func() {
 											ui.Icon(c, ic).FontSize(13).TextColor(colors.Text2).Shrink(0)
 											ui.Text(c, truncateRunes(base, 24)).MaxWidth(winW - 126).MaxLines(1).Ellipsis("…").
@@ -609,7 +714,11 @@ func (s *State) renderComposer(c *ui.Context, colors palette, enqueue func(model
 												ui.Icon(c, iconX).FontSize(11).TextColor(rmFg)
 											})
 											if rm.Clicked() {
-												s.removeAttachmentLocked(item.Path)
+												if item.Kind == attachExternal && item.ID != "" {
+													s.removeAttachmentByIDLocked(item.ID)
+												} else {
+													s.removeAttachmentLocked(item.Path)
+												}
 											}
 										})
 								}
@@ -639,6 +748,10 @@ func (s *State) renderComposer(c *ui.Context, colors palette, enqueue func(model
 					Lines(1, lines).MinHeight(30).
 					AutoFocus()
 
+				if s.restoreComposerFocus {
+					s.restoreComposerFocus = false
+					area.Focus()
+				}
 				if area.Focused() && !card.FileDragOver() {
 					borderCol = colors.Accent.Alpha(0.52)
 				}
@@ -657,7 +770,7 @@ func (s *State) renderComposer(c *ui.Context, colors palette, enqueue func(model
 					return true
 				})
 
-				canSend := strings.TrimSpace(s.chatInput) != "" || len(s.attachments) > 0
+				canSend := strings.TrimSpace(s.chatInput) != "" || len(s.attachments) > 0 || sb.PendingDraftQuote != nil
 				if s.status.PendingQueue > 0 || len(s.attachments) > 2 {
 					ui.Row(c).FillWidth().Gap(12).Children(func() {
 						if s.status.PendingQueue > 0 {
@@ -804,17 +917,36 @@ func (s *State) renderComposer(c *ui.Context, colors palette, enqueue func(model
 		})
 }
 
-// Both Enter and the toolbar submit the same draft, including path-only messages.
+// Both Enter and the toolbar submit the same draft, including path-only messages
+// and explicitly attached provenance-tagged side-view quotes.
 // The core serializes new messages behind an active turn.
 func (s *State) takeMessageLocked(text string) (model.Command, bool) {
-	text = strings.TrimSpace(text)
-	if s.activeOverlay != OverlayNone || (text == "" && len(s.attachments) == 0) {
+	if s.activeOverlay != OverlayNone {
 		return model.Command{}, false
 	}
-	cmd := model.Command{Kind: model.CmdSendMessage, Text: s.composeOutgoingMessageLocked(text)}
+	text = strings.TrimSpace(text)
+	var quote *ViewSelectionRef
+	if s.sidebar != nil {
+		quote = s.sidebar.TakePendingDraftQuote()
+	}
+	if text == "" && len(s.attachments) == 0 && quote == nil {
+		return model.Command{}, false
+	}
+	composed := s.composeOutgoingMessageLocked(text)
+	if quote != nil {
+		if composed != "" {
+			composed = quote.FormatQuote() + "\n\n" + composed
+		} else {
+			composed = quote.FormatQuote()
+		}
+	}
+	cmd := model.Command{Kind: model.CmdSendMessage, Text: composed}
 	s.chatInput = ""
 	s.attachments = nil
 	s.dismissedWelcome = true
+	s.chatFollowEnd = true
+	s.chatScrollSavedRow = -1
+	s.chatList.FollowEnd = true
 	s.chatList.ScrollToEnd()
 	return cmd, true
 }

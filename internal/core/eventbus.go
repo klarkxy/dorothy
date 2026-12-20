@@ -237,12 +237,8 @@ func (e *Engine) broadcastWithCount(ev model.Event) int {
 
 	inProcNotifiable := 0
 	deliveredStreamClients := make(map[string]struct{})
-	undeliveredStreamClients := make(map[string]struct{})
 	for _, sub := range e.subscribers {
 		if !sub.filter.matches(ev) {
-			if sub.clientID != "" {
-				undeliveredStreamClients[sub.clientID] = struct{}{}
-			}
 			continue
 		}
 		select {
@@ -256,18 +252,14 @@ func (e *Engine) broadcastWithCount(ev model.Event) int {
 			}
 		default:
 			// Drop for slow subscribers so Core never blocks; do not count dropped delivery as reached.
-			if sub.clientID != "" {
-				undeliveredStreamClients[sub.clientID] = struct{}{}
-			}
 		}
 	}
 	e.subMu.Unlock()
 
-	for cid := range deliveredStreamClients {
-		delete(undeliveredStreamClients, cid)
-	}
-	remoteNotifiable := e.countNotifiableClientsMerged(deliveredStreamClients, undeliveredStreamClients)
-	totalNotifiable := inProcNotifiable + remoteNotifiable
+	// V2-46: judge actual notification reachability strictly by live subscribers that
+	// accepted the event — passive /clients/attach sessions without an active stream
+	// cannot receive push notifications and must NOT suppress PendingView persistence.
+	totalNotifiable := inProcNotifiable + len(deliveredStreamClients)
 
 	if ev.Kind == model.EventReminderNotification && ev.Reminder != nil && e.store != nil {
 		notif := model.PendingNotification{
