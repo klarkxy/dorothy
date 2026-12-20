@@ -1008,7 +1008,7 @@ func (e *Engine) startACPClientLocked(ctx context.Context, cfg model.AppConfig, 
 	if e.standalone {
 		return nil, ErrStandaloneInference
 	}
-	if _, err := acpclient.ResolveProfileWithCustom(cfg.Harness, cfg.CustomAgents); err != nil {
+	if _, err := acpclient.ResolveProfileWithRegistry(cfg.Harness, cfg.CustomAgents, cfg.AgentsDir()); err != nil {
 		return nil, err
 	}
 
@@ -1029,6 +1029,7 @@ func (e *Engine) startACPClientLocked(ctx context.Context, cfg model.AppConfig, 
 		CWD:            cfg.WorkspaceDir,
 		Config:         cfg.Harness,
 		CustomAgents:   cfg.CustomAgents,
+		AgentsDir:      cfg.AgentsDir(),
 		DoroAddr:       ipc.Addr,
 		DoroToken:      doroToken,
 		DoroBinDir:     e.doroBinDir,

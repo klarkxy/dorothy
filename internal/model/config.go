@@ -116,6 +116,22 @@ type AppConfig struct {
 	IdleReapMinutes     int                 `json:"idle_reap_minutes"`
 }
 
+// AgentsDir returns the local ACP Agent Registry directory ($DATA_DIR/agents)
+// for dataDir, or "" when dataDir is empty.
+func AgentsDir(dataDir string) string {
+	trimmed := strings.TrimSpace(dataDir)
+	if trimmed == "" {
+		return ""
+	}
+	return filepath.Join(filepath.Clean(trimmed), "agents")
+}
+
+// AgentsDir returns the local ACP Agent Registry directory ($DATA_DIR/agents)
+// for this configuration, or "" when DataDir is unset.
+func (c AppConfig) AgentsDir() string {
+	return AgentsDir(c.DataDir)
+}
+
 // NormalizeAddress trims addr, falls back to DefaultAddress when empty, and
 // truncates to at most 40 runes on valid UTF-8 boundaries.
 func NormalizeAddress(addr string) string {

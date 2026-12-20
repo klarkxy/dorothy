@@ -189,9 +189,23 @@ func parseSessionMetadata(
 	modes *acp.SessionModeState,
 	legacy *legacySessionModels,
 ) ProbeResult {
+	return parseSessionMetadataWithHints(configOpts, modes, legacy, "", "")
+}
+
+func parseSessionMetadataWithHints(
+	configOpts []acp.SessionConfigOption,
+	modes *acp.SessionModeState,
+	legacy *legacySessionModels,
+	modelOptHint string,
+	effortOptHint string,
+) ProbeResult {
 	var res ProbeResult
 	var modeIDs []string
 	var rawEfforts []string
+	modelHint := strings.ToLower(strings.TrimSpace(modelOptHint))
+	effortHint := strings.ToLower(strings.TrimSpace(effortOptHint))
+	matchedModelHint := false
+	matchedEffortHint := false
 
 	for _, opt := range configOpts {
 		if opt.Select == nil {
@@ -205,10 +219,19 @@ func parseSessionMetadata(
 		id := strings.ToLower(strings.TrimSpace(string(sel.Id)))
 		flat := flattenSelectOptions(sel.Options)
 
+		isModelHint := modelHint != "" && id == modelHint
+		isModelDefault := cat == "model" || id == "model"
+		isEffortHint := effortHint != "" && id == effortHint
+		isEffortDefault := cat == "thought_level" || id == "thought_level" || id == "effort" || id == "reasoning_effort"
+
 		switch {
-		case cat == "model" || id == "model":
+		case isModelHint || (isModelDefault && !matchedModelHint):
+			if isModelHint {
+				matchedModelHint = true
+			}
 			res.ModelOptionID = string(sel.Id)
 			res.CurrentModel = strings.TrimSpace(string(sel.CurrentValue))
+			res.Models = nil
 			seenModels := make(map[string]struct{}, len(flat))
 			for _, o := range flat {
 				val := strings.TrimSpace(string(o.Value))
@@ -235,9 +258,13 @@ func parseSessionMetadata(
 				})
 			}
 
-		case cat == "thought_level" || id == "thought_level" || id == "effort" || id == "reasoning_effort":
+		case isEffortHint || (isEffortDefault && !matchedEffortHint):
+			if isEffortHint {
+				matchedEffortHint = true
+			}
 			res.EffortOptID = string(sel.Id)
 			res.CurrentEffort = strings.TrimSpace(string(sel.CurrentValue))
+			rawEfforts = nil
 			for _, o := range flat {
 				if val := strings.TrimSpace(string(o.Value)); val != "" {
 					rawEfforts = append(rawEfforts, val)
