@@ -309,8 +309,9 @@ func TestP214_V208_NarrowScreenPreserveDraftScrollFocusAndBackgroundReminder(t *
 	firstBefore, _ := st.chatList.Visible()
 
 	// Enter draft text and attach a file path.
+	notePath := filepath.Clean("/tmp/narrow-note.md")
 	st.SetChatDraft("窄屏切走前的未发草稿")
-	st.AddAttachments([]string{"/tmp/narrow-note.md"}, attachFile)
+	st.AddAttachments([]string{notePath}, attachFile)
 	tt.Frame()
 
 	// Open side detail in narrow mode.
@@ -351,7 +352,7 @@ func TestP214_V208_NarrowScreenPreserveDraftScrollFocusAndBackgroundReminder(t *
 	if st.ChatDraft() != "窄屏切走前的未发草稿" {
 		t.Fatalf("chat draft lost on narrow return: got %q", st.ChatDraft())
 	}
-	if len(st.attachments) != 1 || st.attachments[0].Path != "/tmp/narrow-note.md" {
+	if len(st.attachments) != 1 || st.attachments[0].Path != notePath {
 		t.Fatalf("attachments lost on narrow return: %+v", st.attachments)
 	}
 	if st.chatList.AtEnd() {

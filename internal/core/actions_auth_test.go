@@ -3,16 +3,18 @@ package core
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/url"
+	"os"
+	"runtime"
 	"slices"
 	"strings"
 	"sync/atomic"
-
-	"dorothy/internal/acpclient"
 	"testing"
 	"time"
 
+	"dorothy/internal/acpclient"
 	"dorothy/internal/model"
 )
 
@@ -362,8 +364,20 @@ func TestV270AntiSpoofRotationSealAndBoundaryReport(t *testing.T) {
 	}
 	var cat model.ActionCatalogResponse
 	_ = json.Unmarshal(raw, &cat)
-	if cat.SameAccountBoundary.OSLevelSandbox || !cat.SameAccountBoundary.SameUIDReadable || cat.SameAccountBoundary.FileMode != "0600" {
-		t.Fatalf("unexpected same-account boundary disclosure: %+v", cat.SameAccountBoundary)
+	expectedFileMode := "0600"
+	if runtime.GOOS == "windows" {
+		// Windows enforces local file permissions via ACLs rather than POSIX mode bits;
+		// Go's os.Stat synthesizes 0666/0444. Verify honest reporting against os.Stat
+		// on Windows while keeping strict 0600 enforcement on Unix/macOS (D158).
+		st, statErr := os.Stat(eng.ipcPath)
+		if statErr != nil {
+			t.Fatalf("stat ipc.json: %v", statErr)
+		}
+		expectedFileMode = fmt.Sprintf("%04o", st.Mode().Perm())
+	}
+	if cat.SameAccountBoundary.OSLevelSandbox || !cat.SameAccountBoundary.SameUIDReadable ||
+		cat.SameAccountBoundary.FileMode != expectedFileMode || strings.TrimSpace(cat.SameAccountBoundary.BoundaryNote) == "" {
+		t.Fatalf("unexpected same-account boundary disclosure (want FileMode=%q): %+v", expectedFileMode, cat.SameAccountBoundary)
 	}
 }
 
