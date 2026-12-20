@@ -474,6 +474,7 @@ func (e *Engine) registerIPCRoutes(mux *http.ServeMux) {
 	}
 
 	e.registerCapabilityRoutes(mux)
+	e.registerWorkflowRoutes(mux)
 }
 
 func (e *Engine) handleIPCHealth(w http.ResponseWriter, r *http.Request) {
