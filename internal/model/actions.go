@@ -75,6 +75,10 @@ const (
 	ActionTaskReport       ActionName = "task.report"
 	ActionTaskComplete     ActionName = "task.complete"
 	ActionTaskCancel       ActionName = "task.cancel"
+	ActionTaskAttempts     ActionName = "task.attempts"
+	ActionTaskRetry        ActionName = "task.retry"
+	ActionTaskTakeover     ActionName = "task.takeover"
+	ActionTaskVerify       ActionName = "task.verify"
 	ActionWorkspaceList    ActionName = "workspace.list"
 	ActionWorkspaceGet     ActionName = "workspace.get"
 	ActionWorkspaceResolve ActionName = "workspace.resolve"
@@ -197,6 +201,10 @@ var builtinActions = []ActionSpec{
 	{Name: ActionTaskReport, Object: "task", Summary: "Report progress or evidence for an assigned task", CLIUsage: "doro task report --id <task-id> --note <n> [--evidence <e>]", HTTPMethod: "POST", HTTPPath: "/v1/tasks/{id}/report", Mutating: true, Composable: true, Retry: RetryIdempotentWrite},
 	{Name: ActionTaskComplete, Object: "task", Summary: "Accept and close a managed task", CLIUsage: "doro task complete --id <task-id>", HTTPMethod: "POST", HTTPPath: "/v1/tasks/{id}/complete", Mutating: true, Composable: true, Retry: RetryIdempotentWrite},
 	{Name: ActionTaskCancel, Object: "task", Summary: "Cancel a managed task", CLIUsage: "doro task cancel --id <task-id>", HTTPMethod: "POST", HTTPPath: "/v1/tasks/{id}/cancel", Mutating: true, Composable: true, Retry: RetryIdempotentWrite},
+	{Name: ActionTaskAttempts, Object: "task", Summary: "Inspect task attempts, pending external writes, and stale receipts", CLIUsage: "doro task attempts --id <task-id>", HTTPMethod: "GET", HTTPPath: "/v1/tasks/{id}/attempts", Mutating: false, Composable: true, Retry: RetryIdempotentRead, ResultLimit: 200},
+	{Name: ActionTaskRetry, Object: "task", Summary: "Trigger bounded safe retry on a task's original harness and model", CLIUsage: "doro task retry --id <task-id>", HTTPMethod: "POST", HTTPPath: "/v1/tasks/{id}/retry", Mutating: true, Composable: false, Retry: RetryIdempotentWrite},
+	{Name: ActionTaskTakeover, Object: "task", Summary: "Perform Dot-judged cross-harness forked takeover for a task", CLIUsage: "doro task takeover --id <task-id> [--harness <h>] [--model <m>] [--worktree <dir>]", HTTPMethod: "POST", HTTPPath: "/v1/tasks/{id}/takeover", Mutating: true, Composable: false, Retry: RetryNonIdempotent},
+	{Name: ActionTaskVerify, Object: "task", Summary: "Verify pending external write or local process state for a task", CLIUsage: "doro task verify --id <task-id> [--op <op-id>] [--result-ref <ref>]", HTTPMethod: "POST", HTTPPath: "/v1/tasks/{id}/verify", Mutating: true, Composable: true, Retry: RetryIdempotentWrite},
 	{Name: ActionBrowserAction, Object: "browser", Summary: "Execute a managed Playwright browser action", CLIUsage: "doro browser <subcommand>", HTTPMethod: "POST", HTTPPath: "/v1/browser/action", Mutating: true, Composable: false, Retry: RetryNonIdempotent},
 	{Name: ActionSegmentList, Object: "segment", Summary: "List active branch refs and segment nodes within caller scope", CLIUsage: "doro segment list", HTTPMethod: "GET", HTTPPath: "/v1/segments", Mutating: false, Composable: true, Retry: RetryIdempotentRead, ResultLimit: 200},
 	{Name: ActionSegmentTree, Object: "segment", Summary: "Inspect the Segment DAG topology tree", CLIUsage: "doro segment tree", HTTPMethod: "GET", HTTPPath: "/v1/segments/tree", Mutating: false, Composable: true, Retry: RetryIdempotentRead, ResultLimit: 200},
@@ -346,7 +354,7 @@ func DefaultSegmentScope(role SegmentRole, workspace, taskID string) SegmentScop
 				ActionReminderList, ActionReminderAdd, ActionReminderPause, ActionReminderResume, ActionReminderDelete, ActionReminderTriggers, ActionReminderAck,
 				ActionWorkspaceList, ActionWorkspaceGet, ActionWorkspaceResolve,
 				ActionBranchList, ActionNotificationList,
-				ActionTaskList, ActionTaskCreate, ActionTaskGet, ActionTaskUpdate, ActionTaskReport, ActionTaskComplete, ActionTaskCancel,
+				ActionTaskList, ActionTaskCreate, ActionTaskGet, ActionTaskUpdate, ActionTaskReport, ActionTaskComplete, ActionTaskCancel, ActionTaskAttempts, ActionTaskRetry, ActionTaskTakeover, ActionTaskVerify,
 				ActionBrowserAction,
 				ActionSegmentList, ActionSegmentTree, ActionSegmentRead, ActionSegmentFork,
 				ActionSegmentSteer, ActionSegmentPause, ActionSegmentResume, ActionSegmentCancel,
@@ -368,7 +376,7 @@ func DefaultSegmentScope(role SegmentRole, workspace, taskID string) SegmentScop
 				ActionCognitionList, ActionCognitionHistory, ActionCognitionAdd, ActionCognitionUpdate,
 				ActionReminderList, ActionReminderAdd, ActionReminderPause, ActionReminderResume, ActionReminderTriggers, ActionReminderAck,
 				ActionWorkspaceList, ActionWorkspaceGet, ActionBranchList,
-				ActionTaskList, ActionTaskCreate, ActionTaskGet, ActionTaskUpdate, ActionTaskReport, ActionTaskComplete,
+				ActionTaskList, ActionTaskCreate, ActionTaskGet, ActionTaskUpdate, ActionTaskReport, ActionTaskComplete, ActionTaskAttempts,
 				ActionBrowserAction,
 				ActionSegmentList, ActionSegmentTree, ActionSegmentRead, ActionSegmentFork,
 				ActionSegmentSteer, ActionSegmentPause, ActionSegmentResume, ActionSegmentCancel,
@@ -386,7 +394,7 @@ func DefaultSegmentScope(role SegmentRole, workspace, taskID string) SegmentScop
 				ActionHistoryRecent, ActionHistorySearch, ActionHistoryGet,
 				ActionAgreementList, ActionCognitionList,
 				ActionWorkspaceGet,
-				ActionTaskList, ActionTaskGet, ActionTaskReport,
+				ActionTaskList, ActionTaskGet, ActionTaskReport, ActionTaskAttempts,
 				ActionSegmentRead, ActionSegmentSeal,
 				ActionReflexCandidateAdd,
 				ActionAppList,
@@ -628,24 +636,46 @@ type ConfigSetRequest struct {
 }
 
 type ManagedTask struct {
-	ID                 string            `json:"id"`
-	Workspace          string            `json:"workspace"`
-	ParentTaskID       string            `json:"parent_task_id,omitempty"`
-	BranchRef          string            `json:"branch_ref,omitempty"`
-	SegmentID          string            `json:"segment_id,omitempty"`
-	WorktreePath       string            `json:"worktree_path,omitempty"`
-	Title              string            `json:"title"`
-	Status             string            `json:"status"`
-	FailureReason      string            `json:"failure_reason,omitempty"`
-	ProgressNote       string            `json:"progress_note,omitempty"`
-	Evidence           string            `json:"evidence,omitempty"`
-	NeedsVerification  bool              `json:"needs_verification,omitempty"`
-	VerificationReason string            `json:"verification_reason,omitempty"`
-	UpdatedBy          string            `json:"updated_by,omitempty"`
-	Version            int               `json:"version"`
-	Metadata           map[string]string `json:"metadata,omitempty"`
-	CreatedAt          time.Time         `json:"created_at,omitempty"`
-	UpdatedAt          time.Time         `json:"updated_at"`
+	ID                 string                      `json:"id"`
+	Kind               TaskKind                    `json:"kind,omitempty"`
+	Workspace          string                      `json:"workspace"`
+	ParentTaskID       string                      `json:"parent_task_id,omitempty"`
+	BranchRef          string                      `json:"branch_ref,omitempty"`
+	SegmentID          string                      `json:"segment_id,omitempty"`
+	WorktreePath       string                      `json:"worktree_path,omitempty"`
+	AnchorMasterMsgID  string                      `json:"anchor_master_msg_id,omitempty"`
+	AcceptanceCriteria []string                    `json:"acceptance_criteria,omitempty"`
+	PreferredModel     string                      `json:"preferred_model,omitempty"`
+	PinnedModelOnly    bool                        `json:"pinned_model_only,omitempty"`
+	ModelConstraints   *ModelInvocationConstraints `json:"model_constraints,omitempty"`
+	ExternalRef        *ExternalTaskRef            `json:"external_ref,omitempty"`
+	ActiveAttemptID    string                      `json:"active_attempt_id,omitempty"`
+	ActiveEpoch        uint64                      `json:"active_epoch,omitempty"`
+	AttemptCount       int                         `json:"attempt_count,omitempty"`
+	CumulativeRetries  int                         `json:"cumulative_retries,omitempty"`
+	Harness            HarnessKind                 `json:"harness,omitempty"`
+	Model              string                      `json:"model,omitempty"`
+	HandoffRef         string                      `json:"handoff_ref,omitempty"`
+	Title              string                      `json:"title"`
+	Status             string                      `json:"status"`
+	WaitingReason      string                      `json:"waiting_reason,omitempty"`
+	FailureReason      string                      `json:"failure_reason,omitempty"`
+	ProgressNote       string                      `json:"progress_note,omitempty"`
+	Evidence           string                      `json:"evidence,omitempty"`
+	NeedsVerification  bool                        `json:"needs_verification,omitempty"`
+	VerificationReason string                      `json:"verification_reason,omitempty"`
+	Cancelling         bool                        `json:"cancelling,omitempty"`
+	CompletionNotified bool                        `json:"completion_notified,omitempty"`
+	ReusedArtifacts    []string                    `json:"reused_artifacts,omitempty"`
+	FailedCombos       []FailedComboRecord         `json:"failed_combos,omitempty"`
+	PendingOps         []PendingExternalOp         `json:"pending_ops,omitempty"`
+	StaleReceipts      []StaleReceiptRecord        `json:"stale_receipts,omitempty"`
+	AvailableActions   []string                    `json:"available_actions,omitempty"`
+	UpdatedBy          string                      `json:"updated_by,omitempty"`
+	Version            int                         `json:"version"`
+	Metadata           map[string]string           `json:"metadata,omitempty"`
+	CreatedAt          time.Time                   `json:"created_at,omitempty"`
+	UpdatedAt          time.Time                   `json:"updated_at"`
 }
 
 type TaskListRequest struct {

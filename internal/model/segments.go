@@ -312,7 +312,7 @@ func NarrowChildScope(
 			ActionConfigSet, ActionConfigReset, ActionConfigRollback,
 			ActionHarnessPolicySet, ActionModelPolicySet,
 			ActionAgreementAdd, ActionAgreementRemove,
-			ActionTaskComplete, ActionSegmentTakeover, ActionSegmentRelease,
+			ActionTaskComplete, ActionTaskRetry, ActionTaskTakeover, ActionTaskVerify, ActionSegmentTakeover, ActionSegmentRelease,
 		)
 	}
 	if childRole == SegmentRoleDream {
