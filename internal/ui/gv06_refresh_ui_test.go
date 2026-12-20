@@ -382,3 +382,62 @@ func TestGV06UIDeduplicationOutOfOrderPartialAndRevocationHidesCache(t *testing.
 		t.Fatalf("expected revoked card table rows to be hidden (0 rows), got %d", len(projRevoked.Tables[projRevoked.TableOrder[0]].VisibleRows))
 	}
 }
+
+func TestGV06UI_MultiTableCardDoesNotClobberSiblingStaticSummaryTable(t *testing.T) {
+	t0 := time.Date(2026, 12, 20, 10, 0, 0, 0, time.UTC)
+	st := NewState(nil)
+	st.deepView.nowFn = func() time.Time { return t0 }
+	sidebar := NewSidebarManager(NewFakeWebViewBackend())
+	sideHost := NewDeepViewSideAppHost(st, sidebar)
+	bridge := &stubGV06RefreshBridge{}
+	ctrl := NewDeepViewRefreshController(st, sideHost, bridge, model.CallerIdentity{Kind: model.CallerOwnerClient, ID: "ui"}, "client-multi")
+
+	// Card with BOTH a bound task table (all columns in ApprovedFields) AND a sibling
+	// static summary table that shares the column key `id` plus static columns `note`.
+	multiSrc := `title = "任务汇总与说明"
+root = Stack([summary, tasks])
+summary = Table(
+  [Col("id", "分类"), Col("note", "说明")],
+  [["概览", "静态说明行 A"], ["规则", "静态说明行 B"]]
+)
+tasks = Table(
+  [Col("id", "任务ID"), Col("title", "标题"), Col("failure_reason", "失败原因")],
+  [["task-1", "旧任务", "测试失败"]],
+  {sortable: true}
+)`
+	scope := DeepViewCardScope{WorkspaceID: "ws-alpha", SegmentID: "seg-1", MessageID: "seg-1#099", BlockID: "dv-multi"}
+	cardKey := scope.CanonicalCardKey()
+	st.mu.Lock()
+	card := st.deepView.cardStateWithScope(cardKey, multiSrc, scope)
+	st.mu.Unlock()
+
+	freshRows := []map[string]model.ProjectedValue{
+		{"id": model.ProjectedString("task-1"), "title": model.ProjectedString("新任务 1"), "failure_reason": model.ProjectedString("测试失败")},
+		{"id": model.ProjectedString("task-2"), "title": model.ProjectedString("新任务 2"), "failure_reason": model.ProjectedNull()},
+	}
+	snap := makeGV06TestSnapshot("gvsnap-multi-1", "gvdef-multi", t0, freshRows, []model.GeneratedViewObjectRef{
+		{ObjectKind: "task", ObjectID: "task-1", WorkspaceID: "ws-alpha", ObjectVersion: 1},
+		{ObjectKind: "task", ObjectID: "task-2", WorkspaceID: "ws-alpha", ObjectVersion: 1},
+	})
+	if !ctrl.AttachVerifiedSnapshot(cardKey, "gvdef-multi", snap, false) {
+		t.Fatalf("AttachVerifiedSnapshot failed")
+	}
+
+	st.mu.Lock()
+	proj := ComputeDeepViewProjection(card, false, 14, "")
+	st.mu.Unlock()
+	if len(proj.TableOrder) != 2 {
+		t.Fatalf("expected 2 tables, got %d", len(proj.TableOrder))
+	}
+	summaryTbl := proj.Tables[proj.TableOrder[0]]
+	tasksTbl := proj.Tables[proj.TableOrder[1]]
+
+	// Sibling static summary table MUST remain 100% untouched!
+	if summaryTbl.TotalRows != 2 || summaryTbl.VisibleRows[0].Cells[1].Display != "静态说明行 A" {
+		t.Fatalf("sibling static summary table was clobbered! got %+v", summaryTbl)
+	}
+	// Bound task table MUST reflect the 2 verified projected rows!
+	if tasksTbl.TotalRows != 2 || tasksTbl.VisibleRows[0].Cells[1].Display != "新任务 1" || !tasksTbl.VisibleRows[1].Cells[2].Unknown {
+		t.Fatalf("bound task table was not updated cleanly! got %+v", tasksTbl)
+	}
+}

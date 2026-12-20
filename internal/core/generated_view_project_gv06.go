@@ -107,7 +107,7 @@ func (e *Engine) recordGV06ReflexExecution(
 				Budget:       req.Budget,
 				Coverage:     cov,
 				Items:        items,
-				Available:    collectAvailableTaskFields(items),
+				Available:    collectAvailableTaskFields(items, nil),
 			}
 
 		case model.ReflexStepKindTransform:
@@ -174,7 +174,7 @@ func (e *Engine) recordGV06ReflexExecution(
 				Budget:       req.Budget,
 				Coverage:     cov,
 				Items:        items,
-				Available:    collectAvailableTaskFields(items),
+				Available:    collectAvailableTaskFields(items, st.Transform.SelectFields),
 			}
 		}
 	}
@@ -531,7 +531,22 @@ func defaultCoverageForItems(cov *model.ReflexCoverage, count int) model.ReflexC
 	}
 }
 
-func collectAvailableTaskFields(items []map[string]any) []string {
+func collectAvailableTaskFields(items []map[string]any, explicitSelect []string) []string {
+	if len(explicitSelect) > 0 {
+		seen := make(map[string]bool, len(explicitSelect))
+		for _, raw := range explicitSelect {
+			f := strings.TrimSpace(raw)
+			if model.IsAllowedTaskProjectionField(f) {
+				seen[f] = true
+			}
+		}
+		out := make([]string, 0, len(seen))
+		for k := range seen {
+			out = append(out, k)
+		}
+		sort.Strings(out)
+		return out
+	}
 	if len(items) == 0 {
 		return slices.Clone(model.AllowedTaskProjectionFields)
 	}

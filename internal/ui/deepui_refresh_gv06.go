@@ -35,6 +35,7 @@ type DeepViewRefreshState struct {
 	FailureReason            string
 	CacheHidden              bool
 	HistoricalOnly           bool
+	TargetTableID            string
 	DeduplicatedCount        int
 	StaleDiscardedCount      int
 	ModelTurns               int  // invariant: always 0
@@ -565,9 +566,11 @@ func clearDocTableRows(n *deepui.Node) {
 	}
 }
 
-// applySnapshotToCardTablesLocked updates every DeepUI table whose columns map
-// to ApprovedFields in snap, preserving column layout, presentationRev, local
-// filters, sort order, and user-edited controls.
+// applySnapshotToCardTablesLocked updates ONLY the target bound DeepUI table
+// (explicitly targeted via TargetTableID, or strictly requiring EVERY column
+// key of the table to belong to snap.ApprovedFields so sibling static summary
+// tables on the same card are never clobbered), preserving column layout,
+// presentationRev, local filters, sort order, and user-edited controls.
 func applySnapshotToCardTablesLocked(card *deepViewCardState, snap *model.GeneratedViewResultSnapshot) {
 	if card == nil || snap == nil {
 		return
@@ -587,21 +590,38 @@ func applySnapshotToCardTablesLocked(card *deepViewCardState, snap *model.Genera
 	for _, f := range snap.ApprovedFields {
 		approved[strings.TrimSpace(f)] = true
 	}
+	targetTableID := ""
+	if card.refreshState != nil {
+		targetTableID = strings.TrimSpace(card.refreshState.TargetTableID)
+	}
 	var walk func(n *deepui.Node)
 	walk = func(n *deepui.Node) {
 		if n == nil {
 			return
 		}
 		if n.Type == deepui.TypeTable && len(n.Columns) > 0 {
-			// Match table if at least one column key is present in approved fields.
-			matchesApproved := false
-			for _, col := range n.Columns {
-				if approved[strings.TrimSpace(col.Key)] {
-					matchesApproved = true
-					break
+			matchesTarget := false
+			if targetTableID != "" {
+				declName := ""
+				if card.doc.DeclaredNames != nil {
+					declName = strings.TrimSpace(card.doc.DeclaredNames[n])
 				}
+				matchesTarget = strings.TrimSpace(n.ID) == targetTableID || declName == targetTableID
+			} else {
+				// Require EVERY column key of a managed table to be in ApprovedFields
+				// so sibling static tables (which carry non-projected summary columns)
+				// are never clobbered.
+				allColsApproved := true
+				for _, col := range n.Columns {
+					k := strings.TrimSpace(col.Key)
+					if k == "" || !approved[k] {
+						allColsApproved = false
+						break
+					}
+				}
+				matchesTarget = allColsApproved
 			}
-			if matchesApproved {
+			if matchesTarget {
 				nextRows := make([][]deepui.Cell, 0, len(snap.ProjectedRows))
 				for _, rowMap := range snap.ProjectedRows {
 					cells := make([]deepui.Cell, len(n.Columns))

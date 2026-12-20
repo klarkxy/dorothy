@@ -500,7 +500,7 @@ func (e *Engine) BindFinalizedGeneratedView(
 			degradeReason = "binding_segment_mismatch"
 		case matchedTicket.BlockID != req.SourceKey.BlockID:
 			degradeReason = "binding_block_mismatch"
-		case matchedTicket.TurnID != "" && turnID != "" && matchedTicket.TurnID != turnID:
+		case matchedTicket.TurnID != "" && matchedTicket.TurnID != turnID:
 			degradeReason = "binding_turn_mismatch"
 		default:
 			matchedTicket.Consumed = true
