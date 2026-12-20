@@ -2,6 +2,7 @@ package cli
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"net/http"
 	"net/url"
@@ -224,6 +225,16 @@ func TestAppImportPluginValidationErrorsAndRollback(t *testing.T) {
 	}
 	if len(removed) != 1 || removed[0] != "docs-http" {
 		t.Fatalf("expected remove call for docs-http, got: %v", removed)
+	}
+
+	// Verify rollbackImportedConnections uses a detached context so cleanup still succeeds
+	// even if the parent context is already canceled.
+	removed = nil
+	canceledCtx, cancel := context.WithCancel(context.Background())
+	cancel()
+	note := rollbackImportedConnections(canceledCtx, NewIPCClient(srv.URL, tok, nil), []string{"docs-http"})
+	if note != "rolled back: docs-http" || len(removed) != 1 || removed[0] != "docs-http" {
+		t.Fatalf("expected detached rollback to succeed on canceled parent ctx: note=%q removed=%v", note, removed)
 	}
 }
 

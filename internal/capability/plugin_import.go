@@ -757,8 +757,8 @@ func discoverPluginSkillHints(evalRoot string) ([]PluginSkillHint, []string) {
 	if err != nil {
 		return nil, nil
 	}
-	if st.Mode()&os.ModeSymlink != 0 {
-		return nil, []string{"skills/ is a symlink and was skipped for safety"}
+	if st.Mode()&(os.ModeSymlink|os.ModeIrregular) != 0 {
+		return nil, []string{"skills/ is a symlink or reparse point and was skipped for safety"}
 	}
 	if !st.IsDir() {
 		return nil, nil
@@ -775,8 +775,8 @@ func discoverPluginSkillHints(evalRoot string) ([]PluginSkillHint, []string) {
 	var hints []PluginSkillHint
 	var warnings []string
 	for _, entry := range entries {
-		if entry.Type()&os.ModeSymlink != 0 {
-			warnings = append(warnings, fmt.Sprintf("skills/%s is a symlink and was skipped", entry.Name()))
+		if entry.Type()&(os.ModeSymlink|os.ModeIrregular) != 0 {
+			warnings = append(warnings, fmt.Sprintf("skills/%s is a symlink or reparse point and was skipped", entry.Name()))
 			continue
 		}
 		if !entry.IsDir() {
@@ -1321,18 +1321,13 @@ func resolvePluginCommand(evalRoot, fieldPath, rawCmd string) (string, []PluginV
 			Message: "relative or ${PLUGIN_ROOT} command path must stay within the plugin directory",
 		}}
 	}
-	if info, err := os.Lstat(candidate); err == nil {
-		if info.Mode()&os.ModeSymlink != 0 {
-			resolved, rErr := filepath.EvalSymlinks(candidate)
-			if rErr != nil || !pathWithinRoot(evalRoot, resolved) {
-				return "", []PluginValidationIssue{{
-					File:    "mcp.json",
-					Field:   fieldPath,
-					Code:    "symlink_escape",
-					Message: "command symlink resolves outside the plugin directory",
-				}}
-			}
-		}
+	if err := verifyNoSymlinkEscape(evalRoot, candidate); err != nil {
+		return "", []PluginValidationIssue{{
+			File:    "mcp.json",
+			Field:   fieldPath,
+			Code:    "symlink_escape",
+			Message: fmt.Sprintf("command path fails symlink boundary check: %v", err),
+		}}
 	}
 	return candidate, nil
 }
@@ -1362,6 +1357,14 @@ func resolvePluginArg(evalRoot, fieldPath, rawArg string) (string, []PluginValid
 					Message: "${PLUGIN_ROOT} argument path must stay within the plugin directory",
 				}}
 			}
+			if err := verifyNoSymlinkEscape(evalRoot, cleaned); err != nil {
+				return "", []PluginValidationIssue{{
+					File:    "mcp.json",
+					Field:   fieldPath,
+					Code:    "symlink_escape",
+					Message: fmt.Sprintf("${PLUGIN_ROOT} argument path fails symlink boundary check: %v", err),
+				}}
+			}
 			return cleaned, nil
 		}
 		// Handle --flag=${PLUGIN_ROOT}/... style arguments safely as well.
@@ -1375,6 +1378,14 @@ func resolvePluginArg(evalRoot, fieldPath, rawArg string) (string, []PluginValid
 					Field:   fieldPath,
 					Code:    "path_outside_root",
 					Message: "${PLUGIN_ROOT} argument path must stay within the plugin directory",
+				}}
+			}
+			if err := verifyNoSymlinkEscape(evalRoot, cleaned); err != nil {
+				return "", []PluginValidationIssue{{
+					File:    "mcp.json",
+					Field:   fieldPath,
+					Code:    "symlink_escape",
+					Message: fmt.Sprintf("${PLUGIN_ROOT} argument path fails symlink boundary check: %v", err),
 				}}
 			}
 			return prefix + cleaned, nil
@@ -1430,20 +1441,81 @@ func resolvePluginCWD(evalRoot, fieldPath, rawCWD string) (string, []PluginValid
 			Message: "relative or ${PLUGIN_ROOT} cwd must stay within the plugin directory",
 		}}
 	}
-	if info, err := os.Lstat(candidate); err == nil {
-		if info.Mode()&os.ModeSymlink != 0 {
-			resolved, rErr := filepath.EvalSymlinks(candidate)
-			if rErr != nil || !pathWithinRoot(evalRoot, resolved) {
-				return "", []PluginValidationIssue{{
-					File:    "mcp.json",
-					Field:   fieldPath,
-					Code:    "symlink_escape",
-					Message: "cwd symlink resolves outside the plugin directory",
-				}}
-			}
-		}
+	if err := verifyNoSymlinkEscape(evalRoot, candidate); err != nil {
+		return "", []PluginValidationIssue{{
+			File:    "mcp.json",
+			Field:   fieldPath,
+			Code:    "symlink_escape",
+			Message: fmt.Sprintf("cwd fails symlink boundary check: %v", err),
+		}}
 	}
 	return candidate, nil
+}
+
+// verifyNoSymlinkEscape ensures that candidate — including every intermediate
+// directory component between evalRoot and candidate (covering POSIX symlinks,
+// Windows symlinks, Windows directory junctions, and non-existent leaves under
+// linked directories) — resolves strictly inside evalRoot.
+func verifyNoSymlinkEscape(evalRoot, candidate string) error {
+	cleanCandidate := filepath.Clean(candidate)
+	if !pathWithinRoot(evalRoot, cleanCandidate) {
+		return errors.New("path resolves outside the plugin directory")
+	}
+
+	rel, err := filepath.Rel(evalRoot, cleanCandidate)
+	if err != nil {
+		return fmt.Errorf("compute relative path: %w", err)
+	}
+	if rel == "." {
+		return nil
+	}
+
+	cur := evalRoot
+	for _, part := range strings.Split(rel, string(filepath.Separator)) {
+		if part == "" || part == "." {
+			continue
+		}
+		cur = filepath.Join(cur, part)
+
+		info, lErr := os.Lstat(cur)
+		if lErr != nil {
+			if errors.Is(lErr, os.ErrNotExist) {
+				// Remaining path components do not exist on disk; all existing
+				// ancestor directories above have already been verified inside evalRoot.
+				return nil
+			}
+			return fmt.Errorf("inspect path: %w", lErr)
+		}
+
+		// Check symlinks and Windows reparse points (directory junctions report ModeIrregular
+		// under Go's Windows os.Lstat and may not be expanded by filepath.EvalSymlinks alone,
+		// while os.Readlink resolves their target).
+		if info.Mode()&(os.ModeSymlink|os.ModeIrregular) != 0 {
+			if target, rlErr := os.Readlink(cur); rlErr == nil {
+				if !filepath.IsAbs(target) {
+					target = filepath.Join(filepath.Dir(cur), target)
+				}
+				cleanTarget := filepath.Clean(target)
+				if !pathWithinRoot(evalRoot, cleanTarget) {
+					return errors.New("symlink or junction resolves outside the plugin directory")
+				}
+				if resolvedTarget, evErr := filepath.EvalSymlinks(cleanTarget); evErr == nil {
+					if !pathWithinRoot(evalRoot, resolvedTarget) {
+						return errors.New("chained symlink resolves outside the plugin directory")
+					}
+				}
+			}
+		}
+
+		resolved, rErr := filepath.EvalSymlinks(cur)
+		if rErr != nil {
+			return fmt.Errorf("symlink target cannot be resolved: %w", rErr)
+		}
+		if !pathWithinRoot(evalRoot, resolved) {
+			return errors.New("symlink resolves outside the plugin directory")
+		}
+	}
+	return nil
 }
 
 func expandPluginRootPlaceholders(fieldPath, val, evalRoot string) (string, bool, []PluginValidationIssue) {

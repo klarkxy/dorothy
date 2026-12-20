@@ -11,6 +11,7 @@ import (
 	"net/url"
 	"sort"
 	"strings"
+	"time"
 
 	"dorothy/internal/capability"
 	"dorothy/internal/model"
@@ -264,11 +265,18 @@ func rollbackImportedConnections(ctx context.Context, client *IPCClient, newlyCr
 	if len(newlyCreated) == 0 {
 		return ""
 	}
+	baseCtx := context.Background()
+	if ctx != nil {
+		baseCtx = context.WithoutCancel(ctx)
+	}
+	rollbackCtx, cancel := context.WithTimeout(baseCtx, 5*time.Second)
+	defer cancel()
+
 	var rolledBack []string
 	var rollbackFailed []string
 	for i := len(newlyCreated) - 1; i >= 0; i-- {
 		name := newlyCreated[i]
-		if _, err := client.DoRaw(ctx, http.MethodPost, "/v1/apps/"+url.PathEscape(name)+"/remove", nil); err != nil {
+		if _, err := client.DoRaw(rollbackCtx, http.MethodPost, "/v1/apps/"+url.PathEscape(name)+"/remove", nil); err != nil {
 			rollbackFailed = append(rollbackFailed, fmt.Sprintf("%s: %v", name, err))
 		} else {
 			rolledBack = append(rolledBack, name)
