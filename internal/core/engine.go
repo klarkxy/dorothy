@@ -14,6 +14,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"runtime"
 	"slices"
 	"strings"
 	"sync"
@@ -546,7 +547,7 @@ func (e *Engine) Close() error {
 		}
 	}
 	if ipcPath != "" {
-		if err := os.Remove(ipcPath); err != nil && !errors.Is(err, os.ErrNotExist) {
+		if err := removeDiscoveryFile(ipcPath); err != nil && !errors.Is(err, os.ErrNotExist) {
 			recordErr(err)
 		}
 	}
@@ -573,6 +574,24 @@ func (e *Engine) Close() error {
 
 	e.closeSubscribers()
 	return firstErr
+}
+
+// removeDiscoveryFile removes ipc.json during shutdown, retrying briefly on Windows
+// where a concurrent local client (e.g., RemoteBridge polling ipc.json) may transiently
+// hold a read handle causing a sharing violation.
+func removeDiscoveryFile(path string) error {
+	err := os.Remove(path)
+	if err == nil || errors.Is(err, os.ErrNotExist) || runtime.GOOS != "windows" {
+		return err
+	}
+	for range 15 {
+		time.Sleep(15 * time.Millisecond)
+		err = os.Remove(path)
+		if err == nil || errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+	}
+	return err
 }
 
 // Auth returns Core's runtime capability registry for issuing/revoking scoped tokens.
