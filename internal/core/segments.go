@@ -65,28 +65,30 @@ func (e *Engine) getOrCreateSlot(segmentID string) *segmentSlot {
 }
 
 func (e *Engine) getSegmentTurnPhase(segmentID string) model.TurnPhase {
+	segID := strings.TrimSpace(segmentID)
 	e.slotsMu.RLock()
-	slot, ok := e.slots[strings.TrimSpace(segmentID)]
+	slot, ok := e.slots[segID]
 	e.slotsMu.RUnlock()
-	if !ok {
-		// Fall back to main foreground engine turn phase if this segment is the active main segment.
-		if e.currentSegmentID() == strings.TrimSpace(segmentID) {
-			e.turnMu.RLock()
-			phase := e.turnPhase
-			e.turnMu.RUnlock()
-			if phase != "" {
-				return phase
-			}
+	if ok && slot != nil {
+		slot.stateMu.RLock()
+		inFlight := slot.inFlight
+		phase := slot.turnPhase
+		slot.stateMu.RUnlock()
+		if inFlight && phase != "" && phase != model.TurnPhaseIdle {
+			return phase
 		}
-		return model.TurnPhaseIdle
 	}
-	slot.stateMu.RLock()
-	phase := slot.turnPhase
-	slot.stateMu.RUnlock()
-	if phase == "" {
-		return model.TurnPhaseIdle
+	// Fall back to main foreground engine turn phase (updated by deliverTurn)
+	// whenever no slot turn is in flight on this segment and it is the active main segment.
+	if segID != "" && e.currentSegmentID() == segID {
+		e.turnMu.RLock()
+		phase := e.turnPhase
+		e.turnMu.RUnlock()
+		if phase != "" {
+			return phase
+		}
 	}
-	return phase
+	return model.TurnPhaseIdle
 }
 
 // cancelSegmentSlotTurn cancels any in-flight ACP prompt on segmentID without
