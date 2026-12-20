@@ -90,6 +90,7 @@ type deepViewCardState struct {
 	selectedRows     map[string]int
 	selectedRowRefs  map[string]DeepViewRowRef
 	copiedUntil      time.Time
+	refreshState     *DeepViewRefreshState
 }
 
 func newDeepViewStore() *deepViewStore {
