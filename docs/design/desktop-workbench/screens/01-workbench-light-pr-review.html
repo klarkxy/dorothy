@@ -4,8 +4,7 @@
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <title>桃乐丝 Dorothy — Option E 可折叠分类应用目录树</title>
-  <script src="https://cdn.tailwindcss.com?plugins=forms,container-queries"></script>
-  <script id="tailwind-config" src="../../tailwind.config.js"></script>
+  <link rel="stylesheet" href="../workbench.css">
   <link href="https://fonts.googleapis.com/css2?family=Crimson+Pro:wght@600&display=swap" rel="stylesheet">
   <link href="https://fonts.googleapis.com/css2?family=Noto+Sans+SC:wght@400;500;600&display=swap" rel="stylesheet">
   <link href="https://fonts.googleapis.com/css2?family=Source+Code+Pro&display=swap" rel="stylesheet">
@@ -401,6 +400,9 @@
             </button>
             <button type="button" aria-label="固定到常用" title="固定到常用" class="inline-flex items-center justify-center w-7 h-7 rounded text-light-primary bg-light-soft-accent">
               <span class="material-symbols-outlined text-[16px]">push_pin</span>
+            </button>
+            <button type="button" aria-label="关闭当前视图" title="关闭当前视图（含未保存草稿时先确认）" class="inline-flex items-center justify-center w-7 h-7 rounded text-light-on-surface-muted hover:bg-light-surface-alt hover:text-light-on-surface focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-light-primary">
+              <span class="material-symbols-outlined text-[16px]" aria-hidden="true">tab_close</span>
             </button>
 
             <!-- Subtle Hairline Separating App Controls from Native OS Window Chrome -->

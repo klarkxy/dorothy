@@ -138,9 +138,12 @@ typography:
 ## Layout & Spacing
 
 Desktop-first `1440x900` native client frame organized as a **3-Zone Collapsible App Directory Architecture** sharing a continuous **48px (`h-12`) horizontal header baseline**:
-- **Main Conversation Shell (`420px`–`460px` left column)**: Single continuous `main` conversation with Dorothy (`assets/dot-avatar.svg`, `桃乐丝`, inline Life Loop status dot—keeping the 48px header airy without repeating the bottom composer's CLI/model selector or a redundant `main` badge), urgent notification bell (`notifications`), workbench collapse toggle (`收起工作台`), date-divided conversation turns, live-synced summary cards (`定位到 L42-L58` / `已在右侧展开`), an **inset rounded background-forked-task card** (`surface-alt` with `line` border, aligned with the composer below, with single `插话引导` action), and a clean composer with docked selection-reference chips (`chip-input`), single-line model chip, and merged `attach_file` + `folder_open` actions.
-- **Collapsible Categorized App Directory (`236px` middle shelf)**: Collapsible (`< 收起`) directory scaling cleanly to 30+ Apps with a 32px search field (`筛选应用... ⌘K`), sleek segmented workspace scope (`本工作区 (9)` | `全部 (32)`), razor-aligned 16px leading indicator slots across every group, quiet text-link `回收非活跃`, hover-only `×` on non-active open rows (keeping `草稿` badges clean), zero-overhead dormant shortcuts (`已固定 · 休眠`), System/MCP/Sandbox categories, and an anchored bottom utility footer (`+ 接入网页 / MCP` and `设置`).
-- **Active App Container (`1fr` right zone) & Native Window Chrome**: Displays the active App (`系统 App · 可信`, `MCP App · <Server>`, or `外部沙箱`) with App-level controls (`刷新`, `固定`—keeping view closing inside the directory row `×` to avoid duplicate `×` buttons) cleanly separated by a vertical hairline from the far top-right OS window controls (`—`, `□`, `×` close-to-tray). Bidirectional anchors pair a continuous rose left accent bar spanning selected diff lines (`L42–L58`) and `已引用 L42-L58` badge with the composer reference chip and primary CTA (`在对话中讨论选区`).
+- **Main Conversation Shell (`420px`–`460px` left column)**: Single continuous `main` conversation with Dorothy ([dot-avatar.svg](../../../internal/ui/icons/dot-avatar.svg), `桃乐丝`, inline Life Loop status dot—keeping the 48px header airy without repeating the bottom composer's CLI/model selector or a redundant `main` badge), urgent notification bell (`notifications`), workbench collapse toggle (`收起工作台`), date-divided conversation turns, live-synced summary cards (`定位到 L42-L58` / `已在右侧展开`—shown only when verified against the active panel, object identity, `NavEpoch`, and selection snapshot, never from `ActiveAppID` alone), an **inset rounded background-forked-task card** (`surface-alt` with `line` border, aligned with the composer below, with single `插话引导` action), and a clean composer with docked selection-reference chips (`chip-input`), single-line model chip, and merged `attach_file` + `folder_open` actions.
+- **Collapsible Categorized App Directory (`236px` middle shelf)**: Collapsible (`< 收起`) directory scaling cleanly to 30+ Apps with a 32px search field (`筛选应用... ⌘K`), sleek segmented workspace scope (`本工作区 (9)` | `全部 (32)`), razor-aligned 16px leading indicator slots across every group, quiet text-link `回收非活跃` (closes only inactive views without unsaved local drafts; automatically preserves the active view and any view holding `LocalDraft`), hover/active-only row quick-close `×` on `已打开` rows (keeping `草稿` badges clean and triggering unsaved-draft confirmation when `LocalDraft` is non-empty), zero-overhead dormant shortcuts (`已固定 · 休眠`), System/MCP/Sandbox categories, and an anchored bottom utility footer (`+ 接入网页 / MCP` and `设置`).
+- **Active App Container (`1fr` right zone) & Native Window Chrome**: Displays the active App (`系统 App · 可信`, `MCP App · <Server>`, or `外部沙箱`) with App-level controls (**`刷新`**, **`固定`**, and **`关闭当前视图`** using the distinct `tab_close` icon so it never looks like a duplicate OS `×`) cleanly separated by a `1px` vertical hairline from the far top-right OS window controls (`—`, `□`, `×` close-to-tray).
+  - **Unified View-Close Contract (Expanded 3-Pane & Collapsed Focus Mode)**: The App toolbar **`关闭当前视图`** (`tab_close`) button is **always present in both expanded 3-pane mode and collapsed focus mode** (where the 236px directory is hidden); the directory `已打开` row `×` acts solely as a secondary quick-close shortcut when the directory is expanded. Both entry points close **only the targeted App view** (never the OS window); closing the last open App view returns the workbench cleanly to the `460×780` single-column mini butler frame.
+  - **Unsaved-Draft Protection (`LocalDraft`)**: Closing a view that holds an unsaved local draft (`LocalDraft != ""`, e.g., `草稿未存` in [03-focus-mode-external-sandbox.html](screens/03-focus-mode-external-sandbox.html)) via either the App toolbar `关闭当前视图` or the directory row `×` **must never silently discard the draft**. It prompts with an explicit, view-scoped confirmation offering: **「继续编辑」** (default safe focus), **「保留草稿缓存并关闭视图」** (when local draft caching is supported), or **「放弃未保存草稿并关闭」** (explicit `danger`-styled destructive choice). Bulk `回收非活跃` skips draft-bearing views automatically without prompting or discarding.
+  - **Bidirectional Anchors**: Pair a continuous rose left accent bar spanning selected diff lines (`L42–L58`) and `已引用 L42-L58` badge with the composer reference chip and primary CTA (`在对话中讨论选区`).
 
 Spacing follows a strict `4px` base grid (`4px`, `8px`, `12px`, `16px`, `20px`, `24px`, `32px`).
 
@@ -194,14 +197,29 @@ motion:
 - **Copy**: Simplified Chinese throughout UI labels, status indicators, and conversation stream; technical identifiers (`task-102`, `internal/core/segments.go:L42-L58`, `go test ./internal/core/...`) remain in monospace.
 - **Action Grammar**: Concise verb phrases (`知道了`, `10 分钟后再提醒`, `查看差异`, `在右侧打开`, `插话引导`, `切入任务分叉段接管`).
 
-## Components
+## Accessibility & Keyboard Interaction
 
-Component implementations live as individual HTML sticker sheet files in
-`components/`. Each file contains the canonical, styled HTML components with
-`<!-- COMPONENT: name -->` comment markers. Read each file before use.
+- **Native Focusable Switches (`uiSwitchPill`)**: Every toggle switch MUST be implemented with a native keyboard-focusable control (`<button type="button" role="switch" aria-checked="true|false">` or `<input type="checkbox" role="switch">`), never a non-focusable `<span>` or `<div>`.
+- **Programmatic Labels**: Every switch MUST bind a programmatic accessible name to its visible context—either via `<label for="...">` plus `aria-labelledby` combining the row subject (e.g., model ID) and action text (`允许使用` / `允许自主调用`), or via an explicit `aria-label` when rendered without adjacent text (as in [06-system-reflex-reminders.html](screens/06-system-reflex-reminders.html)). Decorative thumb elements inside the switch MUST carry `aria-hidden="true"`.
+- **Keyboard Operation & Visible Focus**:
+  - `Tab` / `Shift+Tab` traverses all interactive buttons, switches, and toolbar controls in DOM order with a visible `2px` primary focus ring (`focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-light-primary` / `dark-primary` with `1px` offset).
+  - `Space` and `Enter` toggle focused `role="switch"` controls immediately, updating `aria-checked` and persisting the change with the same live-effect feedback as pointer clicks.
+  - `⌘K` / `Ctrl+K` focuses the App Directory search field (auto-expanding the directory when in focus mode); `Esc` closes transient confirmation dialogs or clears search focus without discarding `LocalDraft`.
 
-- **Badge** → `@components/badge.html` — `badge-numeric`, `badge-dot`
-- **Button** → `@components/button.html` — `button-primary`, `button-icon`, `button-with-icon`
-- **Card** → `@components/card.html` — `card-elevated`, `card-action`, `card-interactive`, `card-interactive-2`
-- **Chip** → `@components/chip.html` — `chip-action`, `chip-input`, `chip-with-icon`
-- **Tabs** → `@components/tabs.html` — `tabs-horizontal`, `tabs-with-icon`
+## Components & Committed Assets
+
+Canonical styles, assets, and HTML component patterns are committed directly in this repository (there is no separate `components/` directory):
+
+- **Shared Styles & Theme Config**
+  - [tailwind.config.js](tailwind.config.js) — Version-pinned Tailwind CSS v3 theme tokens mirrored from this spec
+  - [workbench.css](workbench.css) — Precompiled self-contained stylesheet loaded by all 8 `screens/*.html` for offline/direct preview
+- **Shared Brand Assets**
+  - [dot-avatar.svg](../../../internal/ui/icons/dot-avatar.svg) — Shared Dorothy avatar SVG reused by `internal/ui/` and all 8 `screens/*.html`
+  - [dot-arrival.jpg](../../mascot/dot-arrival.jpg) — Dorothy mascot illustration
+- **Canonical HTML Component Patterns** (tagged with `data-component-id` in committed `screens/*.html`)
+  - **Badge** (`badge-numeric`, `badge-dot`, `badge-success`, `badge-dot-warning`) → [01-workbench-light-pr-review.html](screens/01-workbench-light-pr-review.html), [08-offline-lifeloop-recovery.html](screens/08-offline-lifeloop-recovery.html)
+  - **Button** (`button-primary`, `button-secondary`, `button-icon`, `button-with-icon`) → [01-workbench-light-pr-review.html](screens/01-workbench-light-pr-review.html), [03-focus-mode-external-sandbox.html](screens/03-focus-mode-external-sandbox.html)
+  - **Card** (`card-action`, summary & non-destructive suggestion cards) → [01-workbench-light-pr-review.html](screens/01-workbench-light-pr-review.html), [03-focus-mode-external-sandbox.html](screens/03-focus-mode-external-sandbox.html), [06-system-reflex-reminders.html](screens/06-system-reflex-reminders.html)
+  - **Chip** (`chip-action`, `chip-input`, `chip-with-icon`, `chip-warning`) → [01-workbench-light-pr-review.html](screens/01-workbench-light-pr-review.html), [02-workbench-dark-task-board.html](screens/02-workbench-dark-task-board.html), [08-offline-lifeloop-recovery.html](screens/08-offline-lifeloop-recovery.html)
+  - **Segmented Tabs** (3-tab / 4-tab switchers) → [05-system-memory-agreements.html](screens/05-system-memory-agreements.html), [06-system-reflex-reminders.html](screens/06-system-reflex-reminders.html), [07-system-settings-models.html](screens/07-system-settings-models.html)
+  - **Switch (`uiSwitchPill`)** (native focusable `<button type="button" role="switch">`) → [06-system-reflex-reminders.html](screens/06-system-reflex-reminders.html), [07-system-settings-models.html](screens/07-system-settings-models.html)
