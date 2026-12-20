@@ -56,6 +56,7 @@ func Run(bridge CoreBridge, opts RunOptions) error {
 
 	st := NewState(bridge)
 	registerMyGoSystemAppRPC(st)
+	registerMyGoKanbanRPC(st)
 	var quitting atomic.Bool
 	var trayActive atomic.Bool
 
@@ -368,4 +369,35 @@ func generateTrayIconPNG() []byte {
 	var buf bytes.Buffer
 	_ = png.Encode(&buf, img)
 	return buf.Bytes()
+}
+
+var (
+	kanbanRPCBindOnce sync.Once
+	kanbanRPCMu       sync.RWMutex
+	kanbanRPCState    *State
+)
+
+type myGoKanbanRPC struct{}
+
+func (myGoKanbanRPC) Dispatch(ctx context.Context, rawJSON string) (string, error) {
+	kanbanRPCMu.RLock()
+	st := kanbanRPCState
+	kanbanRPCMu.RUnlock()
+	if st == nil {
+		return "", ErrKanbanViewNotOpen
+	}
+	kb := st.Kanban()
+	if kb == nil {
+		return "", ErrKanbanViewNotOpen
+	}
+	return kb.HandleNativeWebViewMessage(ctx, rawJSON, mygo.CallerPage(ctx))
+}
+
+func registerMyGoKanbanRPC(st *State) {
+	kanbanRPCMu.Lock()
+	kanbanRPCState = st
+	kanbanRPCMu.Unlock()
+	kanbanRPCBindOnce.Do(func() {
+		mygo.BindAs("dorothyKanban", myGoKanbanRPC{})
+	})
 }
