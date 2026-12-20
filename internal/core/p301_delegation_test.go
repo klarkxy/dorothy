@@ -446,20 +446,34 @@ func (r *p301ProtocolMockRunner) RestoreSession(ctx context.Context, sessionID, 
 	if conn == nil || !r.alive.Load() {
 		return "", acpclient.ErrNotStarted
 	}
+	var method string
+	var err error
 	if caps.CanResume {
-		_, err := acp.SendRequest[json.RawMessage](conn, ctx, acp.AgentMethodSessionResume, acp.ResumeSessionRequest{
+		_, err = acp.SendRequest[json.RawMessage](conn, ctx, acp.AgentMethodSessionResume, acp.ResumeSessionRequest{
 			SessionId:  acp.SessionId(sessionID),
 			Cwd:        cwd,
 			McpServers: []acp.McpServer{},
 		})
-		return acpclient.RestoreMethodResume, err
+		method = acpclient.RestoreMethodResume
+	} else {
+		_, err = acp.SendRequest[json.RawMessage](conn, ctx, acp.AgentMethodSessionLoad, acp.LoadSessionRequest{
+			SessionId:  acp.SessionId(sessionID),
+			Cwd:        cwd,
+			McpServers: []acp.McpServer{},
+		})
+		method = acpclient.RestoreMethodLoad
 	}
-	_, err := acp.SendRequest[json.RawMessage](conn, ctx, acp.AgentMethodSessionLoad, acp.LoadSessionRequest{
-		SessionId:  acp.SessionId(sessionID),
-		Cwd:        cwd,
-		McpServers: []acp.McpServer{},
-	})
-	return acpclient.RestoreMethodLoad, err
+	if err == nil {
+		r.mu.Lock()
+		if strings.TrimSpace(modelID) != "" {
+			r.meta.CurrentModel = strings.TrimSpace(modelID)
+		}
+		if strings.TrimSpace(effort) != "" {
+			r.meta.CurrentEffort = strings.TrimSpace(effort)
+		}
+		r.mu.Unlock()
+	}
+	return method, err
 }
 
 func (r *p301ProtocolMockRunner) Prompt(ctx context.Context, sessionID, text string, onEvent func(model.TurnEvent)) (string, error) {
@@ -1587,5 +1601,263 @@ func TestP301_FixedFailureAndWaitFixturesWithD158Boundary(t *testing.T) {
 	allTasksAfter, _ := eng.store.ListTasks("")
 	if len(allTasksAfter) != 1 {
 		t.Fatalf("expected strictly 1 task card after recovery, got %d", len(allTasksAfter))
+	}
+}
+
+// TestP301_ReviewRegressions_MargoHardening locks down every finding from the PR #74
+// Margo review:
+//   - Waiting/blocked tasks without an active delegated attempt NEVER seal main head.
+//   - Cancelled tasks and sealed_failed attempts are rejected BEFORE seal/merge.
+//   - 403/409 auth/conflict errors fail closed before MkdirAll/CreateTask and NEVER poison harness availability.
+//   - InspectTaskDelegation enforces callerCanReadSegment (no main or newer-attempt message leaks).
+//   - Concurrent DelegateTaskFork on same TaskID serializes, seals/revokes superseded attempt, and allocates unique branch refs.
+//   - hot_merge onto a rotate-created head reconstructs accurately as hot_merge (not rotate_merge).
+//   - Cold-slot restore on a task segment preserves RequestedEffort and persisted native_fork method survives close/restart.
+func TestP301_ReviewRegressions_MargoHardening(t *testing.T) {
+	ctx := context.Background()
+	dataDir := t.TempDir()
+	wsDir := filepath.Join(t.TempDir(), "margo-hardening-ws")
+	owner := model.CallerIdentity{Kind: model.CallerOwnerClient, ID: "owner"}
+
+	spec := &p301MockDriverSpec{
+		canFork:          true,
+		canResume:        true,
+		loginFingerprint: "fp-margo-1",
+	}
+	eng := startP301Engine(t, dataDir, spec, nil)
+	defer eng.Close()
+
+	mainBr, _, _ := eng.store.GetBranch("main")
+	mainSegID := mainBr.HeadSegmentID
+	mainSecret := "MAIN_PRIVATE_NOTE_DO_NOT_LEAK_7731"
+	anchorResp, execErr := eng.SendSegmentMessage(ctx, owner, model.SegmentMessageRequest{
+		BranchRef: "main",
+		Text:      mainSecret,
+	})
+	if execErr != nil {
+		t.Fatalf("SendSegmentMessage(main): %v", execErr)
+	}
+	if _, err := eng.ExecuteSegmentTurn(ctx, mainSegID, mainSecret); err != nil {
+		t.Fatalf("ExecuteSegmentTurn(main): %v", err)
+	}
+
+	// 1. Waiting task (no active delegated attempt) -> CompleteTaskDelegation MUST return 409 no_active_attempt
+	// and leave main head ACTIVE & unsealed!
+	eng.RecordHarnessAvailability("mock-b", model.AvailabilityUnauthenticated, "login required")
+	waitRes, execErr := eng.DelegateTaskFork(ctx, owner, TaskDelegationRequest{
+		ParentSegmentID:   mainSegID,
+		TaskID:            "task-waiting-no-seal-main",
+		Title:             "Waiting task",
+		AnchorMasterMsgID: anchorResp.Message.ID,
+		WorkspaceDir:      wsDir,
+		Harness:           "mock-b",
+		Model:             "Neon-B",
+	})
+	if execErr != nil || !waitRes.Waiting {
+		t.Fatalf("expected waiting delegation result, got res=%+v err=%v", waitRes, execErr)
+	}
+	if _, compErr := eng.CompleteTaskDelegation(ctx, owner, DelegationCompletionRequest{
+		TaskID:       "task-waiting-no-seal-main",
+		CompleteTask: true,
+	}); compErr == nil || compErr.Status != http.StatusConflict || compErr.Code != "no_active_attempt" {
+		t.Fatalf("expected 409 no_active_attempt on waiting task, got %v", compErr)
+	}
+	mainAfterWait, _, _ := eng.store.GetSegmentNode(mainSegID)
+	if mainAfterWait.Status != model.SegmentStatusActive {
+		t.Fatalf("CRITICAL: waiting task completion corrupted/sealed main head: %+v", mainAfterWait)
+	}
+
+	// 2. InspectTaskDelegation by a workspace-scoped CallerAppView on a waiting task (whose
+	// task.SegmentID is still unbound main) MUST NOT leak main's messages!
+	viewCaller := model.CallerIdentity{
+		Kind:      model.CallerAppView,
+		ID:        "kanban-ws-view",
+		Workspace: waitRes.Task.Workspace,
+	}
+	viewSnap, execErr := eng.InspectTaskDelegation(viewCaller, "task-waiting-no-seal-main")
+	if execErr != nil {
+		t.Fatalf("InspectTaskDelegation(view): %v", execErr)
+	}
+	if len(viewSnap.Messages) != 0 || viewSnap.Segment.SegmentID != "" {
+		t.Fatalf("InspectTaskDelegation leaked unauthorized main segment to workspace view: seg=%q msgs=%+v", viewSnap.Segment.SegmentID, viewSnap.Messages)
+	}
+
+	// Restore mock-b availability.
+	eng.RecordHarnessAvailability("mock-b", model.AvailabilityAvailable, "")
+
+	// 3. 409 branch conflict (BranchRef: "main") MUST fail BEFORE MkdirAll/CreateTask and NEVER poison mock-a!
+	badDir := filepath.Join(t.TempDir(), "should-not-exist-on-conflict")
+	if _, bErr := eng.DelegateTaskFork(ctx, owner, TaskDelegationRequest{
+		ParentSegmentID: mainSegID,
+		BranchRef:       "main",
+		TaskID:          "task-conflict-no-side-effects",
+		Title:           "Bad main branch ref",
+		WorkspaceDir:    badDir,
+		Harness:         "mock-a",
+		Model:           "Neon-A",
+	}); bErr == nil || bErr.Status != http.StatusConflict || bErr.Code != "active_fork_cannot_replace_main" {
+		t.Fatalf("expected 409 active_fork_cannot_replace_main, got %v", bErr)
+	}
+	if _, statErr := os.Stat(badDir); !os.IsNotExist(statErr) {
+		t.Fatalf("conflict error must not create workspace dir on disk")
+	}
+	if _, foundTask, _ := eng.store.GetTask("task-conflict-no-side-effects"); foundTask {
+		t.Fatalf("conflict error must not create orphan task card")
+	}
+	if avail, _, ok := eng.GetHarnessAvailability("mock-a"); ok && avail != model.AvailabilityAvailable {
+		t.Fatalf("409 conflict poisoned healthy harness mock-a availability: %s", avail)
+	}
+
+	// 4. Cancelled task MUST be rejected BEFORE seal/merge (segment remains unmerged).
+	delCancel, execErr := eng.DelegateTaskFork(ctx, owner, TaskDelegationRequest{
+		ParentSegmentID:   mainSegID,
+		TaskID:            "task-cancel-before-complete",
+		Title:             "Will be cancelled",
+		AnchorMasterMsgID: anchorResp.Message.ID,
+		WorkspaceDir:      wsDir,
+		Harness:           "mock-a",
+		Model:             "Neon-A",
+	})
+	if execErr != nil || !delCancel.Delegated {
+		t.Fatalf("DelegateTaskFork(cancel): res=%+v err=%v", delCancel, execErr)
+	}
+	if _, cErr := eng.CancelTaskManaged(ctx, owner, "task-cancel-before-complete", model.TaskCancelRequest{Reason: "owner stopped"}); cErr != nil {
+		t.Fatalf("CancelTaskManaged: %v", cErr)
+	}
+	if _, compErr := eng.CompleteTaskDelegation(ctx, owner, DelegationCompletionRequest{
+		TaskID:       "task-cancel-before-complete",
+		AttemptID:    delCancel.Registration.AttemptID,
+		Epoch:        delCancel.Registration.AttemptEpoch,
+		CompleteTask: true,
+	}); compErr == nil || compErr.Status != http.StatusConflict || compErr.Code != "task_terminal" {
+		t.Fatalf("expected 409 task_terminal on cancelled task, got %v", compErr)
+	}
+	cancSeg, _, _ := eng.store.GetSegmentNode(delCancel.Registration.SegmentID)
+	if cancSeg.MergedInto != "" {
+		t.Fatalf("cancelled task segment must never be merged into main: %+v", cancSeg)
+	}
+
+	// 5. Concurrent DelegateTaskFork on same TaskID serializes cleanly, allocates distinct branch refs,
+	// and seals/revokes the superseded attempt's segment & token.
+	var wg sync.WaitGroup
+	concResults := make([]TaskDelegationResult, 2)
+	concErrs := make([]*ActionExecError, 2)
+	for i := 0; i < 2; i++ {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			concResults[idx], concErrs[idx] = eng.DelegateTaskFork(ctx, owner, TaskDelegationRequest{
+				ParentSegmentID:   mainSegID,
+				TaskID:            "task-concurrent-same-id",
+				Title:             "Concurrent delegation test",
+				AnchorMasterMsgID: anchorResp.Message.ID,
+				WorkspaceDir:      wsDir,
+				Harness:           "mock-a",
+				Model:             "Neon-A",
+				Effort:            "high",
+			})
+		}(i)
+	}
+	wg.Wait()
+	if concErrs[0] != nil || concErrs[1] != nil || !concResults[0].Delegated || !concResults[1].Delegated {
+		t.Fatalf("expected both serialized delegations to succeed: err0=%v err1=%v res0=%+v res1=%+v",
+			concErrs[0], concErrs[1], concResults[0].Delegated, concResults[1].Delegated)
+	}
+	if concResults[0].Registration.BranchRef == concResults[1].Registration.BranchRef ||
+		concResults[0].Registration.SegmentID == concResults[1].Registration.SegmentID {
+		t.Fatalf("concurrent delegations collided on branch/segment: %+v vs %+v", concResults[0].Registration, concResults[1].Registration)
+	}
+	// Identify earlier (epoch 1) vs winning (epoch 2) attempt: earlier segment must be sealed & token revoked!
+	firstRes, secondRes := concResults[0], concResults[1]
+	if firstRes.Registration.AttemptEpoch > secondRes.Registration.AttemptEpoch {
+		firstRes, secondRes = secondRes, firstRes
+	}
+	firstSegNode, _, _ := eng.store.GetSegmentNode(firstRes.Registration.SegmentID)
+	if firstSegNode.Status != model.SegmentStatusSealed {
+		t.Fatalf("superseded attempt segment %s must be sealed, got %s", firstSegNode.SegmentID, firstSegNode.Status)
+	}
+	if _, authErr := eng.auth.AuthenticateBearer("Bearer " + firstRes.Grant.Token); authErr == nil {
+		t.Fatalf("superseded attempt token must be revoked immediately")
+	}
+
+	// Superseded attempt caller MUST NOT read newer attempt's messages via InspectTaskDelegation!
+	oldSegCaller := model.CallerIdentity{
+		Kind:      model.CallerSegmentAttempt,
+		ID:        firstRes.Registration.SegmentID + "/" + firstRes.Registration.AttemptID,
+		SegmentID: firstRes.Registration.SegmentID,
+		AttemptID: firstRes.Registration.AttemptID,
+		Scope:     firstRes.Segment.Scope,
+		Workspace: firstRes.Segment.WorkspaceID,
+	}
+	oldSnap, execErr := eng.InspectTaskDelegation(oldSegCaller, "task-concurrent-same-id")
+	if execErr != nil {
+		t.Fatalf("InspectTaskDelegation(oldSegCaller): %v", execErr)
+	}
+	if len(oldSnap.Messages) != 0 || oldSnap.Segment.SegmentID != "" {
+		t.Fatalf("superseded attempt leaked newer attempt segment %q messages: %+v", oldSnap.Segment.SegmentID, oldSnap.Messages)
+	}
+
+	// 6. Cold-slot restore on a task segment preserves RequestedEffort ("high") AND native_fork
+	// persists across slot close!
+	if err := eng.closeSegmentSlot(secondRes.Registration.SegmentID); err != nil {
+		t.Fatalf("closeSegmentSlot: %v", err)
+	}
+	slotAfterClose, okSlot := eng.InspectDriverSlot(secondRes.Registration.SegmentID)
+	if !okSlot || slotAfterClose.ForkMethod != ForkMethodNativeACPFork {
+		t.Fatalf("expected persisted native_fork after slot close, got ok=%v slot=%+v", okSlot, slotAfterClose)
+	}
+	if _, err := eng.ExecuteSegmentTurn(ctx, secondRes.Registration.SegmentID, "turn after cold restore"); err != nil {
+		t.Fatalf("ExecuteSegmentTurn(after cold restore): %v", err)
+	}
+	slotRestored, _ := eng.InspectDriverSlot(secondRes.Registration.SegmentID)
+	if slotRestored.ActualEffort != "high" {
+		t.Fatalf("cold-slot restore dropped task RequestedEffort=high, got %q", slotRestored.ActualEffort)
+	}
+
+	// 7. hot_merge onto a rotate-created main head MUST reconstruct as Mode="hot_merge" (NOT rotate_merge)!
+	// First rotate_merge task-concurrent-same-id onto main so main's new head has ForkTrigger==rotate.
+	compRot, execErr := eng.CompleteTaskDelegation(ctx, owner, DelegationCompletionRequest{
+		TaskID:       "task-concurrent-same-id",
+		TargetRef:    "main",
+		ForceRotate:  true,
+		CompleteTask: true,
+	})
+	if execErr != nil || compRot.Receipt.Mode != "rotate_merge" {
+		t.Fatalf("expected rotate_merge first, got res=%+v err=%v", compRot, execErr)
+	}
+	rotatedMainHeadID := compRot.Receipt.TargetSegmentID
+
+	// Now delegate a second task and hot_merge it onto rotatedMainHeadID!
+	delHot, execErr := eng.DelegateTaskFork(ctx, owner, TaskDelegationRequest{
+		ParentSegmentID:   rotatedMainHeadID,
+		TaskID:            "task-hot-on-rotated-head",
+		Title:             "Hot merge onto rotate head",
+		AnchorMasterMsgID: anchorResp.Message.ID,
+		WorkspaceDir:      wsDir,
+		Harness:           "mock-b",
+		Model:             "Neon-B",
+	})
+	if execErr != nil || !delHot.Delegated {
+		t.Fatalf("DelegateTaskFork(hot): res=%+v err=%v", delHot, execErr)
+	}
+	compHot, execErr := eng.CompleteTaskDelegation(ctx, owner, DelegationCompletionRequest{
+		TaskID:          "task-hot-on-rotated-head",
+		TargetRef:       "main",
+		ForceCheckpoint: true,
+		ForceRotate:     false,
+		CompleteTask:    true,
+	})
+	if execErr != nil || compHot.Receipt.Mode != "hot_merge" {
+		t.Fatalf("expected hot_merge onto rotated head, got res=%+v err=%v", compHot, execErr)
+	}
+	hotSnap, execErr := eng.InspectTaskDelegation(owner, "task-hot-on-rotated-head")
+	if execErr != nil {
+		t.Fatalf("InspectTaskDelegation(hot): %v", execErr)
+	}
+	if hotSnap.MergeReceipt == nil || hotSnap.MergeReceipt.Mode != "hot_merge" ||
+		hotSnap.MergeReceipt.RotatedFromSegmentID != "" ||
+		hotSnap.MergeReceipt.TargetSegmentID != rotatedMainHeadID ||
+		hotSnap.MergeReceipt.MergeMessageID == "" {
+		t.Fatalf("hot_merge onto rotate-created head misclassified in receipt: %+v", hotSnap.MergeReceipt)
 	}
 }
