@@ -296,6 +296,9 @@ func (e *Engine) ExecuteSegmentTurn(ctx context.Context, segmentID, prompt strin
 	if node.Model != "" {
 		harnessCfg.Model = node.Model
 	}
+	if node.Role == model.SegmentRoleTask && strings.TrimSpace(node.RequestedEffort) != "" {
+		harnessCfg.Effort = strings.TrimSpace(node.RequestedEffort)
+	}
 
 	// P2-08 (V2-58, V2-59): Re-check live model policy BEFORE starting or reusing ACP client.
 	turnPurpose := segmentTurnPurpose(node)

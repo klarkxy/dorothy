@@ -771,13 +771,17 @@ func TestP301_EndToEndLocalACPForkDelegationSameModelAndCrossModel(t *testing.T)
 				t.Fatalf("expected %d session/fork wire RPC(s), got %d", tc.wantForkRPCs, got)
 			}
 
-			// Verify 5 separate authoritative registrations and distinct ACP session ID.
+			// Verify 5 separate authoritative registrations, identical AttemptID across all surfaces, and distinct ACP session ID.
 			reg := delRes.Registration
 			if reg.TaskID != "task-p301" || reg.AttemptID == "" || reg.AttemptEpoch != 1 ||
 				reg.BranchRef == "" || reg.SegmentID == "" || reg.SegmentID == mainSegID ||
 				reg.DriverSlot.SlotID != "slot:"+reg.SegmentID || !reg.DriverSlot.Alive ||
 				reg.DriverSlot.ACPSessionID == "" || reg.DriverSlot.ACPSessionID == parentSessID {
 				t.Fatalf("incomplete or colliding 5-entity registration: %+v (parentSess=%q)", reg, parentSessID)
+			}
+			if reg.DriverSlot.AttemptID != reg.AttemptID || reg.AttemptID != delRes.Grant.AttemptID || reg.AttemptID != delRes.Task.ActiveAttemptID {
+				t.Fatalf("mismatched AttemptID across registration surfaces: reg=%q slot=%q grant=%q task=%q",
+					reg.AttemptID, reg.DriverSlot.AttemptID, delRes.Grant.AttemptID, delRes.Task.ActiveAttemptID)
 			}
 			if reg.DriverSlot.Harness != tc.targetHarness || reg.DriverSlot.ActualModel != tc.targetModel {
 				t.Fatalf("expected driver slot %s/%s, got %s/%s", tc.targetHarness, tc.targetModel, reg.DriverSlot.Harness, reg.DriverSlot.ActualModel)
@@ -936,6 +940,7 @@ func TestP301_ClientDetachAndReconnectContinuity(t *testing.T) {
 		WorkspaceDir:       isoDir,
 		Harness:            "mock-b",
 		Model:              "Neon-B",
+		Effort:             "high",
 	})
 	if execErr != nil {
 		t.Fatalf("DelegateTaskFork: %v", execErr)
@@ -994,8 +999,12 @@ func TestP301_ClientDetachAndReconnectContinuity(t *testing.T) {
 	}
 	wantCanonDir = filepath.Clean(wantCanonDir)
 
-	if !snapLive.CoreRunning || snapLive.ReportedHarness != "mock-b" || snapLive.ReportedModel != "Neon-B" {
-		t.Fatalf("reconnected harness/model mismatch: %+v", snapLive)
+	if !snapLive.CoreRunning || snapLive.ReportedHarness != "mock-b" || snapLive.ReportedModel != "Neon-B" || snapLive.ReportedEffort != "high" {
+		t.Fatalf("reconnected harness/model/effort mismatch: %+v", snapLive)
+	}
+	if snapLive.Registration.AttemptID != delRes.Registration.AttemptID ||
+		snapLive.Registration.DriverSlot.AttemptID != snapLive.Registration.AttemptID {
+		t.Fatalf("reconnected AttemptID mismatch: %+v (want %q)", snapLive.Registration, delRes.Registration.AttemptID)
 	}
 	if !strings.EqualFold(filepath.Clean(snapLive.WorkspaceDir), wantCanonDir) {
 		t.Fatalf("reconnected workspace dir mismatch: got %q, want %q", snapLive.WorkspaceDir, wantCanonDir)
@@ -1061,6 +1070,8 @@ func TestP301_ClientDetachAndReconnectContinuity(t *testing.T) {
 		t.Fatalf("InspectTaskDelegation(after restart): %v", execErr)
 	}
 	if snapAfterRestart.ReportedHarness != "mock-b" || snapAfterRestart.ReportedModel != "Neon-B" ||
+		snapAfterRestart.ReportedEffort != "high" ||
+		snapAfterRestart.Registration.DriverSlot.AttemptID != snapAfterRestart.Registration.AttemptID ||
 		!strings.EqualFold(filepath.Clean(snapAfterRestart.WorkspaceDir), wantCanonDir) ||
 		!snapAfterRestart.HasHandoffBlock || snapAfterRestart.MergeReceipt == nil ||
 		snapAfterRestart.MergeReceipt.Mode != "hot_merge" ||
@@ -1273,6 +1284,33 @@ func TestP301_V301_SameNameProjectsIsolationAndSingleCardInvariant(t *testing.T)
 		t.Fatalf("expected 403 blocking child InspectTaskDelegation on Project B task, got %v", iErr)
 	}
 
+	// V3-01 Check 3c: Restricted AllowFork caller scoped to Project A passing valid WorkspaceID (wsA)
+	// combined with an out-of-scope WorkspaceDir (inside Project B) MUST be rejected with 403
+	// workspace_out_of_scope BEFORE os.MkdirAll runs!
+	branchACaller := model.CallerIdentity{
+		Kind:      model.CallerSegmentAttempt,
+		ID:        forkA.Segment.SegmentID + "/branch-a-att",
+		SegmentID: forkA.Segment.SegmentID,
+		AttemptID: "branch-a-att",
+		Scope:     forkA.Segment.Scope,
+		Workspace: wsA.ID,
+	}
+	escapeDir := filepath.Join(dirB, "escape-subdir-must-not-exist")
+	if _, escErr := eng.DelegateTaskFork(ctx, branchACaller, TaskDelegationRequest{
+		ParentSegmentID: forkA.Segment.SegmentID,
+		TaskID:          "task-escape-wsdir",
+		Title:           "WorkspaceDir escape attempt",
+		WorkspaceID:     wsA.ID,
+		WorkspaceDir:    escapeDir,
+		Harness:         "mock-a",
+		Model:           "Neon-A",
+	}); escErr == nil || escErr.Status != http.StatusForbidden || escErr.Code != "workspace_out_of_scope" {
+		t.Fatalf("expected 403 workspace_out_of_scope for valid WorkspaceID + out-of-scope WorkspaceDir, got %v", escErr)
+	}
+	if _, statErr := os.Stat(escapeDir); !os.IsNotExist(statErr) {
+		t.Fatalf("out-of-scope WorkspaceDir must NOT be created on disk before workspace root check")
+	}
+
 	// V3-01 Check 4: Delegated segment CAN read its own segment and Project A ancestor, and CAN write its sealed handoff via doro!
 	if st, body := p301HTTPRequest(t, ipc.Addr, childToken, http.MethodGet, "/v1/history/segment/"+forkA.Segment.SegmentID, nil); st != http.StatusOK {
 		t.Fatalf("expected child to read its own Project A ancestor (%d): %s", st, body)
@@ -1323,6 +1361,33 @@ func TestP301_V301_SameNameProjectsIsolationAndSingleCardInvariant(t *testing.T)
 	if del2.Registration.AttemptEpoch != 2 || del2.Registration.SegmentID == childSegID {
 		t.Fatalf("expected second attempt on new segment with epoch 2, got %+v", del2.Registration)
 	}
+	if del2.Registration.DriverSlot.AttemptID != del2.Registration.AttemptID ||
+		del2.Registration.AttemptID != del2.Grant.AttemptID ||
+		del2.Registration.AttemptID == del1.Registration.AttemptID {
+		t.Fatalf("expected unified distinct AttemptID on attempt 2: del1=%+v del2=%+v", del1.Registration, del2.Registration)
+	}
+
+	// Stale completion from attempt 1 (epoch 1) while attempt 2 (epoch 2) is active MUST be fenced with
+	// 409 stale_attempt and recorded as a read-only StaleReceiptRecord!
+	if _, staleErr := eng.CompleteTaskDelegation(ctx, owner, DelegationCompletionRequest{
+		TaskID:       "task-alpha-target",
+		AttemptID:    del1.Registration.AttemptID,
+		Epoch:        del1.Registration.AttemptEpoch,
+		TargetRef:    wsA.DefaultBranch,
+		Summary:      "late attempt 1 completion must be fenced",
+		CompleteTask: true,
+	}); staleErr == nil || staleErr.Status != http.StatusConflict || staleErr.Code != "stale_attempt" {
+		t.Fatalf("expected 409 stale_attempt for late attempt 1 completion, got %v", staleErr)
+	}
+	attRespMid, execErr := eng.GetTaskAttempts("task-alpha-target")
+	if execErr != nil {
+		t.Fatalf("GetTaskAttempts(mid): %v", execErr)
+	}
+	if len(attRespMid.StaleReceipts) != 1 || attRespMid.StaleReceipts[0].Kind != "delegation_complete" ||
+		attRespMid.StaleReceipts[0].AttemptID != del1.Registration.AttemptID || attRespMid.StaleReceipts[0].Epoch != 1 {
+		t.Fatalf("expected 1 stale delegation_complete receipt for attempt 1, got %+v", attRespMid.StaleReceipts)
+	}
+
 	comp2, execErr := eng.CompleteTaskDelegation(ctx, owner, DelegationCompletionRequest{
 		TaskID:          "task-alpha-target",
 		TargetRef:       wsA.DefaultBranch,
