@@ -478,7 +478,7 @@ func (s *State) renderChatStreamWithSync(c *ui.Context, colors palette, mdOpts *
 	if len(s.summaryCards) > 0 {
 		ui.Column(c.Key("chat-stream-wrap")).FillWidth().Grow(1).MinHeight(0).Children(func() {
 			s.renderChatStream(c, colors, mdOpts, enqueue)
-			ui.Column(c.Key("chat-summary-cards")).FillWidth().Padding(0, WorkbenchSpaceLG, WorkbenchSpaceSM, WorkbenchSpaceLG).Gap(WorkbenchSpaceSM).Shrink(0).Children(func() {
+			ui.Scroll(c.Key("chat-summary-cards")).FillWidth().MaxHeight(180).Padding(0, WorkbenchSpaceLG, WorkbenchSpaceSM, WorkbenchSpaceLG).Gap(WorkbenchSpaceSM).Shrink(0).Children(func() {
 				s.renderStreamSummaryCards(c, colors, sb, wideMode, deferAction)
 			})
 		})

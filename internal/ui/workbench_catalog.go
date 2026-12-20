@@ -214,32 +214,28 @@ func (m *SidebarManager) RegisterExternalCatalogApp(desc SideAppDescriptor) erro
 	if originSrc == "" {
 		originSrc = strings.TrimSpace(desc.InitialURL)
 	}
-	normOrigin := ""
-	if originSrc != "" {
-		var ok bool
-		normOrigin, ok = NormalizeOrigin(originSrc)
-		if !ok || strings.HasPrefix(normOrigin, "dorothy-app://") {
-			return fmt.Errorf("%w: invalid external origin %q", ErrViewOriginMismatch, originSrc)
-		}
-	} else if !desc.IsMCPApp {
+	if originSrc == "" {
 		return fmt.Errorf("%w: external origin is required", ErrViewOriginMismatch)
 	}
+	normOrigin, ok := NormalizeOrigin(originSrc)
+	if !ok || strings.HasPrefix(normOrigin, "dorothy-app://") {
+		return fmt.Errorf("%w: invalid external origin %q", ErrViewOriginMismatch, originSrc)
+	}
+
+	isVerifiedMCP := isMCPAppSandboxOrigin(normOrigin)
 
 	sanitized := desc.clone()
 	sanitized.AppID = appID
 	sanitized.Trust = AppTrustExternal
 	sanitized.Origin = normOrigin
+	sanitized.IsMCPApp = isVerifiedMCP
 	sanitized.Title = strings.TrimSpace(desc.Title)
 	if sanitized.Title == "" {
-		if normOrigin != "" {
-			sanitized.Title = normOrigin
-		} else {
-			sanitized.Title = appID
-		}
+		sanitized.Title = normOrigin
 	}
 	sanitized.Subtitle = strings.TrimSpace(desc.Subtitle)
 	if sanitized.Subtitle == "" {
-		if desc.IsMCPApp {
+		if isVerifiedMCP {
 			sanitized.Subtitle = "MCP App"
 		} else {
 			sanitized.Subtitle = "外部沙箱 · 只读观察"

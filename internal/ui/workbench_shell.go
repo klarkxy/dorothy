@@ -1,6 +1,8 @@
 package ui
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"fmt"
 	"strings"
 
@@ -39,7 +41,8 @@ func ResolveWorkbenchLayoutMode(winW float32, hasSidePanel, narrowShowingSide, c
 }
 
 // ComputeWorkbenchColumnWidths computes non-overlapping chat and catalog column
-// widths while keeping the active App panel >= 320px wide.
+// widths while keeping the active App panel >= 260px wide across all >=760px
+// breakpoints (e.g. 262px at 760px, 358px at 920px, and 782px at 1440px).
 func ComputeWorkbenchColumnWidths(winW float32, mode WorkbenchLayoutMode) (chatW, catalogW float32) {
 	switch mode {
 	case LayoutModeExpandedThreePane:
@@ -486,14 +489,18 @@ func (s *State) renderWorkbenchActiveAppPane(
 						if s.sidebar != nil {
 							appID := panel.AppID
 							controls := s.windowControls
-							if narrow && len(sb.OpenTabs) <= 1 {
-								s.restoreChatScrollPending = true
-								s.restoreComposerFocus = true
-							}
 							deferAction(func() {
-								if closed, _ := s.sidebar.RequestCloseApp(appID); closed && controls != nil && controls.Resize != nil {
-									if w, h, ok := s.sidebar.PlanWindowRestore(); ok {
-										controls.Resize(w, h)
+								if closed, _ := s.sidebar.RequestCloseApp(appID); closed {
+									if narrow && len(s.sidebar.Snapshot().OpenTabs) == 0 {
+										s.mu.Lock()
+										s.restoreChatScrollPending = true
+										s.restoreComposerFocus = true
+										s.mu.Unlock()
+									}
+									if controls != nil && controls.Resize != nil {
+										if w, h, ok := s.sidebar.PlanWindowRestore(); ok {
+											controls.Resize(w, h)
+										}
 									}
 								}
 							})
@@ -594,7 +601,7 @@ func (s *State) renderConnectAppPopover(c *ui.Context, colors palette, proj View
 						s.sidebar.mu.Unlock()
 						deferAction(func() {
 							desc := SideAppDescriptor{
-								AppID:      "web-" + sanitizeSlug(rawURL),
+								AppID:      externalWebAppID(rawURL),
 								Title:      rawURL,
 								Trust:      AppTrustExternal,
 								Origin:     rawURL,
@@ -611,6 +618,16 @@ func (s *State) renderConnectAppPopover(c *ui.Context, colors palette, proj View
 				})
 			})
 	})
+}
+
+// externalWebAppID builds a deterministic, collision-resistant AppID for an
+// arbitrary external URL by appending an 8-hex-char SHA-256 suffix of the
+// normalized URL to the readable slug prefix.
+func externalWebAppID(rawURL string) string {
+	canonical := strings.TrimSpace(rawURL)
+	sum := sha256.Sum256([]byte(canonical))
+	suffix := hex.EncodeToString(sum[:4])
+	return "web-" + sanitizeSlug(canonical) + "-" + suffix
 }
 
 func sanitizeSlug(raw string) string {
