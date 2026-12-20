@@ -308,6 +308,16 @@ func isSecretConfigKey(cfg model.AppConfig, key string) bool {
 			}
 		}
 	}
+	if agentsDir := cfg.AgentsDir(); agentsDir != "" {
+		reg := acpclient.LoadAgentRegistry(agentsDir)
+		for _, m := range reg.Manifests {
+			for ek := range m.Env {
+				if strings.EqualFold(ek, k) {
+					return true
+				}
+			}
+		}
+	}
 	return false
 }
 
@@ -734,9 +744,29 @@ func (e *Engine) SyncDiscoveredModelsToPolicy(harnessID string, probe acpclient.
 // mutating credentials. Unverified aliases NEVER claim separate accounts (V2-50).
 func (e *Engine) RecomputeLoginIsolation(agents []model.DiscoveredAgent) []model.DiscoveredAgent {
 	cfg := e.getConfig()
-	customEnvByID := make(map[string]map[string]string, len(cfg.CustomAgents))
+	agentEnvByID := make(map[string]map[string]string, len(cfg.CustomAgents)+8)
+	if agentsDir := cfg.AgentsDir(); agentsDir != "" {
+		catalog, _ := acpclient.CatalogWithRegistry(agentsDir)
+		for _, spec := range catalog {
+			if len(spec.Env) > 0 {
+				agentEnvByID[model.NormalizeHarnessID(string(spec.ID))] = cloneStringMap(spec.Env)
+			}
+		}
+	}
 	for _, ca := range cfg.CustomAgents {
-		customEnvByID[model.NormalizeHarnessID(ca.ID)] = ca.Env
+		nid := model.NormalizeHarnessID(ca.ID)
+		if len(ca.Env) == 0 {
+			continue
+		}
+		base := agentEnvByID[nid]
+		merged := make(map[string]string, len(base)+len(ca.Env))
+		for k, v := range base {
+			merged[k] = v
+		}
+		for k, v := range ca.Env {
+			merged[k] = v
+		}
+		agentEnvByID[nid] = merged
 	}
 
 	out := cloneDiscoveredAgents(agents)
@@ -756,7 +786,7 @@ func (e *Engine) RecomputeLoginIsolation(agents []model.DiscoveredAgent) []model
 			binKey = strings.TrimSpace(out[i].Command)
 		}
 		if fp == "" && binKey != "" {
-			env := customEnvByID[nid]
+			env := agentEnvByID[nid]
 			if strings.EqualFold(string(cfg.Harness.Kind), out[i].ID) && len(cfg.Harness.ExtraEnv) > 0 {
 				merged := make(map[string]string, len(env)+len(cfg.Harness.ExtraEnv))
 				for k, v := range env {
@@ -1106,6 +1136,7 @@ func (e *Engine) ProbeHarnessSync(ctx context.Context, harnessID string) (model.
 	res, err := e.probeAgent(probeCtx, acpclient.StartOptions{
 		Config:       probeCfg,
 		CustomAgents: cfg.CustomAgents,
+		AgentsDir:    cfg.AgentsDir(),
 	})
 	if err != nil {
 		st, reason := ClassifyDriverError(err)

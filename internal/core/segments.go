@@ -385,6 +385,7 @@ func (e *Engine) ExecuteSegmentTurn(ctx context.Context, segmentID, prompt strin
 				CWD:            cwd,
 				Config:         harnessCfg,
 				CustomAgents:   cfg.CustomAgents,
+				AgentsDir:      cfg.AgentsDir(),
 				DoroAddr:       doroAddr,
 				DoroToken:      doroToken,
 				DoroBinDir:     doroBinDir,
@@ -1506,7 +1507,7 @@ func (e *Engine) ForkSegmentWithGrant(
 			Message: fmt.Sprintf("cannot fork into workspace %q outside caller scope", wsID),
 		}
 	}
-	isUnboundMasterFork := isMaster && wsID == "" && strings.TrimSpace(parentNode.WorkspaceID) == "" && len(effectiveParentScope.AllowedProjects) == 0
+	isUnboundMasterFork := (isMaster || (caller.Kind == model.CallerSegmentAttempt && caller.Scope.Role == model.SegmentRoleMain && !caller.Scope.IsProjectRestricted())) && wsID == "" && strings.TrimSpace(parentNode.WorkspaceID) == "" && len(effectiveParentScope.AllowedProjects) == 0
 	if !((isOwnUnboundTask || isUnboundMasterFork) && wsID == "") && effectiveParentScope.IsProjectRestricted() && !effectiveParentScope.AllowsProject(wsID) {
 		return model.SegmentForkResponse{}, SegmentAttemptGrant{}, &ActionExecError{
 			Status:  http.StatusForbidden,

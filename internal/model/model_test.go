@@ -603,3 +603,21 @@ func TestLocalOwnerTokenIsNotInherited(t *testing.T) {
 		t.Fatalf("child environment contains unexpected entries: %v", got)
 	}
 }
+
+func TestAgentsDirHelper(t *testing.T) {
+	if got := AgentsDir(""); got != "" {
+		t.Fatalf("AgentsDir(\"\") = %q, want empty", got)
+	}
+	if got := AgentsDir("   "); got != "" {
+		t.Fatalf("AgentsDir(spaces) = %q, want empty", got)
+	}
+	dir := t.TempDir()
+	want := filepath.Join(filepath.Clean(dir), "agents")
+	if got := AgentsDir(dir); got != want {
+		t.Fatalf("AgentsDir(%q) = %q, want %q", dir, got, want)
+	}
+	cfg := DefaultConfig(dir)
+	if got := cfg.AgentsDir(); got != want {
+		t.Fatalf("cfg.AgentsDir() = %q, want %q", got, want)
+	}
+}

@@ -1342,8 +1342,47 @@ func (m *SidebarManager) CloseAll() {
 // single-column mode where visibility depends on narrowShowingSide.
 func (m *SidebarManager) SetWideLayoutMode(wide bool) {
 	m.mu.Lock()
+	changed := m.wideLayoutMode != wide
 	m.wideLayoutMode = wide
 	m.mu.Unlock()
+	if changed {
+		m.emitLifecycle("layout_changed", "", "", 0)
+	}
+}
+
+// WideLayoutMode reports whether the host window is currently in wide split-pane
+// layout (right-side single active panel) vs narrow-screen overlay mode.
+func (m *SidebarManager) WideLayoutMode() bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.wideLayoutMode
+}
+
+// EvalView evaluates a host-generated JS snippet inside a mounted WebView after
+// verifying its live, unrevoked binding matches (viewID, expectedEpoch, expectedOrigin).
+// SidebarManager.mu is released before invoking inst.Eval.
+func (m *SidebarManager) EvalView(viewID string, expectedEpoch uint64, expectedOrigin string, script string) (any, error) {
+	vid := strings.TrimSpace(viewID)
+	m.mu.Lock()
+	panel := m.findPanelByViewIDLocked(vid)
+	if panel == nil || panel.Binding.Revoked || panel.Status == ViewStatusDegraded || panel.Status == ViewStatusClosed {
+		m.mu.Unlock()
+		return nil, ErrViewChannelRevoked
+	}
+	if expectedEpoch > 0 && panel.Binding.NavEpoch != expectedEpoch {
+		m.mu.Unlock()
+		return nil, ErrViewChannelRevoked
+	}
+	if expectedOrigin != "" && panel.Binding.Origin != expectedOrigin {
+		m.mu.Unlock()
+		return nil, ErrViewOriginMismatch
+	}
+	inst := panel.instance
+	m.mu.Unlock()
+	if inst == nil || inst.IsDestroyed() {
+		return nil, ErrViewChannelRevoked
+	}
+	return inst.Eval(script)
 }
 
 // BackToChat returns to the main conversation thread in narrow-screen mode

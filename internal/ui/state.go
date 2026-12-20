@@ -160,11 +160,13 @@ type State struct {
 	// Window controls for frameless header
 	windowControls *WindowControls
 
-	// Side App WebView container & navigation shell (P2-14 / P2-15)
+	// Side App WebView container & navigation shell (P2-14 / P2-15 / P2-17)
 	sidebar                  *SidebarManager
 	systemApps               *SystemAppHost
 	lastConfigChange         *model.ConfigChangeMeta
 	reflexRules              []model.ReflexRule
+	mcpApps                  *MCPAppHost
+	lastSystemDark           bool
 	chatFollowEnd            bool
 	chatScrollSavedRow       int
 	restoreChatScrollPending bool
@@ -422,6 +424,35 @@ func (s *State) SetWebViewBackend(backend WebViewBackend) {
 	s.Sidebar().SetBackend(backend)
 }
 
+// SetMCPAppHost wires an MCPAppHost so read-only Theme and FontSize changes are
+// broadcast to mounted standard MCP Apps (`ui://`) views without reloading them.
+func (s *State) SetMCPAppHost(host *MCPAppHost) {
+	s.mu.Lock()
+	s.mcpApps = host
+	app := s.currentAppearanceLocked(s.lastSystemDark)
+	s.mu.Unlock()
+	if host != nil {
+		host.SyncAppearance(app)
+	}
+}
+
+// SetSystemDark updates the host OS dark-mode signal used when Theme=="system"
+// and broadcasts any resolved appearance change to mounted `ui://` MCP Apps.
+func (s *State) SetSystemDark(dark bool) {
+	s.mu.Lock()
+	s.lastSystemDark = dark
+	host := s.mcpApps
+	app := s.currentAppearanceLocked(dark)
+	s.mu.Unlock()
+	if host != nil {
+		host.SyncAppearance(app)
+	}
+}
+
+func (s *State) currentAppearanceLocked(systemDark bool) MCPAppHostAppearance {
+	return BuildMCPAppHostAppearance(s.config.Theme, systemDark, s.config.FontSize, s.config.FontFamily)
+}
+
 // OpenSideApp opens (or switches to) a side App using a sanitized projection of
 // the current Core state without exposing global IPC credentials.
 func (s *State) OpenSideApp(appID string) (*SideAppSnapshot, error) {
@@ -487,9 +518,18 @@ func (s *State) SetWindowControls(ctrl *WindowControls) {
 // Hydrate replaces the projected Core state from a full StateSnapshot without
 // clobbering client-local drafts, selections, or overlay focus (V2-47, V2-48).
 func (s *State) Hydrate(snap model.StateSnapshot) {
+	var syncHost *MCPAppHost
+	var syncApp MCPAppHostAppearance
 	s.mu.Lock()
-	defer s.mu.Unlock()
 	s.applySnapshotLocked(snap)
+	if s.mcpApps != nil {
+		syncHost = s.mcpApps
+		syncApp = s.currentAppearanceLocked(s.lastSystemDark)
+	}
+	s.mu.Unlock()
+	if syncHost != nil {
+		syncHost.SyncAppearance(syncApp)
+	}
 }
 
 func (s *State) applySnapshotLocked(snap model.StateSnapshot) {
@@ -733,12 +773,17 @@ func (s *State) upsertStreamingToolLocked(turn model.TurnEvent, ts time.Time) {
 // echo deduplication, and pushes live re-rendered HTML into affected mounted
 // system WebViews without clobbering drafts or waking the Agent.
 func (s *State) ApplyEvent(ev model.Event) bool {
+	var syncHost *MCPAppHost
+	var syncApp MCPAppHostAppearance
 	s.mu.Lock()
-	needsHydrate, sysApps := s.applyEventLocked(ev)
+	needsHydrate, sysApps := s.applyEventLocked(ev, &syncHost, &syncApp)
 	sb := s.sidebar
 	proj := s.sanitizedViewProjectionLocked()
 	dark := strings.EqualFold(strings.TrimSpace(s.config.Theme), "dark")
 	s.mu.Unlock()
+	if syncHost != nil {
+		syncHost.SyncAppearance(syncApp)
+	}
 	if sysApps != nil {
 		out := sysApps.HandleCoreEvent(ev)
 		if !out.EchoSkipped && len(out.ViewsRefreshed) > 0 && sb != nil {
@@ -748,7 +793,7 @@ func (s *State) ApplyEvent(ev model.Event) bool {
 	return needsHydrate
 }
 
-func (s *State) applyEventLocked(ev model.Event) (bool, *SystemAppHost) {
+func (s *State) applyEventLocked(ev model.Event, syncHost **MCPAppHost, syncApp *MCPAppHostAppearance) (bool, *SystemAppHost) {
 	if ev.Kind != model.EventSnapshot && ev.Seq > 0 {
 		if ev.InstanceID == "" || s.instanceID == "" || ev.InstanceID == s.instanceID {
 			if ev.Seq <= s.lastEventSeq {
@@ -765,6 +810,10 @@ func (s *State) applyEventLocked(ev model.Event) (bool, *SystemAppHost) {
 	case model.EventSnapshot:
 		if ev.Snapshot != nil {
 			s.applySnapshotLocked(*ev.Snapshot)
+			if s.mcpApps != nil {
+				*syncHost = s.mcpApps
+				*syncApp = s.currentAppearanceLocked(s.lastSystemDark)
+			}
 		} else {
 			return true, s.systemApps
 		}
@@ -900,6 +949,10 @@ func (s *State) applyEventLocked(ev model.Event) (bool, *SystemAppHost) {
 		}
 		if ev.Config != nil {
 			s.applyConfigLocked(*ev.Config)
+			if s.mcpApps != nil {
+				*syncHost = s.mcpApps
+				*syncApp = s.currentAppearanceLocked(s.lastSystemDark)
+			}
 		} else {
 			return true, s.systemApps
 		}

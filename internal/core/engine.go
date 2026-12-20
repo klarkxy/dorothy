@@ -67,6 +67,10 @@ type EngineOptions struct {
 	TaskListSource           TaskListSource
 	ReflexWriteVerifier      ReflexWriteVerifier
 	ReflexAfterMutateHook    ReflexDispatchHook
+	ExternalTaskClient       ExternalTaskClient
+	ExternalWriteVerifier    ExternalWriteVerifier
+	DotTakeoverJudge         DotTakeoverJudge
+	TakeoverEnvInspector     TakeoverEnvInspector
 }
 
 // Engine is the central orchestration runtime for Dorothy Phase 1.
@@ -171,6 +175,12 @@ type Engine struct {
 	msgWorkspaces   map[string]string
 	dreamCandidates []map[string]any
 
+	p210Mu               sync.RWMutex
+	extTaskClient        ExternalTaskClient
+	extWriteVerifier     ExternalWriteVerifier
+	takeoverJudge        DotTakeoverJudge
+	takeoverEnvInspector TakeoverEnvInspector
+
 	idempMu  sync.Mutex
 	inFlight map[string]*inFlightRequest
 
@@ -266,7 +276,11 @@ func NewEngine(opts EngineOptions) (*Engine, error) {
 
 	discoverFn := opts.DiscoverAgents
 	if discoverFn == nil {
-		discoverFn = acpclient.DiscoverAgents
+		agentsDir := cfg.AgentsDir()
+		discoverFn = func(custom []model.CustomAgentConfig) []model.DiscoveredAgent {
+			agents, _ := acpclient.DiscoverAgentsInDir(agentsDir, custom)
+			return agents
+		}
 	}
 	probeFn := opts.ProbeAgent
 	if probeFn == nil {
@@ -302,6 +316,10 @@ func NewEngine(opts EngineOptions) (*Engine, error) {
 		reflexReqLocks:           make(map[string]*reflexRequestLock),
 		reflexWriteVerifier:      opts.ReflexWriteVerifier,
 		reflexAfterMutateHook:    opts.ReflexAfterMutateHook,
+		extTaskClient:            opts.ExternalTaskClient,
+		extWriteVerifier:         opts.ExternalWriteVerifier,
+		takeoverJudge:            opts.DotTakeoverJudge,
+		takeoverEnvInspector:     opts.TakeoverEnvInspector,
 		wakeQueue:                make(chan struct{}, 1),
 		wakeTurn:                 make(chan struct{}, 1),
 		subscribers:              make(map[uint64]*eventSubscriber),

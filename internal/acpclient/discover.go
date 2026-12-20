@@ -57,9 +57,23 @@ func DiscoverAgents(custom []model.CustomAgentConfig) []model.DiscoveredAgent {
 	return discoverAgentsWithFinder(custom, findExecutable)
 }
 
+// DiscoverAgentsInDir scans PATH and common CLI install directories for the 23
+// built-in ACP CLIs merged with local agent.json manifests in agentsDir (built-in
+// < agent.json < CustomAgentConfig). Malformed or conflicting manifests are
+// isolated and returned in errs without affecting other agents.
+func DiscoverAgentsInDir(agentsDir string, custom []model.CustomAgentConfig) ([]model.DiscoveredAgent, []RegistryError) {
+	return discoverAgentsInDirWithFinder(agentsDir, custom, findExecutable)
+}
+
 func discoverAgentsWithFinder(custom []model.CustomAgentConfig, finder func(string) (string, bool)) []model.DiscoveredAgent {
-	catalog := BuiltinCatalog()
+	agents, _ := discoverAgentsInDirWithFinder("", custom, finder)
+	return agents
+}
+
+func discoverAgentsInDirWithFinder(agentsDir string, custom []model.CustomAgentConfig, finder func(string) (string, bool)) ([]model.DiscoveredAgent, []RegistryError) {
+	catalog, regErrs := CatalogWithRegistry(agentsDir)
 	agents := make([]model.DiscoveredAgent, 0, len(catalog)+len(custom))
+	idxByID := make(map[string]int, len(catalog)+len(custom))
 
 	for _, spec := range catalog {
 		candidates := make([][]string, 0, 1+len(spec.Fallbacks))
@@ -91,6 +105,7 @@ func discoverAgentsWithFinder(custom []model.CustomAgentConfig, finder func(stri
 			matchedArgs = cloneStrings(spec.Command[1:])
 		}
 
+		idxByID[strings.ToLower(string(spec.ID))] = len(agents)
 		agents = append(agents, model.DiscoveredAgent{
 			ID:         string(spec.ID),
 			Name:       spec.Name,
@@ -121,7 +136,7 @@ func discoverAgentsWithFinder(custom []model.CustomAgentConfig, finder func(stri
 			name = id
 		}
 		binPath, installed := finder(cmd)
-		agents = append(agents, model.DiscoveredAgent{
+		entry := model.DiscoveredAgent{
 			ID:         id,
 			Name:       name,
 			Command:    cmd,
@@ -130,10 +145,16 @@ func discoverAgentsWithFinder(custom []model.CustomAgentConfig, finder func(stri
 			BinaryPath: binPath,
 			Custom:     true,
 			Models:     []model.ModelOption{DefaultModelOption()},
-		})
+		}
+		if existingIdx, exists := idxByID[key]; exists {
+			agents[existingIdx] = entry
+			continue
+		}
+		idxByID[key] = len(agents)
+		agents = append(agents, entry)
 	}
 
-	return agents
+	return agents, regErrs
 }
 
 // ValidateCustomAgent normalizes and validates a user-supplied custom ACP agent config.
@@ -525,6 +546,16 @@ func cleanWinPath(p string) string {
 	return prefix + strings.Join(stack, `\`)
 }
 
+func hasDroppedHostEnvPrefix(key string) bool {
+	upper := strings.ToUpper(strings.TrimSpace(key))
+	for _, prefix := range droppedHostEnvPrefixes {
+		if strings.HasPrefix(upper, prefix) {
+			return true
+		}
+	}
+	return false
+}
+
 // isDroppedHostEnvKey reports whether an inherited host environment variable should
 // be scrubbed before launching a child ACP CLI (unless explicitly passed in overrides).
 func isDroppedHostEnvKey(key string) bool {
@@ -535,12 +566,72 @@ func isDroppedHostEnvKey(key string) bool {
 	if _, ok := droppedHostEnvExact[upper]; ok {
 		return true
 	}
-	for _, prefix := range droppedHostEnvPrefixes {
-		if strings.HasPrefix(upper, prefix) {
-			return true
-		}
+	return hasDroppedHostEnvPrefix(upper)
+}
+
+// essentialHostEnvExact lists minimal OS/runtime/proxy/TLS variables preserved
+// alongside an explicit env_passthrough allowlist so child processes can launch
+// cleanly on Windows, macOS, and Linux without inheriting unrelated host secrets.
+var essentialHostEnvExact = map[string]struct{}{
+	"PATH":                   {},
+	"PATHEXT":                {},
+	"HOME":                   {},
+	"USERPROFILE":            {},
+	"HOMEDRIVE":              {},
+	"HOMEPATH":               {},
+	"APPDATA":                {},
+	"LOCALAPPDATA":           {},
+	"PROGRAMDATA":            {},
+	"PROGRAMFILES":           {},
+	"PROGRAMFILES(X86)":      {},
+	"COMMONPROGRAMFILES":     {},
+	"SYSTEMROOT":             {},
+	"SYSTEMDRIVE":            {},
+	"WINDIR":                 {},
+	"COMSPEC":                {},
+	"OS":                     {},
+	"NUMBER_OF_PROCESSORS":   {},
+	"PROCESSOR_ARCHITECTURE": {},
+	"TEMP":                   {},
+	"TMP":                    {},
+	"TMPDIR":                 {},
+	"USER":                   {},
+	"USERNAME":               {},
+	"LOGNAME":                {},
+	"SHELL":                  {},
+	"TERM":                   {},
+	"COLORTERM":              {},
+	"NO_COLOR":               {},
+	"FORCE_COLOR":            {},
+	"LANG":                   {},
+	"LANGUAGE":               {},
+	"TZ":                     {},
+	"PWD":                    {},
+	"XDG_CONFIG_HOME":        {},
+	"XDG_DATA_HOME":          {},
+	"XDG_CACHE_HOME":         {},
+	"XDG_STATE_HOME":         {},
+	"XDG_RUNTIME_DIR":        {},
+	"HTTP_PROXY":             {},
+	"HTTPS_PROXY":            {},
+	"ALL_PROXY":              {},
+	"NO_PROXY":               {},
+	"SSL_CERT_FILE":          {},
+	"SSL_CERT_DIR":           {},
+	"REQUESTS_CA_BUNDLE":     {},
+	"NODE_EXTRA_CA_CERTS":    {},
+	"CURL_CA_BUNDLE":         {},
+}
+
+func isEssentialHostEnvKey(key string) bool {
+	upper := strings.ToUpper(strings.TrimSpace(key))
+	if upper == "" {
+		return false
 	}
-	return false
+	if _, ok := essentialHostEnvExact[upper]; ok {
+		return true
+	}
+	return strings.HasPrefix(upper, "LC_")
 }
 
 // SanitizeChildEnv constructs a clean child process environment:
@@ -557,11 +648,58 @@ func SanitizeChildEnv(
 	listSep string,
 	caseInsensitive bool,
 ) []string {
+	return SanitizeChildEnvWithPassthrough(
+		baseEnv,
+		overrides,
+		prependPath,
+		extraSearchDirs,
+		listSep,
+		caseInsensitive,
+		nil,
+	)
+}
+
+// SanitizeChildEnvWithPassthrough applies SanitizeChildEnv while optionally
+// restricting inherited host environment variables to essential OS runtime vars
+// plus the explicit envPassthrough allowlist. Default host credential stripping
+// (droppedHostEnvExact, droppedHostEnvPrefixes, and reserved DORO_* keys) ALWAYS
+// takes precedence and can NEVER be bypassed via envPassthrough.
+func SanitizeChildEnvWithPassthrough(
+	baseEnv []string,
+	overrides map[string]string,
+	prependPath string,
+	extraSearchDirs []string,
+	listSep string,
+	caseInsensitive bool,
+	envPassthrough []string,
+) []string {
+	var passthroughAllowed map[string]struct{}
+	if len(envPassthrough) > 0 {
+		passthroughAllowed = make(map[string]struct{}, len(envPassthrough))
+		for _, rawKey := range envPassthrough {
+			k := strings.TrimSpace(rawKey)
+			if k == "" || isDroppedHostEnvKey(k) || isReservedDorothyEnvKey(k) {
+				continue
+			}
+			passthroughAllowed[strings.ToUpper(k)] = struct{}{}
+		}
+	}
+
 	filteredBase := make([]string, 0, len(baseEnv))
 	for _, kv := range baseEnv {
 		k, _, ok := strings.Cut(kv, "=")
 		if !ok || isDroppedHostEnvKey(k) {
 			continue
+		}
+		if passthroughAllowed != nil {
+			if isReservedDorothyEnvKey(k) {
+				continue
+			}
+			if !isEssentialHostEnvKey(k) {
+				if _, allowed := passthroughAllowed[strings.ToUpper(strings.TrimSpace(k))]; !allowed {
+					continue
+				}
+			}
 		}
 		filteredBase = append(filteredBase, kv)
 	}

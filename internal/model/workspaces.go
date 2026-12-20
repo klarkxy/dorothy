@@ -238,13 +238,22 @@ type EventReplayResponse struct {
 // TaskCreateRequest creates a managed task and optionally resolves/creates its
 // workspace automatically from RootPath without requiring manual project setup (V2-48).
 type TaskCreateRequest struct {
-	ID            string `json:"id,omitempty"`
-	Title         string `json:"title"`
-	WorkspaceID   string `json:"workspace_id,omitempty"`
-	RootPath      string `json:"root_path,omitempty"`
-	WorkspaceName string `json:"workspace_name,omitempty"`
-	BranchRef     string `json:"branch_ref,omitempty"`
-	SegmentID     string `json:"segment_id,omitempty"`
+	ID                 string                      `json:"id,omitempty"`
+	Kind               TaskKind                    `json:"kind,omitempty"`
+	Title              string                      `json:"title"`
+	WorkspaceID        string                      `json:"workspace_id,omitempty"`
+	RootPath           string                      `json:"root_path,omitempty"`
+	WorkspaceName      string                      `json:"workspace_name,omitempty"`
+	BranchRef          string                      `json:"branch_ref,omitempty"`
+	SegmentID          string                      `json:"segment_id,omitempty"`
+	AnchorMasterMsgID  string                      `json:"anchor_master_msg_id,omitempty"`
+	AcceptanceCriteria []string                    `json:"acceptance_criteria,omitempty"`
+	PreferredModel     string                      `json:"preferred_model,omitempty"`
+	PinnedModelOnly    bool                        `json:"pinned_model_only,omitempty"`
+	ModelConstraints   *ModelInvocationConstraints `json:"model_constraints,omitempty"`
+	ExternalRef        *ExternalTaskRef            `json:"external_ref,omitempty"`
+	Harness            HarnessKind                 `json:"harness,omitempty"`
+	Model              string                      `json:"model,omitempty"`
 }
 
 // TaskUpdateRequest updates mutable fields on a ManagedTask with optimistic version locking (V2-47).

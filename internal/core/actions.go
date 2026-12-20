@@ -1095,19 +1095,53 @@ func (e *Engine) executeAuthorizedAction(
 			}
 		}
 		now := e.now().UTC()
-		created, err := e.store.CreateTask(model.ManagedTask{
-			ID:           strings.TrimSpace(in.ID),
-			Workspace:    wsID,
-			BranchRef:    branchRef,
-			SegmentID:    segID,
-			WorktreePath: worktreePath,
-			Title:        title,
-			Status:       "in_progress",
-			UpdatedBy:    source,
-			Version:      1,
-			CreatedAt:    now,
-			UpdatedAt:    now,
-		})
+		taskKind := in.Kind
+		var extRef *model.ExternalTaskRef
+		if in.ExternalRef != nil {
+			cp := *in.ExternalRef
+			cp.Connection = strings.TrimSpace(cp.Connection)
+			cp.RemoteID = strings.TrimSpace(cp.RemoteID)
+			cp.DisplayRef = cp.CanonicalDisplayRef()
+			if cp.LastCheckedAt.IsZero() {
+				cp.LastCheckedAt = now
+			}
+			extRef = &cp
+			if taskKind == "" {
+				taskKind = model.TaskKindExternalWorkflow
+			}
+		}
+		if taskKind == "" {
+			taskKind = model.TaskKindInternalFork
+		}
+		var constraintsCopy *model.ModelInvocationConstraints
+		if in.ModelConstraints != nil {
+			cp := *in.ModelConstraints
+			constraintsCopy = &cp
+		}
+		taskRec := model.ManagedTask{
+			ID:                 strings.TrimSpace(in.ID),
+			Kind:               taskKind,
+			Workspace:          wsID,
+			BranchRef:          branchRef,
+			SegmentID:          segID,
+			WorktreePath:       worktreePath,
+			AnchorMasterMsgID:  strings.TrimSpace(in.AnchorMasterMsgID),
+			AcceptanceCriteria: slices.Clone(in.AcceptanceCriteria),
+			PreferredModel:     strings.TrimSpace(in.PreferredModel),
+			PinnedModelOnly:    in.PinnedModelOnly,
+			ModelConstraints:   constraintsCopy,
+			ExternalRef:        extRef,
+			Harness:            in.Harness,
+			Model:              strings.TrimSpace(in.Model),
+			Title:              title,
+			Status:             "in_progress",
+			UpdatedBy:          source,
+			Version:            1,
+			CreatedAt:          now,
+			UpdatedAt:          now,
+		}
+		taskRec.AvailableActions = model.ComputeTaskAvailableActions(taskRec)
+		created, err := e.store.CreateTask(taskRec)
 		if err != nil {
 			return model.ActionInvokeResponse{}, translateStorageError(err)
 		}
@@ -1268,30 +1302,94 @@ func (e *Engine) executeAuthorizedAction(
 		return model.ActionInvokeResponse{ID: req.ID, Action: req.Action, Source: source, Changed: true, Data: updated}, nil
 
 	case model.ActionTaskCancel:
-		var expVer *int
-		if req.ExpectedVersion != nil {
+		if targetID == "" {
+			return model.ActionInvokeResponse{}, &ActionExecError{Status: http.StatusBadRequest, Code: "invalid_request", Message: "task id is required"}
+		}
+		var in model.TaskCancelRequest
+		if len(req.Params) > 0 {
+			if err := decodeRawParams(req.Params, &in, false); err != nil {
+				return model.ActionInvokeResponse{}, err
+			}
+		}
+		if in.ExpectedVersion == nil && req.ExpectedVersion != nil {
 			v := int(*req.ExpectedVersion)
-			expVer = &v
+			in.ExpectedVersion = &v
 		}
-		updated, err := e.store.UpdateTaskWithVersion(targetID, expVer, source, func(t *model.ManagedTask) error {
-			t.Status = "cancelled"
-			return nil
-		})
-		if err != nil {
-			return model.ActionInvokeResponse{}, translateStorageError(err)
+		updated, execErr := e.CancelTaskManaged(ctx, caller, targetID, in)
+		if execErr != nil {
+			return model.ActionInvokeResponse{}, execErr
 		}
-		e.revokeTaskSegmentCredentials(updated.ID)
-		e.syncTaskCache(updated)
-		tCopy := updated
-		e.broadcast(model.Event{
-			Kind:        model.EventTaskChanged,
-			Timestamp:   e.now().UTC(),
-			WorkspaceID: updated.Workspace,
-			BranchRef:   updated.BranchRef,
-			SegmentID:   updated.SegmentID,
-			Task:        &tCopy,
-		})
 		return model.ActionInvokeResponse{ID: req.ID, Action: req.Action, Source: source, Changed: true, Data: updated}, nil
+
+	case model.ActionTaskAttempts:
+		if targetID == "" {
+			return model.ActionInvokeResponse{}, &ActionExecError{Status: http.StatusBadRequest, Code: "invalid_request", Message: "task id is required"}
+		}
+		res, execErr := e.GetTaskAttempts(targetID)
+		if execErr != nil {
+			return model.ActionInvokeResponse{}, execErr
+		}
+		return model.ActionInvokeResponse{ID: req.ID, Action: req.Action, Source: source, Data: res}, nil
+
+	case model.ActionTaskRetry:
+		if targetID == "" {
+			return model.ActionInvokeResponse{}, &ActionExecError{Status: http.StatusBadRequest, Code: "invalid_request", Message: "task id is required"}
+		}
+		var in model.TaskRetryRequest
+		if len(req.Params) > 0 {
+			if err := decodeRawParams(req.Params, &in, false); err != nil {
+				return model.ActionInvokeResponse{}, err
+			}
+		}
+		if in.ExpectedVersion == nil && req.ExpectedVersion != nil {
+			v := int(*req.ExpectedVersion)
+			in.ExpectedVersion = &v
+		}
+		res, execErr := e.HandleTaskAttemptFailure(ctx, caller, targetID, in)
+		if execErr != nil {
+			return model.ActionInvokeResponse{}, execErr
+		}
+		return model.ActionInvokeResponse{ID: req.ID, Action: req.Action, Source: source, Changed: true, Data: res}, nil
+
+	case model.ActionTaskTakeover:
+		if targetID == "" {
+			return model.ActionInvokeResponse{}, &ActionExecError{Status: http.StatusBadRequest, Code: "invalid_request", Message: "task id is required"}
+		}
+		var in model.TaskTakeoverRequest
+		if len(req.Params) > 0 {
+			if err := decodeRawParams(req.Params, &in, false); err != nil {
+				return model.ActionInvokeResponse{}, err
+			}
+		}
+		if in.ExpectedVersion == nil && req.ExpectedVersion != nil {
+			v := int(*req.ExpectedVersion)
+			in.ExpectedVersion = &v
+		}
+		res, execErr := e.TakeoverTask(ctx, caller, targetID, in)
+		if execErr != nil {
+			return model.ActionInvokeResponse{}, execErr
+		}
+		return model.ActionInvokeResponse{ID: req.ID, Action: req.Action, Source: source, Changed: res.TakenOver, Data: res}, nil
+
+	case model.ActionTaskVerify:
+		if targetID == "" {
+			return model.ActionInvokeResponse{}, &ActionExecError{Status: http.StatusBadRequest, Code: "invalid_request", Message: "task id is required"}
+		}
+		var in model.TaskExternalOpVerifyRequest
+		if len(req.Params) > 0 {
+			if err := decodeRawParams(req.Params, &in, false); err != nil {
+				return model.ActionInvokeResponse{}, err
+			}
+		}
+		if in.ExpectedVersion == nil && req.ExpectedVersion != nil {
+			v := int(*req.ExpectedVersion)
+			in.ExpectedVersion = &v
+		}
+		res, execErr := e.VerifyTaskExternalOp(ctx, caller, targetID, in)
+		if execErr != nil {
+			return model.ActionInvokeResponse{}, execErr
+		}
+		return model.ActionInvokeResponse{ID: req.ID, Action: req.Action, Source: source, Changed: true, Data: res}, nil
 
 	case model.ActionBrowserAction:
 		if e.standalone {
