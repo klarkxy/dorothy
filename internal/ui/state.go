@@ -221,6 +221,18 @@ func NewState(bridge CoreBridge) *State {
 		Now:     st.now,
 	}); err == nil {
 		st.kanban = kb
+		var dlvProvider WorkCopyDeliverableProvider
+		if p, ok := bridge.(WorkCopyDeliverableProvider); ok {
+			dlvProvider = p
+		} else if gp, ok := bridge.(interface {
+			WorkCopyDeliverableProvider() WorkCopyDeliverableProvider
+		}); ok {
+			dlvProvider = gp.WorkCopyDeliverableProvider()
+		}
+		_, _ = NewKanbanDeliverables(kb, KanbanDeliverablesOptions{
+			Provider: dlvProvider,
+			Now:      st.now,
+		})
 	}
 	if bridge != nil {
 		st.Hydrate(bridge.Snapshot())
@@ -266,6 +278,16 @@ func (s *State) Kanban() *KanbanApp {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return s.kanban
+}
+
+// SetKanbanDeliverableProvider wires a P3-04 WorkCopyDeliverableProvider (such as
+// embedded *core.Engine) into the desktop Kanban deliverables controller.
+func (s *State) SetKanbanDeliverableProvider(provider WorkCopyDeliverableProvider) {
+	if kb := s.Kanban(); kb != nil {
+		if d := kb.Deliverables(); d != nil {
+			d.SetProvider(provider)
+		}
+	}
 }
 
 // SetKanbanGateway wires or replaces the Core action gateway used by the
@@ -1750,12 +1772,20 @@ func (s *State) prepareDesktopSubmit(text string) desktopComposerPlan {
 	)
 	if kb != nil && sb != nil && trimmed != "" {
 		sbSnap := sb.Snapshot()
-		if sbSnap.ActiveAppID == kb.AppID() && kb.SelectedTaskID() != "" {
-			if !hasAttachments && sbSnap.PendingDraftQuote == nil && isKanbanDirectCancelIntent(trimmed) {
+		if sbSnap.ActiveAppID == kb.AppID() {
+			dlv := kb.Deliverables()
+			if !hasAttachments && sbSnap.PendingDraftQuote == nil && kb.SelectedTaskID() != "" && isKanbanDirectCancelIntent(trimmed) {
 				if ref, err := kb.FreezeSelectedTaskRef(reqID); err == nil && ref != nil {
 					frozenCancel = ref
 				}
-			} else if sbSnap.PendingDraftQuote == nil {
+			} else if sbSnap.PendingDraftQuote == nil && dlv != nil && dlv.IsDeliverablesSubViewActive() && dlv.ActiveDiffSessionID() != "" {
+				if diffRef, err := dlv.FreezeDiffRef(reqID, dlv.ActiveDiffSessionID(), "", ""); err == nil && diffRef != nil {
+					if qCtx, qErr := dlv.ResolveDiffQuestion(diffRef.RequestID, trimmed); qErr == nil && qCtx.Ref != nil {
+						kanbanRefTag = qCtx.Ref.LightweightSummary()
+					}
+					dlv.ReleaseDiffRef(diffRef.RequestID)
+				}
+			} else if sbSnap.PendingDraftQuote == nil && kb.SelectedTaskID() != "" {
 				if ref, err := kb.FreezeSelectedTaskRef(reqID); err == nil && ref != nil {
 					if qCtx, qErr := kb.ResolveQueryRef(ref.RequestID); qErr == nil && qCtx.Ref != nil {
 						kanbanRefTag = qCtx.Ref.LightweightSummary()

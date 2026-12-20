@@ -425,7 +425,7 @@ func renderKanbanSection(b *strings.Builder, heading, sectionKey string, cards [
 			fmt.Fprintf(b, `<div class="meta">已拒绝过期回执：%d 条（只读审计）</div>`, staleTotal)
 		}
 
-		allActions := append(append([]string{"select"}, c.AvailableActions...), c.SegmentActions...)
+		allActions := append(append([]string{"select", "open_deliverables"}, c.AvailableActions...), c.SegmentActions...)
 		if cardNeedsTextInput(allActions) {
 			fmt.Fprintf(b, `<input type="text" class="kb-input" data-kanban-input="%s" placeholder="输入引导内容、直接留言或进展说明…">`, html.EscapeString(c.TaskID))
 		}
@@ -471,6 +471,8 @@ func kanbanActionLabelZH(action string) string {
 	switch action {
 	case "select":
 		return "选中卡片"
+	case "open_deliverables":
+		return "差异与交付物"
 	case "inspect":
 		return "查看详情"
 	case "cancel":
