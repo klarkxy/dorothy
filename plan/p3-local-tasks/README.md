@@ -1,6 +1,6 @@
 # 阶段 3 · 真实多任务与本地交付
 
-[交付路线](../README.md) · [第二阶段设计](../p2-app-runtime/README.md) · [阶段 3 开发清单](https://github.com/klarkxy/dorothy/issues?q=is%3Aissue+in%3Atitle+%22P3%22)
+[交付路线](../README.md) · [第二阶段设计](../p2-app-runtime/README.md) · [阶段 3 开发清单](https://github.com/klarkxy/dorothy/issues?q=is%3Aissue+in%3Atitle+%22P3%22) · [阶段 3 开发期验收报告](acceptance.md)
 
 **同机设计与排期。** 让 Dot 同时处理两个任务，主人仍可正常交谈、改要求和叫停。命令行和看板能指向同一份产物。
 
@@ -138,3 +138,5 @@
 ## 交付记录
 
 在对应 Issue 中记录构建版本、环境、复现条件、已授权范围、预期和实际结果。实机通过、仅模拟、失败和未验证分别登记。关键证据使用脱敏引用，不提交原始主人记忆、登录材料或第三方私人文件。
+
+阶段 3 开发期整体验收报告、实测指标与实机待测清单归档于 [acceptance.md](acceptance.md)，可复现验证入口见 [verify-p306.ps1](../../scripts/verify-p306.ps1)。
