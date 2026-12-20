@@ -66,6 +66,13 @@ func (s *p302BlockingDriverSpec) setBehavior(token string, b p302TurnBehavior) <
 	return ch
 }
 
+func (s *p302BlockingDriverSpec) clearBehavior(token string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	delete(s.behaviors, token)
+	delete(s.enteredChByKey, token)
+}
+
 func (s *p302BlockingDriverSpec) promptCountForToken(token string) int {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -2049,5 +2056,214 @@ func TestP302_ReviewRegressions_ReleaseReasonsReminderHOLRotateCancelAndSegmentB
 			t.Fatalf("b1 wait: %v", err)
 		}
 		assertZeroSlotLeaks(t, eng)
+	})
+
+	t.Run("PreemptedS2AdoptedByDeliverTurnWithoutStrandingIntoS3", func(t *testing.T) {
+		spec := newP302BlockingDriverSpec()
+		eng := startP302TestEngine(t, spec, nil)
+		owner := model.CallerIdentity{Kind: model.CallerOwnerClient, ID: "master-ui"}
+
+		// Seed S1 with TurnCount > 0 in legacy SegmentState so NeedsRotation/TurnCount would
+		// have caused S2 -> S3 double-rotation if legacy SegmentState wasn't reset on preempt.
+		events, unsub := eng.Subscribe()
+		defer unsub()
+		spec.setBehavior("SEED_S1_LEGACY", p302TurnBehavior{replyText: "seed-s1-done"})
+		if err := eng.Send(model.Command{Kind: model.CmdSendMessage, Text: "SEED_S1_LEGACY"}); err != nil {
+			t.Fatalf("seed CmdSendMessage: %v", err)
+		}
+		gotSeed := false
+		deadline := time.After(4 * time.Second)
+		for !gotSeed {
+			select {
+			case ev := <-events:
+				if ev.Kind == model.EventMessageAdded && ev.Message != nil && strings.Contains(ev.Message.Text, "seed-s1-done") {
+					gotSeed = true
+				}
+			case <-deadline:
+				t.Fatal("timed out waiting for seed S1 turn")
+			}
+		}
+		waitUntil(t, 3*time.Second, "seed S1 lease released", func() bool {
+			return eng.ConcurrencySnapshot().TotalActiveTurns == 0
+		})
+		// Clear seed token so S2's wakeup prompt (which includes recent history) matches DELIVER_ON_S2 deterministically.
+		spec.clearBehavior("SEED_S1_LEGACY")
+
+		s1Node, _, err := eng.store.ResolveSegmentOrRef("main")
+		if err != nil {
+			t.Fatalf("resolve main S1: %v", err)
+		}
+		s1Block := make(chan struct{})
+		s1Entered := spec.setBehavior("CONSTRUCT_S1_FOR_S2", p302TurnBehavior{
+			blockCh:       s1Block,
+			emitToolStart: true,
+			replyText:     "s1-bg-done",
+		})
+		hS1, err := eng.SubmitSegmentTurn(context.Background(), SegmentTurnSubmitRequest{
+			SegmentID: s1Node.SegmentID,
+			Prompt:    "CONSTRUCT_S1_FOR_S2",
+		})
+		if err != nil {
+			t.Fatalf("submit S1 construct: %v", err)
+		}
+		waitForSignal(t, s1Entered, "S1 constructing")
+		waitUntil(t, 3*time.Second, "S1 TurnPhaseConstructing", func() bool {
+			return eng.getSegmentTurnPhase(s1Node.SegmentID) == model.TurnPhaseConstructing
+		})
+
+		// Preempt S1 -> S2.
+		preResp, pErr := eng.SendSegmentMessage(context.Background(), owner, model.SegmentMessageRequest{
+			BranchRef: "main",
+			Text:      "preempt S1 into S2",
+		})
+		if pErr != nil || !preResp.Preempted || preResp.NewForegroundSegmentID == "" {
+			t.Fatalf("expected preemption S1->S2, got resp=%+v err=%v", preResp, pErr)
+		}
+		s2ID := preResp.NewForegroundSegmentID
+
+		// Run deliverTurn via CmdSendMessage while S1 is still running in background -> MUST adopt S2 (NOT rotate to S3)!
+		spec.setBehavior("DELIVER_ON_S2", p302TurnBehavior{replyText: "adopted-s2-ok"})
+		if err := eng.Send(model.Command{Kind: model.CmdSendMessage, Text: "DELIVER_ON_S2"}); err != nil {
+			t.Fatalf("CmdSendMessage on S2: %v", err)
+		}
+		gotS2 := false
+		s2Deadline := time.After(4 * time.Second)
+		for !gotS2 {
+			select {
+			case ev := <-events:
+				if ev.Kind == model.EventMessageAdded && ev.Message != nil && strings.Contains(ev.Message.Text, "adopted-s2-ok") {
+					gotS2 = true
+				}
+			case <-s2Deadline:
+				t.Fatal("timed out waiting for deliverTurn reply on S2")
+			}
+		}
+
+		// Verify HEAD(main) is STILL s2ID and s2ID was NOT sealed/rotated into S3!
+		curHead, _, err := eng.store.ResolveSegmentOrRef("main")
+		if err != nil {
+			t.Fatalf("resolve main after deliverTurn: %v", err)
+		}
+		if curHead.SegmentID != s2ID || curHead.IsTerminal() {
+			t.Fatalf("deliverTurn stranded S2 into %q (terminal=%v), expected active HEAD(main) == %q",
+				curHead.SegmentID, curHead.IsTerminal(), s2ID)
+		}
+		segState, _ := eng.store.GetSegmentState()
+		if segState.SegmentID != s2ID {
+			t.Fatalf("expected legacy SegmentState.SegmentID == %q, got %q", s2ID, segState.SegmentID)
+		}
+
+		close(s1Block)
+		if _, err := hS1.Wait(context.Background()); err != nil {
+			t.Fatalf("S1 bg finish: %v", err)
+		}
+		waitUntil(t, 3*time.Second, "deliverTurn on S2 finished releasing lease", func() bool {
+			return eng.ConcurrencySnapshot().TotalActiveTurns == 0
+		})
+		assertZeroSlotLeaks(t, eng)
+	})
+
+	t.Run("DuplicateQueueIDsCancelOnlyTargetEntryAndDemoteQueuedOnlyReturnsTrue", func(t *testing.T) {
+		spec := newP302BlockingDriverSpec()
+		eng := startP302TestEngine(t, spec, nil)
+		cfg := eng.ConcurrencyConfig()
+		cfg.MaxBackgroundActiveTurns = 1
+		eng.SetConcurrencyConfig(cfg)
+
+		b1 := forkBackgroundTaskSegment(t, eng, "dupq-b1", model.HarnessClaude, "claude-sonnet-4")
+		b2 := forkBackgroundTaskSegment(t, eng, "dupq-b2", model.HarnessClaude, "claude-sonnet-4")
+		b3 := forkBackgroundTaskSegment(t, eng, "dupq-b3", model.HarnessClaude, "claude-sonnet-4")
+
+		b1Block := make(chan struct{})
+		b1Entered := spec.setBehavior("DUPQ_B1", p302TurnBehavior{blockCh: b1Block})
+		spec.setBehavior("DUPQ_B2", p302TurnBehavior{replyText: "b2-must-cancel"})
+		spec.setBehavior("DUPQ_B3", p302TurnBehavior{replyText: "b3-must-run"})
+
+		h1, err := eng.SubmitSegmentTurn(context.Background(), SegmentTurnSubmitRequest{SegmentID: b1.SegmentID, Prompt: "DUPQ_B1"})
+		if err != nil {
+			t.Fatalf("submit b1: %v", err)
+		}
+		waitForSignal(t, b1Entered, "b1 entered")
+
+		// Two queued turns deliberately passing the SAME caller QueueID!
+		h2, err := eng.SubmitSegmentTurn(context.Background(), SegmentTurnSubmitRequest{
+			QueueID:   "shared-dup-qid",
+			SegmentID: b2.SegmentID,
+			Prompt:    "DUPQ_B2",
+		})
+		if err != nil {
+			t.Fatalf("submit b2: %v", err)
+		}
+		h3, err := eng.SubmitSegmentTurn(context.Background(), SegmentTurnSubmitRequest{
+			QueueID:   "shared-dup-qid",
+			SegmentID: b3.SegmentID,
+			Prompt:    "DUPQ_B3",
+		})
+		if err != nil {
+			t.Fatalf("submit b3: %v", err)
+		}
+
+		// Cancelling h2 must cancel ONLY h2 (by exact entry pointer), leaving h3 intact!
+		h2.Cancel()
+		if _, wErr := h2.Wait(context.Background()); !errors.Is(wErr, ErrTurnQueueCancelled) {
+			t.Fatalf("expected h2 ErrTurnQueueCancelled, got %v", wErr)
+		}
+
+		close(b1Block)
+		if _, err := h1.Wait(context.Background()); err != nil {
+			t.Fatalf("b1 wait: %v", err)
+		}
+		if m3, err := h3.Wait(context.Background()); err != nil || !strings.Contains(m3.Text, "b3-must-run") {
+			t.Fatalf("expected h3 to survive h2's duplicate QueueID cancel, got msg=%+v err=%v", m3, err)
+		}
+		assertZeroSlotLeaks(t, eng)
+
+		// Also verify DemoteForegroundToBackgroundWithNewHead returns true & increments
+		// ForegroundDemotions when only a queued foreground entry existed.
+		cm := newConcurrencyManager(ConcurrencyConfig{
+			ReservedForegroundSlots:  1,
+			MaxBackgroundActiveTurns: 2,
+			HarnessMaxActiveTurns:    map[string]int{"claude": 1},
+		}, time.Now)
+		bgHold, err := cm.AcquireTurnSlot(context.Background(), TurnAcquireRequest{
+			SegmentID:   "bg-blocker",
+			Harness:     model.HarnessClaude,
+			SlotClass:   TurnSlotBackground,
+			WakeupRole:  model.WakeupRoleNonHuman,
+			EventSource: "task_fork",
+		})
+		if err != nil {
+			t.Fatalf("bgHold: %v", err)
+		}
+		queuedCh := make(chan struct{})
+		doneCh := make(chan *TurnLease, 1)
+		go func() {
+			l, lErr := cm.AcquireTurnSlot(context.Background(), TurnAcquireRequest{
+				SegmentID:   "seg-s1",
+				BranchRef:   "main",
+				Harness:     model.HarnessClaude,
+				SlotClass:   TurnSlotForeground,
+				WakeupRole:  model.WakeupRoleMaster,
+				EventSource: "master",
+				AllowQueue:  true,
+				OnQueued:    func(QueuedTurnInfo) { close(queuedCh) },
+			})
+			if lErr == nil {
+				doneCh <- l
+			}
+		}()
+		waitForSignal(t, queuedCh, "queued foreground waiter on single-slot harness")
+		if !cm.DemoteForegroundToBackgroundWithNewHead("seg-s1", "seg-s2") {
+			t.Fatal("expected DemoteForegroundToBackgroundWithNewHead to return true when queued foreground entry was demoted")
+		}
+		if cm.Snapshot(0, 0, nil).Metrics.ForegroundDemotions != 1 {
+			t.Fatal("expected ForegroundDemotions == 1 after queued-only demotion")
+		}
+		bgHold.Release(ReleaseReasonSuccess)
+		l := <-doneCh
+		if l.Class() != TurnSlotBackground {
+			t.Fatalf("expected queued S1 waiter demoted to TurnSlotBackground, got %q", l.Class())
+		}
+		l.Release(ReleaseReasonSuccess)
 	})
 }
