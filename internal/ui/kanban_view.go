@@ -27,14 +27,36 @@ func RenderKanbanHTML(cards []KanbanCard, selectedTaskID string, filterDraft str
 // (data-view-id, data-nav-epoch, data-origin) so native WebView button clicks can
 // dispatch through dorothyKanban.Dispatch without ever exposing ChannelToken or secrets.
 func RenderKanbanDocument(cards []KanbanCard, selectedTaskID string, filterDraft string, viewID string, navEpoch uint64, origin string, dark bool) string {
-	bg, fg, cardBg, muted, accent, border := "#FAF7F4", "#2B2127", "#FFFFFF", "#5D4E57", "#A83862", "rgba(43,33,39,0.14)"
-	warnBg, warnFg := "#FFF4E5", "#9A5B00"
-	dangerBg, dangerFg := "#FDECEC", "#B42318"
+	p := paletteFor(dark)
+	sysTok := trustDomainTokensForPalette(TrustDomainSystem, p)
+	selTok := selectionAccentTokensForPalette(p)
+	themeAttr := "light"
 	if dark {
-		bg, fg, cardBg, muted, accent, border = "#161317", "#F1E9ED", "#1F1A20", "#C2B3BC", "#E58AAA", "rgba(241,233,237,0.16)"
-		warnBg, warnFg = "#332613", "#F5B84B"
-		dangerBg, dangerFg = "#351A1D", "#F97066"
+		themeAttr = "dark"
 	}
+
+	bg := colorToCSS(p.Canvas)
+	fg := colorToCSS(p.Text)
+	cardBg := colorToCSS(p.Surface)
+	surfaceAlt := colorToCSS(p.Surface2)
+	muted := colorToCSS(p.Text2)
+	subtle := colorToCSS(p.Text3)
+	accent := colorToCSS(p.Accent)
+	onAccent := colorToCSS(p.OnAccent)
+	softAccent := colorToCSS(p.AccentSoft)
+	onSoftAccent := colorToCSS(p.OnAccentSoft)
+	border := colorToCSS(p.Line)
+	borderStrong := colorToCSS(p.LineStrong)
+	successBg := colorToCSS(p.SuccessSoft)
+	successFg := colorToCSS(p.Success)
+	warnBg := colorToCSS(p.WarningSoft)
+	warnFg := colorToCSS(p.Warning)
+	warnLine := colorToCSS(p.WarningLine)
+	dangerBg := colorToCSS(p.DangerSoft)
+	dangerFg := colorToCSS(p.Danger)
+	trustBg := colorToCSS(sysTok.Background)
+	trustFg := colorToCSS(sysTok.Foreground)
+	selBar := colorToCSS(selTok.BarColor)
 
 	var activeCards, controlCards, verifyCards, doneCards []KanbanCard
 	for _, c := range cards {
@@ -51,8 +73,12 @@ func RenderKanbanDocument(cards []KanbanCard, selectedTaskID string, filterDraft
 	}
 
 	var body strings.Builder
-	body.WriteString(`<header class="kb-head"><h1>任务看板（系统 App）</h1>`)
+	body.WriteString(`<header class="kb-head">`)
+	body.WriteString(`<div class="kb-kicker"><span>任务看板 · 产物与差异审阅</span><span class="badge-trust-system">系统 App · 本地可信</span></div>`)
+	body.WriteString(`<h1>任务看板（系统 App）</h1>`)
 	fmt.Fprintf(&body, `<p class="muted">单一任务真相源投影 · 共 %d 项任务 · 卡片按稳定 TaskID 锚定</p>`, len(cards))
+	fmt.Fprintf(&body, `<div class="kb-summary-pills"><span class="pill pill-accent">进行中 %d</span><span class="pill pill-muted">待核对 %d</span><span class="pill pill-success">已完成 %d</span></div>`,
+		len(activeCards)+len(controlCards), len(verifyCards), len(doneCards))
 	if strings.TrimSpace(filterDraft) != "" {
 		fmt.Fprintf(&body, `<div class="draft-note" data-local-draft="true">本地筛选草稿：%s</div>`, html.EscapeString(filterDraft))
 	}
@@ -75,30 +101,41 @@ func RenderKanbanDocument(cards []KanbanCard, selectedTaskID string, filterDraft
 <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'">
 <title>Dorothy 任务看板</title>
 <style>
-  body { margin: 0; padding: 14px; background: %s; color: %s; font: 13.5px/1.55 system-ui, -apple-system, sans-serif; }
-  h1 { font-size: 16px; margin: 0 0 4px 0; }
+  body { margin: 0; padding: 16px 20px; background: %s; color: %s; font: 13.5px/1.55 system-ui, -apple-system, sans-serif; font-variant-numeric: tabular-nums; }
+  .kb-kicker { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; font-size: 12px; font-weight: 500; color: %s; margin-bottom: 4px; }
+  .badge-trust-system { display: inline-flex; align-items: center; padding: 2px 9px; border-radius: 9999px; font-size: 11px; font-weight: 500; background: %s; color: %s; }
+  h1 { font-size: 18px; margin: 0 0 4px 0; }
   h2 { font-size: 12.5px; color: %s; margin: 14px 0 8px 0; text-transform: uppercase; letter-spacing: 0.03em; }
   .muted { color: %s; font-size: 12px; margin: 0 0 8px 0; }
-  .draft-note { font-size: 12px; padding: 6px 10px; border-radius: 8px; border: 1px dashed %s; margin-bottom: 10px; }
-  .card { background: %s; border: 1px solid %s; border-radius: 10px; padding: 11px 12px; margin-bottom: 9px; }
-  .card.selected { border-color: %s; box-shadow: 0 0 0 2px %s; }
+  .kb-summary-pills { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; margin: 6px 0 10px 0; }
+  .pill { display: inline-flex; align-items: center; padding: 2px 9px; border-radius: 9999px; font-size: 11px; font-weight: 500; }
+  .pill-accent { background: %s; color: %s; }
+  .pill-muted { background: %s; color: %s; }
+  .pill-success { background: %s; color: %s; }
+  .draft-note { font-size: 12px; padding: 6px 10px; border-radius: 8px; border: 1px dashed %s; background: %s; color: %s; margin-bottom: 10px; }
+  .card { background: %s; border: 1px solid %s; border-radius: 12px; padding: 12px 14px; margin-bottom: 10px; }
+  .card.selected { border-color: %s; border-left: 3px solid %s; box-shadow: 0 0 0 1px %s; }
   .row { display: flex; justify-content: space-between; align-items: center; gap: 8px; flex-wrap: wrap; }
-  .badge { display: inline-block; padding: 1px 8px; border-radius: 99px; font-size: 11px; font-weight: 600; background: %s; color: #fff; }
-  .badge.warn { background: %s; color: %s; }
+  .badge { display: inline-block; padding: 2px 8px; border-radius: 99px; font-size: 11px; font-weight: 600; background: %s; color: %s; }
+  .badge.warn { background: %s; color: %s; border: 1px solid %s; }
   .badge.danger { background: %s; color: %s; }
+  .badge.success { background: %s; color: %s; }
+  .badge-ref { display: inline-flex; align-items: center; padding: 1px 8px; border-radius: 9999px; font-size: 11px; font-weight: 500; background: %s; color: %s; }
   .meta { font-size: 11.5px; color: %s; margin-top: 5px; }
-  .reason { font-size: 12px; margin-top: 6px; padding: 6px 8px; border-radius: 7px; background: %s; color: %s; }
+  .workcopy-bar { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; margin-top: 8px; padding: 6px 10px; border-radius: 8px; background: %s; border: 1px solid %s; font: 11.5px/1.4 ui-monospace, SFMono-Regular, Consolas, monospace; color: %s; }
+  .workcopy-tag { font-family: system-ui, -apple-system, sans-serif; font-size: 11px; font-weight: 500; padding: 1px 7px; border-radius: 9999px; background: %s; color: %s; }
+  .reason { font-size: 12px; margin-top: 6px; padding: 6px 8px; border-radius: 8px; background: %s; color: %s; border: 1px solid %s; }
   .actions { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 8px; }
-  .kb-input { width: 100%%; box-sizing: border-box; margin-top: 7px; padding: 5px 8px; font: inherit; font-size: 12px; border-radius: 6px; border: 1px solid %s; background: transparent; color: inherit; }
+  .kb-input { width: 100%%; box-sizing: border-box; margin-top: 7px; padding: 6px 9px; font: inherit; font-size: 12px; border-radius: 8px; border: 1px solid %s; background: %s; color: inherit; }
   .kb-feedback { display: none; margin: 0 0 10px 0; padding: 7px 10px; border-radius: 8px; font-size: 12px; border: 1px solid %s; background: %s; color: %s; }
   .kb-feedback.visible { display: block; }
   .kb-feedback.err { background: %s; color: %s; border-color: %s; }
   .kb-detail { margin: 0 0 10px 0; padding: 8px 10px; border-radius: 8px; font: 11.5px/1.45 ui-monospace, SFMono-Regular, Consolas, monospace; border: 1px solid %s; background: %s; color: %s; white-space: pre-wrap; word-break: break-word; max-height: 220px; overflow: auto; }
-  button.act { font: inherit; font-size: 11.5px; padding: 3px 9px; border-radius: 6px; border: 1px solid %s; background: transparent; color: inherit; cursor: pointer; }
-  button.act:hover { border-color: %s; color: %s; }
+  button.act { font: inherit; font-size: 11.5px; padding: 4px 10px; border-radius: 8px; border: 1px solid %s; background: %s; color: inherit; cursor: pointer; }
+  button.act:hover { border-color: %s; background: %s; color: %s; }
 </style>
 </head>
-<body data-offline="true" data-view-id="%s" data-nav-epoch="%d" data-origin="%s">
+<body data-offline="true" data-theme="%s" data-trust-domain="system" data-view-id="%s" data-nav-epoch="%d" data-origin="%s">
 <div id="kb-feedback" class="kb-feedback" role="status" aria-live="polite"></div>
 <pre id="kb-detail" class="kb-detail" hidden></pre>
 <div id="doro-app-root">%s</div>
@@ -310,22 +347,32 @@ func RenderKanbanDocument(cards []KanbanCard, selectedTaskID string, filterDraft
 </body>
 </html>`,
 		bg, fg,
-		muted,
-		muted,
-		border,
-		cardBg, border,
-		accent, accent,
 		accent,
-		warnBg, warnFg,
-		dangerBg, dangerFg,
+		trustBg, trustFg,
 		muted,
-		warnBg, warnFg,
-		border,
+		muted,
+		softAccent, onSoftAccent,
+		surfaceAlt, muted,
+		successBg, successFg,
+		borderStrong, surfaceAlt, subtle,
+		cardBg, border,
+		accent, selBar, accent,
+		accent, onAccent,
+		warnBg, warnFg, warnLine,
+		dangerBg, dangerFg,
+		successBg, successFg,
+		softAccent, onSoftAccent,
+		muted,
+		surfaceAlt, border, muted,
+		softAccent, onSoftAccent,
+		warnBg, warnFg, warnLine,
+		borderStrong, bg,
 		border, cardBg, fg,
 		dangerBg, dangerFg, dangerFg,
 		border, cardBg, fg,
-		border,
-		accent, accent,
+		borderStrong, cardBg,
+		accent, softAccent, onSoftAccent,
+		themeAttr,
 		html.EscapeString(viewID),
 		navEpoch,
 		html.EscapeString(origin),
@@ -349,6 +396,8 @@ func renderKanbanSection(b *strings.Builder, heading, sectionKey string, cards [
 			badgeClass = "badge warn"
 		case KanbanPhaseBlocked, KanbanPhaseFailed, KanbanPhaseCancelled:
 			badgeClass = "badge danger"
+		case KanbanPhaseCompleted:
+			badgeClass = "badge success"
 		}
 
 		fmt.Fprintf(b, `<article class="card%s" data-task-id="%s" data-task-version="%d" data-phase="%s" data-controller="%s" data-control-version="%d">`,
@@ -359,8 +408,13 @@ func renderKanbanSection(b *strings.Builder, heading, sectionKey string, cards [
 			html.EscapeString(c.Controller),
 			c.ControlVersion,
 		)
-		fmt.Fprintf(b, `<div class="row"><strong>%s</strong><span class="%s">%s</span></div>`,
+		refBadge := ""
+		if c.TaskID == selectedTaskID {
+			refBadge = `<span class="badge-ref">已引用</span>`
+		}
+		fmt.Fprintf(b, `<div class="row"><strong>%s</strong><div class="row">%s<span class="%s">%s</span></div></div>`,
 			html.EscapeString(c.Title),
+			refBadge,
 			badgeClass,
 			html.EscapeString(c.StatusLabelZH),
 		)
@@ -396,6 +450,17 @@ func renderKanbanSection(b *strings.Builder, heading, sectionKey string, cards [
 			metaParts = append(metaParts, "副本: "+c.WorktreePath)
 		}
 		fmt.Fprintf(b, `<div class="meta">%s</div>`, html.EscapeString(strings.Join(metaParts, " · ")))
+
+		if c.WorktreePath != "" {
+			segMeta := ""
+			if c.ActiveSegmentID != "" {
+				segMeta = " · 段 " + c.ActiveSegmentID
+			}
+			fmt.Fprintf(b, `<div class="workcopy-bar" data-workcopy-bar="true"><span>工作副本 · %s%s</span><span class="workcopy-tag">隔离工作副本</span></div>`,
+				html.EscapeString(c.WorktreePath),
+				html.EscapeString(segMeta),
+			)
+		}
 
 		if c.Evidence != "" || c.ProgressNote != "" || c.HandoffRef != "" {
 			var evParts []string
