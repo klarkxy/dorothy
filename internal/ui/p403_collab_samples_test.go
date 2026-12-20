@@ -81,8 +81,10 @@ type CollabVerificationMatrix struct {
 	RealMachineGaps []CollabVerificationCheck `json:"real_machine_gaps"`
 }
 
-// BuildP403VerificationMatrix returns the D158-compliant P4-03 / V4-03 verification
-// matrix separating offline/simulated automated checks from real-page items (`待实测`).
+// BuildP403VerificationMatrix returns a static, documentation-oriented D158
+// metadata snapshot separating offline/simulated automated checks from pending
+// real-page / real-machine verification items (`待实测`). It is NOT a live
+// runtime probe.
 func BuildP403VerificationMatrix() CollabVerificationMatrix {
 	plat := runtime.GOOS + "/" + runtime.GOARCH
 	automated := []CollabVerificationCheck{
@@ -817,9 +819,15 @@ func (p *WritingSamplePage) ApplyScopedPatch(_ context.Context, req CollabPatchR
 		}, nil
 	}
 	curRev := strconv.Itoa(doc.draftRevision)
-	anchor := req.AnchorID
+	anchor := strings.TrimSpace(req.AnchorID)
 	if anchor == "" {
-		anchor = p.selectedParaID
+		return CollabPatchReceipt{
+			Applied:         false,
+			CurrentRevision: curRev,
+			AnchorValid:     false,
+			ConflictReason:  ConflictAnchorInvalidated,
+			ErrorMessage:    "缺少明确的选区锚点，拒绝回退到实时选区写入，已保留主人现稿。",
+		}, nil
 	}
 	curText, idx, found := doc.paragraphTextLocked(anchor)
 	if !doc.anchorValid || !found {
@@ -879,22 +887,29 @@ func (p *WritingSamplePage) handleContextQuery(_ context.Context, req ContextQue
 	defer p.mu.Unlock()
 	p.providerCalls++
 
-	docID := strings.TrimSpace(req.Object)
-	if docID == "" {
-		docID = p.activeDocID
-	}
-	doc, ok := p.docs[docID]
-	if !ok {
-		return ContextQueryResponse{Status: "stale"}, nil
-	}
-	curRev := strconv.Itoa(doc.draftRevision)
-	anchor := strings.TrimSpace(req.Selection)
-	if anchor == "" {
-		anchor = p.selectedParaID
-	}
-
 	switch req.Kind {
 	case ContextQuerySummary:
+		reqObj := strings.TrimSpace(req.Object)
+		if reqObj != "" && reqObj != p.activeDocID {
+			return ContextQueryResponse{Status: "stale"}, nil
+		}
+		docID := firstNonEmpty(reqObj, p.activeDocID)
+		doc, ok := p.docs[docID]
+		if !ok {
+			return ContextQueryResponse{Status: "stale"}, nil
+		}
+		if !doc.anchorValid {
+			return ContextQueryResponse{Status: "stale"}, nil
+		}
+		reqSel := strings.TrimSpace(req.Selection)
+		if reqSel != "" && reqSel != p.selectedParaID {
+			return ContextQueryResponse{Status: "stale"}, nil
+		}
+		anchor := firstNonEmpty(reqSel, p.selectedParaID)
+		if anchor == "" {
+			return ContextQueryResponse{Status: "unavailable"}, nil
+		}
+		curRev := strconv.Itoa(doc.draftRevision)
 		return ContextQueryResponse{
 			Status:    "ok",
 			Object:    doc.id,
@@ -904,9 +919,17 @@ func (p *WritingSamplePage) handleContextQuery(_ context.Context, req ContextQue
 		}, nil
 
 	case ContextQuerySelection:
-		if !doc.anchorValid {
+		// Fail closed on missing frozen object or selection anchor — NEVER fall back to live mutable state.
+		docID := strings.TrimSpace(req.Object)
+		anchor := strings.TrimSpace(req.Selection)
+		if docID == "" || anchor == "" {
 			return ContextQueryResponse{Status: "stale"}, nil
 		}
+		doc, ok := p.docs[docID]
+		if !ok || !doc.anchorValid {
+			return ContextQueryResponse{Status: "stale"}, nil
+		}
+		curRev := strconv.Itoa(doc.draftRevision)
 		_, requestedRev, _ := parseStructuredRevisionAndTimecode(req.Revision, "")
 		if requestedRev != "" && requestedRev != curRev {
 			if p.serveHistoricalRevSnapshot {
@@ -1160,16 +1183,18 @@ type TimelineSamplePage struct {
 	observer *WebViewObserver
 	tsBridge *TSBridgeHost
 
-	viewID     string
-	navEpoch   uint64
-	instance   *FakeWebViewInstance
-	projectID  string
-	savedRev   string
-	draftRev   int
-	clips      []TimelineClip
-	undoStack  []timelineUndoEntry
-	selectedID string
-	playheadMS int64
+	viewID             string
+	navEpoch           uint64
+	instance           *FakeWebViewInstance
+	projectID          string
+	savedRev           string
+	draftRev           int
+	clips              []TimelineClip
+	undoStack          []timelineUndoEntry
+	selectedID         string
+	playheadMS         int64
+	selectionGen       uint64
+	pinnedSelectionGen uint64
 
 	zoomFactor float64
 	dpr        float64
@@ -1401,6 +1426,8 @@ func (t *TimelineSamplePage) SelectClip(clipID string, playheadMS int64) (*Local
 	}
 	t.selectedID = clip.ClipID
 	t.playheadMS = playheadMS
+	t.selectionGen++
+	t.pinnedSelectionGen = t.selectionGen
 	projID := t.projectID
 	rev := strconv.Itoa(t.draftRev)
 	t.mu.Unlock()
@@ -1426,6 +1453,7 @@ func (t *TimelineSamplePage) ScrubPlayhead(playheadMS int64) {
 		playheadMS = 0
 	}
 	t.playheadMS = playheadMS
+	t.selectionGen++
 	for _, c := range t.clips {
 		if playheadMS >= c.StartMS && playheadMS <= c.EndMS {
 			t.selectedID = c.ClipID
@@ -1444,6 +1472,7 @@ func (t *TimelineSamplePage) FocusComposer() (*LocalFocusRef, bool) {
 func (t *TimelineSamplePage) ClearSelection() {
 	t.mu.Lock()
 	t.selectedID = ""
+	t.selectionGen++
 	t.mu.Unlock()
 	t.observer.CancelLocalSelection(t.appID)
 }
@@ -1519,31 +1548,58 @@ func (t *TimelineSamplePage) Stats() (providerCalls, toolCalls, writeCalls, loca
 	return t.providerCalls, t.toolCalls, t.writeCalls, t.localEditCount, t.undoCount, t.zoomCount
 }
 
-// TimecodeTool returns an authorized read-only TimecodeToolFunc bound to this timeline sample.
+// TimecodeTool returns an authorized read-only TimecodeToolFunc bound to this
+// timeline sample. Fails closed on view/origin/object mismatch, revoked view
+// binding, cleared selection, or un-refocused playhead scrub drift.
 func (t *TimelineSamplePage) TimecodeTool() TimecodeToolFunc {
 	return func(_ context.Context, req TimecodeQueryRequest) (TimelineTimecodeInfo, error) {
 		t.mu.Lock()
-		defer t.mu.Unlock()
 		t.toolCalls++
-		if !t.timecodeToolEnabled {
+		enabled := t.timecodeToolEnabled
+		expectedView := t.viewID
+		expectedEpoch := t.navEpoch
+		expectedOrigin := t.origin
+		projID := t.projectID
+		appID := t.appID
+		selID := t.selectedID
+		playhead := t.playheadMS
+		selGen := t.selectionGen
+		pinnedGen := t.pinnedSelectionGen
+		motionVerified := t.motionAudioVerified
+		clip, _, found := t.findClipLocked(selID)
+		t.mu.Unlock()
+
+		if !enabled {
 			return TimelineTimecodeInfo{}, ErrTimelineTimecodeUnavailable
 		}
-		if req.ObjectID != "" && req.ObjectID != t.projectID {
+		if req.ObjectID != "" && req.ObjectID != projID {
 			return TimelineTimecodeInfo{}, ErrViewObjectForbidden
 		}
-		clip, _, ok := t.findClipLocked(t.selectedID)
-		if !ok {
+		if req.ViewID != "" && req.ViewID != expectedView {
+			return TimelineTimecodeInfo{}, ErrViewChannelRevoked
+		}
+		if req.Origin != "" && req.Origin != expectedOrigin {
+			return TimelineTimecodeInfo{}, ErrViewOriginMismatch
+		}
+		if b, ok := t.sidebar.BindingForViewID(expectedView); !ok || b.Revoked || b.NavEpoch != expectedEpoch || b.Origin != expectedOrigin {
+			return TimelineTimecodeInfo{}, ErrViewChannelRevoked
+		}
+		// Fail closed if playhead scrubbed after last pinned selection or diverged from LocalFocusRef.
+		if !found || selID == "" || selGen != pinnedGen {
+			return TimelineTimecodeInfo{}, ErrTimelineTimecodeUnavailable
+		}
+		if localRef, ok := t.observer.LocalFocusFor(appID); ok && localRef.RangeLabel != "" && localRef.RangeLabel != selID {
 			return TimelineTimecodeInfo{}, ErrTimelineTimecodeUnavailable
 		}
 		return TimelineTimecodeInfo{
-			PlayheadMS:            t.playheadMS,
+			PlayheadMS:            playhead,
 			RangeStartMS:          clip.StartMS,
 			RangeEndMS:            clip.EndMS,
 			ClipID:                clip.ClipID,
 			FPS:                   clip.FPS,
 			Source:                "tool",
 			ExactTimecodeVerified: true,
-			MotionAudioVerified:   t.motionAudioVerified,
+			MotionAudioVerified:   motionVerified,
 		}, nil
 	}
 }
@@ -1598,16 +1654,15 @@ func (t *TimelineSamplePage) ApplyScopedPatch(_ context.Context, req CollabPatch
 		}, nil
 	}
 	curRev := strconv.Itoa(t.draftRev)
-	clipID := t.selectedID
-	if strings.HasPrefix(req.AnchorID, "clip-") {
-		clipID = req.AnchorID
-	} else if strings.HasPrefix(req.AnchorID, "{") {
-		var parsed struct {
-			ClipID string `json:"clip_id"`
-		}
-		if json.Unmarshal([]byte(req.AnchorID), &parsed) == nil && parsed.ClipID != "" {
-			clipID = parsed.ClipID
-		}
+	clipID, _, _, anchorOK := parseTimelineSelectionAnchor(req.AnchorID)
+	if !anchorOK {
+		return CollabPatchReceipt{
+			Applied:         false,
+			CurrentRevision: curRev,
+			AnchorValid:     false,
+			ConflictReason:  ConflictAnchorInvalidated,
+			ErrorMessage:    "缺少或无法解析时间线片段锚点，拒绝回退到实时选区。",
+		}, nil
 	}
 	clip, idx, ok := t.findClipLocked(clipID)
 	if !ok {
@@ -1652,7 +1707,7 @@ func (t *TimelineSamplePage) findClipLocked(clipID string) (TimelineClip, int, b
 	return TimelineClip{}, -1, false
 }
 
-func (t *TimelineSamplePage) buildNeighborSummaryLocked(clipID string) (TimelineNeighborSummary, bool) {
+func (t *TimelineSamplePage) buildNeighborSummaryLocked(clipID string, playheadMS int64) (TimelineNeighborSummary, bool) {
 	clip, idx, ok := t.findClipLocked(clipID)
 	if !ok {
 		return TimelineNeighborSummary{}, false
@@ -1660,7 +1715,7 @@ func (t *TimelineSamplePage) buildNeighborSummaryLocked(clipID string) (Timeline
 	summary := TimelineNeighborSummary{
 		ProjectID:    t.projectID,
 		Revision:     strconv.Itoa(t.draftRev),
-		PlayheadMS:   t.playheadMS,
+		PlayheadMS:   playheadMS,
 		SelectedClip: clip,
 	}
 	if idx > 0 {
@@ -1674,21 +1729,34 @@ func (t *TimelineSamplePage) buildNeighborSummaryLocked(clipID string) (Timeline
 	return summary, true
 }
 
-func (t *TimelineSamplePage) handleContextQuery(_ context.Context, req ContextQueryRequest) (ContextQueryResponse, error) {
-	t.mu.Lock()
-	defer t.mu.Unlock()
-	t.providerCalls++
+func parseTimelineSelectionAnchor(raw string) (clipID string, playheadMS int64, hasPlayhead bool, ok bool) {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return "", 0, false, false
+	}
+	if strings.HasPrefix(s, "clip-") {
+		return s, 0, false, true
+	}
+	if strings.HasPrefix(s, "{") {
+		var parsed struct {
+			ClipID     string `json:"clip_id"`
+			PlayheadMS *int64 `json:"playhead_ms"`
+		}
+		if json.Unmarshal([]byte(s), &parsed) == nil {
+			cid := strings.TrimSpace(parsed.ClipID)
+			if cid != "" {
+				if parsed.PlayheadMS != nil {
+					return cid, *parsed.PlayheadMS, true, true
+				}
+				return cid, 0, false, true
+			}
+		}
+	}
+	return "", 0, false, false
+}
 
-	if req.Object != "" && req.Object != t.projectID {
-		return ContextQueryResponse{Status: "stale"}, nil
-	}
-	clip, _, ok := t.findClipLocked(t.selectedID)
-	if !ok {
-		return ContextQueryResponse{Status: "unavailable"}, nil
-	}
-	curRev := strconv.Itoa(t.draftRev)
-	revMeta := fmt.Sprintf("saved:%s|draft:%s", t.savedRev, curRev)
-	tcPayload, _ := json.Marshal(struct {
+func marshalTimelineSelectionPayload(clip TimelineClip, playheadMS int64, motionAudioVerified bool) string {
+	b, _ := json.Marshal(struct {
 		PlayheadMS          int64  `json:"playhead_ms"`
 		RangeStartMS        int64  `json:"range_start_ms"`
 		RangeEndMS          int64  `json:"range_end_ms"`
@@ -1696,39 +1764,81 @@ func (t *TimelineSamplePage) handleContextQuery(_ context.Context, req ContextQu
 		FPS                 string `json:"fps"`
 		MotionAudioVerified bool   `json:"motion_audio_verified"`
 	}{
-		PlayheadMS:          t.playheadMS,
+		PlayheadMS:          playheadMS,
 		RangeStartMS:        clip.StartMS,
 		RangeEndMS:          clip.EndMS,
 		ClipID:              clip.ClipID,
 		FPS:                 clip.FPS,
-		MotionAudioVerified: t.motionAudioVerified,
+		MotionAudioVerified: motionAudioVerified,
 	})
+	return string(b)
+}
+
+func (t *TimelineSamplePage) handleContextQuery(_ context.Context, req ContextQueryRequest) (ContextQueryResponse, error) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	t.providerCalls++
+
+	curRev := strconv.Itoa(t.draftRev)
+	revMeta := fmt.Sprintf("saved:%s|draft:%s", t.savedRev, curRev)
 
 	switch req.Kind {
 	case ContextQuerySummary:
+		if req.Object != "" && req.Object != t.projectID {
+			return ContextQueryResponse{Status: "stale"}, nil
+		}
+		if reqSel := strings.TrimSpace(req.Selection); reqSel != "" {
+			reqClipID, _, _, ok := parseTimelineSelectionAnchor(reqSel)
+			if !ok || reqClipID != t.selectedID {
+				return ContextQueryResponse{Status: "stale"}, nil
+			}
+		}
+		clip, _, ok := t.findClipLocked(t.selectedID)
+		if !ok {
+			return ContextQueryResponse{Status: "unavailable"}, nil
+		}
+		tcPayload := marshalTimelineSelectionPayload(clip, t.playheadMS, t.motionAudioVerified)
 		return ContextQueryResponse{
 			Status:    "ok",
 			Object:    t.projectID,
 			Revision:  revMeta,
-			Selection: string(tcPayload),
+			Selection: tcPayload,
 			Dirty:     curRev != t.savedRev,
 		}, nil
 
 	case ContextQuerySelection:
+		// Fail closed on missing/mismatched frozen object or unparseable selection anchor —
+		// NEVER silently fall back to live mutable t.selectedID or t.playheadMS.
+		if strings.TrimSpace(req.Object) != t.projectID {
+			return ContextQueryResponse{Status: "stale"}, nil
+		}
+		reqClipID, reqPlayheadMS, hasPlayhead, ok := parseTimelineSelectionAnchor(req.Selection)
+		if !ok {
+			return ContextQueryResponse{Status: "stale"}, nil
+		}
 		_, requestedRev, _ := parseStructuredRevisionAndTimecode(req.Revision, "")
 		if requestedRev != "" && requestedRev != curRev {
 			return ContextQueryResponse{Status: "stale"}, nil
 		}
-		summary, ok := t.buildNeighborSummaryLocked(clip.ClipID)
+		clip, _, found := t.findClipLocked(reqClipID)
+		if !found {
+			return ContextQueryResponse{Status: "stale"}, nil
+		}
+		frozenPlayhead := clip.StartMS
+		if hasPlayhead {
+			frozenPlayhead = reqPlayheadMS
+		}
+		summary, ok := t.buildNeighborSummaryLocked(clip.ClipID, frozenPlayhead)
 		if !ok {
 			return ContextQueryResponse{Status: "stale"}, nil
 		}
 		encoded, _ := json.Marshal(summary)
+		tcPayload := marshalTimelineSelectionPayload(clip, frozenPlayhead, t.motionAudioVerified)
 		return ContextQueryResponse{
 			Status:    "ok",
 			Object:    t.projectID,
 			Revision:  revMeta,
-			Selection: string(tcPayload),
+			Selection: tcPayload,
 			Dirty:     curRev != t.savedRev,
 			Text:      string(encoded),
 		}, nil
