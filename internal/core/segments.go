@@ -385,6 +385,7 @@ func (e *Engine) ExecuteSegmentTurn(ctx context.Context, segmentID, prompt strin
 				CWD:            cwd,
 				Config:         harnessCfg,
 				CustomAgents:   cfg.CustomAgents,
+				AgentsDir:      cfg.AgentsDir(),
 				DoroAddr:       doroAddr,
 				DoroToken:      doroToken,
 				DoroBinDir:     doroBinDir,
