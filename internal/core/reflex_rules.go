@@ -38,6 +38,27 @@ func (e *Engine) requireReflexOwner(caller model.CallerIdentity, actionName stri
 			}
 		}
 		return nil
+	case model.CallerAppView:
+		// Built-in Schedule system WebView App (verified via live Core-issued
+		// ScopedGrant in ReverifyCaller above) may pause, resume, rollback,
+		// revoke, update, or enable rules against existing owner-issued grants,
+		// while grant creation/widening remains strictly owner-only (Issue #17, D86).
+		switch model.ActionName(actionName) {
+		case model.ActionReflexEnable,
+			model.ActionReflexUpdate,
+			model.ActionReflexPause,
+			model.ActionReflexResume,
+			model.ActionReflexRollback,
+			model.ActionReflexRevoke:
+			if e.auth.HasRegisteredViewAction(caller, "system-schedule/", model.ActionName(actionName)) {
+				return nil
+			}
+		}
+		return &ActionExecError{
+			Status:  http.StatusForbidden,
+			Code:    "owner_capability_required",
+			Message: fmt.Sprintf("%s requires owner authority; caller %q may only submit candidates", actionName, caller.SourceLabel()),
+		}
 	default:
 		return &ActionExecError{
 			Status:  http.StatusForbidden,

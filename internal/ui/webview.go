@@ -1166,6 +1166,9 @@ func RenderSampleHTML(appID string, proj ViewSnapshotProjection, dark bool) stri
 // including Title and DetailSummary for read-only detail views so live native
 // WebViews match offline simulated previews.
 func RenderSideAppHTML(desc SideAppDescriptor, proj ViewSnapshotProjection, dark bool) string {
+	if _, isBuiltinSys := LookupSystemAppSpec(desc.AppID); isBuiltinSys {
+		return RenderSystemAppHTML(desc.AppID, SystemAppProjection{Base: proj}, dark)
+	}
 	appID := desc.AppID
 	bg, fg, card, muted, accent := "#FAF7F4", "#2B2127", "#FFFFFF", "#5D4E57", "#A83862"
 	if dark {

@@ -229,6 +229,7 @@ type SidebarManager struct {
 	wakeCount         int
 	auditLog           []ViewAuditEntry
 	onInvalidate       func()
+	systemHTMLRenderer func(appID string, proj ViewSnapshotProjection, dark bool) string
 	lifecycleListeners []func(event, viewID, appID string, epoch uint64)
 	nowFn              func() time.Time
 	observer           *WebViewObserver
@@ -248,6 +249,10 @@ func NewSidebarManager(backend WebViewBackend) *SidebarManager {
 		bindings:       make(map[string]*ViewBinding),
 		wideLayoutMode: true,
 		nowFn:          time.Now,
+	}
+	for _, desc := range BuiltinSystemApps() {
+		m.catalog[desc.AppID] = desc.clone()
+		m.catalogOrder = append(m.catalogOrder, desc.AppID)
 	}
 	for _, desc := range BuiltinSampleApps() {
 		m.catalog[desc.AppID] = desc.clone()
@@ -287,6 +292,31 @@ func (m *SidebarManager) SetInvalidateHook(fn func()) {
 	m.mu.Lock()
 	m.onInvalidate = fn
 	m.mu.Unlock()
+}
+
+// SetSystemHTMLRenderer registers an optional renderer invoked (without holding
+// SidebarManager.mu) to generate live offline HTML for built-in system Apps.
+func (m *SidebarManager) SetSystemHTMLRenderer(fn func(appID string, proj ViewSnapshotProjection, dark bool) string) {
+	m.mu.Lock()
+	m.systemHTMLRenderer = fn
+	m.mu.Unlock()
+}
+
+func (m *SidebarManager) renderHTMLOutsideLock(desc SideAppDescriptor, proj ViewSnapshotProjection, dark bool) string {
+	if desc.CustomHTML != "" {
+		return desc.CustomHTML
+	}
+	if _, isSys := LookupSystemAppSpec(desc.AppID); isSys {
+		m.mu.Lock()
+		fn := m.systemHTMLRenderer
+		m.mu.Unlock()
+		if fn != nil {
+			if doc := fn(desc.AppID, proj, dark); doc != "" {
+				return doc
+			}
+		}
+	}
+	return RenderSideAppHTML(desc, proj, dark)
 }
 
 // AddLifecycleListener registers a callback invoked (without holding m.mu) when a
@@ -532,6 +562,11 @@ func externalDescriptorsMatch(a, b SideAppDescriptor) bool {
 }
 
 func (m *SidebarManager) lookupBuiltinSystemLockedSafe(appID string) (SideAppDescriptor, bool) {
+	for _, b := range BuiltinSystemApps() {
+		if b.AppID == appID && b.Trust == AppTrustSystem {
+			return b, true
+		}
+	}
 	for _, b := range BuiltinSampleApps() {
 		if b.AppID == appID && b.Trust == AppTrustSystem {
 			return b, true
@@ -622,8 +657,8 @@ func (m *SidebarManager) OpenApp(appID string, proj ViewSnapshotProjection, dark
 		return nil, fmt.Errorf("%w: %s", ErrViewNotFound, appID)
 	}
 	desc = desc.clone()
-	// Dynamically include live projected tasks in the Board sample's granted objects.
-	if appID == SampleAppBoardID {
+	// Dynamically include live projected tasks in Board views' granted objects.
+	if appID == SampleAppBoardID || appID == SystemAppBoardID {
 		desc.GrantedObjects = syncBoardTaskGrants(desc.GrantedObjects, proj.Tasks)
 	}
 
@@ -667,11 +702,15 @@ func (m *SidebarManager) OpenApp(appID string, proj ViewSnapshotProjection, dark
 		LastRefreshedAt: now,
 		OpenedAt:        now,
 	}
-	// Pre-select a sensible initial object for system samples (not a user text selection).
+	// Pre-select a sensible initial object for built-in system views (not a user text selection).
 	switch appID {
-	case SampleAppSettingsID:
+	case SampleAppSettingsID, SystemAppSettingsID:
 		panel.ActiveObjectID = "settings:appearance"
-	case SampleAppBoardID:
+	case SystemAppMemoryID:
+		panel.ActiveObjectID = "memory:agreements"
+	case SystemAppScheduleID:
+		panel.ActiveObjectID = "schedule:reminders"
+	case SampleAppBoardID, SystemAppBoardID:
 		if len(proj.Tasks) > 0 {
 			panel.ActiveObjectID = proj.Tasks[0].ID
 		}
@@ -689,11 +728,7 @@ func (m *SidebarManager) OpenApp(appID string, proj ViewSnapshotProjection, dark
 
 	htmlDoc := ""
 	if !urlBacked {
-		if desc.CustomHTML != "" {
-			htmlDoc = desc.CustomHTML
-		} else {
-			htmlDoc = RenderSideAppHTML(desc, proj, dark)
-		}
+		htmlDoc = m.renderHTMLOutsideLock(desc, proj, dark)
 	}
 	bg := "#FAF7F4"
 	if dark {
@@ -886,7 +921,7 @@ func (m *SidebarManager) RefreshApp(appID string, proj ViewSnapshotProjection, d
 		return nil, fmt.Errorf("%w: %s", ErrViewNotFound, appID)
 	}
 
-	if appID == SampleAppBoardID {
+	if appID == SampleAppBoardID || appID == SystemAppBoardID {
 		panel.Descriptor.GrantedObjects = syncBoardTaskGrants(panel.Descriptor.GrantedObjects, proj.Tasks)
 	}
 
@@ -928,7 +963,7 @@ func (m *SidebarManager) RefreshApp(appID string, proj ViewSnapshotProjection, d
 		bc := panel.Binding.Clone()
 		m.bindings[panel.Binding.ViewID] = &bc
 	} else {
-		if appID == SampleAppBoardID {
+		if appID == SampleAppBoardID || appID == SystemAppBoardID {
 			panel.Binding.GrantedObjects = syncBoardTaskGrants(panel.Binding.GrantedObjects, proj.Tasks)
 		}
 		m.bumpEpochAndClearSelectionLocked(panel, panel.Binding.Origin, false)
@@ -943,11 +978,7 @@ func (m *SidebarManager) RefreshApp(appID string, proj ViewSnapshotProjection, d
 
 	htmlDoc := ""
 	if !urlBacked {
-		if desc.CustomHTML != "" {
-			htmlDoc = desc.CustomHTML
-		} else {
-			htmlDoc = RenderSideAppHTML(desc, proj, dark)
-		}
+		htmlDoc = m.renderHTMLOutsideLock(desc, proj, dark)
 	}
 
 	if inst != nil && !inst.IsDestroyed() {
@@ -968,7 +999,7 @@ func (m *SidebarManager) RefreshApp(appID string, proj ViewSnapshotProjection, d
 						cur.Binding.Revoked = false
 						cur.Binding.AllowedActions = cur.Descriptor.clone().AllowedActions
 						cur.Binding.GrantedObjects = cur.Descriptor.clone().GrantedObjects
-						if appID == SampleAppBoardID {
+						if appID == SampleAppBoardID || appID == SystemAppBoardID {
 							cur.Binding.GrantedObjects = syncBoardTaskGrants(cur.Binding.GrantedObjects, proj.Tasks)
 						}
 						cur.Binding.ChannelToken = generateChannelToken()
@@ -1051,7 +1082,7 @@ func (m *SidebarManager) RefreshApp(appID string, proj ViewSnapshotProjection, d
 				cur.Binding.Revoked = false
 				cur.Binding.AllowedActions = cur.Descriptor.clone().AllowedActions
 				cur.Binding.GrantedObjects = cur.Descriptor.clone().GrantedObjects
-				if appID == SampleAppBoardID {
+				if appID == SampleAppBoardID || appID == SystemAppBoardID {
 					cur.Binding.GrantedObjects = syncBoardTaskGrants(cur.Binding.GrantedObjects, proj.Tasks)
 				}
 				cur.Binding.ChannelToken = generateChannelToken()
@@ -1480,7 +1511,7 @@ func (m *SidebarManager) InvokeViewAction(req ViewActionRequest, proj ViewSnapsh
 
 	case ViewActionRefresh:
 		now := m.nowLocked()
-		if panel.Descriptor.AppID == SampleAppBoardID {
+		if panel.Descriptor.AppID == SampleAppBoardID || panel.Descriptor.AppID == SystemAppBoardID {
 			panel.Descriptor.GrantedObjects = syncBoardTaskGrants(panel.Descriptor.GrantedObjects, proj.Tasks)
 			panel.Binding.GrantedObjects = syncBoardTaskGrants(panel.Binding.GrantedObjects, proj.Tasks)
 		}
@@ -2006,7 +2037,10 @@ func (s *State) renderSideAppContainer(c *ui.Context, colors palette, sb Sidebar
 								TextColor(colors.Text).
 								MaxLines(1).
 								Ellipsis("…")
-							trustText := "系统样例"
+							trustText := "系统 App"
+							if strings.HasPrefix(panel.AppID, "sample-") {
+								trustText = "系统样例"
+							}
 							trustBg := colors.AccentSoft
 							trustFg := colors.Accent
 							if panel.Trust == AppTrustExternal {
@@ -2154,9 +2188,11 @@ func (s *State) renderSideDegradedFallback(c *ui.Context, colors palette, panel 
 			Border(1, colors.Line).
 			Children(func() {
 				ui.Text(c, "最小恢复入口与 CLI 诊断").FontSize(13).FontWeight(600).TextColor(colors.Text)
-				ui.Text(c, fmt.Sprintf("活跃提醒：%d 条 · 队列待处理：%d 项", proj.ActiveReminder, proj.PendingQueue)).
+				ui.Text(c, fmt.Sprintf("Core 持续运行 · 活跃提醒：%d 条 · 队列待处理：%d 项", proj.ActiveReminder, proj.PendingQueue)).
 					FontSize(12).TextColor(colors.Text2)
-				ui.Text(c, "本地 CLI 恢复命令：doro status · doro settings · doro reminder list").
+				ui.Text(c, fmt.Sprintf("当前底座：%s · 模型：%s（无模型亦可离线修复配置）", proj.HarnessKind, proj.Model)).
+					FontSize(12).TextColor(colors.Text2)
+				ui.Text(c, "本地 CLI 恢复命令：doro status · doro config get · doro config rollback --version <v> · doro reminder list").
 					Font(fontMono).FontSize(11.5).TextColor(colors.Text2).Selectable()
 				ui.Row(c).Gap(8).Wrap().Margin(4, 0, 0, 0).Children(func() {
 					if uiButton(c, "degraded-open-settings", "打开原生设置", iconSettings, btnPrimary, colors, false).Clicked() {
@@ -2200,6 +2236,36 @@ func (s *State) renderSideSimulatedPreview(c *ui.Context, colors palette, panel 
 			})
 
 		switch panel.AppID {
+		case SystemAppSettingsID:
+			ui.Column(c).FillWidth().Padding(14).Gap(6).Radius(12).Background(colors.Surface).Border(1, colors.Line).Children(func() {
+				ui.Text(c, "设置（系统 WebView App）").FontSize(13).FontWeight(600).TextColor(colors.Text)
+				ui.Text(c, fmt.Sprintf("主题：%s · 字号：%dpx · 字体：%s", proj.Theme, proj.FontSize, proj.FontFamily)).FontSize(12.5).TextColor(colors.Text2)
+				ui.Text(c, fmt.Sprintf("底座：%s · 模型：%s", proj.HarnessKind, proj.Model)).FontSize(12.5).TextColor(colors.Text2)
+				if s.lastConfigChange != nil {
+					ui.Text(c, fmt.Sprintf("最近变更：v%d · 来源 %s · 生效时机 %s", s.lastConfigChange.Version, s.lastConfigChange.Source, s.lastConfigChange.Effective)).FontSize(11.5).TextColor(colors.Text3)
+				}
+			})
+		case SystemAppMemoryID:
+			ui.Column(c).FillWidth().Padding(14).Gap(6).Radius(12).Background(colors.Surface).Border(1, colors.Line).Children(func() {
+				ui.Text(c, "记忆（系统 WebView App）").FontSize(13).FontWeight(600).TextColor(colors.Text)
+				ui.Text(c, fmt.Sprintf("活跃约定：%d 条 · 活跃认知：%d 条 · 存储版本 v%d", len(s.activeAgreementsLocked()), len(s.activeCognitionsLocked()), s.dream.CognitionStoreVersion)).FontSize(12.5).TextColor(colors.Text2)
+			})
+		case SystemAppScheduleID:
+			ui.Column(c).FillWidth().Padding(14).Gap(6).Radius(12).Background(colors.Surface).Border(1, colors.Line).Children(func() {
+				ui.Text(c, "日程与反射（系统 WebView App）").FontSize(13).FontWeight(600).TextColor(colors.Text)
+				ui.Text(c, fmt.Sprintf("活跃提醒：%d 条 · 持久反射：%d 条", proj.ActiveReminder, len(s.reflexRules))).FontSize(12.5).TextColor(colors.Text2)
+			})
+		case SystemAppBoardID:
+			ui.Column(c).FillWidth().Padding(14).Gap(8).Radius(12).Background(colors.Surface).Border(1, colors.Line).Children(func() {
+				ui.Text(c, "任务看板（系统 WebView App）").FontSize(13).FontWeight(600).TextColor(colors.Text)
+				for _, task := range proj.Tasks {
+					tItem := task
+					ui.Row(c.Key("sys-board-task-"+tItem.ID)).FillWidth().Padding(8, 10).Radius(8).Background(colors.Surface2).Justify(ui.SpaceBetween).Children(func() {
+						ui.Text(c, tItem.Title).FontSize(12.5).TextColor(colors.Text)
+						ui.Text(c, tItem.Status).FontSize(11).TextColor(colors.Text3)
+					})
+				}
+			})
 		case SampleAppSettingsID:
 			ui.Column(c).FillWidth().Padding(14).Gap(6).Radius(12).Background(colors.Surface).Border(1, colors.Line).Children(func() {
 				ui.Text(c, "设置快照（脱敏只读样例）").FontSize(13).FontWeight(600).TextColor(colors.Text)
@@ -2287,7 +2353,7 @@ func (s *State) renderAppsDrawerPopover(c *ui.Context, colors palette, sb Sideba
 		Shadow(0, 8, 24, 0, colors.ShadowPop).
 		Children(func() {
 			ui.Row(c).FillWidth().Justify(ui.SpaceBetween).AlignItems(ui.Center).Children(func() {
-				ui.Text(c, "侧边 App（P2-14 样例）").FontSize(13).FontWeight(600).TextColor(colors.Text)
+				ui.Text(c, "侧边 App").FontSize(13).FontWeight(600).TextColor(colors.Text)
 				status := "降级"
 				if sb.BackendAvailable {
 					status = "就绪"

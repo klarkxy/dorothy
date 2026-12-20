@@ -157,8 +157,11 @@ type State struct {
 	// Window controls for frameless header
 	windowControls *WindowControls
 
-	// Side App WebView container & navigation shell (P2-14)
+	// Side App WebView container & navigation shell (P2-14 / P2-15)
 	sidebar                  *SidebarManager
+	systemApps               *SystemAppHost
+	lastConfigChange         *model.ConfigChangeMeta
+	reflexRules              []model.ReflexRule
 	chatFollowEnd            bool
 	chatScrollSavedRow       int
 	restoreChatScrollPending bool
@@ -176,6 +179,7 @@ type State struct {
 
 // NewState creates a UI projection state hydrated from bridge.Snapshot().
 func NewState(bridge CoreBridge) *State {
+	sb := NewSidebarManager(UnavailableWebViewBackend{})
 	st := &State{
 		bridge:             bridge,
 		activeBranchRef:    "main",
@@ -189,7 +193,8 @@ func NewState(bridge CoreBridge) *State {
 		addressInput:       model.DefaultAddress,
 		personaInput:       persona.DefaultPersona,
 		reminderWhenInput:  "+30m",
-		sidebar:            NewSidebarManager(UnavailableWebViewBackend{}),
+		sidebar:            sb,
+		systemApps:         NewSystemAppHost(sb, bridge),
 		chatFollowEnd:      true,
 		chatScrollSavedRow: -1,
 		deepView:           newDeepViewStore(),
@@ -205,6 +210,11 @@ func NewState(bridge CoreBridge) *State {
 	if bridge != nil {
 		st.Hydrate(bridge.Snapshot())
 	}
+	sb.SetSystemHTMLRenderer(func(appID string, proj ViewSnapshotProjection, dark bool) string {
+		sysProj := st.BuildSystemAppProjection()
+		sysProj.Base = proj
+		return RenderSystemAppHTML(appID, sysProj, dark)
+	})
 	return st
 }
 
@@ -226,7 +236,93 @@ func (s *State) Sidebar() *SidebarManager {
 	if s.sidebar == nil {
 		s.sidebar = NewSidebarManager(UnavailableWebViewBackend{})
 	}
+	if s.systemApps == nil {
+		s.systemApps = NewSystemAppHost(s.sidebar, s.bridge)
+	}
 	return s.sidebar
+}
+
+// SystemApps returns the built-in system WebView App host coordinating Settings,
+// Memory, Schedule, and Board on top of Core's shared ActionBridge (P2-15).
+func (s *State) SystemApps() *SystemAppHost {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.sidebar == nil {
+		s.sidebar = NewSidebarManager(UnavailableWebViewBackend{})
+	}
+	if s.systemApps == nil {
+		s.systemApps = NewSystemAppHost(s.sidebar, s.bridge)
+	}
+	return s.systemApps
+}
+
+// OpenSystemApp opens one of Dorothy's built-in system WebView Apps (Settings,
+// Memory, Schedule, or Board) using sanitized Core state and registers its
+// scoped Core capability grant (D86, D105, V2-44).
+func (s *State) OpenSystemApp(appID string) (*SideAppSnapshot, error) {
+	s.mu.Lock()
+	proj := s.sanitizedViewProjectionLocked()
+	dark := strings.EqualFold(strings.TrimSpace(s.config.Theme), "dark")
+	if s.sidebar == nil {
+		s.sidebar = NewSidebarManager(UnavailableWebViewBackend{})
+	}
+	if s.systemApps == nil {
+		s.systemApps = NewSystemAppHost(s.sidebar, s.bridge)
+	}
+	sysApps := s.systemApps
+	s.mu.Unlock()
+	return sysApps.OpenSystemApp(appID, proj, dark)
+}
+
+// LastConfigChange returns the most recent Core ConfigChangeMeta observed by
+// this client (version, effective timing, source, op_id) for unified feedback (V2-15, V2-42).
+func (s *State) LastConfigChange() *model.ConfigChangeMeta {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.lastConfigChange == nil {
+		return nil
+	}
+	cp := *s.lastConfigChange
+	cp.ChangedFields = append([]string(nil), s.lastConfigChange.ChangedFields...)
+	return &cp
+}
+
+// BuildSystemAppProjection constructs a sanitized SystemAppProjection for
+// offline HTML rendering of built-in system WebView Apps.
+func (s *State) BuildSystemAppProjection() SystemAppProjection {
+	s.mu.Lock()
+	base := s.sanitizedViewProjectionLocked()
+	ags := append([]model.Agreement(nil), s.agreements...)
+	cogs := cloneCognitions(s.cognitions)
+	rems := append([]model.Reminder(nil), s.reminders...)
+	rules := append([]model.ReflexRule(nil), s.reflexRules...)
+	tasks := append([]model.ManagedTask(nil), s.tasks...)
+	dream := s.dream
+	var lastCh *model.ConfigChangeMeta
+	if s.lastConfigChange != nil {
+		cp := *s.lastConfigChange
+		cp.ChangedFields = append([]string(nil), s.lastConfigChange.ChangedFields...)
+		lastCh = &cp
+	}
+	sysApps := s.systemApps
+	s.mu.Unlock()
+
+	var conflicts []DraftConflict
+	if sysApps != nil {
+		conflicts = sysApps.Conflicts()
+	}
+	return SystemAppProjection{
+		Base:         base,
+		ConfigFields: model.BuiltinConfigFieldSpecs(),
+		Agreements:   ags,
+		Cognitions:   cogs,
+		Reminders:    rems,
+		ReflexRules:  rules,
+		Tasks:        tasks,
+		Conflicts:    conflicts,
+		LastChange:   lastCh,
+		Dream:        dream,
+	}
 }
 
 // SetWebViewBackend binds the host WebView backend used for side App containers.
@@ -278,8 +374,12 @@ func (s *State) BackToChatFromSide() {
 // Shutdown releases all host-managed side WebView instances and revokes channels.
 func (s *State) Shutdown() {
 	s.mu.Lock()
+	sysApps := s.systemApps
 	sb := s.sidebar
 	s.mu.Unlock()
+	if sysApps != nil {
+		sysApps.Close()
+	}
 	if sb != nil {
 		sb.CloseAll()
 	}
@@ -540,12 +640,19 @@ func (s *State) upsertStreamingToolLocked(turn model.TurnEvent, ts time.Time) {
 // event signals an update without carrying full payload data.
 func (s *State) ApplyEvent(ev model.Event) bool {
 	s.mu.Lock()
-	defer s.mu.Unlock()
+	needsHydrate, sysApps := s.applyEventLocked(ev)
+	s.mu.Unlock()
+	if sysApps != nil {
+		sysApps.HandleCoreEvent(ev)
+	}
+	return needsHydrate
+}
 
+func (s *State) applyEventLocked(ev model.Event) (bool, *SystemAppHost) {
 	if ev.Kind != model.EventSnapshot && ev.Seq > 0 {
 		if ev.InstanceID == "" || s.instanceID == "" || ev.InstanceID == s.instanceID {
 			if ev.Seq <= s.lastEventSeq {
-				return false
+				return false, nil
 			}
 			s.lastEventSeq = ev.Seq
 		}
@@ -559,7 +666,7 @@ func (s *State) ApplyEvent(ev model.Event) bool {
 		if ev.Snapshot != nil {
 			s.applySnapshotLocked(*ev.Snapshot)
 		} else {
-			return true
+			return true, s.systemApps
 		}
 
 	case model.EventMessageAdded:
@@ -657,7 +764,7 @@ func (s *State) ApplyEvent(ev model.Event) bool {
 				s.segment = ev.Snapshot.Segment
 			}
 		} else {
-			return true
+			return true, s.systemApps
 		}
 
 	case model.EventReminderChanged:
@@ -666,7 +773,7 @@ func (s *State) ApplyEvent(ev model.Event) bool {
 		} else if ev.Reminder != nil {
 			s.upsertReminderLocked(*ev.Reminder)
 		} else {
-			return true
+			return true, s.systemApps
 		}
 
 	case model.EventReminderNotification:
@@ -680,18 +787,28 @@ func (s *State) ApplyEvent(ev model.Event) bool {
 			}
 		}
 
+	case model.EventReflexRuleChanged:
+		if ev.ReflexRule != nil {
+			s.upsertReflexRuleLocked(*ev.ReflexRule)
+		}
+
 	case model.EventConfigChanged:
+		if ev.ConfigChange != nil {
+			cp := *ev.ConfigChange
+			cp.ChangedFields = append([]string(nil), ev.ConfigChange.ChangedFields...)
+			s.lastConfigChange = &cp
+		}
 		if ev.Config != nil {
 			s.applyConfigLocked(*ev.Config)
 		} else {
-			return true
+			return true, s.systemApps
 		}
 
 	case model.EventAgentsUpdated:
 		if ev.Agents != nil {
 			s.agents = cloneDiscoveredAgents(ev.Agents)
 		} else {
-			return true
+			return true, s.systemApps
 		}
 
 	case model.EventBranchHeadChanged:
@@ -731,7 +848,17 @@ func (s *State) ApplyEvent(ev model.Event) bool {
 		}
 	}
 
-	return false
+	return false, s.systemApps
+}
+
+func (s *State) upsertReflexRuleLocked(rule model.ReflexRule) {
+	for i := range s.reflexRules {
+		if s.reflexRules[i].ID == rule.ID {
+			s.reflexRules[i] = rule
+			return
+		}
+	}
+	s.reflexRules = append(s.reflexRules, rule)
 }
 
 func (s *State) upsertBranchChangeLocked(bc model.BranchHeadChange, ts time.Time) {

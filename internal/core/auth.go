@@ -348,6 +348,27 @@ func (a *AuthRegistry) ReverifyCaller(caller model.CallerIdentity) *AuthError {
 	}
 }
 
+// HasRegisteredViewAction verifies against the authoritative server-side
+// ScopedGrant table (never trusting caller-supplied fields) that caller holds
+// a live, unrevoked CallerAppView grant with the given ID prefix and action.
+func (a *AuthRegistry) HasRegisteredViewAction(caller model.CallerIdentity, idPrefix string, action model.ActionName) bool {
+	if caller.Kind != model.CallerAppView || strings.TrimSpace(caller.GrantID) == "" {
+		return false
+	}
+	a.mu.RLock()
+	defer a.mu.RUnlock()
+	for _, g := range a.scopedTokens {
+		if g.Revoked || g.Identity.Kind != model.CallerAppView || g.Identity.GrantID != caller.GrantID {
+			continue
+		}
+		if idPrefix != "" && !strings.HasPrefix(g.Identity.ID, idPrefix) {
+			return false
+		}
+		return slices.Contains(g.Identity.AllowedActions, action)
+	}
+	return false
+}
+
 // VerifyIdentityClaims rejects any attempt by a non-owner caller to spoof owner or parent segment identity (V2-70).
 func (a *AuthRegistry) VerifyIdentityClaims(caller model.CallerIdentity, claimedCaller, claimedSegment string) *AuthError {
 	if caller.Kind == model.CallerOwnerClient {
