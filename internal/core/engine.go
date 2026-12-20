@@ -147,6 +147,7 @@ type Engine struct {
 	// stale late callbacks from an old driver can never overwrite new state (V2-37).
 	driverEpoch    atomic.Uint64
 	mergeIntentSeq atomic.Uint64
+	turnTokenSeq   atomic.Uint64
 
 	// turnMu stores fast-read status and cancellation hooks for the active turn
 	// without contending with long-running ACP prompts held under acpMu.
@@ -158,6 +159,7 @@ type Engine struct {
 	activeSessionID string
 	activeMsgID     string
 	activeTurnEpoch uint64
+	activeTurnToken uint64
 	turnCancel      context.CancelFunc
 	lastError       string
 
@@ -756,6 +758,15 @@ func (e *Engine) sendDirectWithCaller(caller model.CallerIdentity, cmd model.Com
 		segID := seg.SegmentID
 		if br, ok, err := e.store.GetBranch(branchRef); err == nil && ok && br.HeadSegmentID != "" {
 			segID = br.HeadSegmentID
+		}
+		// P3-02 (D146, D163): When master sends a new UI message on main while the
+		// current foreground head S1 is actively constructing (running tools), smoothly
+		// demote S1 to a background slot and advance HEAD(main) to fresh foreground S2
+		// so the interrupting message runs immediately with zero waiting.
+		if !e.standalone && branchRef == "main" && segID != "" && e.getSegmentTurnPhase(segID) == model.TurnPhaseConstructing {
+			if newFGID, okPreempt := e.tryPreemptMainForegroundForMaster(segID, cmd.Text); okPreempt && newFGID != "" {
+				segID = newFGID
+			}
 		}
 		msg, err := e.history.Append(model.SpeakerMaster, cmd.Text, segID, "")
 		if err != nil {

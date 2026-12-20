@@ -149,8 +149,9 @@ func (e *Engine) SendSegmentMessage(
 			if pErr != nil {
 				return model.SegmentMessageResponse{}, translateStorageError(pErr)
 			}
-			// Reset legacy SegmentState counters for newly forked main head S2 so a
-			// subsequent deliverTurn adopts S2 directly instead of double-rotating S2 -> S3.
+			// Reset legacy SegmentState counters for newly forked main head S2 and detach
+			// any live deliverTurn main ACP client onto S1's background slot so a subsequent
+			// foreground turn on S2 starts cleanly without contending on S1's process.
 			if newBr.Ref == "main" {
 				_, _ = e.updateSegmentState(func(st *model.SegmentState) {
 					st.SegmentID = newHead.SegmentID
@@ -161,6 +162,7 @@ func (e *Engine) SendSegmentMessage(
 					st.RotationReason = ""
 					st.TurnPhase = model.TurnPhaseIdle
 				})
+				e.detachMainForegroundToBackgroundSlot(demoted.SegmentID)
 			}
 			// P3-02 (D146, D163): Atomically transfer S1's active foreground turn lease
 			// into the background ledger (draining if bg slots are full), demote any
