@@ -1,0 +1,497 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>桃乐丝 Dorothy — 08 离线韧性态 · 无模型生命循环运行与恢复</title>
+  <link rel="stylesheet" href="../workbench.css">
+  <link href="https://fonts.googleapis.com/css2?family=Crimson+Pro:wght@600&display=swap" rel="stylesheet">
+  <link href="https://fonts.googleapis.com/css2?family=Noto+Sans+SC:wght@400;500;600&display=swap" rel="stylesheet">
+  <link href="https://fonts.googleapis.com/css2?family=Source+Code+Pro&display=swap" rel="stylesheet">
+  <link href="https://fonts.googleapis.com/css2?family=Material+Symbols+Outlined:wght,FILL@100..700,0..1&display=block" rel="stylesheet">
+  <style>.material-symbols-outlined, .material-symbols-rounded, .material-symbols-sharp, .material-icons { display: inline-block; width: 1em; height: 1em; line-height: 1 !important; box-sizing: content-box; overflow: hidden; white-space: nowrap; direction: ltr; vertical-align: middle; } [hidden] { display: none !important; }</style>
+</head>
+<body class="bg-light-canvas text-light-on-surface font-body antialiased selection:bg-light-soft-accent selection:text-light-on-soft-accent">
+  <!-- Screen 08: 离线韧性态 · 无模型生命循环运行与恢复 (1440x900) -->
+  <div class="w-full grid bg-light-canvas" style="grid-template-columns: 420px 1fr; height: 900px; overflow: hidden;">
+
+    <!-- Left Zone: Pure Main Conversation Shell (420px) -->
+    <aside class="flex flex-col justify-between border-r border-light-line bg-light-canvas min-h-0 overflow-hidden">
+      <header class="h-12 flex items-center justify-between px-lg border-b border-light-line bg-light-surface shrink-0">
+        <div class="flex items-center gap-sm min-w-0">
+          <img src="../../../../internal/ui/icons/dot-avatar.svg" alt="桃乐丝头像" class="w-8 h-8 rounded-full shrink-0 border border-light-line" />
+          <div class="flex items-center gap-xs min-w-0">
+            <h1 data-design-text-token="title-sm" class="font-title text-title-sm text-light-on-surface whitespace-nowrap">桃乐丝</h1>
+            <span data-component-id="badge-dot-warning" data-component-type="badge" data-component-variant="dot" role="status" aria-label="Core 运行中 · 暂无可用模型" title="Core 运行中 · 暂无可用模型" class="inline-block w-2 h-2 rounded-full bg-light-warning shrink-0 ml-xs"></span>
+          </div>
+        </div>
+
+        <div class="flex items-center gap-xs shrink-0">
+          <button data-component-id="button-icon" data-component-type="button" data-component-variant="icon" type="button" aria-label="提醒与反射" title="提醒与反射" class="relative inline-flex items-center justify-center w-8 h-8 rounded text-light-on-surface-muted hover:bg-light-surface-alt hover:text-light-on-surface">
+            <span class="material-symbols-outlined text-[18px]">notifications</span>
+            <span data-component-id="badge-numeric" data-component-type="badge" data-component-variant="numeric" aria-hidden="true" class="absolute -top-0.5 -right-0.5 inline-flex items-center justify-center min-w-[16px] h-[16px] px-xs rounded-full bg-light-primary text-light-on-primary tabular-nums">
+              <span data-design-text-token="label-sm" class="font-label text-label-sm">2</span>
+            </span>
+          </button>
+          <button data-component-id="button-icon" data-component-type="button" data-component-variant="icon" type="button" aria-label="收起工作台" title="收起工作台" class="inline-flex items-center justify-center w-8 h-8 rounded text-light-on-surface-muted hover:bg-light-surface-alt hover:text-light-on-surface">
+            <span class="material-symbols-outlined text-[18px]">dock_to_right</span>
+          </button>
+        </div>
+      </header>
+
+      <main class="flex-1 min-h-0 overflow-y-auto px-lg py-md flex flex-col gap-md">
+        <!-- Calm Warm-Amber Life-Loop Banner -->
+        <div class="bg-light-warning-banner border border-light-warning-line rounded-md p-sm flex flex-col gap-xs">
+          <div class="flex items-start gap-xs">
+            <span class="material-symbols-outlined text-[16px] text-light-warning shrink-0 mt-0.5" aria-hidden="true">info</span>
+            <p data-design-text-token="body-sm" class="font-body text-body-sm text-light-warning text-pretty">
+              OpenCode 登录凭据已过期，当前无可用推理模型。定时提醒、确定性反射与本地设置仍照常运行；你的留言会安全落盘，恢复后自动续接。
+            </p>
+          </div>
+          <div class="flex justify-end">
+            <span class="inline-flex items-center gap-xs px-sm py-xs rounded-full bg-light-warning-soft border border-light-warning-line text-light-warning">
+              <span class="material-symbols-outlined text-[14px]" aria-hidden="true">check</span>
+              <span data-design-text-token="label-sm" class="font-label text-label-sm">已在右侧打开恢复面板</span>
+            </span>
+          </div>
+        </div>
+
+        <!-- Proactive Reminder Card Triggered ON TIME without LLM -->
+        <article data-component-id="card-action" data-component-type="card" data-component-variant="action" class="bg-light-surface border border-light-line rounded-md p-md">
+          <header class="mb-xs flex items-center justify-between gap-xs">
+            <div class="flex items-center gap-xs">
+              <span class="material-symbols-outlined text-[16px] text-light-primary" aria-hidden="true">schedule</span>
+              <span data-design-text-token="label-md" class="font-label text-label-md text-light-primary tabular-nums">提醒 · 08:00</span>
+            </div>
+            <span data-design-text-token="label-sm" class="font-label text-label-sm px-sm py-xs rounded-full bg-light-success-soft text-light-success shrink-0">免模型触发 · 生命循环</span>
+          </header>
+          <div class="mb-sm">
+            <p data-design-text-token="body-sm" class="font-body text-body-sm text-light-on-surface text-pretty">主人，早上八点了，记得吃早饭。昨日共执行 2 条反射规则，0 项失败任务。</p>
+          </div>
+          <footer class="flex items-center gap-sm">
+            <button data-component-id="button-primary" data-component-type="button" data-component-variant="primary" type="button" class="inline-flex items-center justify-center px-md py-xs rounded bg-light-primary text-light-on-primary">
+              <span data-design-text-token="label-md" class="font-label text-label-md">知道了</span>
+            </button>
+            <button data-component-id="button-secondary" data-component-type="button" data-component-variant="secondary" type="button" class="inline-flex items-center justify-center px-md py-xs rounded bg-light-surface-alt text-light-on-surface-muted">
+              <span data-design-text-token="label-md" class="font-label text-label-md">10 分钟后再提醒</span>
+            </button>
+          </footer>
+        </article>
+
+        <!-- Subtle Date Divider -->
+        <div class="flex items-center gap-sm py-xs">
+          <div class="flex-1 h-px bg-light-line"></div>
+          <span data-design-text-token="label-sm" class="font-label text-label-sm text-light-on-surface-subtle tabular-nums shrink-0">今天 · 12月20日 周日</span>
+          <div class="flex-1 h-px bg-light-line"></div>
+        </div>
+
+        <!-- User's Queued Message Bubble + Honest Disk-Persisted Status Chip -->
+        <div class="flex flex-col items-end gap-xs">
+          <div class="max-w-xs bg-light-user-bubble text-light-on-user-bubble rounded-md px-lg py-sm">
+            <p data-design-text-token="body-sm" class="font-body text-body-sm text-pretty">最近作息变了，帮我把早饭提醒改成八点半，顺便看看 PR #61 合并了没。</p>
+            <div class="mt-xs flex justify-end">
+              <span data-design-text-token="label-sm" class="font-label text-label-sm text-light-on-surface-subtle tabular-nums">08:14</span>
+            </div>
+          </div>
+          <span class="inline-flex items-center gap-xs px-sm py-xs rounded-full bg-light-warning-soft border border-light-warning-line text-light-warning">
+            <span class="material-symbols-outlined text-[13px]" aria-hidden="true">save</span>
+            <span data-design-text-token="label-sm" class="font-label text-label-sm">已安全落盘 · 待模型恢复后处理（保留原话）</span>
+          </span>
+        </div>
+      </main>
+
+      <!-- Bottom Stack: Calm Borderless Life-Loop Guard Strip + Honest Offline Composer -->
+      <footer class="flex flex-col bg-light-canvas shrink-0">
+        <!-- Calm Borderless Strip (No LLM Fork Running) -->
+        <div class="bg-light-surface-alt border-y border-light-line px-lg py-sm flex items-center justify-between gap-sm">
+          <div class="flex items-center gap-sm min-w-0">
+            <span class="w-2 h-2 rounded-full bg-light-success shrink-0" aria-hidden="true"></span>
+            <span data-design-text-token="label-sm" class="font-label text-label-sm text-light-on-surface-muted truncate">生命循环独立守护中 · 2 条确定性反射正常 · 1 条留言排队待恢复</span>
+          </div>
+        </div>
+
+        <!-- Composer Card -->
+        <div class="px-lg py-md">
+          <div class="bg-light-surface border border-light-line rounded-md p-md flex flex-col gap-sm">
+            <div class="min-h-10">
+              <p data-design-text-token="body-sm" class="font-body text-body-sm text-light-on-surface-subtle text-pretty">可继续留言（安全落盘，恢复模型后自动续接）...</p>
+            </div>
+
+            <div class="flex items-center justify-between gap-xs pt-xs border-t border-light-line min-w-0">
+              <button data-component-id="chip-warning" data-component-type="chip" data-component-variant="with-icon" type="button" class="inline-flex items-center gap-xs px-sm py-xs rounded-full bg-light-warning-soft border border-light-warning-line text-light-warning min-w-0">
+                <span class="material-symbols-outlined text-[14px] shrink-0" aria-hidden="true">warning</span>
+                <span data-design-text-token="label-sm" class="font-label text-label-sm whitespace-nowrap truncate">OpenCode · 登录已过期</span>
+                <span class="material-symbols-outlined text-[14px] shrink-0" aria-hidden="true">expand_more</span>
+              </button>
+              <div class="flex items-center gap-xs shrink-0">
+                <button type="button" aria-label="添加图片或文件" title="添加图片或文件" class="inline-flex items-center justify-center w-7 h-7 rounded text-light-on-surface-muted hover:bg-light-surface-alt">
+                  <span class="material-symbols-outlined text-[16px]">attach_file</span>
+                </button>
+                <button type="button" aria-label="引用工作区目录" title="目录" class="inline-flex items-center justify-center w-7 h-7 rounded text-light-on-surface-muted hover:bg-light-surface-alt">
+                  <span class="material-symbols-outlined text-[16px]">folder_open</span>
+                </button>
+                <button type="button" aria-label="排队发送" title="排队发送" class="inline-flex items-center gap-xs px-3 h-7 rounded-full bg-light-primary text-light-on-primary hover:opacity-90 whitespace-nowrap">
+                  <span data-design-text-token="label-sm" class="font-label text-label-sm">排队</span>
+                  <span class="material-symbols-outlined text-[14px]" aria-hidden="true">arrow_upward</span>
+                </button>
+              </div>
+            </div>
+          </div>
+        </div>
+      </footer>
+    </aside>
+
+    <!-- Right Zone: Collapsible Categorized App Shelf (236px) + Active Recovery Panel (1fr) -->
+    <section class="grid bg-light-canvas min-h-0 overflow-hidden" style="grid-template-columns: 236px 1fr;">
+      <!-- Inner Collapsible Categorized App Directory Shelf (100% responsive offline) -->
+      <nav aria-label="分类应用目录树" class="flex flex-col border-r border-light-line bg-light-surface min-h-0 overflow-hidden">
+        <!-- Shelf Header (48px aligned) + Collapse Toggle -->
+        <div class="h-12 flex items-center justify-between px-md border-b border-light-line shrink-0">
+          <div class="flex items-center gap-xs">
+            <span class="material-symbols-outlined text-[16px] text-light-primary" aria-hidden="true">folder_open</span>
+            <span data-design-text-token="title-sm" class="font-title text-title-sm text-light-on-surface">应用目录</span>
+          </div>
+          <button type="button" aria-label="收起目录" class="inline-flex items-center gap-xs px-xs py-xs rounded text-light-on-surface-subtle hover:bg-light-surface-alt hover:text-light-on-surface">
+            <span class="material-symbols-outlined text-[14px]" aria-hidden="true">chevron_left</span>
+            <span data-design-text-token="label-sm" class="font-label text-label-sm">收起</span>
+          </button>
+        </div>
+
+        <!-- Search + Workspace Scope Toggle -->
+        <div class="px-md py-sm border-b border-light-line flex flex-col gap-xs shrink-0">
+          <div class="h-8 flex items-center justify-between gap-xs px-sm rounded bg-light-canvas border border-light-line">
+            <div class="flex items-center gap-xs min-w-0">
+              <span class="material-symbols-outlined text-[14px] text-light-on-surface-subtle shrink-0" aria-hidden="true">search</span>
+              <span data-design-text-token="label-sm" class="font-label text-label-sm text-light-on-surface-subtle truncate">筛选应用...</span>
+            </div>
+            <span data-design-text-token="label-sm" class="font-label text-label-sm px-xs rounded bg-light-surface border border-light-line text-light-on-surface-subtle shrink-0">⌘K</span>
+          </div>
+
+          <div role="tablist" aria-label="目录范围切换" class="flex items-center gap-0.5 p-0.5 rounded bg-light-surface-alt">
+            <button role="tab" aria-selected="false" type="button" class="flex-1 px-xs py-1 rounded-sm text-light-on-surface-muted hover:text-light-on-surface text-center whitespace-nowrap">
+              <span data-design-text-token="label-sm" class="font-label text-label-sm tabular-nums whitespace-nowrap">本工作区 (9)</span>
+            </button>
+            <button role="tab" aria-selected="true" type="button" class="flex-1 px-xs py-1 rounded-sm bg-light-surface text-light-on-surface text-center shadow-sm whitespace-nowrap">
+              <span data-design-text-token="label-sm" class="font-label text-label-sm tabular-nums whitespace-nowrap">全部 (32)</span>
+            </button>
+          </div>
+        </div>
+
+        <!-- Scrollable Categorized Tree -->
+        <div class="flex-1 min-h-0 overflow-y-auto px-sm py-sm flex flex-col gap-md">
+          <!-- Group 1: Open WebViews (5) -->
+          <div class="flex flex-col gap-xs">
+            <div class="flex items-center justify-between px-xs">
+              <div class="flex items-center gap-xs">
+                <span class="material-symbols-outlined text-[14px] text-light-on-surface-subtle" aria-hidden="true">expand_more</span>
+                <span data-design-text-token="label-sm" class="font-label text-label-sm text-light-on-surface-muted tabular-nums">已打开 (5)</span>
+              </div>
+              <button type="button" class="px-xs py-0.5 rounded text-light-on-surface-subtle hover:text-light-on-surface hover:bg-light-surface-alt">
+                <span data-design-text-token="label-sm" class="font-label text-label-sm">回收非活跃</span>
+              </button>
+            </div>
+            <div class="flex flex-col gap-0.5">
+              <div class="flex items-center justify-between px-sm py-1.5 rounded hover:bg-light-surface-alt text-light-on-surface">
+                <div class="flex items-center gap-xs min-w-0">
+                  <span class="w-4 flex items-center justify-center shrink-0"><span class="w-1.5 h-1.5 rounded-full bg-light-success"></span></span>
+                  <span data-design-text-token="label-md" class="font-label text-label-md truncate">GitHub PR #61</span>
+                </div>
+              </div>
+              <div class="flex items-center justify-between px-sm py-1.5 rounded hover:bg-light-surface-alt text-light-on-surface">
+                <div class="flex items-center gap-xs min-w-0">
+                  <span class="w-4 flex items-center justify-center shrink-0"><span class="w-1.5 h-1.5 rounded-full bg-light-success"></span></span>
+                  <span data-design-text-token="label-md" class="font-label text-label-md truncate">任务看板</span>
+                </div>
+              </div>
+              <div class="flex items-center justify-between px-sm py-1.5 rounded hover:bg-light-surface-alt text-light-on-surface">
+                <div class="flex items-center gap-xs min-w-0">
+                  <span class="w-4 flex items-center justify-center shrink-0"><span class="w-1.5 h-1.5 rounded-full bg-light-success"></span></span>
+                  <span data-design-text-token="label-md" class="font-label text-label-md truncate">Notion 方案文档</span>
+                </div>
+                <span data-design-text-token="label-sm" class="font-label text-label-sm px-xs rounded bg-light-soft-accent text-light-on-soft-accent shrink-0">草稿</span>
+              </div>
+              <div class="flex items-center justify-between px-sm py-1.5 rounded hover:bg-light-surface-alt text-light-on-surface-muted">
+                <div class="flex items-center gap-xs min-w-0">
+                  <span class="w-4 flex items-center justify-center shrink-0"><span class="w-1.5 h-1.5 rounded-full bg-light-success"></span></span>
+                  <span data-design-text-token="label-md" class="font-label text-label-md truncate">Sentry 告警流</span>
+                </div>
+              </div>
+              <div class="flex items-center justify-between px-sm py-1.5 rounded hover:bg-light-surface-alt text-light-on-surface-muted">
+                <div class="flex items-center gap-xs min-w-0">
+                  <span class="w-4 flex items-center justify-center shrink-0"><span class="w-1.5 h-1.5 rounded-full bg-light-success"></span></span>
+                  <span data-design-text-token="label-md" class="font-label text-label-md truncate">详情 · task-102 差异</span>
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <!-- Group 2: Pinned Dormant (3) -->
+          <div class="flex flex-col gap-xs">
+            <div class="flex items-center gap-xs px-xs">
+              <span class="material-symbols-outlined text-[14px] text-light-on-surface-subtle" aria-hidden="true">expand_more</span>
+              <span data-design-text-token="label-sm" class="font-label text-label-sm text-light-on-surface-muted tabular-nums">已固定 · 休眠 (3)</span>
+            </div>
+            <div class="flex flex-col gap-0.5">
+              <button type="button" class="flex items-center justify-between px-sm py-1.5 rounded hover:bg-light-surface-alt text-light-on-surface-muted text-left">
+                <div class="flex items-center gap-xs min-w-0">
+                  <span class="w-4 flex items-center justify-center shrink-0"><span class="w-1.5 h-1.5 rounded-full border border-light-on-surface-subtle"></span></span>
+                  <span data-design-text-token="label-md" class="font-label text-label-md truncate">记忆与约定</span>
+                </div>
+                <span class="material-symbols-outlined text-[13px] text-light-on-surface-subtle shrink-0" aria-hidden="true">push_pin</span>
+              </button>
+              <button type="button" class="flex items-center justify-between px-sm py-1.5 rounded hover:bg-light-surface-alt text-light-on-surface-muted text-left">
+                <div class="flex items-center gap-xs min-w-0">
+                  <span class="w-4 flex items-center justify-center shrink-0"><span class="w-1.5 h-1.5 rounded-full border border-light-on-surface-subtle"></span></span>
+                  <span data-design-text-token="label-md" class="font-label text-label-md truncate">反射规则</span>
+                </div>
+                <span class="material-symbols-outlined text-[13px] text-light-on-surface-subtle shrink-0" aria-hidden="true">push_pin</span>
+              </button>
+              <button type="button" class="flex items-center justify-between px-sm py-1.5 rounded hover:bg-light-surface-alt text-light-on-surface-muted text-left">
+                <div class="flex items-center gap-xs min-w-0">
+                  <span class="w-4 flex items-center justify-center shrink-0"><span class="w-1.5 h-1.5 rounded-full border border-light-on-surface-subtle"></span></span>
+                  <span data-design-text-token="label-md" class="font-label text-label-md truncate">Postgres 只读查询</span>
+                </div>
+                <span class="material-symbols-outlined text-[13px] text-light-on-surface-subtle shrink-0" aria-hidden="true">push_pin</span>
+              </button>
+            </div>
+          </div>
+
+          <!-- Group 3: System Apps (6) -->
+          <div class="flex flex-col gap-xs">
+            <div class="flex items-center gap-xs px-xs">
+              <span class="material-symbols-outlined text-[14px] text-light-on-surface-subtle" aria-hidden="true">chevron_right</span>
+              <span data-design-text-token="label-sm" class="font-label text-label-sm text-light-on-surface-muted tabular-nums">系统 App (6)</span>
+            </div>
+          </div>
+
+          <!-- Group 4: MCP Apps (14) -->
+          <div class="flex flex-col gap-xs">
+            <div class="flex items-center gap-xs px-xs">
+              <span class="material-symbols-outlined text-[14px] text-light-on-surface-subtle" aria-hidden="true">expand_more</span>
+              <span data-design-text-token="label-sm" class="font-label text-label-sm text-light-on-surface-muted tabular-nums">MCP Apps (14)</span>
+            </div>
+            <div class="flex flex-col gap-0.5">
+              <div class="flex items-center justify-between px-sm py-1.5 rounded hover:bg-light-surface-alt">
+                <div class="flex items-center gap-xs min-w-0">
+                  <span class="w-4 flex items-center justify-center shrink-0"><span class="material-symbols-outlined text-[13px] text-light-on-surface-subtle" aria-hidden="true">extension</span></span>
+                  <span data-design-text-token="label-md" class="font-label text-label-md text-light-on-surface truncate">Linear 迭代板</span>
+                </div>
+                <span data-design-text-token="label-sm" class="font-label text-label-sm px-xs rounded bg-light-surface-alt text-light-on-surface-subtle shrink-0">Linear</span>
+              </div>
+              <div class="flex items-center justify-between px-sm py-1.5 rounded hover:bg-light-surface-alt">
+                <div class="flex items-center gap-xs min-w-0">
+                  <span class="w-4 flex items-center justify-center shrink-0"><span class="material-symbols-outlined text-[13px] text-light-on-surface-subtle" aria-hidden="true">extension</span></span>
+                  <span data-design-text-token="label-md" class="font-label text-label-md text-light-on-surface truncate">Figma 设计稿</span>
+                </div>
+                <span data-design-text-token="label-sm" class="font-label text-label-sm px-xs rounded bg-light-surface-alt text-light-on-surface-subtle shrink-0">Figma</span>
+              </div>
+              <div class="flex items-center justify-between px-sm py-1.5 rounded hover:bg-light-surface-alt">
+                <div class="flex items-center gap-xs min-w-0">
+                  <span class="w-4 flex items-center justify-center shrink-0"><span class="material-symbols-outlined text-[13px] text-light-on-surface-subtle" aria-hidden="true">extension</span></span>
+                  <span data-design-text-token="label-md" class="font-label text-label-md text-light-on-surface truncate">Docker 容器监控</span>
+                </div>
+                <span data-design-text-token="label-sm" class="font-label text-label-sm px-xs rounded bg-light-surface-alt text-light-on-surface-subtle shrink-0">Docker</span>
+              </div>
+              <button type="button" class="flex items-center gap-xs px-sm py-1 text-left text-light-primary hover:underline">
+                <span class="w-4 shrink-0"></span>
+                <span data-design-text-token="label-sm" class="font-label text-label-sm">展开其余 11 项…</span>
+              </button>
+            </div>
+          </div>
+
+          <!-- Group 5: External Web & Detail Cards (7) -->
+          <div class="flex flex-col gap-xs">
+            <div class="flex items-center gap-xs px-xs">
+              <span class="material-symbols-outlined text-[14px] text-light-on-surface-subtle" aria-hidden="true">expand_more</span>
+              <span data-design-text-token="label-sm" class="font-label text-label-sm text-light-on-surface-muted tabular-nums">外部网页与详情 (7)</span>
+            </div>
+            <div class="flex flex-col gap-0.5">
+              <div class="flex items-center justify-between px-sm py-1.5 rounded hover:bg-light-surface-alt text-light-on-surface-muted">
+                <div class="flex items-center gap-xs min-w-0">
+                  <span class="w-4 flex items-center justify-center shrink-0"><span class="material-symbols-outlined text-[13px] text-light-on-surface-subtle" aria-hidden="true">language</span></span>
+                  <span data-design-text-token="label-md" class="font-label text-label-md truncate">视频时间线剪辑</span>
+                </div>
+                <span data-design-text-token="label-sm" class="font-label text-label-sm px-xs rounded bg-light-surface-alt text-light-on-surface-subtle shrink-0">沙箱</span>
+              </div>
+              <div class="flex items-center justify-between px-sm py-1.5 rounded hover:bg-light-surface-alt text-light-on-surface-muted">
+                <div class="flex items-center gap-xs min-w-0">
+                  <span class="w-4 flex items-center justify-center shrink-0"><span class="material-symbols-outlined text-[13px] text-light-on-surface-subtle" aria-hidden="true">language</span></span>
+                  <span data-design-text-token="label-md" class="font-label text-label-md truncate">语雀笔记</span>
+                </div>
+                <span data-design-text-token="label-sm" class="font-label text-label-sm px-xs rounded bg-light-surface-alt text-light-on-surface-subtle shrink-0">沙箱</span>
+              </div>
+              <button type="button" class="flex items-center gap-xs px-sm py-1 text-left text-light-primary hover:underline">
+                <span class="w-4 shrink-0"></span>
+                <span data-design-text-token="label-sm" class="font-label text-label-sm">展开其余 5 项…</span>
+              </button>
+            </div>
+          </div>
+        </div>
+
+        <!-- Pinned Directory Footer: 设置 active in rose-soft -->
+        <div class="px-md py-sm border-t border-light-line bg-light-surface flex items-center justify-between shrink-0">
+          <button type="button" class="inline-flex items-center gap-xs px-xs py-xs rounded text-light-primary hover:bg-light-soft-accent">
+            <span class="material-symbols-outlined text-[15px]" aria-hidden="true">add</span>
+            <span data-design-text-token="label-sm" class="font-label text-label-sm">接入网页 / MCP</span>
+          </button>
+          <button type="button" aria-label="设置" aria-current="page" title="设置" class="inline-flex items-center gap-xs px-sm py-xs rounded bg-light-soft-accent text-light-on-soft-accent">
+            <span class="material-symbols-outlined text-[15px]" aria-hidden="true">settings</span>
+            <span data-design-text-token="label-sm" class="font-label text-label-sm">设置</span>
+          </button>
+        </div>
+      </nav>
+
+      <!-- Active System App Panel: 设置 · 底座连接恢复 -->
+      <div class="flex flex-col bg-light-canvas min-h-0 overflow-hidden">
+        <!-- 48px Aligned Top Bar -->
+        <header class="h-12 flex items-center justify-between px-xl border-b border-light-line bg-light-surface shrink-0">
+          <div class="flex items-center gap-sm min-w-0">
+            <span class="material-symbols-outlined text-[18px] text-light-success shrink-0" aria-hidden="true">settings</span>
+            <span data-design-text-token="title-sm" class="font-title text-title-sm text-light-on-surface truncate">设置 · 底座连接恢复</span>
+            <span data-design-text-token="label-sm" class="font-label text-label-sm px-sm py-xs rounded-full bg-light-success-soft text-light-success shrink-0">系统 App · 本地可信</span>
+          </div>
+
+          <div class="flex items-center gap-xs shrink-0">
+            <button type="button" aria-label="刷新" title="刷新" class="inline-flex items-center justify-center w-7 h-7 rounded text-light-on-surface-muted hover:bg-light-surface-alt">
+              <span class="material-symbols-outlined text-[16px]">refresh</span>
+            </button>
+            <button type="button" aria-label="固定到常用" title="固定到常用" class="inline-flex items-center justify-center w-7 h-7 rounded text-light-on-surface-muted hover:bg-light-surface-alt">
+              <span class="material-symbols-outlined text-[16px]">push_pin</span>
+            </button>
+            <button type="button" aria-label="关闭当前视图" title="关闭当前视图（含未保存草稿时先确认）" class="inline-flex items-center justify-center w-7 h-7 rounded text-light-on-surface-muted hover:bg-light-surface-alt hover:text-light-on-surface focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-light-primary">
+              <span class="material-symbols-outlined text-[16px]" aria-hidden="true">tab_close</span>
+            </button>
+
+            <div class="w-px h-4 bg-light-line mx-xs"></div>
+
+            <button type="button" aria-label="最小化窗口" title="最小化" class="inline-flex items-center justify-center w-7 h-7 rounded text-light-on-surface-subtle hover:bg-light-surface-alt hover:text-light-on-surface">
+              <span class="material-symbols-outlined text-[16px]">remove</span>
+            </button>
+            <button type="button" aria-label="最大化或还原窗口" title="最大化" class="inline-flex items-center justify-center w-7 h-7 rounded text-light-on-surface-subtle hover:bg-light-surface-alt hover:text-light-on-surface">
+              <span class="material-symbols-outlined text-[14px]">crop_square</span>
+            </button>
+            <button type="button" aria-label="关闭窗口到托盘" title="关闭到托盘" class="inline-flex items-center justify-center w-7 h-7 rounded text-light-on-surface-subtle hover:bg-light-danger-soft hover:text-light-danger">
+              <span class="material-symbols-outlined text-[16px]">close</span>
+            </button>
+          </div>
+        </header>
+
+        <!-- Main Scrollable Recovery Content -->
+        <div class="flex-1 min-h-0 overflow-y-auto px-2xl py-md flex flex-col gap-md">
+          <!-- Page Title & Core Status -->
+          <div class="flex items-end justify-between gap-md">
+            <div class="flex flex-col gap-0.5 min-w-0">
+              <span data-design-text-token="label-md" class="font-label text-label-md text-light-success">系统 App · 离线韧性与底座恢复</span>
+              <h2 data-design-text-token="display-lg" class="font-display text-display-lg text-light-on-surface">底座连接恢复</h2>
+            </div>
+            <span class="inline-flex items-center gap-xs px-sm py-xs rounded-full bg-light-success-soft text-light-success shrink-0">
+              <span class="material-symbols-outlined text-[14px]" aria-hidden="true">shield</span>
+              <span data-design-text-token="label-sm" class="font-label text-label-sm">Core 生命循环正常运行</span>
+            </span>
+          </div>
+
+          <!-- Card 1: Warm-Amber Recovery Banner Card -->
+          <section class="bg-light-warning-banner border border-light-warning-line rounded-md p-md flex flex-col gap-sm">
+            <div class="flex items-center justify-between gap-sm">
+              <div class="flex items-center gap-xs">
+                <span class="material-symbols-outlined text-[18px] text-light-warning" aria-hidden="true">warning</span>
+                <h3 data-design-text-token="title-sm" class="font-title text-title-sm text-light-warning">底座连接恢复 · 1 个异常</h3>
+              </div>
+              <span data-design-text-token="label-sm" class="font-label text-label-sm text-light-warning">可重新授权或切换备用底座</span>
+            </div>
+
+            <!-- Row 1: OpenCode (Expired) -->
+            <div class="bg-light-surface border border-light-line rounded-md p-md flex items-center justify-between gap-md">
+              <div class="flex flex-col gap-xs min-w-0">
+                <div class="flex items-center gap-sm flex-wrap">
+                  <span data-design-text-token="title-sm" class="font-title text-title-sm text-light-on-surface">OpenCode</span>
+                  <span data-design-text-token="label-sm" class="font-label text-label-sm text-light-on-surface-subtle">当前主线底座</span>
+                  <span data-design-text-token="label-sm" class="font-label text-label-sm px-sm py-0.5 rounded-full bg-light-warning-soft border border-light-warning-line text-light-warning">凭据已过期 (AUTH_EXPIRED)</span>
+                </div>
+                <p data-design-text-token="body-sm" class="font-body text-body-sm text-light-on-surface-muted">本地 OAuth 会话于今日 07:42 失效，重新登录后可恢复原主线模型。</p>
+              </div>
+              <div class="flex items-center gap-xs shrink-0">
+                <button type="button" class="px-md py-xs rounded bg-light-surface-alt text-light-on-surface hover:bg-light-soft-accent hover:text-light-on-soft-accent whitespace-nowrap">
+                  <span data-design-text-token="label-sm" class="font-label text-label-sm">重新探测登录态</span>
+                </button>
+                <button type="button" class="px-sm py-xs rounded border border-light-line text-light-on-surface-muted hover:text-light-on-surface whitespace-nowrap">
+                  <span data-design-text-token="label-sm" class="font-label text-label-sm">查看本地日志</span>
+                </button>
+              </div>
+            </div>
+
+            <!-- Row 2: Claude Code (Ready) -->
+            <div class="bg-light-surface border border-light-line rounded-md p-md flex items-center justify-between gap-md">
+              <div class="flex flex-col gap-xs min-w-0">
+                <div class="flex items-center gap-sm flex-wrap">
+                  <span data-design-text-token="title-sm" class="font-title text-title-sm text-light-on-surface">Claude Code</span>
+                  <span data-design-text-token="label-sm" class="font-label text-label-sm text-light-on-surface-subtle">本地 CLI 已就绪 · 2 个可用模型</span>
+                  <span data-design-text-token="label-sm" class="font-label text-label-sm px-sm py-0.5 rounded-full bg-light-success-soft text-light-success">可立即接管主线</span>
+                </div>
+                <p data-design-text-token="body-sm" class="font-body text-body-sm text-light-on-surface-muted">将使用 <code class="font-mono text-mono-sm bg-light-surface-alt px-xs rounded">claude-sonnet-4</code> 接管主线，并自动处理排队中的主人留言。</p>
+              </div>
+              <button data-component-id="button-primary" data-component-type="button" data-component-variant="primary" type="button" class="inline-flex items-center gap-xs px-md py-sm rounded bg-light-primary text-light-on-primary hover:opacity-90 whitespace-nowrap shrink-0">
+                <span class="material-symbols-outlined text-[16px]" aria-hidden="true">swap_horiz</span>
+                <span data-design-text-token="label-md" class="font-label text-label-md">切换主线至 Claude Code 并处理待办 (1)</span>
+              </button>
+            </div>
+          </section>
+
+          <!-- Card 2: 无模型期间仍在守护的 Core 能力 (2x2 Emerald Grid) -->
+          <section class="bg-light-surface border border-light-line rounded-md p-md flex flex-col gap-sm">
+            <div class="flex items-center justify-between">
+              <h3 data-design-text-token="title-sm" class="font-title text-title-sm text-light-on-surface">无模型期间仍在守护的 Core 能力</h3>
+              <span data-design-text-token="label-sm" class="font-label text-label-sm text-light-success">4 项核心能力均在线</span>
+            </div>
+
+            <div class="grid grid-cols-2 gap-sm">
+              <div class="p-sm rounded bg-light-canvas border border-light-line flex items-start gap-sm">
+                <span class="material-symbols-outlined text-[18px] text-light-success shrink-0 mt-0.5" aria-hidden="true">check_circle</span>
+                <div class="flex flex-col gap-0.5 min-w-0">
+                  <span data-design-text-token="label-md" class="font-label text-label-md text-light-on-surface">定时提醒调度</span>
+                  <span data-design-text-token="label-sm" class="font-label text-label-sm text-light-on-surface-muted">正常运行 · 今日已触发 08:00 早饭提醒</span>
+                </div>
+              </div>
+
+              <div class="p-sm rounded bg-light-canvas border border-light-line flex items-start gap-sm">
+                <span class="material-symbols-outlined text-[18px] text-light-success shrink-0 mt-0.5" aria-hidden="true">check_circle</span>
+                <div class="flex flex-col gap-0.5 min-w-0">
+                  <span data-design-text-token="label-md" class="font-label text-label-md text-light-on-surface">持久反射规则</span>
+                  <span data-design-text-token="label-sm" class="font-label text-label-sm text-light-on-surface-muted">2 条运行中 · 免模型执行</span>
+                </div>
+              </div>
+
+              <div class="p-sm rounded bg-light-canvas border border-light-line flex items-start gap-sm">
+                <span class="material-symbols-outlined text-[18px] text-light-success shrink-0 mt-0.5" aria-hidden="true">check_circle</span>
+                <div class="flex flex-col gap-0.5 min-w-0">
+                  <span data-design-text-token="label-md" class="font-label text-label-md text-light-on-surface">按段历史落盘</span>
+                  <span data-design-text-token="label-sm" class="font-label text-label-sm text-light-on-surface-muted">只读归档完好 · 待处理留言已持久化</span>
+                </div>
+              </div>
+
+              <div class="p-sm rounded bg-light-canvas border border-light-line flex items-start gap-sm">
+                <span class="material-symbols-outlined text-[18px] text-light-success shrink-0 mt-0.5" aria-hidden="true">check_circle</span>
+                <div class="flex flex-col gap-0.5 min-w-0">
+                  <span data-design-text-token="label-md" class="font-label text-label-md text-light-on-surface">本地系统 App</span>
+                  <span data-design-text-token="label-sm" class="font-label text-label-sm text-light-on-surface-muted">记忆、反射与设置均支持离线查阅与修复</span>
+                </div>
+              </div>
+            </div>
+          </section>
+
+          <!-- Card 3: 恢复策略说明 -->
+          <section class="bg-light-surface border border-light-line rounded-md p-md flex flex-col gap-xs">
+            <div class="flex items-center gap-xs">
+              <span class="material-symbols-outlined text-[16px] text-light-on-surface-muted" aria-hidden="true">verified_user</span>
+              <h3 data-design-text-token="title-sm" class="font-title text-title-sm text-light-on-surface">恢复策略说明</h3>
+            </div>
+            <p data-design-text-token="body-sm" class="font-body text-body-sm text-light-on-surface-muted text-pretty">
+              切换主线底座时，Core 会先通过检查点封存上一段对话（零数据丢失），再将交接摘要同步给新底座，并立即续接处理排队中的 1 条主人留言；已准时触发的 08:00 早饭提醒不会重复播报。
+            </p>
+          </section>
+        </div>
+      </div>
+    </section>
+  </div>
+</body>
+</html>
