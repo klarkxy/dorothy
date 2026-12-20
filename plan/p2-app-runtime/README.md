@@ -1,6 +1,6 @@
 # 阶段 2 · Dorothy Runtime（桃乐丝运行时）
 
-2026-12-18 · 第二阶段设计与开发计划 · 尚未施工 · [开发顺序与验收分工](delivery.md)
+2026-12-18 · 第二阶段设计与开发计划 · 按任务分批实施 · [开发顺序与验收分工](delivery.md)
 
 **生命循环（Life Loop）是本体，智能是可接入的能力。** 桃乐丝在没有大模型时仍能记住承诺、感知时间、执行明确的规则、接受主人的操作。遇到需要理解、判断、规划或创造的事情时，她可以调用 Agent。更换 Agent 后，她仍有同一个身份、同一份历史和同一批待办。
 
@@ -180,6 +180,10 @@ D70–D144 保留原编号，单机收敛与段拓扑重构见 [D157–D165](../
 | D143 | 以依赖和验收场景拆分开发任务 | 用[开发顺序](delivery.md)关联每项工作和 V2 场景。真实平台、模拟故障和待验证项分开记录 |
 | D144 | 阶段 2 从空数据目录启动，修订 D142 | 当前尚无稳定用户，取消旧版数据兼容、迁移与跨版本回退演练，按段历史（D162）直接在新目录启用。首项为 [P2-02](https://github.com/klarkxy/dorothy/issues/4) |
 
+### 生成式界面补充设计
+
+[从一次回答到可复用的 App](generated-views.md) 记录 D166–D171。先做 [GV-01](https://github.com/klarkxy/dorothy/issues/81) 的来源和版本，随后并行推进 [GV-02](https://github.com/klarkxy/dorothy/issues/82) 的原生流式交互与 [GV-04](https://github.com/klarkxy/dorothy/issues/84) 的段引用。[GV-03](https://github.com/klarkxy/dorothy/issues/83) 在原生交互稳定后接入侧边容器。固定、刷新与规则联调见 [P4](../p4-workbench/README.md)。原 P2 验收编号保持不变。
+
 ## 阅读路径
 
 | 评审问题 | 文档 |
@@ -201,4 +205,4 @@ D70–D144 保留原编号，单机收敛与段拓扑重构见 [D157–D165](../
 | 看板与调度如何分离？能否调用外部编排工具？ | [任务与看板](tasks.md) |
 | 从现有原型出发，怎样判断第二阶段完成？ | [验证范围与待决项](validation.md) |
 
-代码基线为 [6e896d6](https://github.com/klarkxy/dorothy/tree/6e896d6587e4f1aea4f6f6547134888e2440685c)。本阶段的交互、故障处理和验收条件均为设计目标，已完成的范围以[阶段 1 记录](../p1-single-bot/README.md)为准。
+原始设计基线为 [6e896d6](https://github.com/klarkxy/dorothy/tree/6e896d6587e4f1aea4f6f6547134888e2440685c)。实施进度见 [P2 总表](https://github.com/klarkxy/dorothy/issues/2) 与 [生成式界面总表](https://github.com/klarkxy/dorothy/issues/80)，平台验收按 D158 单列。
