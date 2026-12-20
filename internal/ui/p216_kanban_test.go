@@ -2937,4 +2937,189 @@ func TestP216_MargoIntegrationRegressions(t *testing.T) {
 	if !strings.Contains(latestHTML, `input.value = ''`) || !strings.Contains(latestHTML, `textConsumed[action]`) {
 		t.Fatalf("Kanban HTML script missing input clear after submit or textConsumed action gating")
 	}
+	if !strings.Contains(latestHTML, `newInputs[k].getAttribute('data-kanban-input') === activeTaskId`) {
+		t.Fatalf("Kanban HTML script should match activeTaskId by attribute equality without CSS selector escaping")
+	}
+
+	// --- Margo Round 3 security & concurrency regressions ---
+
+	// R3-1 [medium, security]: Revoked view binding MUST fail closed with ErrViewChannelRevoked (never fall back to owner!).
+	stRevoke := NewState(eng)
+	revWV := NewFakeWebViewBackend()
+	stRevoke.SetWebViewBackend(revWV)
+	defer stRevoke.Shutdown()
+	if _, err := stRevoke.OpenSideApp(KanbanAppID); err != nil {
+		t.Fatalf("stRevoke.OpenSideApp: %v", err)
+	}
+	revInsts := revWV.Instances()
+	if len(revInsts) == 0 {
+		t.Fatal("missing FakeWebViewInstance on stRevoke")
+	}
+	revInsts[len(revInsts)-1].SimulateRenderCrash("simulated_crash")
+	if _, err := stRevoke.Kanban().SyncFromCore(ctx); !errors.Is(err, ErrViewChannelRevoked) {
+		t.Fatalf("revoked binding must fail closed on SyncFromCore with ErrViewChannelRevoked, got %v", err)
+	}
+	if _, err := stRevoke.Kanban().CancelTaskFromKanban(ctx, task.ID, nil, "should fail closed"); !errors.Is(err, ErrViewChannelRevoked) {
+		t.Fatalf("revoked binding must fail closed on CancelTaskFromKanban with ErrViewChannelRevoked, got %v", err)
+	}
+	// Recovery via Refresh must still succeed once SidebarManager mints a fresh binding!
+	if _, err := stRevoke.Kanban().Refresh(ctx, true); err != nil {
+		t.Fatalf("Refresh recovery after crash failed: %v", err)
+	}
+
+	// R3-2 [low, security]: EventWorkspaceChanged must NEVER push ChannelToken into Kanban JS via RefreshOpenSystemViews!
+	var wsEvalTokenLeaked atomic.Bool
+	bLiveNow, _ := st.Sidebar().BindingFor(KanbanAppID)
+	boardInst.SetEvalHandler(func(script string) (any, error) {
+		if bLiveNow.ChannelToken != "" && strings.Contains(script, bLiveNow.ChannelToken) {
+			wsEvalTokenLeaked.Store(true)
+		}
+		return true, nil
+	})
+	st.ApplyEvent(model.Event{Kind: model.EventWorkspaceChanged, Workspace: &ws})
+	boardInst.SetEvalHandler(nil)
+	if wsEvalTokenLeaked.Load() {
+		t.Fatal("LEAK: EventWorkspaceChanged pushed ChannelToken into Kanban JS via RefreshOpenSystemViews")
+	}
+
+	// R3-3 [medium]: Fresh drawer Sidebar.OpenApp(system-board) automatically triggers SyncFromCore so taken-over segment metadata is live!
+	stDrawer := NewState(eng)
+	drawerWV := NewFakeWebViewBackend()
+	stDrawer.SetWebViewBackend(drawerWV)
+	defer stDrawer.Shutdown()
+	if _, err := stDrawer.Sidebar().OpenApp(KanbanAppID, ViewSnapshotProjection{Theme: "dark"}, true); err != nil {
+		t.Fatalf("stDrawer.Sidebar().OpenApp: %v", err)
+	}
+	dInsts := drawerWV.Instances()
+	if len(dInsts) == 0 || !strings.Contains(dInsts[len(dInsts)-1].HTML(), `data-controller="master:owner"`) {
+		t.Fatalf("fresh drawer OpenApp did not sync live segment takeover controller from Core")
+	}
+
+	// R3-4 [medium]: External workflow tasks must NOT expose local task.retry and RetryTask must reject them!
+	failedExt := eng.RegisterTask(model.ManagedTask{
+		ID:            "task-margo-ext-failed",
+		Kind:          model.TaskKindExternalWorkflow,
+		Workspace:     ws.ID,
+		Title:         "外部失败任务禁止本地重试",
+		Status:        "failed",
+		FailureReason: "remote webhook 500",
+		ExternalRef: &model.ExternalTaskRef{
+			Connection:    "ExtFail",
+			RemoteID:      "500",
+			SupportsQuery: true,
+			RemoteStatus:  "failed",
+		},
+	})
+	if _, err := st.Kanban().SyncFromCore(ctx); err != nil {
+		t.Fatalf("SyncFromCore failedExt: %v", err)
+	}
+	fExtCard, _ := st.Kanban().Card(failedExt.ID)
+	for _, a := range fExtCard.AvailableActions {
+		if a == "retry" {
+			t.Fatalf("external failed task must not expose local 'retry' action: %+v", fExtCard.AvailableActions)
+		}
+	}
+	if _, err := st.Kanban().RetryTask(ctx, failedExt.ID, model.TaskRetryRequest{}); !errors.Is(err, ErrKanbanActionNotAllowed) {
+		t.Fatalf("expected ErrKanbanActionNotAllowed when calling RetryTask on external task, got %v", err)
+	}
+
+	// R3-5 [medium]: Concurrent SyncFromCore with pre-steer PendingSteers==0 at equal ControlVersion must NOT clobber newer steer!
+	raceTask := p216CreateTask(t, eng, model.TaskCreateRequest{
+		ID:          "task-margo-steer-race",
+		WorkspaceID: ws.ID,
+		BranchRef:   "task/margo-steer-race",
+		Title:       "并发同步不覆盖打断转向验证",
+		Harness:     model.HarnessClaude,
+		Model:       "claude-sonnet",
+	})
+	raceFork := p216ForkTaskSegment(t, eng, ws.ID, "task/margo-steer-race", raceTask.ID, filepath.Join(dataDir, "wt-race"), model.HarnessClaude, "claude-sonnet")
+	if _, _, aErr := eng.StartTaskAttempt(p216Owner(), raceTask.ID, model.TaskAttempt{
+		SegmentID: raceFork.Segment.SegmentID,
+		BranchRef: raceFork.Branch.Ref,
+		Harness:   model.HarnessClaude,
+		Model:     "claude-sonnet",
+	}, nil); aErr != nil {
+		t.Fatalf("StartTaskAttempt raceTask: %v", aErr)
+	}
+	if _, err := st.Kanban().SyncFromCore(ctx); err != nil {
+		t.Fatalf("SyncFromCore raceTask: %v", err)
+	}
+	segListStarted := make(chan struct{}, 1)
+	segListRelease := make(chan struct{})
+	raceGW := &p216BlockingSegmentListGateway{
+		inner:   &p216EngineGateway{eng: eng},
+		started: segListStarted,
+		release: segListRelease,
+		staleSeg: model.SegmentNode{
+			SegmentID:      raceFork.Segment.SegmentID,
+			Ref:            raceFork.Branch.Ref,
+			TaskID:         raceTask.ID,
+			WorkspaceID:    ws.ID,
+			Status:         model.SegmentStatusActive,
+			Controller:     "dot",
+			ControlVersion: 1,
+			PendingSteers:  0, // pre-steer snapshot!
+		},
+	}
+	st.Kanban().SetGateway(raceGW)
+	syncDone := make(chan error, 1)
+	go func() {
+		_, sErr := st.Kanban().SyncFromCore(ctx)
+		syncDone <- sErr
+	}()
+	<-segListStarted
+	// While SyncFromCore is in flight, execute hard --interrupt steer at equal ControlVersion=1!
+	if _, err := st.Kanban().SteerTaskSegment(ctx, raceTask.ID, "紧急转向", true, nil); err != nil {
+		t.Fatalf("concurrent SteerTaskSegment: %v", err)
+	}
+	close(segListRelease)
+	if sErr := <-syncDone; sErr != nil {
+		t.Fatalf("concurrent SyncFromCore: %v", sErr)
+	}
+	raceCard, _ := st.Kanban().Card(raceTask.ID)
+	if !raceCard.SteeringInterrupt || raceCard.PendingSteers == 0 || raceCard.DisplayPhase != KanbanPhaseSteeringInterrupt {
+		t.Fatalf("stale concurrent SyncFromCore clobbered newer steer at equal ControlVersion: %+v", raceCard)
+	}
+
+	// R3-6 [low]: Stale event rejection updates mounted DOM with stale receipt audit count, and adaptedKanbanGateway unwraps KanbanExternalRefresher!
+	staleEvTask := raceTask
+	staleEvTask.Version = 0 // older than current card version
+	staleEvTask.Status = "pending"
+	// Set card version >= 2 first so v1 is strictly stale.
+	st.Kanban().mu.Lock()
+	rc := st.Kanban().cards[raceTask.ID]
+	rc.Version = 3
+	st.Kanban().cards[raceTask.ID] = rc
+	st.Kanban().mu.Unlock()
+	staleEvTask.Version = 1
+	st.Kanban().ApplyEvent(model.Event{Kind: model.EventTaskChanged, Task: &staleEvTask})
+	if !strings.Contains(boardInst.HTML(), "已拒绝过期回执：1 条") {
+		t.Fatalf("rejected stale event did not refresh mounted DOM with stale receipt counter")
+	}
+	if _, okRef := extractExternalRefresher(&adaptedKanbanGateway{inner: &p216EngineGateway{eng: eng}}); !okRef {
+		t.Fatal("extractExternalRefresher failed to unwrap KanbanExternalRefresher through adaptedKanbanGateway")
+	}
+}
+
+type p216BlockingSegmentListGateway struct {
+	inner    KanbanCoreGateway
+	started  chan struct{}
+	release  chan struct{}
+	staleSeg model.SegmentNode
+	once     sync.Once
+}
+
+func (g *p216BlockingSegmentListGateway) InvokeAction(ctx context.Context, caller model.CallerIdentity, req model.ActionInvokeRequest) (model.ActionInvokeResponse, error) {
+	if req.Action == model.ActionSegmentList {
+		g.once.Do(func() {
+			g.started <- struct{}{}
+			<-g.release
+		})
+		return model.ActionInvokeResponse{
+			Data: model.SegmentListResponse{
+				Segments: []model.SegmentNode{g.staleSeg},
+			},
+		}, nil
+	}
+	return g.inner.InvokeAction(ctx, caller, req)
 }

@@ -588,6 +588,10 @@ type KanbanApp struct {
 	selectedTaskID    string
 	activeViewID      string
 	darkTheme         bool
+	hasSyncedOnce     bool
+	lastSyncedEpoch   uint64
+	skipBootstrapSync bool
+	steerEpoch        uint64
 	frozenRefs        map[string]*KanbanTaskRef
 	releasedRefs      map[string]bool
 	pendingCancels    map[string]bool
@@ -727,10 +731,20 @@ func (k *KanbanApp) invokeCoreAction(ctx context.Context, req model.ActionInvoke
 	caller := k.owner
 	scopedTok := ""
 	if isKanbanAppViewScopedAction(req.Action) && k.state != nil && k.sidebar != nil {
-		if binding, ok := k.sidebar.BindingFor(k.appID); ok && !binding.Revoked {
+		if binding, ok := k.sidebar.BindingFor(k.appID); ok {
+			if binding.Revoked {
+				return model.ActionInvokeResponse{}, ErrViewChannelRevoked
+			}
 			if spec, okSpec := LookupSystemAppSpec(k.appID); okSpec {
 				if sysApps := k.state.SystemApps(); sysApps != nil {
-					if ident, tok, gErr := sysApps.ensureViewGrantWithToken(spec, binding); gErr == nil && ident.Kind == model.CallerAppView {
+					ident, tok, gErr := sysApps.ensureViewGrantWithToken(spec, binding)
+					if gErr != nil {
+						// Fail closed on any grant issuance failure or channel revocation;
+						// only fall back to k.owner when the bridge itself has no view-grant support.
+						if !errors.Is(gErr, ErrSystemActionUnavailable) {
+							return model.ActionInvokeResponse{}, gErr
+						}
+					} else if ident.Kind == model.CallerAppView {
 						caller = ident
 						scopedTok = tok
 					}
@@ -743,7 +757,7 @@ func (k *KanbanApp) invokeCoreAction(ctx context.Context, req model.ActionInvoke
 		resp model.ActionInvokeResponse
 		err  error
 	)
-	if rkg, ok := gw.(*RemoteKanbanGateway); ok && scopedTok != "" && rkg.scopedToken == "" {
+	if rkg, ok := gw.(*RemoteKanbanGateway); ok && scopedTok != "" {
 		resp, err = rkg.invokeWithToken(ctx, scopedTok, req)
 	} else {
 		resp, err = gw.InvokeAction(ctx, caller, req)
@@ -752,6 +766,23 @@ func (k *KanbanApp) invokeCoreAction(ctx context.Context, req model.ActionInvoke
 		return model.ActionInvokeResponse{}, translateKanbanActionError(err)
 	}
 	return resp, nil
+}
+
+// extractExternalRefresher unwraps adaptedKanbanGateway when checking whether a
+// gateway supports direct external workflow status refresh (KanbanExternalRefresher).
+func extractExternalRefresher(gw KanbanCoreGateway) (KanbanExternalRefresher, bool) {
+	if gw == nil {
+		return nil, false
+	}
+	if r, ok := gw.(KanbanExternalRefresher); ok {
+		return r, true
+	}
+	if ag, ok := gw.(*adaptedKanbanGateway); ok && ag.inner != nil {
+		if r, okInner := ag.inner.(KanbanExternalRefresher); okInner {
+			return r, true
+		}
+	}
+	return nil, false
 }
 
 // detectKanbanGateway derives a KanbanCoreGateway from a desktop CoreBridge
@@ -782,7 +813,38 @@ func (k *KanbanApp) renderFromBootstrap(boot *SystemViewBootstrap, dark bool) st
 		}
 		draft = boot.LocalDraft
 	}
+	// When opened or refreshed directly from the desktop sidebar drawer (bypassing
+	// KanbanApp.Open/Refresh), sync real Core tasks, branches, and segments once per
+	// epoch so non-head background segments never degrade to controller=dot v1.
+	if k.getGateway() != nil {
+		k.mu.Lock()
+		skip := k.skipBootstrapSync
+		k.skipBootstrapSync = false
+		needSync := !skip && (!k.hasSyncedOnce || (navEpoch > 0 && navEpoch != k.lastSyncedEpoch) || k.hasUnresolvedActiveSegmentLocked())
+		k.mu.Unlock()
+		if needSync {
+			syncCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+			_, _ = k.syncFactsFromCore(syncCtx, false)
+			cancel()
+			if navEpoch > 0 {
+				k.mu.Lock()
+				k.lastSyncedEpoch = navEpoch
+				k.mu.Unlock()
+			}
+		}
+	}
 	return RenderKanbanDocument(k.Cards(), k.SelectedTaskID(), draft, viewID, navEpoch, origin, dark)
+}
+
+func (k *KanbanApp) hasUnresolvedActiveSegmentLocked() bool {
+	for _, card := range k.cards {
+		if card.Kind != model.TaskKindExternalWorkflow && strings.TrimSpace(card.ActiveSegmentID) != "" {
+			if _, ok := k.segments[card.ActiveSegmentID]; !ok {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func (k *KanbanApp) effectiveDark() bool {
@@ -845,6 +907,7 @@ func (k *KanbanApp) handleSidebarLifecycle(event, viewID, appID string) {
 		if k.activeViewID == viewID {
 			k.selectedTaskID = ""
 		}
+		k.hasSyncedOnce = false
 		for _, ref := range k.frozenRefs {
 			if ref.ViewID == viewID {
 				ref.Invalidated = true
@@ -867,8 +930,17 @@ func (k *KanbanApp) Open(ctx context.Context, dark bool) (*SideAppSnapshot, erro
 	k.mu.Unlock()
 
 	if gw := k.getGateway(); gw != nil {
-		if _, err := k.SyncFromCore(ctx); err != nil {
-			return nil, err
+		// If the current view binding is already revoked (e.g. crash recovery),
+		// let SidebarManager.RefreshApp restore a fresh binding first so
+		// renderFromBootstrap syncs under the newly issued scoped view grant.
+		curBinding, hasBinding := k.sidebar.BindingFor(k.appID)
+		if !hasBinding || !curBinding.Revoked {
+			if _, err := k.syncFactsFromCore(ctx, false); err != nil {
+				return nil, err
+			}
+			k.mu.Lock()
+			k.skipBootstrapSync = true
+			k.mu.Unlock()
 		}
 	}
 
@@ -877,12 +949,17 @@ func (k *KanbanApp) Open(ctx context.Context, dark bool) (*SideAppSnapshot, erro
 
 	snap, err := k.sidebar.OpenApp(k.appID, proj, dark)
 	if err != nil {
+		k.mu.Lock()
+		k.skipBootstrapSync = false
+		k.mu.Unlock()
 		return nil, err
 	}
 
 	k.mu.Lock()
 	reusedPanel := k.activeViewID != "" && k.activeViewID == snap.ViewID
 	k.activeViewID = snap.ViewID
+	k.lastSyncedEpoch = snap.NavEpoch
+	k.skipBootstrapSync = false
 	if !reusedPanel {
 		// V2-14: newly opened view never inherits stale selection.
 		k.selectedTaskID = ""
@@ -921,8 +998,17 @@ func (k *KanbanApp) Refresh(ctx context.Context, dark bool) (*SideAppSnapshot, e
 	k.mu.Unlock()
 
 	if gw := k.getGateway(); gw != nil {
-		if _, err := k.SyncFromCore(ctx); err != nil {
-			return nil, err
+		// If the current view binding is already revoked (e.g. crash recovery),
+		// let SidebarManager.RefreshApp restore a fresh binding first so
+		// renderFromBootstrap syncs under the newly issued scoped view grant.
+		curBinding, hasBinding := k.sidebar.BindingFor(k.appID)
+		if !hasBinding || !curBinding.Revoked {
+			if _, err := k.syncFactsFromCore(ctx, false); err != nil {
+				return nil, err
+			}
+			k.mu.Lock()
+			k.skipBootstrapSync = true
+			k.mu.Unlock()
 		}
 	}
 
@@ -932,11 +1018,16 @@ func (k *KanbanApp) Refresh(ctx context.Context, dark bool) (*SideAppSnapshot, e
 
 	snap, err := k.sidebar.RefreshApp(k.appID, proj, dark)
 	if err != nil {
+		k.mu.Lock()
+		k.skipBootstrapSync = false
+		k.mu.Unlock()
 		return nil, err
 	}
 
 	k.mu.Lock()
 	k.activeViewID = snap.ViewID
+	k.lastSyncedEpoch = snap.NavEpoch
+	k.skipBootstrapSync = false
 	k.selectedTaskID = ""
 	k.metrics.RefreshCount++
 	k.recordAuditLocked(KanbanEventStateSync, "refresh", "", "kanban", true, fmt.Sprintf("epoch=%d cards=%d", snap.NavEpoch, len(k.cards)))
@@ -1073,12 +1164,19 @@ func (k *KanbanApp) buildProjection() ViewSnapshotProjection {
 // and projects them into stable single-card KanbanCards keyed by TaskID.
 // Stale snapshots never overwrite newer already-confirmed versions.
 func (k *KanbanApp) SyncFromCore(ctx context.Context) ([]KanbanCard, error) {
+	return k.syncFactsFromCore(ctx, true)
+}
+
+func (k *KanbanApp) syncFactsFromCore(ctx context.Context, pushDOM bool) ([]KanbanCard, error) {
 	if k.getGateway() == nil {
 		return nil, ErrKanbanGatewayUnavailable
 	}
 	if ctx == nil {
 		ctx = context.Background()
 	}
+	k.mu.RLock()
+	startSteerEpoch := k.steerEpoch
+	k.mu.RUnlock()
 
 	// 1. Fetch all managed tasks (paginated) from Core.
 	var allTasks []model.ManagedTask
@@ -1154,11 +1252,12 @@ func (k *KanbanApp) SyncFromCore(ctx context.Context) ([]KanbanCard, error) {
 
 	// 4. Reconcile into stable TaskID-keyed projection respecting monotonic version fencing.
 	k.mu.Lock()
+	steerRaced := k.steerEpoch != startSteerEpoch
 	for _, br := range branchesMap {
 		k.mergeBranchLocked(br)
 	}
 	for _, seg := range segmentsMap {
-		k.mergeSegmentLocked(seg)
+		k.mergeSegmentFromSyncLocked(seg, steerRaced)
 	}
 
 	seen := make(map[string]bool, len(allTasks))
@@ -1189,23 +1288,26 @@ func (k *KanbanApp) SyncFromCore(ctx context.Context) ([]KanbanCard, error) {
 	}
 	// Preserve stable order sorted by CreatedAt then TaskID (no duplicate cards).
 	k.rebuildOrderLocked()
+	k.hasSyncedOnce = true
 	out := k.cardsSliceLocked()
 	selID := k.selectedTaskID
 	k.mu.Unlock()
-	dark := k.effectiveDark()
 
-	// Update live WebView grants & DOM cleanly without waking the Agent.
-	projTasks := make([]ViewTaskProjection, 0, len(out))
-	for _, c := range out {
-		projTasks = append(projTasks, ViewTaskProjection{
-			ID:     c.TaskID,
-			Title:  c.Title,
-			Status: string(c.DisplayPhase),
-		})
+	if pushDOM {
+		dark := k.effectiveDark()
+		// Update live WebView grants & DOM cleanly without waking the Agent.
+		projTasks := make([]ViewTaskProjection, 0, len(out))
+		for _, c := range out {
+			projTasks = append(projTasks, ViewTaskProjection{
+				ID:     c.TaskID,
+				Title:  c.Title,
+				Status: string(c.DisplayPhase),
+			})
+		}
+		htmlDoc := k.renderHTMLWithLiveBinding(out, selID, k.panelDraft(), dark)
+		k.updateCatalogPresentation(projTasks, htmlDoc)
+		k.syncLivePanelGrantsAndHTML(projTasks, htmlDoc, true)
 	}
-	htmlDoc := k.renderHTMLWithLiveBinding(out, selID, k.panelDraft(), dark)
-	k.updateCatalogPresentation(projTasks, htmlDoc)
-	k.syncLivePanelGrantsAndHTML(projTasks, htmlDoc, true)
 	return out, nil
 }
 
@@ -1262,6 +1364,10 @@ func (k *KanbanApp) mergeBranchLocked(br model.BranchRefState) bool {
 }
 
 func (k *KanbanApp) mergeSegmentLocked(seg model.SegmentNode) bool {
+	return k.mergeSegmentFromSyncLocked(seg, false)
+}
+
+func (k *KanbanApp) mergeSegmentFromSyncLocked(seg model.SegmentNode, steerRaced bool) bool {
 	if strings.TrimSpace(seg.SegmentID) == "" {
 		return false
 	}
@@ -1271,6 +1377,11 @@ func (k *KanbanApp) mergeSegmentLocked(seg model.SegmentNode) bool {
 		}
 		if existing.IsTerminal() && !seg.IsTerminal() && seg.ControlVersion <= existing.ControlVersion {
 			return false
+		}
+		// Prevent a concurrent SyncFromCore snapshot started BEFORE a newer steer event
+		// (at equal ControlVersion) from downgrading PendingSteers > 0 back to 0.
+		if steerRaced && seg.ControlVersion == existing.ControlVersion && existing.PendingSteers > 0 && seg.PendingSteers == 0 {
+			seg.PendingSteers = existing.PendingSteers
 		}
 	}
 	k.segments[seg.SegmentID] = seg
@@ -1414,7 +1525,21 @@ func (k *KanbanApp) projectCardLocked(task model.ManagedTask, detail *model.Task
 	if task.Status == "failed" {
 		// Legacy or externally persisted failed tasks expose failure-recovery actions,
 		// never active-task report/complete controls.
-		avail = []string{"inspect", "retry", "takeover"}
+		if task.Kind == model.TaskKindExternalWorkflow {
+			avail = []string{"inspect", "refresh"}
+		} else {
+			avail = []string{"inspect", "retry", "takeover"}
+		}
+	}
+	// External workflow tasks have no local attempt and must never expose local task.retry.
+	if task.Kind == model.TaskKindExternalWorkflow {
+		filtered := make([]string, 0, len(avail))
+		for _, a := range avail {
+			if a != "retry" {
+				filtered = append(filtered, a)
+			}
+		}
+		avail = filtered
 	}
 	// If awaiting cancel confirmation locally, never advertise premature cancelled or duplicate cancel.
 	if confirmPending {
@@ -1588,6 +1713,7 @@ func (k *KanbanApp) ApplyEvent(ev model.Event) (bool, string) {
 	k.mu.Lock()
 	applied := false
 	rejectedReason := ""
+	staleBefore := k.metrics.StaleReceiptsRejected
 
 	switch ev.Kind {
 	case model.EventTaskChanged:
@@ -1657,12 +1783,15 @@ func (k *KanbanApp) ApplyEvent(ev model.Event) (bool, string) {
 						card.ControlVersion = seg.ControlVersion
 					}
 					if ev.Kind == model.EventSegmentSteered && ev.Steer != nil && ev.Steer.Mode == model.SteerModeInterrupt && !seg.IsTerminal() {
+						k.steerEpoch++
 						k.steeringInterrupt[id] = true
 						if card.Status != "completed" && card.Status != "cancelled" && card.Status != "cancelling" {
 							card.SteeringInterrupt = true
 							card.DisplayPhase = KanbanPhaseSteeringInterrupt
 							card.StatusLabelZH = card.DisplayPhase.LabelZH()
 						}
+					} else if ev.Kind == model.EventSegmentSteered && seg.PendingSteers > 0 {
+						k.steerEpoch++
 					}
 					if seg.PendingSteers == 0 {
 						delete(k.steeringInterrupt, id)
@@ -1730,12 +1859,13 @@ func (k *KanbanApp) ApplyEvent(ev model.Event) (bool, string) {
 		}
 	}
 
+	staleAdded := k.metrics.StaleReceiptsRejected > staleBefore
 	cards := k.cardsSliceLocked()
 	selID := k.selectedTaskID
 	k.mu.Unlock()
 	dark := k.effectiveDark()
 
-	if applied {
+	if applied || staleAdded {
 		projTasks := make([]ViewTaskProjection, 0, len(cards))
 		for _, c := range cards {
 			projTasks = append(projTasks, ViewTaskProjection{
@@ -2241,7 +2371,7 @@ func (k *KanbanApp) RefreshExternalTask(ctx context.Context, taskID string) (Kan
 		ctx = context.Background()
 	}
 	id := strings.TrimSpace(taskID)
-	if refresher, ok := gw.(KanbanExternalRefresher); ok {
+	if refresher, ok := extractExternalRefresher(gw); ok {
 		updated, err := refresher.RefreshExternalTask(ctx, k.owner, id)
 		if err != nil {
 			return KanbanCard{}, err
@@ -2348,13 +2478,17 @@ func (k *KanbanApp) RetryTask(ctx context.Context, taskID string, req model.Task
 		ctx = context.Background()
 	}
 	id := strings.TrimSpace(taskID)
-	if strings.TrimSpace(req.ErrorText) == "" {
-		k.mu.RLock()
-		if card, ok := k.cards[id]; ok && strings.TrimSpace(card.FailureReason) != "" {
+	k.mu.RLock()
+	if card, ok := k.cards[id]; ok {
+		if card.Kind == model.TaskKindExternalWorkflow {
+			k.mu.RUnlock()
+			return model.TaskRetryResponse{}, fmt.Errorf("%w: external workflow task %s cannot use local task.retry", ErrKanbanActionNotAllowed, id)
+		}
+		if strings.TrimSpace(req.ErrorText) == "" && strings.TrimSpace(card.FailureReason) != "" {
 			req.ErrorText = strings.TrimSpace(card.FailureReason)
 		}
-		k.mu.RUnlock()
 	}
+	k.mu.RUnlock()
 	paramsRaw, _ := json.Marshal(req)
 	var exp64 *int64
 	if req.ExpectedVersion != nil {
@@ -2617,6 +2751,7 @@ func (k *KanbanApp) SteerTaskSegment(
 
 	k.mu.Lock()
 	k.segments[out.Segment.SegmentID] = out.Segment
+	k.steerEpoch++
 	if interrupt {
 		k.steeringInterrupt[taskID] = true
 	}

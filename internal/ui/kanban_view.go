@@ -142,7 +142,13 @@ func RenderKanbanDocument(cards []KanbanCard, selectedTaskID string, filterDraft
       }
     }
     if (activeTaskId) {
-      var restored = root.querySelector('input[data-kanban-input="' + activeTaskId.replace(/"/g, '\\"') + '"]');
+      var restored = null;
+      for (var k = 0; k < newInputs.length; k++) {
+        if (newInputs[k].getAttribute('data-kanban-input') === activeTaskId) {
+          restored = newInputs[k];
+          break;
+        }
+      }
       if (restored) {
         if (activeVal !== null) restored.value = activeVal;
         if (typeof restored.focus === 'function') restored.focus();
