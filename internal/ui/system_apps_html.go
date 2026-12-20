@@ -64,6 +64,13 @@ func RenderSystemAppHTML(appID string, proj SystemAppProjection, dark bool) stri
 	if dark {
 		themeAttr = "dark"
 	}
+	themeVars := buildSystemAppThemeVars(dark, fontSize, fontFamily)
+	// Embed theme/font variables inside #doro-app-root so in-place DOM refreshes
+	// (which replace only #doro-app-root) live-update #doro-theme-vars & body[data-theme].
+	rootContent := fmt.Sprintf(`<div id="doro-theme-sync" hidden data-theme="%s" data-css-vars="%s"></div>`,
+		themeAttr,
+		html.EscapeString(themeVars),
+	) + body.String()
 
 	return fmt.Sprintf(`<!DOCTYPE html>
 <html lang="zh-CN">
@@ -72,7 +79,8 @@ func RenderSystemAppHTML(appID string, proj SystemAppProjection, dark bool) stri
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src data:;">
 <title>Dorothy 系统 App - %s</title>
-<style>%s</style>
+<style id="doro-theme-vars">%s</style>
+<style id="doro-base-styles">%s</style>
 </head>
 <body data-system-app="%s" data-offline="true" data-theme="%s" data-trust-domain="system">
 <div id="doro-feedback" class="status-banner" role="status" aria-live="polite"></div>
@@ -128,6 +136,18 @@ func RenderSystemAppHTML(appID string, proj SystemAppProjection, dark bool) stri
       window.__dorothySystemView = boot;
     }
     root.innerHTML = nextBodyHTML;
+    var themeSync = root.querySelector("#doro-theme-sync");
+    if (themeSync) {
+      var nextTheme = themeSync.getAttribute("data-theme");
+      if (nextTheme && document.body) {
+        document.body.setAttribute("data-theme", nextTheme);
+      }
+      var nextVars = themeSync.getAttribute("data-css-vars");
+      var styleEl = document.getElementById("doro-theme-vars");
+      if (styleEl && nextVars) {
+        styleEl.textContent = nextVars;
+      }
+    }
     for (var ti = 0; ti < activeTabIDs.length; ti++) {
       var savedTab = document.getElementById(activeTabIDs[ti]);
       if (savedTab && root.contains(savedTab)) {
@@ -381,10 +401,11 @@ func RenderSystemAppHTML(appID string, proj SystemAppProjection, dark bool) stri
 </body>
 </html>`,
 		html.EscapeString(title),
-		buildSystemAppStyles(dark, fontSize, fontFamily),
+		themeVars,
+		buildSystemAppBaseStyles(),
 		html.EscapeString(appID),
 		themeAttr,
-		body.String(),
+		rootContent,
 		bootJSON,
 	)
 }

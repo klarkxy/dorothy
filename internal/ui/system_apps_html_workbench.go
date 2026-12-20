@@ -10,11 +10,10 @@ import (
 	"dorothy/internal/model"
 )
 
-// systemAppThemeVars builds the Stage A ("玫瑰与信笺" Light & "夜樱与梅紫" Dark)
-// CSS stylesheet for Dorothy's built-in offline system WebView Apps.
-// All color values come directly from paletteFor(dark) and Stage A trust/offline
-// token helpers so native UI and WebView Apps stay in 1:1 visual parity.
-func buildSystemAppStyles(dark bool, fontSize int, fontFamily string) string {
+// buildSystemAppThemeVars builds only the :root CSS custom property declarations
+// from Stage A's paletteFor(dark) and trust/offline token helpers so both <head>
+// initial render and in-place #doro-app-root updates stay in 1:1 parity.
+func buildSystemAppThemeVars(dark bool, fontSize int, fontFamily string) string {
 	p := paletteFor(dark)
 	sysTok := trustDomainTokensForPalette(TrustDomainSystem, p)
 	mcpTok := trustDomainTokensForPalette(TrustDomainMCP, p)
@@ -73,8 +72,57 @@ func buildSystemAppStyles(dark bool, fontSize int, fontFamily string) string {
   --doro-font-ui: %s;
   --doro-font-display: %s;
   --doro-font-mono: %s;
+}`,
+		colorToCSS(p.Canvas),
+		colorToCSS(p.Surface),
+		colorToCSS(p.Surface2),
+		colorToCSS(p.Line),
+		colorToCSS(p.LineStrong),
+		colorToCSS(p.Text),
+		colorToCSS(p.Text2),
+		colorToCSS(p.Text3),
+		colorToCSS(p.Accent),
+		colorToCSS(p.AccentHover),
+		colorToCSS(p.OnAccent),
+		colorToCSS(p.AccentSoft),
+		colorToCSS(p.OnAccentSoft),
+		colorToCSS(p.Success),
+		colorToCSS(p.OnSuccess),
+		colorToCSS(p.SuccessSoft),
+		colorToCSS(p.Warning),
+		colorToCSS(p.WarningSoft),
+		colorToCSS(p.WarningBanner),
+		colorToCSS(p.WarningLine),
+		colorToCSS(p.Danger),
+		colorToCSS(p.DangerSoft),
+		colorToCSS(sysTok.Foreground),
+		colorToCSS(sysTok.Background),
+		colorToCSS(mcpTok.Foreground),
+		colorToCSS(mcpTok.Background),
+		colorToCSS(sbxTok.Foreground),
+		colorToCSS(sbxTok.Background),
+		colorToCSS(sbxTok.Border),
+		colorToCSS(sbxTok.BannerBg),
+		colorToCSS(selTok.BarColor),
+		colorToCSS(offTok.Text),
+		colorToCSS(offTok.BannerBg),
+		colorToCSS(offTok.BannerBorder),
+		colorToCSS(offTok.ChipBg),
+		colorToCSS(swOnTrack),
+		colorToCSS(swOffTrack),
+		colorToCSS(swKnob),
+		fs,
+		fontStack,
+		fontDisplay,
+		fontMono,
+	)
 }
-* { box-sizing: border-box; }
+
+// buildSystemAppBaseStyles builds the theme-agnostic CSS rules consuming
+// --doro-* custom properties so in-place appearance updates only need to swap
+// #doro-theme-vars.
+func buildSystemAppBaseStyles() string {
+	return fmt.Sprintf(`* { box-sizing: border-box; }
 body {
   margin: 0;
   padding: 20px 24px;
@@ -371,54 +419,16 @@ button:disabled, button[aria-disabled="true"] { opacity: 0.55; cursor: not-allow
   padding: 2px 10px;
   color: var(--doro-text-muted);
 }`,
-		colorToCSS(p.Canvas),
-		colorToCSS(p.Surface),
-		colorToCSS(p.Surface2),
-		colorToCSS(p.Line),
-		colorToCSS(p.LineStrong),
-		colorToCSS(p.Text),
-		colorToCSS(p.Text2),
-		colorToCSS(p.Text3),
-		colorToCSS(p.Accent),
-		colorToCSS(p.AccentHover),
-		colorToCSS(p.OnAccent),
-		colorToCSS(p.AccentSoft),
-		colorToCSS(p.OnAccentSoft),
-		colorToCSS(p.Success),
-		colorToCSS(p.OnSuccess),
-		colorToCSS(p.SuccessSoft),
-		colorToCSS(p.Warning),
-		colorToCSS(p.WarningSoft),
-		colorToCSS(p.WarningBanner),
-		colorToCSS(p.WarningLine),
-		colorToCSS(p.Danger),
-		colorToCSS(p.DangerSoft),
-		colorToCSS(sysTok.Foreground),
-		colorToCSS(sysTok.Background),
-		colorToCSS(mcpTok.Foreground),
-		colorToCSS(mcpTok.Background),
-		colorToCSS(sbxTok.Foreground),
-		colorToCSS(sbxTok.Background),
-		colorToCSS(sbxTok.Border),
-		colorToCSS(sbxTok.BannerBg),
-		colorToCSS(selTok.BarColor),
-		colorToCSS(offTok.Text),
-		colorToCSS(offTok.BannerBg),
-		colorToCSS(offTok.BannerBorder),
-		colorToCSS(offTok.ChipBg),
-		colorToCSS(swOnTrack),
-		colorToCSS(swOffTrack),
-		colorToCSS(swKnob),
-		fs,
-		fontStack,
-		fontDisplay,
-		fontMono,
 		SwitchPillWidth,
 		SwitchPillHeight,
 		SwitchKnobInset,
 		SwitchKnobSize,
 		SwitchKnobSize,
 	)
+}
+
+func buildSystemAppStyles(dark bool, fontSize int, fontFamily string) string {
+	return buildSystemAppThemeVars(dark, fontSize, fontFamily) + "\n" + buildSystemAppBaseStyles()
 }
 
 func sanitizeDOMID(raw string) string {
@@ -587,7 +597,22 @@ func renderOfflineRecoverySection(b *strings.Builder, proj SystemAppProjection, 
 		switch h.Availability {
 		case model.AvailabilityAvailable:
 			if !isCurrent {
-				switchModel := firstAllowedModelID(h)
+				switchModel, allowed, blockedReason := selectRecoveryModel(h)
+				if !allowed {
+					fmt.Fprintf(b, `<div class="card" style="margin:8px 0" data-recovery-harness="%s" data-recovery-blocked="policy">
+  <div class="row">
+    <div><strong>%s</strong> <span class="badge-amber">无可用授权模型</span><div class="subtle">%s</div></div>
+    <button type="button" disabled aria-disabled="true" data-recovery-blocked="policy" title="%s">切换主线至 %s（策略已禁用全部模型）</button>
+  </div>
+</div>`,
+						html.EscapeString(h.ID),
+						html.EscapeString(h.Name),
+						html.EscapeString(blockedReason),
+						html.EscapeString(blockedReason),
+						html.EscapeString(h.Name),
+					)
+					continue
+				}
 				payload := map[string]any{"harness": h.ID}
 				if switchModel != "" {
 					payload["model"] = switchModel
@@ -647,18 +672,21 @@ func renderOfflineRecoverySection(b *strings.Builder, proj SystemAppProjection, 
 	b.WriteString(`</section>`)
 }
 
-func firstAllowedModelID(h model.HarnessSummaryView) string {
-	for _, m := range h.Models {
-		if m.AllowUse && strings.TrimSpace(m.ModelID) != "" {
-			return m.ModelID
+// selectRecoveryModel picks a strictly policy-allowed model ID for one-click
+// offline harness recovery. It NEVER falls back to a policy-forbidden model.
+func selectRecoveryModel(h model.HarnessSummaryView) (modelID string, allowed bool, blockedReason string) {
+	if len(h.Models) > 0 {
+		for _, m := range h.Models {
+			if m.AllowUse && strings.TrimSpace(m.ModelID) != "" {
+				return m.ModelID, true, ""
+			}
 		}
+		return "", false, "当前模型权限策略已禁止此底座的全部模型，请先在下方开启至少一个「允许使用」后再切换。"
 	}
-	for _, m := range h.Models {
-		if strings.TrimSpace(m.ModelID) != "" {
-			return m.ModelID
-		}
+	if h.Policy.Mode == model.PolicyModeAllowlist {
+		return "", false, "当前底座处于白名单模式且尚未授权任何可用模型，请先探测并开启至少一个「允许使用」后再切换。"
 	}
-	return ""
+	return "", true, ""
 }
 
 // renderHarnessModelPolicySection renders Screen 07's per-harness model catalog
