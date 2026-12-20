@@ -153,6 +153,22 @@ func (s *Store) GetReminderTrigger(id string) (model.ReminderTrigger, bool, erro
 // ScheduledAt ascending (then ID ascending). Optional filters restrict results
 // to a specific reminderID and/or triggers currently marked pending_view.
 func (s *Store) ListReminderTriggers(reminderID string, pendingViewOnly bool) ([]model.ReminderTrigger, error) {
+	return s.ListRecentReminderTriggers(reminderID, pendingViewOnly, 0)
+}
+
+func sortReminderTriggers(items []model.ReminderTrigger) {
+	sort.Slice(items, func(i, j int) bool {
+		if !items[i].ScheduledAt.Equal(items[j].ScheduledAt) {
+			return items[i].ScheduledAt.Before(items[j].ScheduledAt)
+		}
+		return items[i].ID < items[j].ID
+	})
+}
+
+// ListRecentReminderTriggers returns up to limit most recent matching triggers
+// in chronological order (oldest to newest). When limit <= 0, all matching
+// triggers are returned.
+func (s *Store) ListRecentReminderTriggers(reminderID string, pendingViewOnly bool, limit int) ([]model.ReminderTrigger, error) {
 	remFilter := strings.TrimSpace(reminderID)
 	out := make([]model.ReminderTrigger, 0)
 	err := s.db.View(func(tx *bbolt.Tx) error {
@@ -169,18 +185,20 @@ func (s *Store) ListReminderTriggers(reminderID string, pendingViewOnly bool) ([
 				return nil
 			}
 			out = append(out, tr)
+			if limit > 0 && len(out) >= limit*4 {
+				sortReminderTriggers(out)
+				out = append([]model.ReminderTrigger(nil), out[len(out)-limit:]...)
+			}
 			return nil
 		})
 	})
 	if err != nil {
 		return nil, err
 	}
-	sort.Slice(out, func(i, j int) bool {
-		if !out[i].ScheduledAt.Equal(out[j].ScheduledAt) {
-			return out[i].ScheduledAt.Before(out[j].ScheduledAt)
-		}
-		return out[i].ID < out[j].ID
-	})
+	sortReminderTriggers(out)
+	if limit > 0 && len(out) > limit {
+		out = append([]model.ReminderTrigger(nil), out[len(out)-limit:]...)
+	}
 	return out, nil
 }
 

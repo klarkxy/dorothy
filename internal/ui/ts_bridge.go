@@ -80,6 +80,7 @@ type TSBridgeGrant struct {
 	ViewID           string
 	AppID            string
 	Origin           string
+	Workspace        string
 	Enabled          bool
 	Revoked          bool
 	AllowedMethods   map[BridgeMethod]bool
@@ -460,6 +461,7 @@ func (h *TSBridgeHost) ConfigureViewGrant(grant TSBridgeGrant) error {
 			sanitized.AllowedOpenApps[strings.TrimSpace(appID)] = true
 		}
 	}
+	workspace := strings.TrimSpace(grant.Workspace)
 	var toolList []string
 	for toolAddr, allow := range grant.AllowedTools {
 		if allow {
@@ -471,6 +473,23 @@ func (h *TSBridgeHost) ConfigureViewGrant(grant TSBridgeGrant) error {
 		}
 	}
 	sort.Strings(toolList)
+	if h.caps != nil {
+		for _, toolAddr := range toolList {
+			if toolConn, _, hasSlash := strings.Cut(toolAddr, "/"); hasSlash {
+				if connWS, exists := h.caps.ConnectionWorkspace(toolConn); exists {
+					connWS = strings.TrimSpace(connWS)
+					if connWS != "" {
+						if workspace == "" {
+							workspace = connWS
+						} else if connWS != workspace {
+							return fmt.Errorf("%w: allowed tool %q belongs to workspace %q, outside view grant workspace %q", ErrViewActionForbidden, toolAddr, connWS, workspace)
+						}
+					}
+				}
+			}
+		}
+	}
+	sanitized.Workspace = workspace
 	for obj, allow := range grant.AllowedObjects {
 		if allow && strings.TrimSpace(obj) != "" {
 			sanitized.AllowedObjects[strings.TrimSpace(obj)] = true
@@ -482,7 +501,7 @@ func (h *TSBridgeHost) ConfigureViewGrant(grant TSBridgeGrant) error {
 	var newCoreGrant CoreViewGrant
 	var hasNewCoreGrant bool
 	if h.coreGrants != nil && sanitized.Enabled && sanitized.AllowedMethods[BridgeMethodToolsCall] && len(toolList) > 0 {
-		cg, err := h.coreGrants.IssueViewGrant(vid, "", []model.ActionName{model.ActionAppInvoke, model.ActionAppRefresh}, toolList)
+		cg, err := h.coreGrants.IssueViewGrant(vid, sanitized.Workspace, []model.ActionName{model.ActionAppInvoke, model.ActionAppRefresh}, toolList)
 		if err != nil {
 			return err
 		}
@@ -955,6 +974,7 @@ func (h *TSBridgeHost) handleToolsCall(
 	caller := model.CallerIdentity{
 		Kind:           model.CallerAppView,
 		ID:             binding.ViewID,
+		Workspace:      grant.Workspace,
 		AllowedActions: []model.ActionName{model.ActionAppInvoke},
 		AllowedObjects: []string{targetAddr},
 	}
@@ -1044,16 +1064,19 @@ func (h *TSBridgeHost) handleToolsCall(
 		if isMutating {
 			resp.Status = BridgeStatusUnknownOutcome
 			resp.Code = "write_outcome_unknown"
-			resp.Error = res.Summary
-			resp.Data = res
-		} else {
+		} else if res.ErrorCode == "timeout" {
 			resp.Status = BridgeStatusTimeout
+			resp.Code = "timeout"
+		} else {
+			resp.Status = BridgeStatusUnknownOutcome
 			resp.Code = res.ErrorCode
-			resp.Error = res.Summary
-			resp.Data = res
+			if resp.Code == "" {
+				resp.Code = "unknown_outcome"
+			}
 		}
-		h.recordAudit(req, targetAddr, resp.Status, resp.Code, false)
-		return resp
+		resp.Error = res.Summary
+		resp.Data = res
+		return h.enforceResponseBudgetWithAudit(req, resp, targetAddr, grant, false)
 	}
 
 	if stdReqID != "" {
@@ -1418,6 +1441,10 @@ func (h *TSBridgeHost) AuditLog() []BridgeAuditEntry {
 }
 
 func (h *TSBridgeHost) enforceResponseBudget(req BridgeRequest, resp BridgeResponse, target string, grant TSBridgeGrant) BridgeResponse {
+	return h.enforceResponseBudgetWithAudit(req, resp, target, grant, true)
+}
+
+func (h *TSBridgeHost) enforceResponseBudgetWithAudit(req BridgeRequest, resp BridgeResponse, target string, grant TSBridgeGrant, allowed bool) BridgeResponse {
 	if raw, err := json.Marshal(resp.Data); err == nil && len(raw) > grant.effectiveMaxResponseBytes() {
 		resp.Status = BridgeStatusPayloadTooLarge
 		resp.Code = "response_too_large"
@@ -1430,7 +1457,7 @@ func (h *TSBridgeHost) enforceResponseBudget(req BridgeRequest, resp BridgeRespo
 	if auditCode == "" {
 		auditCode = "ok"
 	}
-	h.recordAudit(req, target, resp.Status, auditCode, true)
+	h.recordAudit(req, target, resp.Status, auditCode, allowed)
 	return resp
 }
 
