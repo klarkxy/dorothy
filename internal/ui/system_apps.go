@@ -455,10 +455,61 @@ type SystemAppMetrics struct {
 	RecoveryActionCalls     int `json:"recovery_action_calls"`
 }
 
+// SystemViewBootstrap carries the view-scoped capability metadata injected
+// into a mounted built-in system App's offline HTML so its interactive forms
+// and controls can authenticate back to SystemAppHost.HandleWebViewMessage.
+// It NEVER contains IPC endpoints, bearer tokens, or user credentials.
+type SystemViewBootstrap struct {
+	AppID        string `json:"app_id"`
+	ViewID       string `json:"view_id"`
+	NavEpoch     uint64 `json:"nav_epoch"`
+	Origin       string `json:"origin"`
+	ChannelToken string `json:"channel_token"`
+}
+
+// SystemWebViewMessage is the controlled JSON message envelope sent from a
+// built-in system WebView App's interactive controls to SystemAppHost.
+type SystemWebViewMessage struct {
+	Kind            string           `json:"kind"` // "action" | "protected_secret" | "local_draft" | "verify_agreement"
+	ViewID          string           `json:"view_id"`
+	NavEpoch        uint64           `json:"nav_epoch"`
+	Origin          string           `json:"origin"`
+	ChannelToken    string           `json:"channel_token"`
+	RequestID       string           `json:"request_id,omitempty"`
+	Action          model.ActionName `json:"action,omitempty"`
+	TargetID        string           `json:"target_id,omitempty"`
+	Workspace       string           `json:"workspace,omitempty"`
+	ExpectedVersion *int64           `json:"expected_version,omitempty"`
+	Params          json.RawMessage  `json:"params,omitempty"`
+	UserDraft       string           `json:"user_draft,omitempty"`
+	ScrollY         *float64         `json:"scroll_y,omitempty"`
+	SecretKey       string           `json:"secret_key,omitempty"`
+	SecretValue     string           `json:"secret_value,omitempty"`
+	SourceMsgID     string           `json:"source_msg_id,omitempty"`
+}
+
+// SystemWebViewReply is the sanitized JSON response envelope returned to the
+// calling system WebView page after host verification and Core execution.
+type SystemWebViewReply struct {
+	OK          bool                      `json:"ok"`
+	Kind        string                    `json:"kind"`
+	Action      model.ActionName          `json:"action,omitempty"`
+	Source      string                    `json:"source,omitempty"`
+	Changed     bool                      `json:"changed,omitempty"`
+	Effective   string                    `json:"effective,omitempty"`
+	EventClass  UIEventClass              `json:"event_class,omitempty"`
+	WokeAgent   bool                      `json:"woke_agent"`
+	Error       string                    `json:"error,omitempty"`
+	Conflict    *DraftConflict            `json:"conflict,omitempty"`
+	Provenance  *AgreementProvenanceCheck `json:"provenance,omitempty"`
+	Data        any                       `json:"data,omitempty"`
+}
+
 // SystemAppProjection bundles sanitized live domain projections used to render
 // built-in offline HTML for Settings, Memory, Schedule, and Board system Apps.
 type SystemAppProjection struct {
 	Base          ViewSnapshotProjection
+	ViewBootstrap *SystemViewBootstrap
 	ConfigView    *model.ConfigView
 	ConfigFields  []model.ConfigFieldSpec
 	ConfigHistory []model.ConfigRevision
@@ -552,6 +603,9 @@ func NewSystemAppHost(sidebar *SidebarManager, bridge CoreBridge) *SystemAppHost
 	}
 	sidebar.AddLifecycleListener(func(event, viewID, appID string, epoch uint64) {
 		h.handleViewLifecycle(event, viewID, appID, epoch)
+	})
+	sidebar.SetSystemMessageHandler(func(ctx context.Context, rawJSON string) (string, error) {
+		return h.HandleWebViewMessage(ctx, rawJSON)
 	})
 	return h
 }
@@ -690,29 +744,13 @@ func (h *SystemAppHost) ensureViewGrant(spec SystemAppSpec, binding ViewBinding)
 	}
 
 	viewLabel := spec.AppID + "/" + binding.ViewID
-	if gb, ok := bridge.(SystemViewGrantBridge); ok {
-		ident, tok, err := gb.IssueSystemViewGrant(viewLabel, "", spec.AllowedCoreActions, nil)
-		if err != nil {
-			return model.CallerIdentity{}, err
-		}
-		h.mu.Lock()
-		h.grants[binding.ViewID] = &activeViewGrant{
-			appID:    spec.AppID,
-			viewID:   binding.ViewID,
-			navEpoch: binding.NavEpoch,
-			identity: ident,
-			token:    tok,
-		}
-		h.mu.Unlock()
-		return ident, nil
+	gb, ok := bridge.(SystemViewGrantBridge)
+	if !ok || gb == nil {
+		return model.CallerIdentity{}, fmt.Errorf("%w: bridge does not support server-side view grants", ErrSystemActionUnavailable)
 	}
-
-	// RemoteBridge path: HTTP IPC authenticates with the client's bearer token;
-	// pass an explicit CallerAppView label for traceability.
-	ident := model.CallerIdentity{
-		Kind:           model.CallerAppView,
-		ID:             viewLabel,
-		AllowedActions: slices.Clone(spec.AllowedCoreActions),
+	ident, tok, err := gb.IssueSystemViewGrant(viewLabel, "", spec.AllowedCoreActions, nil)
+	if err != nil {
+		return model.CallerIdentity{}, err
 	}
 	h.mu.Lock()
 	h.grants[binding.ViewID] = &activeViewGrant{
@@ -720,6 +758,7 @@ func (h *SystemAppHost) ensureViewGrant(spec SystemAppSpec, binding ViewBinding)
 		viewID:   binding.ViewID,
 		navEpoch: binding.NavEpoch,
 		identity: ident,
+		token:    tok,
 	}
 	h.mu.Unlock()
 	return ident, nil
@@ -975,12 +1014,17 @@ func (h *SystemAppHost) SubmitProtectedSecret(req SystemAppSecretRequest) (model
 	if !ok || psb == nil {
 		return model.ConfigView{}, ErrSystemActionUnavailable
 	}
+	auditAppID := SystemAppSettingsID
+	auditSource := "protected_input"
+	if req.ViaRecovery {
+		auditAppID = "recovery"
+		auditSource = "native_recovery"
+	}
 	view, err := psb.SetProtectedSecret(req.Key, req.Value)
 	if err != nil {
-		h.recordRejection(SystemAppSettingsID, req.ViewID, req.NavEpoch, req.Origin, model.ActionConfigSet, req.Key, "protected_secret_failed")
+		h.recordRejection(auditAppID, req.ViewID, req.NavEpoch, req.Origin, model.ActionConfigSet, req.Key, "protected_secret_failed")
 		return model.ConfigView{}, err
 	}
-
 	h.mu.Lock()
 	h.metrics.ProtectedSecretsWritten++
 	if req.ViaRecovery {
@@ -993,10 +1037,147 @@ func (h *SystemAppHost) SubmitProtectedSecret(req SystemAppSecretRequest) (model
 		}
 	}
 	// NEVER log req.Value in audit entries!
-	h.recordAuditLocked(SystemAppSettingsID, req.ViewID, req.NavEpoch, req.Origin, model.ActionConfigSet, "secret:"+strings.TrimSpace(req.Key), "protected_input", true, "secret_configured_redacted")
+	h.recordAuditLocked(auditAppID, req.ViewID, req.NavEpoch, req.Origin, model.ActionConfigSet, "secret:"+strings.TrimSpace(req.Key), auditSource, true, "secret_configured_redacted")
 	h.mu.Unlock()
 
 	return view, nil
+}
+
+// HandleWebViewMessage processes an interactive JSON request emitted by a
+// mounted built-in system WebView App (via mygo.BindAs or FakeWebViewInstance.SimulateMessage).
+// Every call is authenticated against the host's live ViewBinding before
+// invoking InvokeSystemAction, SubmitProtectedSecret, VerifyAgreementSource,
+// or RecordLocalEdit (D86, V2-15, V2-16, V2-43, V2-44).
+func (h *SystemAppHost) HandleWebViewMessage(ctx context.Context, rawJSON string) (string, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	var msg SystemWebViewMessage
+	if err := json.Unmarshal([]byte(rawJSON), &msg); err != nil {
+		reply := SystemWebViewReply{OK: false, Error: "invalid system webview message json"}
+		b, _ := json.Marshal(reply)
+		return string(b), err
+	}
+
+	encodeReply := func(rep SystemWebViewReply, err error) (string, error) {
+		if err != nil && rep.Error == "" {
+			rep.Error = err.Error()
+		}
+		b, _ := json.Marshal(rep)
+		return string(b), err
+	}
+
+	switch strings.TrimSpace(msg.Kind) {
+	case "local_draft":
+		binding, exists := h.sidebar.BindingForViewID(msg.ViewID)
+		if !exists || binding.Revoked || binding.Trust != AppTrustSystem ||
+			msg.NavEpoch != binding.NavEpoch || !constantTimeTokenEqual(msg.ChannelToken, binding.ChannelToken) {
+			return encodeReply(SystemWebViewReply{OK: false, Kind: "local_draft", EventClass: EventClassUI}, ErrViewChannelRevoked)
+		}
+		normOrigin, okOrig := NormalizeOrigin(msg.Origin)
+		if !okOrig || normOrigin != binding.Origin {
+			return encodeReply(SystemWebViewReply{OK: false, Kind: "local_draft", EventClass: EventClassUI}, ErrViewOriginMismatch)
+		}
+		scrollY := -1.0
+		if msg.ScrollY != nil {
+			scrollY = *msg.ScrollY
+		}
+		if err := h.RecordLocalEdit(binding.AppID, msg.UserDraft, scrollY); err != nil {
+			return encodeReply(SystemWebViewReply{OK: false, Kind: "local_draft", EventClass: EventClassUI}, err)
+		}
+		return encodeReply(SystemWebViewReply{
+			OK:         true,
+			Kind:       "local_draft",
+			EventClass: EventClassUI,
+			WokeAgent:  false,
+		}, nil)
+
+	case "protected_secret":
+		view, err := h.SubmitProtectedSecret(SystemAppSecretRequest{
+			ViewID:       msg.ViewID,
+			NavEpoch:     msg.NavEpoch,
+			Origin:       msg.Origin,
+			ChannelToken: msg.ChannelToken,
+			Key:          msg.SecretKey,
+			Value:        msg.SecretValue,
+		})
+		if err != nil {
+			return encodeReply(SystemWebViewReply{OK: false, Kind: "protected_secret", Action: model.ActionConfigSet, EventClass: EventClassState}, err)
+		}
+		return encodeReply(SystemWebViewReply{
+			OK:         true,
+			Kind:       "protected_secret",
+			Action:     model.ActionConfigSet,
+			Source:     "protected_input",
+			Changed:    true,
+			Effective:  "next_segment",
+			EventClass: EventClassState,
+			WokeAgent:  false,
+			Data:       view,
+		}, nil)
+
+	case "verify_agreement":
+		prov, err := h.VerifyAgreementSource(ctx, SystemAppActionRequest{
+			ViewID:       msg.ViewID,
+			NavEpoch:     msg.NavEpoch,
+			Origin:       msg.Origin,
+			ChannelToken: msg.ChannelToken,
+		}, model.Agreement{
+			ID:          msg.TargetID,
+			SourceMsgID: msg.SourceMsgID,
+		})
+		if err != nil {
+			return encodeReply(SystemWebViewReply{OK: false, Kind: "verify_agreement", Action: model.ActionHistoryGet, Provenance: &prov}, err)
+		}
+		return encodeReply(SystemWebViewReply{
+			OK:         prov.Verified,
+			Kind:       "verify_agreement",
+			Action:     model.ActionHistoryGet,
+			EventClass: EventClassState,
+			WokeAgent:  false,
+			Provenance: &prov,
+		}, nil)
+
+	case "action", "":
+		res, err := h.InvokeSystemAction(ctx, SystemAppActionRequest{
+			ViewID:          msg.ViewID,
+			NavEpoch:        msg.NavEpoch,
+			Origin:          msg.Origin,
+			ChannelToken:    msg.ChannelToken,
+			RequestID:       msg.RequestID,
+			Action:          msg.Action,
+			TargetID:        msg.TargetID,
+			Workspace:       msg.Workspace,
+			ExpectedVersion: msg.ExpectedVersion,
+			Params:          msg.Params,
+			UserDraft:       msg.UserDraft,
+		})
+		if err != nil {
+			return encodeReply(SystemWebViewReply{
+				OK:         false,
+				Kind:       "action",
+				Action:     msg.Action,
+				Source:     res.Source,
+				EventClass: res.EventClass,
+				WokeAgent:  false,
+				Conflict:   res.Conflict,
+			}, err)
+		}
+		return encodeReply(SystemWebViewReply{
+			OK:         true,
+			Kind:       "action",
+			Action:     res.Action,
+			Source:     res.Source,
+			Changed:    res.Changed,
+			Effective:  res.Effective,
+			EventClass: res.EventClass,
+			WokeAgent:  false,
+			Data:       res.Data,
+		}, nil)
+
+	default:
+		return encodeReply(SystemWebViewReply{OK: false, Kind: msg.Kind}, fmt.Errorf("%w: unsupported message kind %q", ErrViewActionForbidden, msg.Kind))
+	}
 }
 
 // VerifyAgreementSource verifies that a standing agreement references an actual

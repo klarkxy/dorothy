@@ -1621,10 +1621,12 @@ func (e *Engine) SetProtectedSecret(key, value string) (model.ConfigView, error)
 	e.configWriteMu.Lock()
 	defer e.configWriteMu.Unlock()
 	next := e.getConfig()
-	if next.Harness.ExtraEnv == nil {
-		next.Harness.ExtraEnv = make(map[string]string)
+	copiedEnv := make(map[string]string, len(next.Harness.ExtraEnv)+1)
+	for ek, ev := range next.Harness.ExtraEnv {
+		copiedEnv[ek] = ev
 	}
-	next.Harness.ExtraEnv[k] = v
+	copiedEnv[k] = v
+	next.Harness.ExtraEnv = copiedEnv
 	if err := e.applyConfigUpdateWithOp(next, "protected_input", "next_segment", "protected_secret_updated", "", []string{"extra_env." + k}, 0); err != nil {
 		return model.ConfigView{}, &ActionExecError{Status: http.StatusInternalServerError, Code: "config_error", Message: err.Error()}
 	}

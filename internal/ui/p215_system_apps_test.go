@@ -229,7 +229,7 @@ func TestP215_V208_NarrowScreenSystemAppDraftFocusScrollAndBackgroundReminder(t 
 		t.Fatalf("RecordLocalEdit: %v", err)
 	}
 
-	tt := ui.NewTester(st.Render, defaultWidth, defaultHeight)
+	tt := ui.NewTester(st.Render, 460, 780)
 	tt.Frame()
 	if err := tt.Click("返回对话"); err != nil {
 		t.Fatalf("click 返回对话 on narrow screen: %v", err)
@@ -1023,10 +1023,26 @@ func TestP215_V242_SharedBusinessServiceSettingsAppConversationAndReflexRule(t *
 		}
 
 		// 4. No-op resubmission must report Changed=false / Effective=unchanged and emit ZERO EventConfigChanged.
+		for len(evCh) > 0 {
+			<-evCh
+		}
 		noopRes, err := invoke(model.ConfigSetRequest{Theme: &themeDark, FontSize: &fs17})
 		if err != nil {
 			t.Fatalf("%s no-op config.set failed: %v", mode, err)
 		}
+		noopTimer := time.NewTimer(80 * time.Millisecond)
+		defer noopTimer.Stop()
+		for {
+			select {
+			case ev := <-evCh:
+				if ev.Kind == model.EventConfigChanged {
+					t.Fatalf("%s: no-op config.set unexpectedly emitted EventConfigChanged: %+v", mode, ev.ConfigChange)
+				}
+			case <-noopTimer.C:
+				goto noopChecked
+			}
+		}
+	noopChecked:
 		if acpFactory.prompts.Load() != 0 {
 			t.Fatalf("%s: expected 0 model inferences, got %d", mode, acpFactory.prompts.Load())
 		}
@@ -1740,5 +1756,708 @@ func TestP215_SettingsConflictLifecycleRevocationAndSpoofedViewGrantRejection(t 
 		TargetID: "nonexistent-rule",
 	}); execErr == nil || execErr.Code != "owner_capability_required" {
 		t.Fatalf("expected spoofed CallerAppView rejected with owner_capability_required, got %v", execErr)
+	}
+}
+
+// Review fix 1: RemoteBridge MUST mint & enforce Core-side scoped CallerAppView
+// tokens via POST /v1/views/grants (never falling back to owner token), revoke
+// them on refresh/close, prevent standalone non-owner privilege escalation, and
+// support protected secret writes via POST /v1/config/secret with zero leakage.
+func TestP215_ReviewFix_RemoteBridgeScopedViewGrantRevocationAndProtectedSecret(t *testing.T) {
+	eng := newP215Engine(t, true, nil)
+	ownerToken := strings.Repeat("a", 64)
+
+	// 1. Owner-authenticated RemoteBridge in standalone mode.
+	rbOwner, err := NewRemoteBridge(context.Background(), RemoteBridgeOptions{
+		Addr:  eng.IPCInfo().Addr,
+		Token: ownerToken,
+		Kind:  model.ClientKindDesktop,
+	})
+	if err != nil {
+		t.Fatalf("NewRemoteBridge owner: %v", err)
+	}
+	defer func() { _ = rbOwner.Close() }()
+
+	stOwner := NewState(rbOwner)
+	stOwner.SetWebViewBackend(NewFakeWebViewBackend())
+	defer stOwner.Shutdown()
+
+	evCh, unsub := eng.Subscribe()
+	defer unsub()
+
+	if _, err := stOwner.OpenSystemApp(SystemAppSettingsID); err != nil {
+		t.Fatalf("OpenSystemApp settings: %v", err)
+	}
+	if _, err := stOwner.OpenSystemApp(SystemAppMemoryID); err != nil {
+		t.Fatalf("OpenSystemApp memory: %v", err)
+	}
+	bSet, ok := stOwner.Sidebar().BindingFor(SystemAppSettingsID)
+	if !ok {
+		t.Fatal("missing binding for settings")
+	}
+	bMem, ok := stOwner.Sidebar().BindingFor(SystemAppMemoryID)
+	if !ok {
+		t.Fatal("missing binding for memory")
+	}
+
+	// Valid config.set through RemoteBridge MUST carry true CallerAppView source attribution, NOT owner_client.
+	fs17 := 17
+	res, err := stOwner.SystemApps().InvokeSystemAction(context.Background(), systemReqFromBinding(
+		bSet, model.ActionConfigSet, "", model.ConfigSetRequest{FontSize: &fs17},
+	))
+	if err != nil || !res.Allowed || !res.Changed {
+		t.Fatalf("remote settings config.set failed: res=%+v err=%v", res, err)
+	}
+	if !strings.HasPrefix(res.Source, "view:system-settings/") {
+		t.Fatalf("expected CallerAppView source attribution over RemoteBridge, got %q", res.Source)
+	}
+	deadline := time.After(2 * time.Second)
+	gotEvent := false
+	for !gotEvent {
+		select {
+		case ev := <-evCh:
+			if ev.Kind == model.EventConfigChanged && ev.ConfigChange != nil {
+				if !strings.HasPrefix(ev.ConfigChange.Source, "view:system-settings/") {
+					t.Fatalf("expected EventConfigChanged source view:system-settings/..., got %q", ev.ConfigChange.Source)
+				}
+				gotEvent = true
+			}
+		case <-deadline:
+			t.Fatal("timed out waiting for remote EventConfigChanged")
+		}
+	}
+
+	// Cross-app action from Memory view MUST be rejected (proves RemoteBridge did NOT fall back to owner token).
+	themeDark := "dark"
+	if _, err := stOwner.SystemApps().InvokeSystemAction(context.Background(), systemReqFromBinding(
+		bMem, model.ActionConfigSet, "", model.ConfigSetRequest{Theme: &themeDark},
+	)); err == nil {
+		t.Fatal("expected memory view calling config.set over RemoteBridge to fail")
+	}
+
+	// Direct RemoteBridge.InvokeAction with an unregistered/revoked CallerAppView MUST fail closed with ErrViewChannelRevoked.
+	if _, err := rbOwner.InvokeAction(context.Background(), model.CallerIdentity{
+		Kind:    model.CallerAppView,
+		ID:      "system-settings/forged",
+		GrantID: "grant-nonexistent",
+	}, model.ActionInvokeRequest{Action: model.ActionConfigGet}); !errors.Is(err, ErrViewChannelRevoked) {
+		t.Fatalf("expected unregistered CallerAppView to fail closed with ErrViewChannelRevoked, got %v", err)
+	}
+
+	// Protected secret write over RemoteBridge (POST /v1/config/secret) succeeds with zero plaintext leakage.
+	const remoteSecret = "sk-remote-secret-value-556677"
+	secView, err := stOwner.SystemApps().SubmitProtectedSecret(SystemAppSecretRequest{
+		ViewID:       bSet.ViewID,
+		NavEpoch:     bSet.NavEpoch,
+		Origin:       bSet.Origin,
+		ChannelToken: bSet.ChannelToken,
+		Key:          "ANTHROPIC_API_KEY",
+		Value:        remoteSecret,
+	})
+	if err != nil {
+		t.Fatalf("remote SubmitProtectedSecret failed: %v", err)
+	}
+	if len(secView.SecretsConfigured) == 0 {
+		t.Fatalf("expected configured secret summary, got %+v", secView)
+	}
+	rawSnap, _ := json.Marshal(eng.Snapshot())
+	if strings.Contains(string(rawSnap), remoteSecret) {
+		t.Fatal("LEAK: remote protected secret appeared in Core snapshot")
+	}
+
+	// Refreshing/closing settings revokes the remote view grant both locally and on Core.
+	stOwner.Sidebar().CloseApp(SystemAppSettingsID)
+	if _, err := stOwner.SystemApps().InvokeSystemAction(context.Background(), systemReqFromBinding(
+		bSet, model.ActionConfigGet, "", nil,
+	)); !errors.Is(err, ErrViewChannelRevoked) {
+		t.Fatalf("expected closed remote settings view rejected with ErrViewChannelRevoked, got %v", err)
+	}
+
+	// 2. Non-owner RemoteBridge (ipc.json token without DORO_OWNER_TOKEN in standalone mode)
+	// MUST NOT escalate privileges via POST /v1/views/grants or write secrets via POST /v1/config/secret.
+	rbNonOwner, err := NewRemoteBridge(context.Background(), RemoteBridgeOptions{
+		Addr:  eng.IPCInfo().Addr,
+		Token: eng.IPCInfo().Token,
+		Kind:  model.ClientKindDesktop,
+	})
+	if err != nil {
+		t.Fatalf("NewRemoteBridge non-owner: %v", err)
+	}
+	defer func() { _ = rbNonOwner.Close() }()
+
+	stNonOwner := NewState(rbNonOwner)
+	stNonOwner.SetWebViewBackend(NewFakeWebViewBackend())
+	defer stNonOwner.Shutdown()
+
+	if _, err := stNonOwner.OpenSystemApp(SystemAppSettingsID); err != nil {
+		t.Fatalf("OpenSystemApp settings (non-owner): %v", err)
+	}
+	bSetNonOwner, _ := stNonOwner.Sidebar().BindingFor(SystemAppSettingsID)
+	fs18 := 18
+	if _, err := stNonOwner.SystemApps().InvokeSystemAction(context.Background(), systemReqFromBinding(
+		bSetNonOwner, model.ActionConfigSet, "", model.ConfigSetRequest{FontSize: &fs18},
+	)); err == nil {
+		t.Fatal("expected standalone non-owner settings view config.set to be rejected (no privilege escalation)")
+	}
+	if eng.Snapshot().Config.FontSize == 18 {
+		t.Fatal("standalone non-owner unexpectedly mutated font_size to 18")
+	}
+	if _, err := stNonOwner.SystemApps().SubmitProtectedSecret(SystemAppSecretRequest{
+		ViewID:       bSetNonOwner.ViewID,
+		NavEpoch:     bSetNonOwner.NavEpoch,
+		Origin:       bSetNonOwner.Origin,
+		ChannelToken: bSetNonOwner.ChannelToken,
+		Key:          "OPENAI_API_KEY",
+		Value:        "should-be-rejected",
+	}); err == nil {
+		t.Fatal("expected standalone non-owner protected secret write to be rejected")
+	}
+}
+
+// Review fix 2: Core events (EventConfigChanged, EventMemoryChanged, EventReminderChanged)
+// applied through State.ApplyEvent MUST re-render mounted built-in system WebViews
+// in-place without rotating NavEpoch, without clobbering LocalDraft, and with 0 model turns.
+func TestP215_ReviewFix_LiveCoreEventPushesUpdatedHTMLToMountedWebViewPreservingDraft(t *testing.T) {
+	acpFactory := &p215CountingACPFactory{}
+	eng := newP215Engine(t, false, acpFactory)
+	st := NewState(eng)
+	fakeWV := NewFakeWebViewBackend()
+	st.SetWebViewBackend(fakeWV)
+	defer st.Shutdown()
+
+	evCh, unsub := eng.Subscribe()
+	defer unsub()
+
+	for _, appID := range []string{SystemAppSettingsID, SystemAppMemoryID, SystemAppScheduleID} {
+		if _, err := st.OpenSystemApp(appID); err != nil {
+			t.Fatalf("OpenSystemApp %s: %v", appID, err)
+		}
+	}
+	// Preserve a local unsaved draft in Settings.
+	if err := st.SystemApps().RecordLocalEdit(SystemAppSettingsID, "未保存的主题草稿", 96); err != nil {
+		t.Fatalf("RecordLocalEdit: %v", err)
+	}
+	bSetBefore, _ := st.Sidebar().BindingFor(SystemAppSettingsID)
+
+	instances := fakeWV.Instances()
+	if len(instances) < 3 {
+		t.Fatalf("expected 3 mounted system WebViews, got %d", len(instances))
+	}
+	instByApp := make(map[string]*FakeWebViewInstance, len(instances))
+	for _, inst := range instances {
+		instByApp[inst.opts.AppID] = inst
+	}
+
+	// Drain initial events.
+	for len(evCh) > 0 {
+		<-evCh
+	}
+
+	// 1. Mutate config via an external caller (owner/CLI) and feed EventConfigChanged into st.ApplyEvent.
+	fs18 := 18
+	rawPatch, _ := json.Marshal(model.ConfigSetRequest{FontSize: &fs18})
+	if _, err := eng.InvokeAction(context.Background(), model.CallerIdentity{
+		Kind: model.CallerOwnerClient,
+		ID:   "cli-external",
+	}, model.ActionInvokeRequest{Action: model.ActionConfigSet, Params: rawPatch}); err != nil {
+		t.Fatalf("external config.set: %v", err)
+	}
+	waitAndApply := func(want model.EventKind) {
+		t.Helper()
+		timer := time.NewTimer(2 * time.Second)
+		defer timer.Stop()
+		for {
+			select {
+			case ev := <-evCh:
+				st.ApplyEvent(ev)
+				if ev.Kind == want {
+					return
+				}
+			case <-timer.C:
+				t.Fatalf("timed out waiting for %s", want)
+			}
+		}
+	}
+	waitAndApply(model.EventConfigChanged)
+
+	if !strings.Contains(instByApp[SystemAppSettingsID].HTML(), `value="18"`) {
+		t.Fatalf("expected mounted Settings WebView HTML to live-refresh font_size=18, got:\n%s", instByApp[SystemAppSettingsID].HTML())
+	}
+	bSetAfter, _ := st.Sidebar().BindingFor(SystemAppSettingsID)
+	if bSetAfter.NavEpoch != bSetBefore.NavEpoch {
+		t.Fatalf("live Core event push must NOT rotate NavEpoch: before=%d after=%d", bSetBefore.NavEpoch, bSetAfter.NavEpoch)
+	}
+	st.Sidebar().mu.Lock()
+	setPanel := st.Sidebar().panels[SystemAppSettingsID]
+	gotDraft, gotScroll := setPanel.LocalDraft, setPanel.ScrollY
+	st.Sidebar().mu.Unlock()
+	if gotDraft != "未保存的主题草稿" || gotScroll != 96 {
+		t.Fatalf("live Core event push clobbered LocalDraft/ScrollY: draft=%q scroll=%v", gotDraft, gotScroll)
+	}
+
+	// 2. Mutate Memory (cognition.add) externally and verify Memory WebView HTML refreshes!
+	rawCog, _ := json.Marshal(model.CognitionAddRequest{
+		Text:   "实时推送的认知条目",
+		Reason: "外部 CLI 写入后应立即反映在记忆系统 App 中",
+	})
+	if _, err := eng.InvokeAction(context.Background(), model.CallerIdentity{
+		Kind: model.CallerOwnerClient,
+		ID:   "cli-external",
+	}, model.ActionInvokeRequest{Action: model.ActionCognitionAdd, Params: rawCog}); err != nil {
+		t.Fatalf("external cognition.add: %v", err)
+	}
+	waitAndApply(model.EventMemoryChanged)
+	if !strings.Contains(instByApp[SystemAppMemoryID].HTML(), "实时推送的认知条目") {
+		t.Fatalf("expected mounted Memory WebView HTML to live-refresh new cognition")
+	}
+
+	// 3. Mutate Schedule (reminder.add) externally and verify Schedule WebView HTML refreshes!
+	fireAt := time.Now().Add(20 * time.Minute)
+	rawRem, _ := json.Marshal(model.ReminderAddRequest{
+		Text:   "实时推送的日程提醒",
+		FireAt: &fireAt,
+	})
+	if _, err := eng.InvokeAction(context.Background(), model.CallerIdentity{
+		Kind: model.CallerOwnerClient,
+		ID:   "cli-external",
+	}, model.ActionInvokeRequest{Action: model.ActionReminderAdd, Params: rawRem}); err != nil {
+		t.Fatalf("external reminder.add: %v", err)
+	}
+	waitAndApply(model.EventReminderChanged)
+	if !strings.Contains(instByApp[SystemAppScheduleID].HTML(), "实时推送的日程提醒") {
+		t.Fatalf("expected mounted Schedule WebView HTML to live-refresh new reminder")
+	}
+
+	if acpFactory.prompts.Load() != 0 {
+		t.Fatalf("live WebView refresh must trigger 0 model turns, got %d", acpFactory.prompts.Load())
+	}
+}
+
+// Review fix 3: Interactive offline HTML + controlled WebView message loop
+// (FakeWebViewInstance.SimulateMessage -> SidebarManager -> SystemAppHost.HandleWebViewMessage -> Core)
+// plus strict external trust boundary (external pages have OnMessage == nil).
+func TestP215_ReviewFix_InteractiveOfflineHTMLDispatchLoopAndTrustBoundary(t *testing.T) {
+	eng := newP215Engine(t, true, nil)
+	st := NewState(eng)
+	fakeWV := NewFakeWebViewBackend()
+	st.SetWebViewBackend(fakeWV)
+	defer st.Shutdown()
+
+	// Seed a real master message for verify_agreement.
+	if err := eng.Send(model.Command{Kind: model.CmdSendMessage, Text: "请把回复控制在三点以内。"}); err != nil {
+		t.Fatalf("seed master message: %v", err)
+	}
+	var masterMsgID string
+	for _, m := range eng.Snapshot().Messages {
+		if m.Speaker == model.SpeakerMaster && strings.Contains(m.Text, "三点以内") {
+			masterMsgID = m.ID
+			break
+		}
+	}
+
+	if _, err := st.OpenSystemApp(SystemAppSettingsID); err != nil {
+		t.Fatalf("OpenSystemApp settings: %v", err)
+	}
+	if _, err := st.OpenSystemApp(SystemAppMemoryID); err != nil {
+		t.Fatalf("OpenSystemApp memory: %v", err)
+	}
+	if _, err := st.OpenSystemApp(SystemAppBoardID); err != nil {
+		t.Fatalf("OpenSystemApp board: %v", err)
+	}
+
+	instByApp := make(map[string]*FakeWebViewInstance)
+	for _, inst := range fakeWV.Instances() {
+		instByApp[inst.opts.AppID] = inst
+	}
+	setInst := instByApp[SystemAppSettingsID]
+	memInst := instByApp[SystemAppMemoryID]
+	boardInst := instByApp[SystemAppBoardID]
+
+	// Verify offline interactive HTML contains CSP, interactive forms/buttons, bootstrap, and RPC hook.
+	setHTML := setInst.HTML()
+	for _, want := range []string{
+		"default-src 'none'",
+		"script-src 'unsafe-inline'",
+		"window.__dorothySystemView",
+		"window.__dorothySystemInvoke",
+		"dorothySystem.Dispatch",
+		`data-doro-form="config.set"`,
+		`data-doro-kind="protected_secret"`,
+	} {
+		if !strings.Contains(setHTML, want) {
+			t.Fatalf("Settings interactive HTML missing %q", want)
+		}
+	}
+
+	bSet, _ := st.Sidebar().BindingFor(SystemAppSettingsID)
+	sendMsg := func(inst *FakeWebViewInstance, msg SystemWebViewMessage) SystemWebViewReply {
+		t.Helper()
+		raw, _ := json.Marshal(msg)
+		replyRaw, err := inst.SimulateMessage(string(raw))
+		if err != nil {
+			t.Fatalf("SimulateMessage(%s) returned error: %v", msg.Kind, err)
+		}
+		var rep SystemWebViewReply
+		if err := json.Unmarshal([]byte(replyRaw), &rep); err != nil {
+			t.Fatalf("decode reply: %v (raw=%s)", err, replyRaw)
+		}
+		return rep
+	}
+
+	// 1. Dispatch config.set via SimulateMessage.
+	rawFS18, _ := json.Marshal(map[string]any{"font_size": 18, "theme": "dark"})
+	rep := sendMsg(setInst, SystemWebViewMessage{
+		Kind:         "action",
+		ViewID:       bSet.ViewID,
+		NavEpoch:     bSet.NavEpoch,
+		Origin:       bSet.Origin,
+		ChannelToken: bSet.ChannelToken,
+		Action:       model.ActionConfigSet,
+		Params:       rawFS18,
+	})
+	if !rep.OK || !rep.Changed {
+		t.Fatalf("expected interactive config.set OK+Changed, got %+v", rep)
+	}
+	if eng.Snapshot().Config.FontSize != 18 || eng.Snapshot().Config.Theme != "dark" {
+		t.Fatalf("interactive config.set did not mutate Core: %+v", eng.Snapshot().Config)
+	}
+
+	// 2. Dispatch protected_secret via SimulateMessage and verify zero secret echo in reply.
+	const htmlSecret = "sk-html-interactive-secret-112233"
+	secRep := sendMsg(setInst, SystemWebViewMessage{
+		Kind:         "protected_secret",
+		ViewID:       bSet.ViewID,
+		NavEpoch:     bSet.NavEpoch,
+		Origin:       bSet.Origin,
+		ChannelToken: bSet.ChannelToken,
+		SecretKey:    "OPENAI_API_KEY",
+		SecretValue:  htmlSecret,
+	})
+	cvSec, okCV := decodeConfigView(secRep.Data)
+	if !secRep.OK || !okCV || len(cvSec.SecretsConfigured) == 0 {
+		t.Fatalf("interactive protected_secret failed: rep=%+v cv=%+v", secRep, cvSec)
+	}
+	rawSecRep, _ := json.Marshal(secRep)
+	if strings.Contains(string(rawSecRep), htmlSecret) {
+		t.Fatal("LEAK: plaintext secret echoed in WebView reply")
+	}
+
+	// 3. Dispatch local_draft via SimulateMessage.
+	scroll128 := 128.0
+	draftRep := sendMsg(setInst, SystemWebViewMessage{
+		Kind:         "local_draft",
+		ViewID:       bSet.ViewID,
+		NavEpoch:     bSet.NavEpoch,
+		Origin:       bSet.Origin,
+		ChannelToken: bSet.ChannelToken,
+		UserDraft:    "表单里正在编辑的草稿",
+		ScrollY:      &scroll128,
+	})
+	if !draftRep.OK {
+		t.Fatalf("interactive local_draft failed: %+v", draftRep)
+	}
+	st.Sidebar().mu.Lock()
+	gotDraft := st.Sidebar().panels[SystemAppSettingsID].LocalDraft
+	gotScroll := st.Sidebar().panels[SystemAppSettingsID].ScrollY
+	st.Sidebar().mu.Unlock()
+	if gotDraft != "表单里正在编辑的草稿" || gotScroll != 128 {
+		t.Fatalf("local_draft not persisted on panel: draft=%q scroll=%v", gotDraft, gotScroll)
+	}
+
+	// 4. Dispatch verify_agreement via SimulateMessage (valid vs forged).
+	bMem, _ := st.Sidebar().BindingFor(SystemAppMemoryID)
+	okVerify := sendMsg(memInst, SystemWebViewMessage{
+		Kind:         "verify_agreement",
+		ViewID:       bMem.ViewID,
+		NavEpoch:     bMem.NavEpoch,
+		Origin:       bMem.Origin,
+		ChannelToken: bMem.ChannelToken,
+		SourceMsgID:  masterMsgID,
+	})
+	if !okVerify.OK || okVerify.Provenance == nil || !okVerify.Provenance.Verified {
+		t.Fatalf("expected valid master provenance verification, got %+v", okVerify)
+	}
+	badRaw, _ := json.Marshal(SystemWebViewMessage{
+		Kind:         "verify_agreement",
+		ViewID:       bMem.ViewID,
+		NavEpoch:     bMem.NavEpoch,
+		Origin:       bMem.Origin,
+		ChannelToken: bMem.ChannelToken,
+		SourceMsgID:  "msg-forged-external",
+	})
+	badReplyRaw, badErr := memInst.SimulateMessage(string(badRaw))
+	var badVerify SystemWebViewReply
+	_ = json.Unmarshal([]byte(badReplyRaw), &badVerify)
+	if badErr == nil || badVerify.OK {
+		t.Fatalf("expected forged provenance rejected, got err=%v rep=%+v", badErr, badVerify)
+	}
+
+	// 5. Dispatch task.cancel via Board WebView SimulateMessage.
+	rawTask, _ := json.Marshal(model.TaskCreateRequest{Title: "WebView 看板取消测试"})
+	taskResp, err := eng.InvokeAction(context.Background(), model.CallerIdentity{Kind: model.CallerOwnerClient, ID: "owner"}, model.ActionInvokeRequest{
+		Action: model.ActionTaskCreate,
+		Params: rawTask,
+	})
+	if err != nil {
+		t.Fatalf("create task: %v", err)
+	}
+	rawTaskData, _ := json.Marshal(taskResp.Data)
+	var createdTask model.ManagedTask
+	_ = json.Unmarshal(rawTaskData, &createdTask)
+	bBoard, _ := st.Sidebar().BindingFor(SystemAppBoardID)
+	cancelRep := sendMsg(boardInst, SystemWebViewMessage{
+		Kind:         "action",
+		ViewID:       bBoard.ViewID,
+		NavEpoch:     bBoard.NavEpoch,
+		Origin:       bBoard.Origin,
+		ChannelToken: bBoard.ChannelToken,
+		Action:       model.ActionTaskCancel,
+		TargetID:     createdTask.ID,
+	})
+	if !cancelRep.OK || cancelRep.EventClass != EventClassControl {
+		t.Fatalf("expected board task.cancel OK + control path, got %+v", cancelRep)
+	}
+
+	// 6. Refreshing Settings invalidates old bootstrap token in SimulateMessage.
+	if _, err := st.RefreshSideApp(SystemAppSettingsID); err != nil {
+		t.Fatalf("RefreshSideApp: %v", err)
+	}
+	staleRaw, _ := json.Marshal(SystemWebViewMessage{
+		Kind:         "action",
+		ViewID:       bSet.ViewID,
+		NavEpoch:     bSet.NavEpoch,
+		Origin:       bSet.Origin,
+		ChannelToken: bSet.ChannelToken,
+		Action:       model.ActionConfigGet,
+	})
+	staleReplyRaw, staleErr := setInst.SimulateMessage(string(staleRaw))
+	var staleRep SystemWebViewReply
+	_ = json.Unmarshal([]byte(staleReplyRaw), &staleRep)
+	if !errors.Is(staleErr, ErrViewChannelRevoked) || staleRep.OK {
+		t.Fatalf("expected stale pre-refresh token rejected with ErrViewChannelRevoked, got err=%v rep=%+v", staleErr, staleRep)
+	}
+
+	// 7. External view MUST NOT receive an OnMessage handler (strict trust boundary).
+	if _, err := st.Sidebar().OpenExternalApp(SideAppDescriptor{
+		AppID:      "ext-untrusted-page",
+		Title:      "External Page",
+		InitialURL: "http://127.0.0.1:41999/untrusted",
+		Trust:      AppTrustExternal,
+		Origin:     "http://127.0.0.1:41999",
+		CustomHTML: "<html><body>external</body></html>",
+	}, st.sanitizedViewProjectionLocked(), false); err != nil {
+		t.Fatalf("OpenExternalApp: %v", err)
+	}
+	var extInst *FakeWebViewInstance
+	for _, inst := range fakeWV.Instances() {
+		if inst.opts.AppID == "ext-untrusted-page" {
+			extInst = inst
+		}
+	}
+	if extInst == nil {
+		t.Fatal("missing FakeWebViewInstance for external app")
+	}
+	if _, err := extInst.SimulateMessage(`{"kind":"action","action":"config.set"}`); !errors.Is(err, ErrViewActionForbidden) {
+		t.Fatalf("expected external WebView SimulateMessage rejected with ErrViewActionForbidden, got %v", err)
+	}
+}
+
+// Review fix 4 + non-blocking items: BuildSystemAppProjection populates all
+// Settings/Memory/Schedule sections from Core; Memory HTML counts only active
+// items and omits master-verified badge when SourceMsgID is empty; recovery
+// secret submission records "recovery"/"native_recovery" audit attribution.
+func TestP215_ReviewFix_BuildSystemAppProjectionCompletenessAndNonBlockingFixes(t *testing.T) {
+	eng := newP215Engine(t, false, &p215CountingACPFactory{})
+	st := NewState(eng)
+	st.SetWebViewBackend(NewFakeWebViewBackend())
+	defer st.Shutdown()
+
+	owner := model.CallerIdentity{Kind: model.CallerOwnerClient, ID: "owner-seed"}
+	mustInvoke := func(action model.ActionName, targetID string, params any) model.ActionInvokeResponse {
+		t.Helper()
+		var raw json.RawMessage
+		if params != nil {
+			raw, _ = json.Marshal(params)
+		}
+		res, err := eng.InvokeAction(context.Background(), owner, model.ActionInvokeRequest{
+			Action:   action,
+			TargetID: targetID,
+			Params:   raw,
+		})
+		if err != nil {
+			t.Fatalf("seed %s failed: %v", action, err)
+		}
+		return res
+	}
+
+	// Seed config revision, master message, active+removed agreements (with/without SourceMsgID),
+	// active+removed cognitions, reminder, persistent reflex rule + candidate.
+	fs17 := 17
+	mustInvoke(model.ActionConfigSet, "", model.ConfigSetRequest{FontSize: &fs17})
+	if err := eng.Send(model.Command{Kind: model.CmdSendMessage, Text: "请把输出保持简洁。"}); err != nil {
+		t.Fatalf("seed master msg: %v", err)
+	}
+	var masterMsgID string
+	for _, m := range eng.Snapshot().Messages {
+		if m.Speaker == model.SpeakerMaster && strings.Contains(m.Text, "保持简洁") {
+			masterMsgID = m.ID
+			break
+		}
+	}
+	mustInvoke(model.ActionAgreementAdd, "", model.AgreementAddRequest{
+		Text:        "输出保持简洁",
+		SourceMsgID: masterMsgID,
+	})
+	agRemoved := mustInvoke(model.ActionAgreementAdd, "", model.AgreementAddRequest{
+		Text:        "已移除约定不应计入活跃数",
+		SourceMsgID: masterMsgID,
+	})
+	var agRemObj model.Agreement
+	rawAgRem, _ := json.Marshal(agRemoved.Data)
+	_ = json.Unmarshal(rawAgRem, &agRemObj)
+	if agRemObj.ID != "" {
+		mustInvoke(model.ActionAgreementRemove, agRemObj.ID, nil)
+	}
+
+	mustInvoke(model.ActionCognitionAdd, "", model.CognitionAddRequest{
+		Text:   "活跃认知",
+		Reason: "正常计入",
+	})
+	cogRemoved := mustInvoke(model.ActionCognitionAdd, "", model.CognitionAddRequest{
+		Text:   "已移除认知",
+		Reason: "不应计入活跃数",
+	})
+	var cogRemObj model.Cognition
+	rawCogRem, _ := json.Marshal(cogRemoved.Data)
+	_ = json.Unmarshal(rawCogRem, &cogRemObj)
+	if cogRemObj.ID != "" {
+		mustInvoke(model.ActionCognitionRemove, cogRemObj.ID, nil)
+	}
+
+	fireAt := time.Now().Add(30 * time.Minute)
+	mustInvoke(model.ActionReminderAdd, "", model.ReminderAddRequest{Text: "投影检查提醒", FireAt: &fireAt})
+	grantResp := mustInvoke(model.ActionReflexGrantManage, "", model.ReflexGrantCreateRequest{
+		Basis:          "投影检查规则授权",
+		AllowedActions: []model.ActionName{model.ActionTaskList},
+		AllowNotify:    true,
+	})
+	var grant model.ReflexAuthGrant
+	rawG, _ := json.Marshal(grantResp.Data)
+	_ = json.Unmarshal(rawG, &grant)
+	mustInvoke(model.ActionReflexSave, "", model.ReflexRuleCreateRequest{
+		Name:        "投影反射规则",
+		Description: "用于验证投影完整填充",
+		GrantID:     grant.ID,
+		Trigger: model.ReflexTriggerSpec{
+			Kind:     model.ReflexTriggerSchedule,
+			CronExpr: "0 9 * * *",
+			Timezone: "UTC",
+		},
+		Scope: model.ReflexScopeSpec{
+			AllowedActions: []model.ActionName{model.ActionTaskList},
+		},
+		Plan: model.TemporaryReflexRequest{
+			Mode: model.ReflexModeBatch,
+			Steps: []model.ReflexStep{{
+				ID:     "list",
+				Action: model.ActionTaskList,
+			}},
+		},
+	})
+	if _, execErr := eng.CreateReflexCandidate(owner, model.ReflexCandidateCreateRequest{
+		Title:   "未启用反射候选",
+		Summary: "仅展示在候选区，不自动执行",
+		ProposedTrigger: model.ReflexTriggerSpec{
+			Kind:     model.ReflexTriggerSchedule,
+			CronExpr: "0 10 * * *",
+			Timezone: "UTC",
+		},
+		Scope: model.ReflexScopeSpec{
+			AllowedActions: []model.ActionName{model.ActionTaskList},
+		},
+		Plan: model.TemporaryReflexRequest{
+			Mode: model.ReflexModeBatch,
+			Steps: []model.ReflexStep{{
+				ID:     "list",
+				Action: model.ActionTaskList,
+			}},
+		},
+	}); execErr != nil {
+		t.Fatalf("CreateReflexCandidate: %v", execErr)
+	}
+
+	// Refresh UI snapshot before calling BuildSystemAppProjection.
+	st.mu.Lock()
+	st.applySnapshotLocked(eng.Snapshot())
+	st.mu.Unlock()
+
+	proj := st.BuildSystemAppProjection()
+	if proj.ConfigView == nil {
+		t.Fatal("expected ConfigView populated by BuildSystemAppProjection")
+	}
+	if len(proj.ConfigHistory) == 0 {
+		t.Fatal("expected ConfigHistory populated by BuildSystemAppProjection")
+	}
+	if len(proj.Harnesses) == 0 {
+		t.Fatal("expected Harnesses populated by BuildSystemAppProjection")
+	}
+	if len(proj.Segments) == 0 {
+		t.Fatal("expected Segments populated by BuildSystemAppProjection")
+	}
+	if len(proj.ReflexRules) == 0 {
+		t.Fatal("expected ReflexRules populated by BuildSystemAppProjection")
+	}
+	if len(proj.Candidates) == 0 {
+		t.Fatal("expected Candidates populated by BuildSystemAppProjection")
+	}
+
+	// Verify Memory HTML counts ONLY active agreements & cognitions (excluding removed items)
+	// and shows "master 原话核验" ONLY when SourceMsgID is present ("待核验出处" otherwise).
+	proj.Agreements = append(proj.Agreements, model.Agreement{
+		ID:     "ag-no-source",
+		Text:   "无出处约定",
+		Active: true,
+	})
+	memHTML := RenderSystemAppHTML(SystemAppMemoryID, proj, false)
+	if !strings.Contains(memHTML, "长期约定（2）") {
+		t.Fatalf("expected active-only agreement count 长期约定（2） in Memory HTML, got:\n%s", memHTML)
+	}
+	if !strings.Contains(memHTML, "长期认知（1 ·") {
+		t.Fatalf("expected active-only cognition count 长期认知（1 · in Memory HTML, got:\n%s", memHTML)
+	}
+	if strings.Count(memHTML, "master 原话核验") != 1 {
+		t.Fatalf("expected exactly 1 master 原话核验 badge (only for agreement with SourceMsgID), got %d", strings.Count(memHTML, "master 原话核验"))
+	}
+	if !strings.Contains(memHTML, "待核验出处") {
+		t.Fatal("expected agreement with empty SourceMsgID to show 待核验出处 badge")
+	}
+
+	// Verify recovery secret submission fails when WebView is healthy, succeeds when WebView
+	// is unavailable, and records "recovery"/"native_recovery" audit attribution (never "system-settings").
+	if _, err := st.SystemApps().SubmitProtectedSecret(SystemAppSecretRequest{
+		Key:         "RECOVERY_TEST_KEY",
+		Value:       "sk-recovery-audit-999",
+		ViaRecovery: true,
+	}); !errors.Is(err, ErrSystemProtectedSecretOnly) {
+		t.Fatalf("expected ViaRecovery rejected when WebView is healthy, got %v", err)
+	}
+	st.SetWebViewBackend(UnavailableWebViewBackend{Reason: "webview2 runtime missing"})
+	if _, err := st.SystemApps().SubmitProtectedSecret(SystemAppSecretRequest{
+		Key:         "RECOVERY_TEST_KEY",
+		Value:       "sk-recovery-audit-999",
+		ViaRecovery: true,
+	}); err != nil {
+		t.Fatalf("recovery SubmitProtectedSecret when WebView unavailable: %v", err)
+	}
+	audit := st.SystemApps().AuditLog()
+	foundRecovery := false
+	for _, entry := range audit {
+		if entry.Allowed && entry.TargetID == "secret:RECOVERY_TEST_KEY" && entry.AppID == "recovery" && entry.Source == "native_recovery" {
+			foundRecovery = true
+			break
+		}
+	}
+	if !foundRecovery {
+		t.Fatalf("expected recovery secret audit entry with app_id=recovery & source=native_recovery, got %+v", audit)
 	}
 }
