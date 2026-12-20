@@ -142,6 +142,7 @@ type MCPAppMountOptions struct {
 	ResourceURI       string
 	ObjectRef         string
 	StandardRequestID string
+	InitialInput      map[string]any
 	InitialResult     *model.CapabilityInvokeResult
 	FromHistory       bool
 	ReadOnly          bool
@@ -170,6 +171,7 @@ type MCPAppViewRecord struct {
 	Confirmation        model.CapabilityConfirmation `json:"confirmation"`
 	ManualCheckHint     string                       `json:"manual_check_hint,omitempty"`
 	KnownEvidence       string                       `json:"known_evidence,omitempty"`
+	InitialInput        map[string]any               `json:"initial_input,omitempty"`
 	LastResult          *model.CapabilityInvokeResult `json:"last_result,omitempty"`
 	CanonicalResult     *CanonicalBusinessResult     `json:"canonical_result,omitempty"`
 	LastCheckedAt       time.Time                    `json:"last_checked_at"`
@@ -186,6 +188,9 @@ type MCPAppViewRecord struct {
 
 func (r MCPAppViewRecord) clone() MCPAppViewRecord {
 	out := r
+	if len(r.InitialInput) > 0 {
+		out.InitialInput = cloneAnyMap(r.InitialInput)
+	}
 	if r.LastResult != nil {
 		cp := *r.LastResult
 		out.LastResult = &cp
@@ -265,6 +270,11 @@ type MCPAppHost struct {
 	viewsByID        map[string]*MCPAppViewRecord
 	coreViewGrants   map[string]CoreViewGrant // viewID -> Core AuthRegistry grant
 	standardRequests map[string]standardChannelRecord
+	appearance       MCPAppHostAppearance
+	appearanceSynced bool
+	extSessions      map[string]*mcpExtAppSession
+	extOutbound      func(viewID string, msg []byte)
+	extAuditLog      []MCPExtAppAuditEntry
 }
 
 // NewMCPAppHost creates a host controller bridging P2-13 capabilities and P2-14
@@ -279,6 +289,8 @@ func NewMCPAppHost(sidebar *SidebarManager, caps *capability.Manager, coreInvoke
 		viewsByID:        make(map[string]*MCPAppViewRecord),
 		coreViewGrants:   make(map[string]CoreViewGrant),
 		standardRequests: make(map[string]standardChannelRecord),
+		appearance:       defaultMCPAppHostAppearance(),
+		extSessions:      make(map[string]*mcpExtAppSession),
 	}
 	if sidebar != nil {
 		sidebar.AddLifecycleListener(func(event, viewID, appID string, epoch uint64) {
@@ -492,6 +504,7 @@ func (h *MCPAppHost) onSidebarLifecycle(event, viewID, appID string, _ uint64) {
 		}
 		h.mu.Unlock()
 	}
+	h.onExtAppLifecycle(event, viewID)
 }
 
 // RecordStandardChannelResult records an operation result already completed via
@@ -749,32 +762,15 @@ func renderOpenTag(n *nethtml.Node, tagName string) string {
 }
 
 func SanitizeMCPAppHTML(rawHTML string, res model.MCPAppResource, initial *model.CapabilityInvokeResult, dark bool) string {
-	var initJSON []byte
-	if initial != nil {
-		canon := ExtractCanonicalBusinessResult(*initial)
-		initJSON, _ = json.Marshal(canon)
-	}
-	initScript := ""
-	if len(initJSON) > 0 {
-		// Safe JSON embedding preventing </script> breakout.
-		safeJSON := strings.ReplaceAll(string(initJSON), "</", `<\/`)
-		initScript = fmt.Sprintf(
-			`<script id="dorothy-mcp-app-initial-result" type="application/json">%s</script>`,
-			safeJSON,
-		)
-	}
-	themeAttr := "light"
+	themePref := "light"
 	if dark {
-		themeAttr = "dark"
+		themePref = "dark"
 	}
-	hostMeta := fmt.Sprintf(
-		"%s\n<meta name=\"dorothy-mcp-app-uri\" content=\"%s\">\n<meta name=\"dorothy-theme\" content=\"%s\">%s",
-		MCPAppSandboxCSPMeta,
-		html.EscapeString(res.URI),
-		themeAttr,
-		initScript,
-	)
+	app := BuildMCPAppHostAppearance(themePref, dark, model.DefaultFontSize, "")
+	return SanitizeMCPAppHTMLWithContext(rawHTML, res, initial, app)
+}
 
+func assembleSanitizedMCPAppDocument(rawHTML string, hostMeta string) string {
 	doc, err := nethtml.Parse(strings.NewReader(rawHTML))
 	if err != nil {
 		return fmt.Sprintf("<!DOCTYPE html><html><head>\n%s\n<meta charset=\"utf-8\"></head><body>%s</body></html>", hostMeta, html.EscapeString(rawHTML))
@@ -1012,11 +1008,12 @@ func (h *MCPAppHost) MountMCPApp(
 
 	htmlDoc := ""
 	mode := PresentationMCPApp
+	mountAppearance := h.appearanceForMount(proj, dark)
 	if fallbackActive {
 		mode = PresentationReadOnlyFallback
-		htmlDoc = RenderReadOnlyFallbackHTML(title, fallbackReason, opts.InitialResult, dark)
+		htmlDoc = RenderReadOnlyFallbackHTML(title, fallbackReason, opts.InitialResult, mountAppearance.Dark)
 	} else {
-		htmlDoc = SanitizeMCPAppHTML(fetched.HTML, fetched, opts.InitialResult, dark)
+		htmlDoc = SanitizeMCPAppHTMLWithContext(fetched.HTML, fetched, opts.InitialResult, mountAppearance)
 	}
 
 	allowedActions := map[ViewAction]bool{
@@ -1082,6 +1079,7 @@ func (h *MCPAppHost) MountMCPApp(
 		Trackable:         true,
 		Confirmation:      model.ConfirmationNeedsCheck,
 		LastCheckedAt:     now,
+		InitialInput:      cloneAnyMap(opts.InitialInput),
 		AllowedTools:      make(map[string]bool),
 		AllowWrite:        allowWrite,
 		GrantedObjects:    grantedObjects,
@@ -1138,6 +1136,9 @@ func (h *MCPAppHost) MountMCPApp(
 	}
 
 	h.mu.Lock()
+	if !h.appearanceSynced && (strings.TrimSpace(proj.Theme) != "" || proj.FontSize > 0 || dark) {
+		h.appearance = mountAppearance
+	}
 	recCopy := rec.clone()
 	h.viewsByApp[appID] = &recCopy
 	h.viewsByID[snap.ViewID] = &recCopy
@@ -1431,7 +1432,7 @@ func (h *MCPAppHost) RefreshMCPAppView(
 				rec.FallbackActive = false
 				rec.FallbackReason = ""
 				rec.Mode = PresentationMCPApp
-				sanitized := SanitizeMCPAppHTML(res.HTML, res, rec.LastResult, dark)
+				sanitized := SanitizeMCPAppHTMLWithContext(res.HTML, res, rec.LastResult, h.appearanceForMount(proj, dark))
 				_ = h.sidebar.UpdateExternalHTML(appID, sanitized)
 			}
 		}
@@ -1713,6 +1714,8 @@ func (h *MCPAppHost) HandleExternalEvent(ctx context.Context, ev model.Capabilit
 		if evObj == "" {
 			evObj = strings.TrimSpace(ev.ObjectRef)
 		}
+		var notifyViews []string
+		var notifyRes model.CapabilityInvokeResult
 		h.mu.Lock()
 		for _, rec := range h.viewsByApp {
 			if rec == nil || rec.Closed || rec.Connection != conn {
@@ -1734,8 +1737,16 @@ func (h *MCPAppHost) HandleExternalEvent(ctx context.Context, ev model.Capabilit
 				rec.LastConfirmedAt = &t
 			}
 			rec.LastCheckedAt = cp.CheckedAt
+			if rec.Mode == PresentationMCPApp && !rec.FallbackActive && rec.ViewID != "" {
+				notifyViews = append(notifyViews, rec.ViewID)
+				notifyRes = cp
+			}
 		}
 		h.mu.Unlock()
+		sort.Strings(notifyViews)
+		for _, vid := range notifyViews {
+			h.PushExtAppToolResult(vid, notifyRes)
+		}
 	}
 	return outcomes, nil
 }

@@ -221,6 +221,7 @@ func (e *Engine) probeAgentAsync(targetID string) error {
 		res, err := e.probeAgent(probeCtx, acpclient.StartOptions{
 			Config:       probeCfg,
 			CustomAgents: cfg.CustomAgents,
+			AgentsDir:    cfg.AgentsDir(),
 		})
 
 		if err != nil {
