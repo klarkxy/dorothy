@@ -1707,24 +1707,21 @@ type desktopComposerPlan struct {
 }
 
 func isKanbanDirectCancelIntent(text string) bool {
-	norm := strings.ToLower(strings.TrimSpace(text))
-	if norm == "" {
+	trimmed := strings.TrimSpace(text)
+	if trimmed == "" {
 		return false
 	}
-	norm = strings.TrimRight(norm, "。.!！?？")
+	// Questions (e.g. "取消这个任务？", "cancel this task?") must never trigger direct cancellation.
+	if strings.HasSuffix(trimmed, "?") || strings.HasSuffix(trimmed, "？") {
+		return false
+	}
+	norm := strings.ToLower(strings.TrimRight(trimmed, "。.!！"))
 	switch norm {
-	case "取消", "取消任务", "取消这个任务", "取消当前任务", "取消选中任务", "取消该任务", "取消它",
+	case "/cancel",
+		"取消", "取消任务", "取消这个任务", "取消当前任务", "取消选中任务", "取消该任务", "取消它",
 		"停止这个任务", "停止当前任务", "终止这个任务", "终止当前任务",
 		"cancel", "cancel task", "cancel this task", "cancel selected task", "cancel current task", "cancel it":
 		return true
-	}
-	for _, prefix := range []string{
-		"取消这个任务", "取消当前任务", "取消选中任务", "取消该任务",
-		"cancel this task", "cancel selected task", "cancel current task",
-	} {
-		if strings.HasPrefix(norm, prefix) {
-			return true
-		}
 	}
 	return false
 }

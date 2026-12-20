@@ -1808,6 +1808,7 @@ func (k *KanbanApp) ApplyEvent(ev model.Event) (bool, string) {
 	applied := false
 	rejectedReason := ""
 	staleBefore := k.metrics.StaleReceiptsRejected
+	var refreshSegmentID, refreshSegmentWS string
 
 	switch ev.Kind {
 	case model.EventTaskChanged:
@@ -1888,6 +1889,7 @@ func (k *KanbanApp) ApplyEvent(ev model.Event) (bool, string) {
 						k.steerEpoch++
 					}
 					if seg.PendingSteers == 0 {
+						k.steerEpoch++
 						delete(k.steeringInterrupt, id)
 						card.SteeringInterrupt = false
 						card.DisplayPhase = computeDisplayPhase(model.ManagedTask{
@@ -1910,45 +1912,16 @@ func (k *KanbanApp) ApplyEvent(ev model.Event) (bool, string) {
 			}
 		}
 	case model.EventMessageAdded:
+		// Never guess PendingSteers decrement per reply (1 turn can consume multiple
+		// steers, or a new steer can arrive mid-turn). Instead mark the segment for
+		// authoritative Core segment.read reconciliation outside k.mu.
 		if ev.Message != nil && strings.TrimSpace(ev.Message.SegmentID) != "" && ev.Message.Speaker == model.SpeakerDot {
 			segID := strings.TrimSpace(ev.Message.SegmentID)
-			pendingRemaining := 0
-			if seg, okSeg := k.segments[segID]; okSeg {
-				if seg.PendingSteers > 1 {
-					seg.PendingSteers--
-					pendingRemaining = seg.PendingSteers
-				} else {
-					seg.PendingSteers = 0
-				}
-				k.segments[segID] = seg
-			}
 			for id, card := range k.cards {
-				if card.ActiveSegmentID != segID {
-					continue
-				}
-				effPending := pendingRemaining
-				if effPending == 0 && card.PendingSteers > 1 {
-					effPending = card.PendingSteers - 1
-				}
-				card.PendingSteers = effPending
-				if effPending > 0 {
-					// A second steer is still queued on this segment; keep steeringInterrupt active.
-					k.cards[id] = card
-					applied = true
-					continue
-				}
-				if k.steeringInterrupt[id] || card.SteeringInterrupt || card.DisplayPhase == KanbanPhaseSteeringInterrupt {
-					delete(k.steeringInterrupt, id)
-					card.SteeringInterrupt = false
-					card.DisplayPhase = computeDisplayPhase(model.ManagedTask{
-						ID:         card.TaskID,
-						Status:     card.Status,
-						Cancelling: card.Cancelling,
-					}, k.pendingCancels[id], false)
-					card.StatusLabelZH = card.DisplayPhase.LabelZH()
-					card.ConfirmPending = card.DisplayPhase == KanbanPhaseCancelling
-					k.cards[id] = card
-					applied = true
+				if card.ActiveSegmentID == segID && (k.steeringInterrupt[id] || card.SteeringInterrupt || card.PendingSteers > 0 || card.DisplayPhase == KanbanPhaseSteeringInterrupt) {
+					refreshSegmentID = segID
+					refreshSegmentWS = card.Workspace
+					break
 				}
 			}
 		}
@@ -1981,6 +1954,16 @@ func (k *KanbanApp) ApplyEvent(ev model.Event) (bool, string) {
 	cards := k.cardsSliceLocked()
 	selID := k.selectedTaskID
 	k.mu.Unlock()
+
+	if refreshSegmentID != "" && k.getGateway() != nil {
+		if refreshed := k.reconcileSegmentSteerStateFromCore(refreshSegmentID, refreshSegmentWS); refreshed {
+			applied = true
+			k.mu.RLock()
+			cards = k.cardsSliceLocked()
+			selID = k.selectedTaskID
+			k.mu.RUnlock()
+		}
+	}
 	dark := k.effectiveDark()
 
 	if applied || staleAdded {
@@ -1997,6 +1980,65 @@ func (k *KanbanApp) ApplyEvent(ev model.Event) (bool, string) {
 		k.syncLivePanelGrantsAndHTML(projTasks, htmlDoc, true)
 	}
 	return applied, rejectedReason
+}
+
+// reconcileSegmentSteerStateFromCore queries Core's authoritative ActionSegmentRead
+// after a Dot reply so PendingSteers / steeringInterrupt always reflect Core's
+// true queue state (handling multi-steer single-turn consumption and mid-turn steers).
+func (k *KanbanApp) reconcileSegmentSteerStateFromCore(segID, workspace string) bool {
+	if strings.TrimSpace(segID) == "" || k.getGateway() == nil {
+		return false
+	}
+	k.mu.RLock()
+	startEpoch := k.steerEpoch
+	k.mu.RUnlock()
+
+	readCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	resp, err := k.invokeCoreAction(readCtx, model.ActionInvokeRequest{
+		Action:    model.ActionSegmentRead,
+		TargetID:  segID,
+		Workspace: workspace,
+	})
+	if err != nil {
+		return false
+	}
+	readResp, dErr := decodeActionData[model.SegmentViewResponse](resp.Data)
+	if dErr != nil || readResp.Segment.SegmentID == "" {
+		return false
+	}
+
+	k.mu.Lock()
+	defer k.mu.Unlock()
+	steerRaced := k.steerEpoch != startEpoch
+	segAccepted := k.mergeSegmentFromSyncLocked(readResp.Segment, steerRaced)
+	if !segAccepted {
+		return false
+	}
+	curSeg := k.segments[readResp.Segment.SegmentID]
+	k.steerEpoch++
+	changed := false
+	for id, card := range k.cards {
+		if card.ActiveSegmentID != curSeg.SegmentID {
+			continue
+		}
+		card.PendingSteers = curSeg.PendingSteers
+		card.SegmentStatus = curSeg.Status
+		if curSeg.PendingSteers == 0 {
+			delete(k.steeringInterrupt, id)
+			card.SteeringInterrupt = false
+			card.DisplayPhase = computeDisplayPhase(model.ManagedTask{
+				ID:         card.TaskID,
+				Status:     card.Status,
+				Cancelling: card.Cancelling,
+			}, k.pendingCancels[id], false)
+			card.StatusLabelZH = card.DisplayPhase.LabelZH()
+			card.ConfirmPending = card.DisplayPhase == KanbanPhaseCancelling
+		}
+		k.cards[id] = card
+		changed = true
+	}
+	return changed
 }
 
 // ApplyLateCancelReceipt processes a delayed/out-of-order receipt for taskID.
@@ -2853,6 +2895,10 @@ func (k *KanbanApp) SteerTaskSegment(
 	if err != nil {
 		return model.SegmentSteerResponse{}, err
 	}
+	k.mu.RLock()
+	startSteerEpoch := k.steerEpoch
+	k.mu.RUnlock()
+
 	req := model.SegmentSteerRequest{
 		TargetSegmentID: segID,
 		Text:            strings.TrimSpace(text),
@@ -2876,16 +2922,28 @@ func (k *KanbanApp) SteerTaskSegment(
 	}
 
 	k.mu.Lock()
-	segAccepted := k.mergeSegmentLocked(out.Segment)
+	// If a newer steer event or authoritative segment refresh already updated
+	// PendingSteers while this RPC was in flight at equal ControlVersion, do not
+	// overwrite the newer segment/card PendingSteers count with a stale response.
+	racedAtEqualVersion := false
+	if existing, ok := k.segments[out.Segment.SegmentID]; ok &&
+		k.steerEpoch != startSteerEpoch &&
+		out.Segment.ControlVersion == existing.ControlVersion {
+		racedAtEqualVersion = true
+	}
+	segAccepted := false
+	if !racedAtEqualVersion {
+		segAccepted = k.mergeSegmentLocked(out.Segment)
+	}
 	if segAccepted {
 		k.steerEpoch++
 		if card, ok := k.cards[taskID]; ok && (card.ActiveSegmentID == "" || card.ActiveSegmentID == out.Segment.SegmentID) {
-			if interrupt {
+			if interrupt && out.Segment.PendingSteers > 0 {
 				k.steeringInterrupt[taskID] = true
 			}
 			card.PendingSteers = out.Segment.PendingSteers
 			card.SegmentStatus = out.Segment.Status
-			if interrupt && card.Status != "completed" && card.Status != "cancelled" && card.Status != "cancelling" {
+			if interrupt && out.Segment.PendingSteers > 0 && card.Status != "completed" && card.Status != "cancelled" && card.Status != "cancelling" {
 				card.SteeringInterrupt = true
 				card.DisplayPhase = KanbanPhaseSteeringInterrupt
 				card.StatusLabelZH = KanbanPhaseSteeringInterrupt.LabelZH()
