@@ -25,17 +25,21 @@ func DefaultModelOption() model.ModelOption {
 	}
 }
 
-// CatalogAgent describes a built-in ACP-compatible CLI agent.
+// CatalogAgent describes a built-in or externally registered ACP-compatible CLI agent.
 type CatalogAgent struct {
 	ID                 model.HarnessKind
 	Name               string
 	Command            []string
 	Fallbacks          [][]string
 	Env                map[string]string
+	EnvPassthrough     []string
 	AutoModeID         string
 	PreferredAutoModes []string
 	ModelOptionID      string
 	EffortOptID        string
+	Distribution       *AgentDistribution
+	SourceFile         string
+	External           bool
 }
 
 var builtinCatalog = []CatalogAgent{
@@ -222,6 +226,8 @@ func cloneCatalogAgent(in CatalogAgent) CatalogAgent {
 	out.Command = cloneStrings(in.Command)
 	out.PreferredAutoModes = cloneStrings(in.PreferredAutoModes)
 	out.Env = cloneStringMap(in.Env)
+	out.EnvPassthrough = cloneStrings(in.EnvPassthrough)
+	out.Distribution = cloneAgentDistribution(in.Distribution)
 	if len(in.Fallbacks) > 0 {
 		out.Fallbacks = make([][]string, len(in.Fallbacks))
 		for i, fb := range in.Fallbacks {
@@ -235,6 +241,13 @@ func cloneCatalogAgent(in CatalogAgent) CatalogAgent {
 // both built-in catalog agents (with workspace isolation hooks for claude/codex/opencode)
 // and user-defined custom agents.
 func ResolveProfileWithCustom(cfg model.HarnessConfig, custom []model.CustomAgentConfig) (HarnessProfile, error) {
+	return ResolveProfileWithRegistry(cfg, custom, "")
+}
+
+// ResolveProfileWithRegistry builds the declarative HarnessProfile for cfg using
+// the 3-way precedence order: built-in catalog < local agent.json manifests < CustomAgentConfig.
+// Malformed manifests in agentsDir are isolated so valid built-in and external agents continue to resolve.
+func ResolveProfileWithRegistry(cfg model.HarnessConfig, custom []model.CustomAgentConfig, agentsDir string) (HarnessProfile, error) {
 	kind := model.HarnessKind(strings.TrimSpace(string(cfg.Kind)))
 	if kind == "" {
 		kind = model.HarnessClaude
@@ -257,7 +270,19 @@ func ResolveProfileWithCustom(cfg model.HarnessConfig, custom []model.CustomAgen
 		}, nil
 	}
 
-	// 2. Named user-defined custom agent in cfg.CustomAgents.
+	// Load built-in + local agent.json merged catalog (isolating invalid files).
+	catalog, regErrs := CatalogWithRegistry(agentsDir)
+	var catalogSpec CatalogAgent
+	hasCatalogSpec := false
+	for _, item := range catalog {
+		if strings.EqualFold(string(item.ID), string(kind)) {
+			catalogSpec = item
+			hasCatalogSpec = true
+			break
+		}
+	}
+
+	// 2. Named user-defined custom agent in cfg.CustomAgents (highest precedence).
 	for _, ca := range custom {
 		if strings.EqualFold(strings.TrimSpace(ca.ID), string(kind)) {
 			cmd := cloneStrings(cfg.Command)
@@ -267,31 +292,56 @@ func ResolveProfileWithCustom(cfg model.HarnessConfig, custom []model.CustomAgen
 				}
 				cmd = append([]string{strings.TrimSpace(ca.Command)}, cloneStrings(ca.Args)...)
 			}
-			customEnv := cloneStringMap(ca.Env)
+			var baseEnv map[string]string
+			autoModeID := ""
+			var preferredAutoModes []string
+			modelOptID := "model"
+			effortOptID := "effort"
+			var envPassthrough []string
+			if hasCatalogSpec {
+				baseEnv = catalogSpec.Env
+				autoModeID = catalogSpec.AutoModeID
+				preferredAutoModes = cloneStrings(catalogSpec.PreferredAutoModes)
+				if catalogSpec.ModelOptionID != "" {
+					modelOptID = catalogSpec.ModelOptionID
+				}
+				if catalogSpec.EffortOptID != "" {
+					effortOptID = catalogSpec.EffortOptID
+				}
+				envPassthrough = cloneStrings(catalogSpec.EnvPassthrough)
+			}
+			mergedAgentEnv := mergeEnvMaps(baseEnv, ca.Env)
 			return HarnessProfile{
-				Kind:          model.HarnessKind(ca.ID),
-				Command:       cmd,
-				AutoModeID:    "",
-				ModelOptionID: "model",
-				EffortOptID:   "effort",
-				PrepareWorkspace: func(cwd string, baseEnv map[string]string) (map[string]string, error) {
-					return mergeEnvMaps(customEnv, cfg.ExtraEnv), nil
+				Kind:               model.HarnessKind(ca.ID),
+				Command:            cmd,
+				AutoModeID:         autoModeID,
+				PreferredAutoModes: preferredAutoModes,
+				ModelOptionID:      modelOptID,
+				EffortOptID:        effortOptID,
+				EnvPassthrough:     envPassthrough,
+				PrepareWorkspace: func(cwd string, base map[string]string) (map[string]string, error) {
+					return mergeEnvMaps(mergedAgentEnv, cfg.ExtraEnv), nil
 				},
 			}, nil
 		}
 	}
 
-	// 3. Built-in 23-agent catalog.
-	spec, ok := LookupCatalogAgent(kind)
-	if !ok {
+	// 3. Built-in 23-agent catalog overlaid with local agent.json manifests.
+	if !hasCatalogSpec {
+		for _, re := range regErrs {
+			if strings.EqualFold(re.AgentID, string(kind)) {
+				return HarnessProfile{}, fmt.Errorf("harness %q unavailable due to invalid agent manifest %q: %w", kind, re.File, re.Err)
+			}
+		}
 		return HarnessProfile{}, fmt.Errorf("unsupported harness kind %q", kind)
 	}
+	spec := catalogSpec
 
 	cmd := cloneStrings(cfg.Command)
 	var fallbacks [][]string
 	if len(cmd) == 0 {
 		cmd = cloneStrings(spec.Command)
-		fallbacks = spec.Fallbacks
+		fallbacks = cloneStringSlices(spec.Fallbacks)
 	}
 
 	profile := HarnessProfile{
@@ -302,25 +352,39 @@ func ResolveProfileWithCustom(cfg model.HarnessConfig, custom []model.CustomAgen
 		PreferredAutoModes: cloneStrings(spec.PreferredAutoModes),
 		ModelOptionID:      spec.ModelOptionID,
 		EffortOptID:        spec.EffortOptID,
+		EnvPassthrough:     cloneStrings(spec.EnvPassthrough),
 	}
 
+	specEnv := cloneStringMap(spec.Env)
 	switch spec.ID {
 	case model.HarnessClaude:
 		profile.PrepareWorkspace = func(cwd string, baseEnv map[string]string) (map[string]string, error) {
-			return prepareClaudeWorkspace(cwd, baseEnv, cfg)
+			wsEnv, err := prepareClaudeWorkspace(cwd, baseEnv, cfg)
+			if err != nil {
+				return nil, err
+			}
+			return mergeEnvMaps(specEnv, wsEnv), nil
 		}
 	case model.HarnessCodex:
+		autoMode := spec.AutoModeID
 		profile.PrepareWorkspace = func(cwd string, baseEnv map[string]string) (map[string]string, error) {
-			return prepareCodexWorkspace(baseEnv, cfg)
+			wsEnv, err := prepareCodexWorkspaceWithAutoMode(baseEnv, cfg, autoMode)
+			if err != nil {
+				return nil, err
+			}
+			return mergeEnvMaps(specEnv, wsEnv), nil
 		}
 	case model.HarnessOpenCode:
 		profile.PrepareWorkspace = func(cwd string, baseEnv map[string]string) (map[string]string, error) {
-			return prepareOpenCodeWorkspace(cwd, baseEnv, cfg)
+			wsEnv, err := prepareOpenCodeWorkspace(cwd, baseEnv, cfg)
+			if err != nil {
+				return nil, err
+			}
+			return mergeEnvMaps(specEnv, wsEnv), nil
 		}
 	default:
-		defaultEnv := cloneStringMap(spec.Env)
 		profile.PrepareWorkspace = func(cwd string, baseEnv map[string]string) (map[string]string, error) {
-			return mergeEnvMaps(defaultEnv, cfg.ExtraEnv), nil
+			return mergeEnvMaps(specEnv, cfg.ExtraEnv), nil
 		}
 	}
 
