@@ -125,6 +125,7 @@ type WebViewCreateOptions struct {
 	OnDidFinishLoad     func()
 	OnDidFailLoad       func(reason string)
 	OnRenderProcessGone func(reason string)
+	OnMessage           func(rawJSON string) (string, error)
 }
 
 // WebViewInstance abstracts a single mounted platform or simulated WebView.
@@ -482,18 +483,18 @@ func (b *MyGoWebViewBackend) Create(opts WebViewCreateOptions) (WebViewInstance,
 		return nil, fmt.Errorf("%w: %s", ErrWebViewUnavailable, b.UnavailableReason())
 	}
 
-	isBuiltinKanban := opts.Trust == AppTrustSystem && opts.AppID == KanbanAppID
+	isBuiltinSystem := opts.Trust == AppTrustSystem && IsBuiltinSystemAppID(opts.AppID)
 	pageOpts := mygo.PageOptions{
-		// Defense in depth: external side App pages always run Untrusted at the
-		// mygo layer so they can never invoke window.mygo.call, receive Broadcast
-		// events, or touch host IPC directly. Built-in system Kanban runs with
-		// TrustedOrigins pinned strictly to its dorothy-app://system-board origin
-		// and every native RPC call is verified against mygo.CallerPage(ctx) +
-		// live ViewBinding.
-		Untrusted:  !isBuiltinKanban,
+		// External pages ALWAYS run Untrusted at the mygo layer so they can never
+		// invoke window.mygo.window, bound Go methods, or Broadcast events.
+		// Built-in Dorothy system Apps (Settings, Memory, Schedule, and Board/Kanban)
+		// run strictly scoped to their own dorothy-app:// origin so their offline views
+		// can call the narrow dorothySystem.Dispatch / dorothyKanban.Dispatch RPCs
+		// (each re-verifying CallerPage + live ViewBinding).
+		Untrusted:  !isBuiltinSystem,
 		ZoomFactor: opts.ZoomFactor,
 	}
-	if isBuiltinKanban && opts.Origin != "" {
+	if isBuiltinSystem && opts.Origin != "" {
 		pageOpts.TrustedOrigins = []string{opts.Origin}
 	}
 	if pageOpts.ZoomFactor <= 0 {
@@ -826,16 +827,17 @@ func (f *FakeWebViewBackend) Create(opts WebViewCreateOptions) (WebViewInstance,
 		curURL = opts.BaseURL
 	}
 	inst := &FakeWebViewInstance{
-		backend:   f,
-		opts:      opts,
-		url:       curURL,
-		html:      opts.HTML,
-		zoom:      zoom,
-		finishCb:  opts.OnDidFinishLoad,
-		willNavCb: opts.OnWillNavigate,
-		didNavCb:  opts.OnDidNavigate,
-		failCb:    opts.OnDidFailLoad,
-		crashCb:   opts.OnRenderProcessGone,
+		backend:     f,
+		opts:        opts,
+		url:         curURL,
+		html:        opts.HTML,
+		zoom:        zoom,
+		finishCb:    opts.OnDidFinishLoad,
+		willNavCb:   opts.OnWillNavigate,
+		didNavCb:    opts.OnDidNavigate,
+		failCb:      opts.OnDidFailLoad,
+		crashCb:     opts.OnRenderProcessGone,
+		onMessageCb: opts.OnMessage,
 	}
 	f.created = append(f.created, inst)
 	f.mu.Unlock()
@@ -888,6 +890,7 @@ type FakeWebViewInstance struct {
 	finishCb     func()
 	failCb       func(string)
 	crashCb      func(string)
+	onMessageCb  func(string) (string, error)
 }
 
 func (fi *FakeWebViewInstance) NativeView() ui.NativeWebView { return nil }
@@ -1160,6 +1163,22 @@ func (fi *FakeWebViewInstance) CheckWillNavigate(targetURL string) bool {
 	return cb(targetURL)
 }
 
+// SimulateMessage mimics a page calling window.mygo.call("dorothySystem.Dispatch", rawJSON)
+// inside the WebView so automated tests exercise the complete interactive HTML -> Host -> Core loop.
+func (fi *FakeWebViewInstance) SimulateMessage(rawJSON string) (string, error) {
+	fi.mu.Lock()
+	if fi.destroyed {
+		fi.mu.Unlock()
+		return "", ErrViewChannelRevoked
+	}
+	cb := fi.onMessageCb
+	fi.mu.Unlock()
+	if cb == nil {
+		return "", ErrViewActionForbidden
+	}
+	return cb(rawJSON)
+}
+
 // --- Built-in P2-14 local sample HTML pages (offline, zero network deps) ---
 
 // RenderSampleHTML renders a self-contained offline HTML document for one of
@@ -1173,6 +1192,9 @@ func RenderSampleHTML(appID string, proj ViewSnapshotProjection, dark bool) stri
 // including Title and DetailSummary for read-only detail views so live native
 // WebViews match offline simulated previews.
 func RenderSideAppHTML(desc SideAppDescriptor, proj ViewSnapshotProjection, dark bool) string {
+	if _, isBuiltinSys := LookupSystemAppSpec(desc.AppID); isBuiltinSys {
+		return RenderSystemAppHTML(desc.AppID, SystemAppProjection{Base: proj}, dark)
+	}
 	appID := desc.AppID
 	bg, fg, card, muted, accent := "#FAF7F4", "#2B2127", "#FFFFFF", "#5D4E57", "#A83862"
 	if dark {

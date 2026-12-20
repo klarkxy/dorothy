@@ -562,6 +562,13 @@ func (s *Store) AddCognition(text, reason, source string, pinned bool) (model.Co
 // increments its Version, appends a CognitionVersion history record, and
 // increments DreamState.CognitionStoreVersion.
 func (s *Store) UpdateCognition(id, text, reason, source string, pinned *bool) (model.Cognition, error) {
+	return s.UpdateCognitionWithVersion(id, nil, text, reason, source, pinned)
+}
+
+// UpdateCognitionWithVersion atomically verifies expectedVersion (when non-nil)
+// before updating text and/or pinned state, preventing stale edits or dream passes
+// from silently overwriting newer cognition revisions (V2-09, Issue #17).
+func (s *Store) UpdateCognitionWithVersion(id string, expectedVersion *int, text, reason, source string, pinned *bool) (model.Cognition, error) {
 	if strings.TrimSpace(text) == "" && pinned == nil {
 		return model.Cognition{}, errors.New("storage: cognition update requires text or pinned")
 	}
@@ -575,13 +582,21 @@ func (s *Store) UpdateCognition(id, text, reason, source string, pinned *bool) (
 		if !ok {
 			return ErrNotFound
 		}
+		if expectedVersion != nil && c.Version != *expectedVersion {
+			return &VersionConflictError{
+				Object:          "cognition",
+				TargetID:        id,
+				ExpectedVersion: int64(*expectedVersion),
+				CurrentVersion:  int64(c.Version),
+			}
+		}
 		if strings.TrimSpace(text) != "" {
 			c.Text = text
 		}
 		if pinned != nil {
 			c.Pinned = *pinned
 		}
-		now := time.Now().UTC()
+		now := s.now().UTC()
 		c.Version++
 		c.ConfirmedAt = now
 		c.UpdatedAt = now

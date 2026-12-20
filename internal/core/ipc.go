@@ -250,6 +250,87 @@ func (e *Engine) registerIPCRoutes(mux *http.ServeMux) {
 		}
 		e.invokeHTTPAction(w, r, caller, model.ActionConfigSet, "", raw, http.StatusOK, false)
 	}))
+	mux.HandleFunc("POST /v1/config/secret", e.withCallerAuth(func(w http.ResponseWriter, r *http.Request, caller model.CallerIdentity) {
+		if !e.requireLocalMasterClient(w, r, caller) {
+			return
+		}
+		if e.standalone && caller.Kind != model.CallerOwnerClient {
+			writeIPCError(w, http.StatusForbidden, "owner_capability_required", "protected secret write in standalone mode requires DORO_OWNER_TOKEN")
+			return
+		}
+		var req struct {
+			Key   string `json:"key"`
+			Value string `json:"value"`
+		}
+		if err := decodeIPCJSON(r, &req); err != nil {
+			writeIPCError(w, http.StatusBadRequest, "invalid_json", err.Error())
+			return
+		}
+		view, err := e.SetProtectedSecret(req.Key, req.Value)
+		if err != nil {
+			var execErr *ActionExecError
+			if errors.As(err, &execErr) {
+				writeIPCErrorWithDetails(w, execErr.Status, execErr.Code, execErr.Message, execErr.Details)
+				return
+			}
+			writeIPCError(w, http.StatusBadRequest, "secret_write_failed", err.Error())
+			return
+		}
+		writeIPCJSON(w, http.StatusOK, view)
+	}))
+	mux.HandleFunc("POST /v1/views/grants", e.withCallerAuth(func(w http.ResponseWriter, r *http.Request, caller model.CallerIdentity) {
+		if !e.requireLocalMasterClient(w, r, caller) {
+			return
+		}
+		var req struct {
+			ViewID         string             `json:"view_id"`
+			Workspace      string             `json:"workspace,omitempty"`
+			AllowedActions []model.ActionName `json:"allowed_actions"`
+			AllowedObjects []string           `json:"allowed_objects,omitempty"`
+		}
+		if err := decodeIPCJSON(r, &req); err != nil {
+			writeIPCError(w, http.StatusBadRequest, "invalid_json", err.Error())
+			return
+		}
+		if strings.TrimSpace(req.ViewID) == "" {
+			writeIPCError(w, http.StatusBadRequest, "invalid_request", "view_id is required")
+			return
+		}
+		// Never allow a caller to mint a view grant with actions exceeding its own authority.
+		effectiveActions := make([]model.ActionName, 0, len(req.AllowedActions))
+		for _, act := range req.AllowedActions {
+			spec, ok := model.LookupActionSpec(act)
+			if !ok {
+				continue
+			}
+			if e.auth.AuthorizeAction(caller, spec, req.Workspace, "", "", "") == nil {
+				effectiveActions = append(effectiveActions, act)
+			}
+		}
+		ident, tok, err := e.IssueSystemViewGrant(req.ViewID, req.Workspace, effectiveActions, req.AllowedObjects)
+		if err != nil {
+			writeIPCError(w, http.StatusInternalServerError, "grant_error", err.Error())
+			return
+		}
+		writeIPCJSON(w, http.StatusCreated, map[string]any{
+			"identity": ident,
+			"token":    tok,
+		})
+	}))
+	mux.HandleFunc("POST /v1/views/grants/revoke", e.withCallerAuth(func(w http.ResponseWriter, r *http.Request, caller model.CallerIdentity) {
+		if !e.requireLocalMasterClient(w, r, caller) {
+			return
+		}
+		var req struct {
+			Token string `json:"token"`
+		}
+		if err := decodeIPCJSON(r, &req); err != nil {
+			writeIPCError(w, http.StatusBadRequest, "invalid_json", err.Error())
+			return
+		}
+		e.RevokeSystemViewGrant(req.Token)
+		writeIPCJSON(w, http.StatusOK, map[string]any{"revoked": true})
+	}))
 	mux.HandleFunc("POST /v1/messages/{id}/withdraw", e.withCallerAuth(func(w http.ResponseWriter, r *http.Request, caller model.CallerIdentity) {
 		e.invokeHTTPAction(w, r, caller, model.ActionMessageWithdraw, r.PathValue("id"), nil, http.StatusOK, false)
 	}))

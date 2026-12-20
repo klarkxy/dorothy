@@ -4,6 +4,8 @@
 package ui
 
 import (
+	"context"
+
 	"github.com/egoist/mygo"
 
 	"dorothy/internal/model"
@@ -15,6 +17,31 @@ type CoreBridge interface {
 	Send(cmd model.Command) error
 	Subscribe() (<-chan model.Event, func())
 	Snapshot() model.StateSnapshot
+}
+
+// ActionBridge is an optional extension of CoreBridge satisfied by both
+// *core.Engine (in-process) and *ui.RemoteBridge (over localhost HTTP IPC).
+// Built-in system WebView Apps submit managed operations through this shared
+// business gateway so Settings, Memory, Schedule, and Board share identical
+// validation, persistence, event emission, and source attribution with CLI,
+// conversation tools, Batch, PTC, and reflex rules (D81, D102, V2-15, V2-42, V2-72).
+type ActionBridge interface {
+	InvokeAction(ctx context.Context, caller model.CallerIdentity, req model.ActionInvokeRequest) (model.ActionInvokeResponse, error)
+}
+
+// SystemViewGrantBridge is an optional extension of CoreBridge satisfied by
+// *core.Engine to mint and revoke Core-side CallerAppView capability grants
+// bound to each open system WebView App instance (D86, D134).
+type SystemViewGrantBridge interface {
+	IssueSystemViewGrant(viewID, workspace string, allowedActions []model.ActionName, allowedObjects []string) (model.CallerIdentity, string, error)
+	RevokeSystemViewGrant(token string)
+}
+
+// ProtectedSecretBridge is an optional extension of CoreBridge satisfied by
+// *core.Engine for protected credential input in Settings / native recovery
+// without ever emitting secrets into events, snapshots, history, or chat (V2-43).
+type ProtectedSecretBridge interface {
+	SetProtectedSecret(key, value string) (model.ConfigView, error)
 }
 
 // Tab identifies the active view or modal overlay sheet in Dorothy.

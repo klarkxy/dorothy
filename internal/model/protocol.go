@@ -249,10 +249,11 @@ type CognitionAddRequest struct {
 
 // CognitionUpdateRequest is the HTTP body for POST /v1/cognitions/{id}.
 type CognitionUpdateRequest struct {
-	Text   string `json:"text"`
-	Reason string `json:"reason,omitempty"`
-	Pinned *bool  `json:"pinned,omitempty"`
-	Source string `json:"source,omitempty"`
+	Text            string `json:"text"`
+	Reason          string `json:"reason,omitempty"`
+	Pinned          *bool  `json:"pinned,omitempty"`
+	Source          string `json:"source,omitempty"`
+	ExpectedVersion *int   `json:"expected_version,omitempty"`
 }
 
 // ReminderAddRequest is the HTTP body for POST /v1/reminders.
