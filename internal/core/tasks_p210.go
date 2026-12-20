@@ -755,6 +755,7 @@ func (e *Engine) sealSegmentCheckpointQuietly(segmentID, reason string) string {
 	if sErr == nil {
 		node = sealed
 	}
+	e.cancelWaitTicketsForOwner("", node.SegmentID, "segment_sealed")
 	_, _ = e.cancelSegmentSlotTurn(node.SegmentID)
 	_ = e.closeSegmentSlot(node.SegmentID)
 	if e.auth != nil {

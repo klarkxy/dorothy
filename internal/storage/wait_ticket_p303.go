@@ -113,6 +113,63 @@ func cloneStringMap(in map[string]string) map[string]string {
 	return out
 }
 
+// findRotatedSuccessorSegmentTx follows checkpoint-rotate successor edges
+// (ParentSegmentID == curID && ForkTrigger == rotate) from a sealed segment to
+// locate the active/paused replacement segment if one exists.
+func findRotatedSuccessorSegmentTx(tx *bbolt.Tx, sealedSegID string) (model.SegmentNode, bool) {
+	bs := tx.Bucket(bucketSegments)
+	if bs == nil || strings.TrimSpace(sealedSegID) == "" {
+		return model.SegmentNode{}, false
+	}
+	all := make([]model.SegmentNode, 0)
+	_ = bs.ForEach(func(_, v []byte) error {
+		var seg model.SegmentNode
+		if err := json.Unmarshal(v, &seg); err == nil {
+			all = append(all, seg)
+		}
+		return nil
+	})
+	curID := strings.TrimSpace(sealedSegID)
+	for hop := 0; hop < 16; hop++ {
+		var next *model.SegmentNode
+		for i := range all {
+			cand := &all[i]
+			if cand.ParentSegmentID == curID && cand.ForkTrigger == model.ForkTriggerRotate {
+				if next == nil || cand.CreatedAt.After(next.CreatedAt) {
+					next = cand
+				}
+			}
+		}
+		if next == nil {
+			return model.SegmentNode{}, false
+		}
+		if next.Status == model.SegmentStatusCancelled {
+			return model.SegmentNode{}, false
+		}
+		if next.Status != model.SegmentStatusSealed {
+			return *next, true
+		}
+		curID = next.SegmentID
+	}
+	return model.SegmentNode{}, false
+}
+
+// FindRotatedSuccessorSegment resolves the active/paused checkpoint-rotate
+// successor of sealedSegID (if any), used to recover from a crash between
+// RestoreOrFallbackSegmentSession and UpdateWaitTicketResumeTargetAtomic.
+func (s *Store) FindRotatedSuccessorSegment(sealedSegID string) (model.SegmentNode, bool, error) {
+	if s == nil || s.db == nil {
+		return model.SegmentNode{}, false, errors.New("storage: store is closed")
+	}
+	var out model.SegmentNode
+	var found bool
+	err := s.db.View(func(tx *bbolt.Tx) error {
+		out, found = findRotatedSuccessorSegmentTx(tx, sealedSegID)
+		return nil
+	})
+	return out, found, err
+}
+
 func isWaiterCancelledTx(tx *bbolt.Tx, taskID, segmentID string) (bool, string) {
 	if tid := strings.TrimSpace(taskID); tid != "" {
 		if bt := tx.Bucket(bucketTasks); bt != nil {
@@ -128,6 +185,11 @@ func isWaiterCancelledTx(tx *bbolt.Tx, taskID, segmentID string) (bool, string) 
 			if seg, ok, err := getJSON[model.SegmentNode](bs, []byte(sid)); err == nil && ok {
 				if seg.Status == model.SegmentStatusCancelled {
 					return true, "segment_cancelled"
+				}
+				if seg.Status == model.SegmentStatusSealed {
+					if _, hasSucc := findRotatedSuccessorSegmentTx(tx, seg.SegmentID); !hasSucc {
+						return true, "segment_sealed"
+					}
 				}
 			}
 		}
@@ -521,7 +583,7 @@ func transitionTicketToTimedOutTx(
 	if matched, err := collectMatchingEarlyReceiptsTx(be, *ticket); err == nil {
 		for _, rec := range matched {
 			_ = be.Delete([]byte(rec.ID))
-			ticket.LateDeliveries++
+			ticket.LateDeliveries += 1 + rec.DuplicateCount
 			counters.ExpiredReceiptsIgnored++
 			appendWaitEvidence(ticket, model.WaitEvidenceRecord{
 				ReceiptID:     rec.ReceiptID,
@@ -574,7 +636,7 @@ func transitionTicketToCancelledTx(
 	if matched, err := collectMatchingEarlyReceiptsTx(be, *ticket); err == nil {
 		for _, rec := range matched {
 			_ = be.Delete([]byte(rec.ID))
-			ticket.LateDeliveries++
+			ticket.LateDeliveries += 1 + rec.DuplicateCount
 			counters.LateReceiptsIgnored++
 			appendWaitEvidence(ticket, model.WaitEvidenceRecord{
 				ReceiptID:     rec.ReceiptID,
@@ -997,20 +1059,22 @@ func (s *Store) DeliverWaitResultAtomic(in model.WaitResultDelivery) (WaitResult
 				if cand.TargetKey != targetKey {
 					return nil
 				}
+				// Filter armed, pending_arm, and terminal TargetKey candidates by version
+				// compatibility so an untargeted delivery for a newer version (e.g. v2)
+				// arriving before T2 is registered never gets swallowed as stale by an
+				// unrelated v1 ticket sharing the same TargetKey.
+				wantVer := strings.TrimSpace(cand.ExpectedTargetVersion)
+				gotVer := strings.TrimSpace(in.TargetVersion)
+				if wantVer != "" && gotVer != "" && wantVer != gotVer {
+					return nil
+				}
 				switch cand.Status {
 				case model.WaitTicketStatusArmed:
 					armedMatches = append(armedMatches, cand)
 				case model.WaitTicketStatusPendingArm:
 					pendingMatches = append(pendingMatches, cand)
 				default:
-					// Only match a terminal ticket by TargetKey when its expected version
-					// is empty or matches the incoming receipt version; a newer version
-					// arriving before a new ticket is registered must buffer as early.
-					wantVer := strings.TrimSpace(cand.ExpectedTargetVersion)
-					gotVer := strings.TrimSpace(in.TargetVersion)
-					if wantVer == "" || gotVer == "" || wantVer == gotVer {
-						terminalMatches = append(terminalMatches, cand)
-					}
+					terminalMatches = append(terminalMatches, cand)
 				}
 				return nil
 			}); err != nil {
@@ -1174,26 +1238,9 @@ func (s *Store) DeliverWaitResultAtomic(in model.WaitResultDelivery) (WaitResult
 				counters.DuplicateReceiptsIgnored++
 				var tPtr *model.WaitTicket
 				if found {
-					appendWaitEvidence(&ticket, model.WaitEvidenceRecord{
-						ReceiptID:     receiptID,
-						TicketID:      ticket.TicketID,
-						TargetKey:     effTargetKey,
-						TargetRef:     targetRef,
-						TargetVersion: strings.TrimSpace(in.TargetVersion),
-						Status:        strings.TrimSpace(in.Status),
-						Summary:       strings.TrimSpace(in.Summary),
-						Payload:       in.Payload,
-						Fields:        in.Fields,
-						Disposition:   model.WaitEvidenceDuplicate,
-						Reason:        "duplicate early receipt coalesced while pending_arm",
-						ReceivedAt:    recvAt,
-					}, now)
-					ticket.DuplicateDeliveries++
-					ticket.Version++
-					ticket.UpdatedAt = now
-					if err := putJSON(bt, []byte(ticket.TicketID), ticket); err != nil {
-						return err
-					}
+					// Account duplicate count strictly once in existingDup.DuplicateCount;
+					// pairEarlyReceiptsIntoTicketTx (or cancel/timeout cleanup) applies it
+					// atomically when the pending_arm ticket transitions, avoiding double counting.
 					tCopy := ticket
 					tPtr = &tCopy
 				}
@@ -1702,12 +1749,22 @@ func (s *Store) CancelWaitTicketAtomic(ticketID, reason, cancelledBy string) (Wa
 
 		if ticket.Status.IsTerminal() {
 			stopped := false
-			if ticket.ResumeStatus == model.WaitResumePending || ticket.ResumeStatus == model.WaitResumePendingJudgment {
+			if ticket.ResumeStatus == model.WaitResumePending ||
+				ticket.ResumeStatus == model.WaitResumePendingJudgment ||
+				ticket.ResumeStatus == model.WaitResumeInProgress {
 				ticket.ResumeStatus = model.WaitResumeSkipped
 				cancelJudgmentsForTicketTx(bj, ticket.TicketID, now)
 				ticket.Version++
 				ticket.UpdatedAt = now
 				if err := putJSON(bt, []byte(ticket.TicketID), ticket); err != nil {
+					return err
+				}
+				clearTaskWaitReasonTx(tx, ticket.TaskID, ticket.TicketID, ticket.PendingJudgmentID, now)
+				clearSegmentWaitReasonTx(tx, ticket.SegmentID, ticket.TicketID, now)
+				if ticket.ResumeSegmentID != "" && ticket.ResumeSegmentID != ticket.SegmentID {
+					clearSegmentWaitReasonTx(tx, ticket.ResumeSegmentID, ticket.TicketID, now)
+				}
+				if err := saveWaitCountersTx(tx, counters, now); err != nil {
 					return err
 				}
 				stopped = true
@@ -1727,8 +1784,11 @@ func (s *Store) CancelWaitTicketAtomic(ticketID, reason, cancelledBy string) (Wa
 		if err := putJSON(bt, []byte(ticket.TicketID), ticket); err != nil {
 			return err
 		}
-		clearTaskWaitReasonTx(tx, ticket.TaskID, ticket.TicketID, now)
+		clearTaskWaitReasonTx(tx, ticket.TaskID, ticket.TicketID, ticket.PendingJudgmentID, now)
 		clearSegmentWaitReasonTx(tx, ticket.SegmentID, ticket.TicketID, now)
+		if ticket.ResumeSegmentID != "" && ticket.ResumeSegmentID != ticket.SegmentID {
+			clearSegmentWaitReasonTx(tx, ticket.ResumeSegmentID, ticket.TicketID, now)
+		}
 		if err := saveWaitCountersTx(tx, counters, now); err != nil {
 			return err
 		}
@@ -1784,11 +1844,16 @@ func (s *Store) CancelWaitTicketsByOwnerAtomic(taskID, segmentID, reason, cancel
 				if err := putJSON(bt, []byte(t.TicketID), t); err != nil {
 					return err
 				}
-				clearTaskWaitReasonTx(tx, t.TaskID, t.TicketID, now)
+				clearTaskWaitReasonTx(tx, t.TaskID, t.TicketID, t.PendingJudgmentID, now)
 				clearSegmentWaitReasonTx(tx, t.SegmentID, t.TicketID, now)
+				if t.ResumeSegmentID != "" && t.ResumeSegmentID != t.SegmentID {
+					clearSegmentWaitReasonTx(tx, t.ResumeSegmentID, t.TicketID, now)
+				}
 				affected = append(affected, t)
 				changed = true
-			} else if t.ResumeStatus == model.WaitResumePending || t.ResumeStatus == model.WaitResumePendingJudgment {
+			} else if t.ResumeStatus == model.WaitResumePending ||
+				t.ResumeStatus == model.WaitResumePendingJudgment ||
+				t.ResumeStatus == model.WaitResumeInProgress {
 				t.ResumeStatus = model.WaitResumeSkipped
 				cancelJudgmentsForTicketTx(bj, t.TicketID, now)
 				t.Version++
@@ -1796,8 +1861,11 @@ func (s *Store) CancelWaitTicketsByOwnerAtomic(taskID, segmentID, reason, cancel
 				if err := putJSON(bt, []byte(t.TicketID), t); err != nil {
 					return err
 				}
-				clearTaskWaitReasonTx(tx, t.TaskID, t.TicketID, now)
+				clearTaskWaitReasonTx(tx, t.TaskID, t.TicketID, t.PendingJudgmentID, now)
 				clearSegmentWaitReasonTx(tx, t.SegmentID, t.TicketID, now)
+				if t.ResumeSegmentID != "" && t.ResumeSegmentID != t.SegmentID {
+					clearSegmentWaitReasonTx(tx, t.ResumeSegmentID, t.TicketID, now)
+				}
 				affected = append(affected, t)
 				changed = true
 			}
@@ -1827,13 +1895,15 @@ func clearSegmentWaitReasonTx(tx *bbolt.Tx, segmentID, ticketID string, now time
 	}
 }
 
-func clearTaskWaitReasonTx(tx *bbolt.Tx, taskID, ticketID string, now time.Time) {
+func clearTaskWaitReasonTx(tx *bbolt.Tx, taskID, ticketID, pendingJudgmentID string, now time.Time) {
 	if tid := strings.TrimSpace(taskID); tid != "" {
 		if bt := tx.Bucket(bucketTasks); bt != nil {
 			if task, ok, err := getJSON[model.ManagedTask](bt, []byte(tid)); err == nil && ok {
-				if strings.Contains(task.WaitingReason, ticketID) {
+				matchesTicket := ticketID != "" && strings.Contains(task.WaitingReason, ticketID)
+				matchesJudgment := pendingJudgmentID != "" && strings.Contains(task.WaitingReason, pendingJudgmentID)
+				if matchesTicket || matchesJudgment {
 					task.WaitingReason = ""
-					if task.Status == "blocked" {
+					if task.Status == "blocked" || task.Status == "waiting_judge" {
 						task.Status = "in_progress"
 					}
 					task.AvailableActions = model.ComputeTaskAvailableActions(task)
@@ -1882,9 +1952,11 @@ func (s *Store) ClaimWaitTicketResumeAtomic(ticketID, wakeupID string) (model.Wa
 			out = ticket
 			return nil
 		}
-		if cancelled, _ := isWaiterCancelledTx(tx, ticket.TaskID, ticket.SegmentID); cancelled {
+		if cancelled, _ := isWaiterCancelledTx(tx, ticket.TaskID, firstNonEmpty(ticket.ResumeSegmentID, ticket.SegmentID)); cancelled {
 			ticket.ResumeStatus = model.WaitResumeSkipped
 			cancelJudgmentsForTicketTx(bj, ticket.TicketID, now)
+			clearTaskWaitReasonTx(tx, ticket.TaskID, ticket.TicketID, ticket.PendingJudgmentID, now)
+			clearSegmentWaitReasonTx(tx, ticket.SegmentID, ticket.TicketID, now)
 			ticket.Version++
 			ticket.UpdatedAt = now
 			if err := putJSON(bt, []byte(ticket.TicketID), ticket); err != nil {
@@ -2056,12 +2128,15 @@ func (s *Store) UpdateWaitTicketResumeTargetAtomic(ticketID, resumeSegmentID, re
 	})
 }
 
-// RevertWaitTicketResumeToPendingAtomic returns an interrupted in_progress resume
-// back to pending (e.g. during graceful Engine shutdown before the turn finished)
-// or marks it skipped if the waiter was cancelled.
-func (s *Store) RevertWaitTicketResumeToPendingAtomic(ticketID string, markSkipped bool) (model.WaitTicket, error) {
+// RevertWaitTicketResumeAtomic returns an interrupted in_progress resume back
+// to targetStatus (pending, pending_judgment, or skipped). It never overwrites
+// an already-skipped or already-completed ticket.
+func (s *Store) RevertWaitTicketResumeAtomic(ticketID string, targetStatus model.WaitResumeStatus) (model.WaitTicket, error) {
 	if s == nil || s.db == nil {
 		return model.WaitTicket{}, errors.New("storage: store is closed")
+	}
+	if targetStatus == "" {
+		targetStatus = model.WaitResumePending
 	}
 	var out model.WaitTicket
 	err := s.db.Update(func(tx *bbolt.Tx) error {
@@ -2081,11 +2156,14 @@ func (s *Store) RevertWaitTicketResumeToPendingAtomic(ticketID string, markSkipp
 			return nil
 		}
 		now := s.now()
-		if markSkipped {
-			ticket.ResumeStatus = model.WaitResumeSkipped
+		ticket.ResumeStatus = targetStatus
+		if targetStatus == model.WaitResumeSkipped {
 			cancelJudgmentsForTicketTx(bj, ticket.TicketID, now)
-		} else {
-			ticket.ResumeStatus = model.WaitResumePending
+			clearTaskWaitReasonTx(tx, ticket.TaskID, ticket.TicketID, ticket.PendingJudgmentID, now)
+			clearSegmentWaitReasonTx(tx, ticket.SegmentID, ticket.TicketID, now)
+			if ticket.ResumeSegmentID != "" && ticket.ResumeSegmentID != ticket.SegmentID {
+				clearSegmentWaitReasonTx(tx, ticket.ResumeSegmentID, ticket.TicketID, now)
+			}
 		}
 		ticket.Version++
 		ticket.UpdatedAt = now
@@ -2096,6 +2174,17 @@ func (s *Store) RevertWaitTicketResumeToPendingAtomic(ticketID string, markSkipp
 		return nil
 	})
 	return out, err
+}
+
+// RevertWaitTicketResumeToPendingAtomic returns an interrupted in_progress resume
+// back to pending (e.g. during graceful Engine shutdown before the turn finished)
+// or marks it skipped if the waiter was cancelled.
+func (s *Store) RevertWaitTicketResumeToPendingAtomic(ticketID string, markSkipped bool) (model.WaitTicket, error) {
+	target := model.WaitResumePending
+	if markSkipped {
+		target = model.WaitResumeSkipped
+	}
+	return s.RevertWaitTicketResumeAtomic(ticketID, target)
 }
 
 // CompleteWaitTicketResumeAtomic marks the single resume turn for ticketID as
@@ -2121,6 +2210,11 @@ func (s *Store) CompleteWaitTicketResumeAtomic(ticketID, resumeSegmentID, resume
 		}
 		now := s.now()
 		counters := loadWaitCountersTx(tx)
+
+		if ticket.Status == model.WaitTicketStatusCancelled || ticket.ResumeStatus == model.WaitResumeSkipped {
+			out = ticket
+			return nil
+		}
 
 		wasCompleted := ticket.ResumeStatus == model.WaitResumeCompleted
 		ticket.ResumeStatus = model.WaitResumeCompleted
@@ -2288,9 +2382,29 @@ func (s *Store) ReconcileWaitTicketsForStartupAtomic(
 			// Reconcile post-wakeup resumption state for fulfilled / timed_out tickets.
 			if ticket.Status == model.WaitTicketStatusFulfilled || ticket.Status == model.WaitTicketStatusTimedOut {
 				if ticket.ResumeStatus != model.WaitResumeCompleted && ticket.ResumeStatus != model.WaitResumeSkipped {
-					if cancelled, _ := isWaiterCancelledTx(tx, ticket.TaskID, ticket.SegmentID); cancelled {
+					// If the bound segment was sealed by a checkpoint_rotate before
+					// UpdateWaitTicketResumeTargetAtomic persisted the rotated ID, follow
+					// the active rotate successor automatically so restart recovers cleanly.
+					effSegID := firstNonEmpty(ticket.ResumeSegmentID, ticket.SegmentID)
+					if effSegID != "" {
+						if bs := tx.Bucket(bucketSegments); bs != nil {
+							if seg, sOK, sErr := getJSON[model.SegmentNode](bs, []byte(effSegID)); sErr == nil && sOK && seg.Status == model.SegmentStatusSealed {
+								if succ, hasSucc := findRotatedSuccessorSegmentTx(tx, seg.SegmentID); hasSucc {
+									ticket.ResumeSegmentID = succ.SegmentID
+									if ticket.ResumeMethod == "" {
+										ticket.ResumeMethod = "checkpoint_rotate"
+									}
+									effSegID = succ.SegmentID
+									ticketChanged = true
+								}
+							}
+						}
+					}
+					if cancelled, _ := isWaiterCancelledTx(tx, ticket.TaskID, effSegID); cancelled {
 						ticket.ResumeStatus = model.WaitResumeSkipped
 						cancelJudgmentsForTicketTx(bj, ticket.TicketID, now)
+						clearTaskWaitReasonTx(tx, ticket.TaskID, ticket.TicketID, ticket.PendingJudgmentID, now)
+						clearSegmentWaitReasonTx(tx, ticket.SegmentID, ticket.TicketID, now)
 						report.CancelledOnStartup++
 						ticketChanged = true
 					} else {
@@ -2398,8 +2512,12 @@ func (s *Store) ListWaitTickets(filter model.WaitTicketFilter) ([]model.WaitTick
 			if filter.SegmentID != "" && t.SegmentID != strings.TrimSpace(filter.SegmentID) && t.ResumeSegmentID != strings.TrimSpace(filter.SegmentID) {
 				return nil
 			}
-			if filter.TargetKey != "" && t.TargetKey != strings.TrimSpace(filter.TargetKey) {
-				return nil
+			if filter.TargetKey != "" {
+				want := strings.TrimSpace(filter.TargetKey)
+				canon := model.CanonicalWaitTargetKey("", "", want)
+				if t.TargetKey != want && t.TargetKey != canon {
+					return nil
+				}
 			}
 			if !filter.MatchesStatus(t.Status) {
 				return nil
