@@ -1021,6 +1021,7 @@ func (e *Engine) ExecuteTemporaryReflex(ctx context.Context, caller model.Caller
 			}
 			reconciled := e.reconcileReflexRunRecord(ctx, caller, existing)
 			reconciled.Result.Replayed = true
+			enforceReflexOutputCap(&reconciled.Result, plan.budget.MaxOutputBytes)
 			return reconciled.Result, nil
 		}
 	}
@@ -1030,32 +1031,16 @@ func (e *Engine) ExecuteTemporaryReflex(ctx context.Context, caller model.Caller
 
 	// Dry-run validates plan + per-step permissions with ZERO side effects and ZERO events.
 	if req.DryRun {
-		return e.executeTemporaryReflexDryRun(ctx, caller, reqID, runID, plan, startedAt), nil
+		result := e.executeTemporaryReflexDryRun(ctx, caller, reqID, runID, plan, startedAt)
+		enforceReflexOutputCap(&result, plan.budget.MaxOutputBytes)
+		return result, nil
 	}
 
 	receipts := make([]model.ReflexStepReceipt, len(plan.steps))
 	var receiptMu sync.RWMutex
 
-	// Ephemeral in-Core intermediate storage wiped unconditionally on return (V2-75, V2-76).
-	var ephMu sync.RWMutex
-	ephemeralData := make(map[string]any, len(plan.steps))
-	defer func() {
-		ephMu.Lock()
-		clear(ephemeralData)
-		ephMu.Unlock()
-	}()
-
-	setEphemeral := func(stepID string, val any) {
-		ephMu.Lock()
-		ephemeralData[stepID] = val
-		ephMu.Unlock()
-	}
-	getEphemeral := func(stepID string) (any, bool) {
-		ephMu.RLock()
-		v, ok := ephemeralData[stepID]
-		ephMu.RUnlock()
-		return v, ok
-	}
+	scratch := newReflexScratch(plan.steps)
+	getEphemeral, setEphemeral := scratch.load, scratch.store
 
 	tracker := newReflexBudgetTracker(plan.budget)
 	runCtx, runCancel := context.WithTimeout(ctx, time.Duration(plan.budget.TimeoutMs)*time.Millisecond)
@@ -1100,6 +1085,7 @@ func (e *Engine) ExecuteTemporaryReflex(ctx context.Context, caller model.Caller
 
 	// Execute one compiled step (read, transform, foreach, or write).
 	runSingleStep := func(cs compiledReflexStep) model.ReflexStepReceipt {
+		defer scratch.release(cs.deps)
 		stepStart := e.now().UTC()
 		base := model.ReflexStepReceipt{
 			ID:       cs.step.ID,
@@ -1201,7 +1187,7 @@ func (e *Engine) ExecuteTemporaryReflex(ctx context.Context, caller model.Caller
 			receiptMu.Unlock()
 			continue
 		}
-		e.executeReadStage(runCtx, stage, plan.budget.MaxConcurrency, &receiptMu, receipts, runSingleStep)
+		e.executeReadStage(stage, plan.budget.MaxConcurrency, &receiptMu, receipts, runSingleStep)
 	}
 
 	finishedAt := e.now().UTC()
@@ -1335,7 +1321,6 @@ func partitionIntoBarrierStages(steps []compiledReflexStep) [][]compiledReflexSt
 }
 
 func (e *Engine) executeReadStage(
-	runCtx context.Context,
 	stage []compiledReflexStep,
 	maxConcurrency int,
 	receiptMu *sync.RWMutex,
@@ -1370,42 +1355,36 @@ func (e *Engine) executeReadStage(
 		}
 	}
 
-	sem := make(chan struct{}, maxConcurrency)
-	doneCh := make(chan int, len(stage))
-
-	launch := func(localIdx int) {
-		cs := stage[localIdx]
-		go func() {
-			defer func() {
-				doneCh <- localIdx
-			}()
-			select {
-			case sem <- struct{}{}:
-				defer func() { <-sem }()
-			case <-runCtx.Done():
-				// Fall through to runSingleStep so receipt records timeout/cancelled cleanly.
-			}
-			rec := runSingleStep(cs)
-			receiptMu.Lock()
-			receipts[cs.index] = rec
-			receiptMu.Unlock()
-		}()
-	}
-
-	for localIdx := range stage {
-		if pendingDeps[localIdx] == 0 {
-			launch(localIdx)
+	// Queue ready work in plan order. Cancelled steps still pass through
+	// runSingleStep to record their outcome, with the same concurrency bound.
+	ready := make([]int, 0, len(stage))
+	for i, n := range pendingDeps {
+		if n == 0 {
+			ready = append(ready, i)
 		}
 	}
-
-	finished := 0
-	for finished < len(stage) {
-		doneLocal := <-doneCh
-		finished++
-		for _, childLocal := range dependents[doneLocal] {
-			pendingDeps[childLocal]--
-			if pendingDeps[childLocal] == 0 {
-				launch(childLocal)
+	done := make(chan int, min(maxConcurrency, len(stage)))
+	active := 0
+	for len(ready) != 0 || active != 0 {
+		for active < maxConcurrency && len(ready) != 0 {
+			i := ready[0]
+			ready = ready[1:]
+			active++
+			go func() {
+				cs := stage[i]
+				rec := runSingleStep(cs)
+				receiptMu.Lock()
+				receipts[cs.index] = rec
+				receiptMu.Unlock()
+				done <- i
+			}()
+		}
+		i := <-done
+		active--
+		for _, child := range dependents[i] {
+			pendingDeps[child]--
+			if pendingDeps[child] == 0 {
+				ready = append(ready, child)
 			}
 		}
 	}
@@ -2823,36 +2802,6 @@ func deriveReflexRunStatus(receipts []model.ReflexStepReceipt, ctxErr error, bud
 	return model.ReflexRunSucceeded
 }
 
-func enforceReflexOutputCap(res *model.TemporaryReflexResult, maxBytes int) {
-	raw, err := json.Marshal(res)
-	if err != nil {
-		return
-	}
-	res.BudgetUsed.OutputBytes = len(raw)
-	if maxBytes <= 0 || len(raw) <= maxBytes {
-		return
-	}
-	// Strip largest step payloads first while keeping statuses, errors, and coverage intact.
-	for i := range res.Steps {
-		if res.Steps[i].Data != nil {
-			res.Steps[i].Data = map[string]any{
-				"truncated": true,
-				"reason":    "output_bytes_exceeded",
-			}
-		}
-	}
-	res.BudgetUsed.BudgetExceeded = true
-	if res.BudgetUsed.StopReason == "" {
-		res.BudgetUsed.StopReason = "output_bytes_exceeded"
-	}
-	if res.Status == model.ReflexRunSucceeded {
-		res.Status = model.ReflexRunIncomplete
-	}
-	if trimmed, err := json.Marshal(res); err == nil {
-		res.BudgetUsed.OutputBytes = len(trimmed)
-	}
-}
-
 // GetOrVerifyTemporaryReflexRun retrieves a compact temporary reflex receipt by
 // request_id for the authenticated caller, verifying any pending_verification writes
 // against the durable intent ledger without replaying the batch (V2-74, V2-76).
@@ -2880,6 +2829,7 @@ func (e *Engine) GetOrVerifyTemporaryReflexRun(ctx context.Context, caller model
 	}
 	reconciled := e.reconcileReflexRunRecord(ctx, caller, rec)
 	reconciled.Result.Replayed = true
+	enforceReflexOutputCap(&reconciled.Result, 0)
 	return reconciled.Result, nil
 }
 

@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"sort"
 	"strings"
+	"time"
 
 	"dorothy/internal/model"
 	"go.etcd.io/bbolt"
@@ -100,6 +101,16 @@ func pruneReflexRunsLocked(b *bbolt.Bucket, maxKeep int) error {
 	if maxKeep <= 0 {
 		return nil
 	}
+	// Most inserts need no eviction. Count at most maxKeep+1 keys before
+	// decoding any values, including the write in this transaction.
+	c := b.Cursor()
+	k, _ := c.First()
+	for i := 0; i < maxKeep && k != nil; i++ {
+		k, _ = c.Next()
+	}
+	if k == nil {
+		return nil
+	}
 	type entry struct {
 		key       []byte
 		updatedAt int64
@@ -107,7 +118,13 @@ func pruneReflexRunsLocked(b *bbolt.Bucket, maxKeep int) error {
 	var terminal []entry
 	pendingCount := 0
 	if err := b.ForEach(func(k, v []byte) error {
-		var rec model.TemporaryReflexRunRecord
+		// Never materialize old tool payloads while holding the writer lock.
+		var rec struct {
+			UpdatedAt time.Time `json:"updated_at"`
+			Result    struct {
+				Status model.ReflexRunStatus `json:"status"`
+			} `json:"result"`
+		}
 		if err := json.Unmarshal(v, &rec); err != nil {
 			terminal = append(terminal, entry{key: append([]byte(nil), k...), updatedAt: 0})
 			return nil
@@ -125,7 +142,7 @@ func pruneReflexRunsLocked(b *bbolt.Bucket, maxKeep int) error {
 	if total <= maxKeep || len(terminal) == 0 {
 		return nil
 	}
-	sort.Slice(terminal, func(i, j int) bool {
+	sort.SliceStable(terminal, func(i, j int) bool {
 		return terminal[i].updatedAt < terminal[j].updatedAt
 	})
 	excess := total - maxKeep

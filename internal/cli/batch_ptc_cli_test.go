@@ -20,6 +20,9 @@ func TestBatchReflexAndTaskCLICommands(t *testing.T) {
 			if err := json.Unmarshal(rec.Body, &req); err != nil {
 				t.Fatalf("decode TemporaryReflexRequest: %v", err)
 			}
+			if req.RequestID == "req-batch-1" && req.Budget.MaxOutputBytes != 32768 {
+				t.Errorf("missing byte budget: %+v", req.Budget)
+			}
 			status := model.ReflexRunSucceeded
 			stepStatus := model.ReflexStepSucceeded
 			if req.DryRun {
@@ -88,7 +91,7 @@ func TestBatchReflexAndTaskCLICommands(t *testing.T) {
 		{"id": "tasks", "op": "task.list"},
 		{"id": "reminders", "op": "reminder.list"}
 	]`
-	code, out, errOut := runCLI(t, arrayInput, "batch", "--json-stdin", "--request-id", "req-batch-1", "--continue-independent")
+	code, out, errOut := runCLI(t, arrayInput, "batch", "--json-stdin", "--request-id", "req-batch-1", "--continue-independent", "--max-output-bytes", "32768")
 	if code != 0 {
 		t.Fatalf("doro batch failed: code=%d stderr=%s", code, errOut)
 	}

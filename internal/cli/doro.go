@@ -105,8 +105,8 @@ Commands:
   doro segment rotate [--reason <r>] [--force]
   doro dream trigger
 
-  doro batch (--file <path> | --json-stdin | --stdin) [--request-id <id>] [--continue-independent] [--dry-run]
-  doro reflex run (--file <path> | --json-stdin | --stdin) [--request-id <id>] [--continue-independent] [--dry-run]
+  doro batch (--file <path> | --json-stdin | --stdin) [--request-id <id>] [--continue-independent] [--dry-run] [--max-concurrency <n>] [--max-output-bytes <n>]
+  doro reflex run (--file <path> | --json-stdin | --stdin) [--request-id <id>] [--continue-independent] [--dry-run] [--max-concurrency <n>] [--max-output-bytes <n>]
   doro reflex status --request-id <id>
   doro reflex list [--all]
   doro reflex show --id <rule-id>
@@ -126,7 +126,7 @@ Commands:
   doro reflex resolve --id <judgment-id> --answer <text>
   doro task list [--workspace <ws>] [--status <s>] [--page <n>] [--page-size <n>]
 
-  doro app list [--all]
+  doro app list [--all] [--search <text> [--offset <n>]]
   doro app register (--json-stdin | --file <path>)
   doro app import-plugin <local-dir> [--dry-run] [--yes] [--json] [--overwrite] [--rename <server>=<alias>[,...]]
   doro app probe <connection>

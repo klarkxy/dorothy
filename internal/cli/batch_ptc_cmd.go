@@ -68,15 +68,16 @@ func runTemporaryReflexCLI(ctx context.Context, args []string, defaultMode model
 			"continue-on-error":    true,
 		},
 		map[string]bool{
-			"plan":            true,
-			"file":            true,
-			"request-id":      true,
-			"error-policy":    true,
-			"timeout-ms":      true,
-			"step-timeout-ms": true,
-			"max-steps":       true,
-			"max-records":     true,
-			"max-concurrency": true,
+			"plan":             true,
+			"file":             true,
+			"request-id":       true,
+			"error-policy":     true,
+			"timeout-ms":       true,
+			"step-timeout-ms":  true,
+			"max-steps":        true,
+			"max-records":      true,
+			"max-concurrency":  true,
+			"max-output-bytes": true,
 		},
 		&global,
 	)
@@ -142,6 +143,13 @@ func runTemporaryReflexCLI(ctx context.Context, args []string, defaultMode model
 			return usageErr(stderr, err)
 		}
 		req.Budget.MaxRecords = n
+	}
+	if pf.has("max-output-bytes") {
+		n, err := parsePositiveInt(pf.strVal("max-output-bytes"), "max-output-bytes")
+		if err != nil {
+			return usageErr(stderr, err)
+		}
+		req.Budget.MaxOutputBytes = n
 	}
 	if pf.has("max-concurrency") {
 		n, err := parsePositiveInt(pf.strVal("max-concurrency"), "max-concurrency")
