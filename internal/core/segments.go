@@ -855,7 +855,7 @@ func (e *Engine) runSegmentTurn(ctx context.Context, segmentID, prompt, ownerMsg
 	}
 	leaseReleaseReason = ReleaseReasonSuccess
 	if stopReason == "end_turn" {
-		e.recordLifeFact("agent.completed", msg.ID, latestNode.WorkspaceID, br.Ref, latestNode.SegmentID)
+		e.recordLifeFact(ctx, "agent.completed", msg.ID, latestNode.WorkspaceID, br.Ref, latestNode.SegmentID)
 	}
 	return msg, nil
 }

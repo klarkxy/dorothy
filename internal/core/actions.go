@@ -1172,15 +1172,7 @@ func (e *Engine) applyAction(ctx context.Context, caller model.CallerIdentity, s
 			return model.ActionInvokeResponse{}, translateStorageError(err)
 		}
 		e.syncTaskCache(created)
-		tCopy := created
-		e.broadcast(model.Event{
-			Kind:        model.EventTaskChanged,
-			Timestamp:   now,
-			WorkspaceID: created.Workspace,
-			BranchRef:   created.BranchRef,
-			SegmentID:   created.SegmentID,
-			Task:        &tCopy,
-		})
+		e.broadcastTaskChanged(created)
 		return model.ActionInvokeResponse{ID: req.ID, Action: req.Action, Source: source, Changed: true, Data: created}, nil
 
 	case model.ActionTaskGet:
@@ -1219,6 +1211,7 @@ func (e *Engine) applyAction(ctx context.Context, caller model.CallerIdentity, s
 			v := int(*req.ExpectedVersion)
 			expVer = &v
 		}
+		justCompleted := false
 		updated, err := e.store.UpdateTaskWithVersion(targetID, expVer, source, func(t *model.ManagedTask) error {
 			if in.Title != nil {
 				trimmed := strings.TrimSpace(*in.Title)
@@ -1233,6 +1226,7 @@ func (e *Engine) applyAction(ctx context.Context, caller model.CallerIdentity, s
 					if t.NeedsVerification && trimmed != "needs_verification" && trimmed != "cancelled" {
 						return storage.ErrTaskNeedsVerification
 					}
+					justCompleted = t.Status != "completed" && trimmed == "completed"
 					t.Status = trimmed
 				}
 			}
@@ -1251,15 +1245,11 @@ func (e *Engine) applyAction(ctx context.Context, caller model.CallerIdentity, s
 			return model.ActionInvokeResponse{}, translateStorageError(err)
 		}
 		e.syncTaskCache(updated)
-		tCopy := updated
-		e.broadcast(model.Event{
-			Kind:        model.EventTaskChanged,
-			Timestamp:   e.now().UTC(),
-			WorkspaceID: updated.Workspace,
-			BranchRef:   updated.BranchRef,
-			SegmentID:   updated.SegmentID,
-			Task:        &tCopy,
-		})
+		if justCompleted {
+			_ = e.lifeLoop(ctx, updated)
+		} else {
+			e.publishTaskChange(updated)
+		}
 		return model.ActionInvokeResponse{ID: req.ID, Action: req.Action, Source: source, Changed: true, Data: updated}, nil
 
 	case model.ActionTaskReport:
@@ -1284,15 +1274,7 @@ func (e *Engine) applyAction(ctx context.Context, caller model.CallerIdentity, s
 			return model.ActionInvokeResponse{}, translateStorageError(err)
 		}
 		e.syncTaskCache(updated)
-		tCopy := updated
-		e.broadcast(model.Event{
-			Kind:        model.EventTaskChanged,
-			Timestamp:   e.now().UTC(),
-			WorkspaceID: updated.Workspace,
-			BranchRef:   updated.BranchRef,
-			SegmentID:   updated.SegmentID,
-			Task:        &tCopy,
-		})
+		e.publishTaskChange(updated)
 		return model.ActionInvokeResponse{ID: req.ID, Action: req.Action, Source: source, Changed: true, Data: updated}, nil
 
 	case model.ActionTaskComplete:
@@ -1304,10 +1286,12 @@ func (e *Engine) applyAction(ctx context.Context, caller model.CallerIdentity, s
 			v := int(*req.ExpectedVersion)
 			expVer = &v
 		}
+		justCompleted := false
 		updated, err := e.store.UpdateTaskWithVersion(targetID, expVer, source, func(t *model.ManagedTask) error {
 			if t.NeedsVerification {
 				return storage.ErrTaskNeedsVerification
 			}
+			justCompleted = t.Status != "completed"
 			t.Status = "completed"
 			return nil
 		})
@@ -1316,15 +1300,11 @@ func (e *Engine) applyAction(ctx context.Context, caller model.CallerIdentity, s
 		}
 		e.revokeTaskSegmentCredentials(updated.ID)
 		e.syncTaskCache(updated)
-		tCopy := updated
-		e.broadcast(model.Event{
-			Kind:        model.EventTaskChanged,
-			Timestamp:   e.now().UTC(),
-			WorkspaceID: updated.Workspace,
-			BranchRef:   updated.BranchRef,
-			SegmentID:   updated.SegmentID,
-			Task:        &tCopy,
-		})
+		if justCompleted {
+			_ = e.lifeLoop(ctx, updated)
+		} else {
+			e.publishTaskChange(updated)
+		}
 		return model.ActionInvokeResponse{ID: req.ID, Action: req.Action, Source: source, Changed: true, Data: updated}, nil
 
 	case model.ActionTaskCancel:

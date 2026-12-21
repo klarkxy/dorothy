@@ -2418,7 +2418,13 @@ func (e *Engine) finalizeReflexRuleRunLocked(
 		planCopy.DryRun = false
 
 		// Bind event data into plan if needed? Event payloads are strictly data, never actions.
-		res, execErr := e.ExecuteTemporaryReflex(ctx, scopedGrant.Identity, planCopy)
+		// Carry the cause through task mutations so completion events cannot
+		// recursively run the originating rule, including after a restart.
+		if ctx == nil {
+			ctx = context.Background()
+		}
+		runCtx := context.WithValue(ctx, lifeOriginKey{}, run)
+		res, execErr := e.ExecuteTemporaryReflex(runCtx, scopedGrant.Identity, planCopy)
 		if execErr != nil {
 			if execErr.Status == http.StatusForbidden {
 				run.Status = model.ReflexRuleRunBlockedAuth

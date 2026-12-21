@@ -6,6 +6,7 @@ import (
 	"fmt"
 
 	"dorothy/internal/model"
+	"dorothy/internal/storage"
 )
 
 const lifeSource = "life"
@@ -17,7 +18,9 @@ type lifeFact struct {
 	Versions map[string]int
 }
 
-func (e *Engine) recordLifeFact(kind, id, workspace, branch, target string) {
+type lifeOriginKey struct{}
+
+func (e *Engine) recordLifeFact(ctx context.Context, kind, id, workspace, branch, target string) {
 	if e.store == nil || id == "" {
 		return
 	}
@@ -25,7 +28,15 @@ func (e *Engine) recordLifeFact(kind, id, workspace, branch, target string) {
 		Source: lifeSource, Kind: kind, EventID: kind + ":" + id, Timestamp: e.now().UTC(),
 		TargetID: target, Workspace: workspace, Data: map[string]any{"branch": branch, "ref": id},
 	}}
-	if err := e.lifeLoop(context.Background(), in); err != nil {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if origin, ok := ctx.Value(lifeOriginKey{}).(model.ReflexRuleRun); ok {
+		in.Event.OriginRuleID, in.Event.OriginRunID = origin.RuleID, origin.RunID
+		in.Event.CausalChain = append(append([]string(nil), origin.CausalChain...), origin.RuleID)
+		in.Event.CausalDepth = origin.CausalDepth + 1
+	}
+	if err := e.lifeLoop(ctx, in); err != nil {
 		e.emitError("record life event: " + err.Error())
 	}
 }
@@ -88,7 +99,7 @@ func (e *Engine) onTaskChange(ctx context.Context, task model.ManagedTask) {
 		if task.ParentTaskID != "" {
 			e.reconcileChildWaits(ctx, task.ID)
 		}
-		e.recordLifeFact("task.completed", fmt.Sprintf("%s@%d", task.ID, task.Version), task.Workspace, task.BranchRef, task.ID)
+		e.recordLifeFact(ctx, "task.completed", fmt.Sprintf("%s@%d", task.ID, task.Version), task.Workspace, task.BranchRef, task.ID)
 	}
 }
 
@@ -112,7 +123,7 @@ func (e *Engine) reconcileChildWaits(ctx context.Context, childID string) {
 }
 
 func (e *Engine) matchCompletedChild(ctx context.Context, w model.WaitTicket) *model.WaitTicket {
-	if w.TaskID == "" || w.TargetRef == "" || w.TaskID == w.TargetRef || w.TargetKey != model.CanonicalWaitTargetKey(model.WaitTargetChildTask, w.TargetRef, "") {
+	if w.TargetRef == "" {
 		return nil
 	}
 	child, ok, err := e.store.GetTask(w.TargetRef)
@@ -120,18 +131,14 @@ func (e *Engine) matchCompletedChild(ctx context.Context, w model.WaitTicket) *m
 		e.emitError("read waited child: " + err.Error())
 		return nil
 	}
-	if !ok || child.ParentTaskID != w.TaskID || child.Status != "completed" || child.NeedsVerification || child.Workspace != w.WorkspaceID {
+	if !ok {
 		return nil
 	}
-	version := fmt.Sprintf("v%d", child.Version)
-	if w.ExpectedTargetVersion != "" && w.ExpectedTargetVersion != version {
+	receipt, matched := storage.CompletedChildReceipt(w, child)
+	if !matched {
 		return nil
 	}
-	result, err := e.DeliverWaitResult(ctx, model.WaitResultDelivery{
-		TicketID: w.TicketID, TargetKind: w.TargetKind, TargetRef: child.ID, TargetVersion: version, Source: lifeSource,
-		ReceiptID: "child:" + child.ID + ":" + version + ":" + w.TicketID, Status: "completed",
-		Summary: "Child task completed", Fields: map[string]string{"task_id": child.ID, "attempt_id": child.ActiveAttemptID},
-	})
+	result, err := e.DeliverWaitResult(ctx, receipt)
 	if err != nil {
 		e.emitError("deliver child result: " + err.Error())
 		return nil

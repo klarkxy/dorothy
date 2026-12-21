@@ -338,7 +338,7 @@ func (e *Engine) finalizeReminderTriggerLocked(ctx context.Context, tr model.Rem
 		}
 	}
 
-	e.recordLifeFact("reminder.fired", tr.ID, "", "main", tr.ReminderID)
+	e.recordLifeFact(ctx, "reminder.fired", tr.ID, "", "main", tr.ReminderID)
 	e.emitReminderChangedWithTrigger(&remCopy, &confirmed)
 	e.emitStatusChanged()
 }

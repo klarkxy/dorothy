@@ -1094,7 +1094,7 @@ func (e *Engine) deliverTurn(ctx context.Context, triggerKind, msgID, text, work
 	e.setLastError("")
 	e.emitStatusChanged()
 	if dotMsg.ID != "" && stopReason == "end_turn" {
-		e.recordLifeFact("agent.completed", dotMsg.ID, workspace, "main", mySegID)
+		e.recordLifeFact(ctx, "agent.completed", dotMsg.ID, workspace, "main", mySegID)
 	}
 	return nil
 }

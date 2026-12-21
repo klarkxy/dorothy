@@ -450,3 +450,66 @@ func TestLifeLoopStartCancellationAndRecovery(t *testing.T) {
 		})
 	}
 }
+
+func TestLifeLoopChildCompletionThroughActions(t *testing.T) {
+	for _, action := range []model.ActionName{model.ActionTaskComplete, model.ActionTaskUpdate} {
+		t.Run(string(action), func(t *testing.T) {
+			dir := t.TempDir()
+			e := startP303Engine(t, filepath.Join(dir, "data"), filepath.Join(dir, "main"), newP303DriverSpec(true, true), newP303Clock(time.Now()), DefaultConcurrencyConfig())
+			defer e.Close()
+			parent := delegateP303Task(t, e, filepath.Join(dir, "parent"), "parent", "waiter")
+			e.SetWaitTicketAutoResume(false)
+			owner := p303OwnerCaller()
+			ws := parent.Segment.WorkspaceID
+			child := e.RegisterTask(model.ManagedTask{ID: "child", ParentTaskID: parent.Task.ID, Workspace: ws, Title: "child"})
+			ticket, err := e.RegisterAndYieldWait(t.Context(), model.WaitTicketRegisterRequest{TaskID: parent.Task.ID, SegmentID: parent.Segment.SegmentID, TargetKind: model.WaitTargetChildTask, TargetRef: child.ID, Condition: model.WaitWakeupCondition{ExpectedStatus: "completed"}}, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			grant, failure := e.CreateReflexGrant(owner, model.ReflexGrantCreateRequest{Basis: "watch child", Workspace: ws, AllowedActions: []model.ActionName{model.ActionTaskList}, AllowNotify: true})
+			if failure != nil {
+				t.Fatal(failure)
+			}
+			rule, failure := e.CreateReflexRule(owner, model.ReflexRuleCreateRequest{
+				Name: "child completed", Trigger: model.ReflexTriggerSpec{Kind: model.ReflexTriggerEvent, EventType: "task.completed", Source: "life"},
+				Scope: model.ReflexScopeSpec{Workspace: ws, Recipient: "master", AllowedActions: []model.ActionName{model.ActionTaskList}},
+				Plan:  p212FailureSummaryPlan(ws), Notification: &model.ReflexNotificationSpec{Recipient: "master", Title: "child"},
+			})
+			if failure != nil {
+				t.Fatal(failure)
+			}
+			if _, failure = e.EnableReflexRule(owner, rule.ID, model.ReflexRuleEnableRequest{GrantID: grant.ID}); failure != nil {
+				t.Fatal(failure)
+			}
+			events, unsub := e.Subscribe()
+			defer unsub()
+			req := model.ActionInvokeRequest{Action: action, TargetID: child.ID, Workspace: ws}
+			if action == model.ActionTaskUpdate {
+				req.Params = []byte("{\"status\":\"completed\"}")
+			}
+			for range 2 {
+				if _, failure := e.ExecuteAction(t.Context(), owner, req); failure != nil {
+					t.Fatal(failure)
+				}
+			}
+			got, ok, err := e.GetWaitTicket(ticket.Ticket.TicketID)
+			if err != nil || !ok || got.WakeupCount != 1 || got.Status != model.WaitTicketStatusFulfilled {
+				t.Fatalf("ticket: %+v %v", got, err)
+			}
+			waitForEvent(t, events, 5*time.Second, func(ev model.Event) bool { return ev.Kind == model.EventReflexNotification })
+			items, err := e.store.ListQueueItems()
+			if err != nil {
+				t.Fatal(err)
+			}
+			count := 0
+			for _, item := range items {
+				if item.Kind == model.QueueLifeFact {
+					count++
+				}
+			}
+			if count != 1 {
+				t.Fatalf("got %d completion events", count)
+			}
+		})
+	}
+}

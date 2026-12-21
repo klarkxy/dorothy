@@ -720,7 +720,7 @@ func (s *Store) CreateTask(task model.ManagedTask) (model.ManagedTask, error) {
 	if task.Version <= 0 {
 		task.Version = 1
 	}
-	now := time.Now().UTC()
+	now := s.now()
 	if task.CreatedAt.IsZero() {
 		task.CreatedAt = now
 	}
@@ -758,7 +758,7 @@ func (s *Store) SaveTask(task model.ManagedTask) (model.ManagedTask, error) {
 	if task.Version <= 0 {
 		task.Version = 1
 	}
-	now := time.Now().UTC()
+	now := s.now()
 	if task.CreatedAt.IsZero() {
 		task.CreatedAt = now
 	}
@@ -861,7 +861,7 @@ func (s *Store) UpdateTaskWithVersion(id string, expectedVersion *int, updatedBy
 		}
 		t.UpdatedBy = updatedBy
 		t.Version++
-		t.UpdatedAt = time.Now().UTC()
+		t.UpdatedAt = s.now()
 		if err := putJSON(bt, []byte(t.ID), t); err != nil {
 			return err
 		}

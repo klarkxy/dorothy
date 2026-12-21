@@ -206,7 +206,7 @@ func (e *Engine) acceptOwnerMessage(cmd model.Command) error {
 	} else {
 		e.signalBranches()
 	}
-	e.recordLifeFact("message.received", msg.ID, cmd.WorkspaceID, branchRef, segID)
+	e.recordLifeFact(context.Background(), "message.received", msg.ID, cmd.WorkspaceID, branchRef, segID)
 	e.emitStatusChanged()
 	return nil
 }
