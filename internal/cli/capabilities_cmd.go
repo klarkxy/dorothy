@@ -20,7 +20,7 @@ import (
 const appHelpText = `doro app - Explicitly managed external CLI & standard MCP capabilities
 
 Usage:
-  doro app list [--all]
+  doro app list [--all] [--search <text> [--offset <n>]]
   doro app register (--json-stdin | --file <path>)
   doro app import-plugin <local-dir> [--dry-run] [--yes] [--json] [--overwrite] [--rename <server>=<alias>[,...]]
   doro app remove <connection>
@@ -50,7 +50,7 @@ func handleApp(ctx context.Context, args []string, global ClientConfig, stdin io
 		return 0
 
 	case "list":
-		pf, help, err := parseFlags(rest, map[string]bool{"all": true}, nil, &global)
+		pf, help, err := parseFlags(rest, map[string]bool{"all": true}, map[string]bool{"search": true, "offset": true}, &global)
 		if err != nil {
 			return usageErr(stderr, err)
 		}
@@ -62,8 +62,26 @@ func handleApp(ctx context.Context, args []string, global ClientConfig, stdin io
 			return usageErr(stderr, fmt.Errorf("unexpected arguments for app list: %v", pf.positionals))
 		}
 		path := "/v1/apps"
+		q := url.Values{}
 		if pf.boolVal("all") {
-			path += "?all=true"
+			q.Set("all", "true")
+		}
+		if pf.has("search") {
+			term := strings.TrimSpace(pf.strVal("search"))
+			if term == "" {
+				return usageErr(stderr, errors.New("--search requires non-empty text"))
+			}
+			q.Set("search", term)
+		}
+		if pf.has("offset") {
+			n, err := strconv.Atoi(pf.strVal("offset"))
+			if err != nil || n < 0 || !pf.has("search") {
+				return usageErr(stderr, errors.New("--offset requires --search and a non-negative integer"))
+			}
+			q.Set("offset", strconv.Itoa(n))
+		}
+		if len(q) > 0 {
+			path += "?" + q.Encode()
 		}
 		return callAndPrint(ctx, global, http.MethodGet, path, nil, stdout, stderr)
 

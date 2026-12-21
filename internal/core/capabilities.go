@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"strconv"
 	"strings"
 
 	"dorothy/internal/capability"
@@ -347,9 +348,16 @@ func (e *Engine) executeCapabilityAction(
 	switch req.Action {
 	case model.ActionAppList:
 		var p struct {
-			All bool `json:"all"`
+			All    bool    `json:"all"`
+			Search *string `json:"search"`
+			Offset int     `json:"offset"`
 		}
-		_ = decodeRawParams(req.Params, &p, false)
+		if err := decodeRawParams(req.Params, &p, false); err != nil {
+			return model.ActionInvokeResponse{}, err
+		}
+		if p.Offset < 0 || (p.Offset != 0 && p.Search == nil) || (p.Search != nil && strings.TrimSpace(*p.Search) == "") {
+			return model.ActionInvokeResponse{}, &ActionExecError{Status: http.StatusBadRequest, Code: "invalid_request", Message: "search requires text and a non-negative offset"}
+		}
 
 		wsFilter := strings.TrimSpace(targetWS)
 		var allowedObjects []string
@@ -360,7 +368,11 @@ func (e *Engine) executeCapabilityAction(
 			}
 			allowedObjects = caller.AllowedObjects
 		}
-		cat := e.caps.ListCatalog(p.All, wsFilter, allowedObjects)
+		catalog := e.caps.ListCatalog
+		if p.Search != nil {
+			catalog = e.caps.OperationCatalog
+		}
+		cat := catalog(p.All, wsFilter, allowedObjects)
 		// Enforce unbound-connection default-deny for project/workspace-restricted callers (PR #55 review item 2).
 		needsFilter := (caller.Kind == model.CallerSegmentAttempt && caller.Scope.IsProjectRestricted()) ||
 			((caller.Kind == model.CallerAppView || caller.Kind == model.CallerReflexRule) && strings.TrimSpace(caller.Workspace) != "")
@@ -388,6 +400,11 @@ func (e *Engine) executeCapabilityAction(
 			}
 			cat.Connections = filteredConns
 			cat.Operations = filteredOps
+		}
+		// Never search the unfiltered catalog or return raw upstream metadata.
+		if p.Search != nil {
+			page := searchManagedOperations(cat.Operations, *p.Search, p.Offset)
+			return model.ActionInvokeResponse{ID: req.ID, Action: req.Action, Source: source, Data: page}, nil
 		}
 		return model.ActionInvokeResponse{ID: req.ID, Action: req.Action, Source: source, Data: cat}, nil
 
@@ -588,7 +605,20 @@ func splitCapabilityTarget(targetID string) (string, string) {
 
 func (e *Engine) registerCapabilityRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("GET /v1/apps", e.withCallerAuth(func(w http.ResponseWriter, r *http.Request, caller model.CallerIdentity) {
-		e.invokeHTTPAction(w, r, caller, model.ActionAppList, "", map[string]bool{"all": parseBoolQuery(r, "all")}, http.StatusOK, true)
+		q := r.URL.Query()
+		params := map[string]any{"all": parseBoolQuery(r, "all")}
+		if q.Has("search") {
+			params["search"] = q.Get("search")
+		}
+		if q.Has("offset") {
+			n, err := strconv.Atoi(q.Get("offset"))
+			if err != nil || n < 0 || !q.Has("search") {
+				writeIPCError(w, http.StatusBadRequest, "invalid_request", "offset requires search and a non-negative integer")
+				return
+			}
+			params["offset"] = n
+		}
+		e.invokeHTTPAction(w, r, caller, model.ActionAppList, "", params, http.StatusOK, true)
 	}))
 	mux.HandleFunc("POST /v1/apps/register", e.withCallerAuth(func(w http.ResponseWriter, r *http.Request, caller model.CallerIdentity) {
 		raw, err := readRawIPCBody(r, true)

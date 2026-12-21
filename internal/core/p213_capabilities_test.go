@@ -462,6 +462,10 @@ func TestP213_V271_RevokeActionLeavesHarnessUntouchedAndBlocksExternalImpersonat
 	if gErr != nil {
 		t.Fatalf("IssueViewGrant: %v", gErr)
 	}
+	resp, body = ipcDoWithToken(t, info.Addr, viewGrant.Token, http.MethodGet, "/v1/apps?search=GH-local+pr", nil, nil)
+	if resp.StatusCode != http.StatusOK || !strings.Contains(string(body), "pr-view") || strings.Contains(string(body), "pr-list") || strings.Contains(string(body), "connections") {
+		t.Fatalf("scoped operation search: %d %s", resp.StatusCode, body)
+	}
 	resp, _ = ipcDoWithToken(t, info.Addr, viewGrant.Token, http.MethodPost, "/v1/apps/gh-local/ops/pr-view/invoke", map[string]any{}, nil)
 	if resp.StatusCode != http.StatusOK {
 		t.Fatalf("expected authorized AppView to invoke gh-local/pr-view, got %d", resp.StatusCode)

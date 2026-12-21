@@ -503,6 +503,16 @@ func (m *Manager) RevokeOperation(connName, opName, reason string) (model.Capabi
 
 // ListCatalog returns registered connections and explicitly exposed operations filtered by caller visibility.
 func (m *Manager) ListCatalog(includeRevoked bool, workspaceFilter string, allowedObjects []string) model.CapabilityCatalogResponse {
+	return m.listCatalog(includeRevoked, workspaceFilter, allowedObjects, false)
+}
+
+// OperationCatalog skips raw discovery, credentials and wait details. Keep
+// connection identities so Core can still enforce project-specific scope.
+func (m *Manager) OperationCatalog(includeRevoked bool, workspaceFilter string, allowedObjects []string) model.CapabilityCatalogResponse {
+	return m.listCatalog(includeRevoked, workspaceFilter, allowedObjects, true)
+}
+
+func (m *Manager) listCatalog(includeRevoked bool, workspaceFilter string, allowedObjects []string, operationsOnly bool) model.CapabilityCatalogResponse {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
 
@@ -520,7 +530,13 @@ func (m *Manager) ListCatalog(includeRevoked bool, workspaceFilter string, allow
 		if wsFilter != "" && mc.cfg.Workspace != "" && mc.cfg.Workspace != wsFilter {
 			continue
 		}
-		h := m.buildHealthLocked(mc)
+		var h model.CapabilityHealth
+		if operationsOnly {
+			h.Connection, h.Workspace = mc.cfg.Name, mc.cfg.Workspace
+			h.ManagedOperations = managedOperationsLocked(mc)
+		} else {
+			h = m.buildHealthLocked(mc)
+		}
 		filteredOps := make([]model.CapabilityOperationStatus, 0, len(h.ManagedOperations))
 		for _, op := range h.ManagedOperations {
 			if !includeRevoked && (op.Revoked || op.Exposure == model.ExposureDisabled) {
@@ -884,26 +900,8 @@ func (m *Manager) performPostWriteReadback(
 	return rbRes
 }
 
-func (m *Manager) buildHealthLocked(mc *managedConnection) model.CapabilityHealth {
+func managedOperationsLocked(mc *managedConnection) []model.CapabilityOperationStatus {
 	cfg := mc.cfg
-	creds := make([]model.CapabilityCredentialStatus, 0, len(cfg.CredentialRefs))
-	for _, ref := range cfg.CredentialRefs {
-		_, present := os.LookupEnv(ref.EnvVar)
-		creds = append(creds, model.CapabilityCredentialStatus{
-			EnvVar:  ref.EnvVar,
-			Account: ref.Account,
-			Present: present,
-		})
-	}
-
-	discovered := make([]model.CapabilityDiscoveredTool, 0, len(mc.discoveredTools))
-	for _, info := range mc.discoveredTools {
-		discovered = append(discovered, info.meta)
-	}
-	sort.Slice(discovered, func(i, j int) bool {
-		return discovered[i].Name < discovered[j].Name
-	})
-
 	trackable := cfg.Kind != model.CapabilityKindExternalPage && cfg.Readback != model.ReadbackUnobservable
 	ops := make([]model.CapabilityOperationStatus, 0, len(cfg.Operations))
 	for _, op := range cfg.Operations {
@@ -944,6 +942,31 @@ func (m *Manager) buildHealthLocked(mc *managedConnection) model.CapabilityHealt
 		})
 	}
 
+	return ops
+}
+
+func (m *Manager) buildHealthLocked(mc *managedConnection) model.CapabilityHealth {
+	cfg := mc.cfg
+	creds := make([]model.CapabilityCredentialStatus, 0, len(cfg.CredentialRefs))
+	for _, ref := range cfg.CredentialRefs {
+		_, present := os.LookupEnv(ref.EnvVar)
+		creds = append(creds, model.CapabilityCredentialStatus{
+			EnvVar:  ref.EnvVar,
+			Account: ref.Account,
+			Present: present,
+		})
+	}
+
+	discovered := make([]model.CapabilityDiscoveredTool, 0, len(mc.discoveredTools))
+	for _, info := range mc.discoveredTools {
+		discovered = append(discovered, info.meta)
+	}
+	sort.Slice(discovered, func(i, j int) bool {
+		return discovered[i].Name < discovered[j].Name
+	})
+
+	trackable := cfg.Kind != model.CapabilityKindExternalPage && cfg.Readback != model.ReadbackUnobservable
+	ops := managedOperationsLocked(mc)
 	var waits []string
 	for _, w := range m.waits {
 		if w.Connection == cfg.Name && w.Status == "watching" {

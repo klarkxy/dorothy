@@ -58,30 +58,28 @@ func (m *Manager) refreshMCPToolsOpLocked(ctx context.Context, mc *managedConnec
 	listCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 
-	res, err := sess.ListTools(listCtx, &mcp.ListToolsParams{})
-	if err != nil {
-		if isMCPTransportError(err) {
-			_, _ = m.closeConnectionSessionOpLocked(mc)
+	// Build a complete snapshot before changing compatibility or blocking waits.
+	discovered := make(map[string]discoveredToolInfo)
+	for t, err := range sess.Tools(listCtx, nil) {
+		if err != nil {
+			if isMCPTransportError(err) {
+				_, _ = m.closeConnectionSessionOpLocked(mc)
+			}
+			now := m.nowFn().UTC()
+			m.mu.Lock()
+			mc.lastProbedAt = now
+			mc.available = false
+			mc.connected = false
+			mc.state = "disconnected"
+			mc.unavailableReason = fmt.Sprintf("list tools failed: %v", err)
+			h := m.buildHealthLocked(mc)
+			m.mu.Unlock()
+			return h, nil
 		}
-		now := m.nowFn().UTC()
-		m.mu.Lock()
-		mc.lastProbedAt = now
-		mc.available = false
-		mc.connected = false
-		mc.state = "disconnected"
-		mc.unavailableReason = fmt.Sprintf("list tools failed: %v", err)
-		h := m.buildHealthLocked(mc)
-		m.mu.Unlock()
-		return h, nil
-	}
 
-	discovered := make(map[string]discoveredToolInfo, len(res.Tools))
-	for _, t := range res.Tools {
-		if t == nil || strings.TrimSpace(t.Name) == "" {
-			continue
+		if t != nil && strings.TrimSpace(t.Name) != "" {
+			discovered[t.Name] = parseDiscoveredMCPTool(m.wrapExternal, mc.cfg.Name, t)
 		}
-		info := parseDiscoveredMCPTool(m.wrapExternal, mc.cfg.Name, t)
-		discovered[t.Name] = info
 	}
 
 	now := m.nowFn().UTC()
