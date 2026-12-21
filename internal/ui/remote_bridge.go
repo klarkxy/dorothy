@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"crypto/rand"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -15,7 +16,6 @@ import (
 	"strconv"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"time"
 
 	"dorothy/internal/model"
@@ -79,6 +79,7 @@ func ProbeLocalCore(ctx context.Context, dataDir string) (model.IPCInfo, bool, e
 	defer cancel()
 
 	client := newLoopbackHTTPClient(defaultProbeTimeout)
+	defer client.CloseIdleConnections()
 	req, err := http.NewRequestWithContext(probeCtx, http.MethodGet, strings.TrimRight(info.Addr, "/")+"/v1/health", nil)
 	if err != nil {
 		return model.IPCInfo{}, false, nil
@@ -140,6 +141,9 @@ func parseOwnerTokenEnv() (port, token string, ok bool) {
 func newLoopbackHTTPClient(timeout time.Duration) *http.Client {
 	transport := http.DefaultTransport.(*http.Transport).Clone()
 	transport.Proxy = nil
+	if timeout == 0 {
+		transport.ResponseHeaderTimeout = 3 * time.Second
+	}
 	return &http.Client{
 		Timeout:       timeout,
 		Transport:     transport,
@@ -180,7 +184,7 @@ type RemoteBridge struct {
 	lastSnap     model.StateSnapshot
 	viewTokens   map[string]string // grant_id -> scoped view bearer token
 
-	reqSeq atomic.Uint64
+	closeOnce sync.Once
 
 	ctx    context.Context
 	cancel context.CancelFunc
@@ -241,6 +245,7 @@ func NewRemoteBridge(ctx context.Context, opts RemoteBridgeOptions) (*RemoteBrid
 	attachResp, err := b.attach(runCtx)
 	if err != nil {
 		cancel()
+		b.httpClient.CloseIdleConnections()
 		return nil, fmt.Errorf("ui: attach to local Core: %w", err)
 	}
 
@@ -309,6 +314,11 @@ func (b *RemoteBridge) AttachInfo() model.ClientAttachResponse {
 // Close stops the background event stream first (preventing any in-flight
 // reconnect attach race), then detaches this client from Core without stopping Core (V2-45, V2-49).
 func (b *RemoteBridge) Close() error {
+	b.closeOnce.Do(b.close)
+	return nil
+}
+
+func (b *RemoteBridge) close() {
 	b.cancel()
 	b.wg.Wait()
 
@@ -325,31 +335,25 @@ func (b *RemoteBridge) Close() error {
 	}
 
 	b.closeSubscribers()
-	return nil
+	b.httpClient.CloseIdleConnections()
+	b.streamClient.CloseIdleConnections()
+	b.mu.Lock()
+	b.connected = false
+	b.viewTokens = nil
+	b.mu.Unlock()
 }
 
-// Snapshot pulls a fresh full snapshot from Core (falling back to the last cached
-// snapshot if Core is temporarily unreachable so local drafts are never wiped).
+// Snapshot falls back to the most recent cached state for offline rendering.
+// A read is not an acknowledgement: only the event stream owns its cursor.
 func (b *RemoteBridge) Snapshot() model.StateSnapshot {
 	ctx, cancel := context.WithTimeout(b.ctx, 3*time.Second)
 	defer cancel()
 	snap, err := b.fetchSnapshot(ctx)
-	if err == nil {
-		b.mu.Lock()
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if err == nil && (snap.InstanceID == "" || b.instanceID == "" || snap.InstanceID == b.instanceID) && snap.LastEventSeq >= b.lastSnap.LastEventSeq {
 		b.lastSnap = snap
-		b.connected = true
-		instanceChanged := snap.InstanceID != "" && b.instanceID != "" && snap.InstanceID != b.instanceID
-		if snap.InstanceID != "" {
-			b.instanceID = snap.InstanceID
-		}
-		if instanceChanged || snap.LastEventSeq > b.lastEventSeq {
-			b.lastEventSeq = snap.LastEventSeq
-		}
-		b.mu.Unlock()
-		return snap
 	}
-	b.mu.RLock()
-	defer b.mu.RUnlock()
 	return b.lastSnap
 }
 
@@ -363,8 +367,7 @@ func (b *RemoteBridge) Send(cmd model.Command) error {
 		if strings.TrimSpace(cmd.ID) != "" {
 			cmd.RequestID = strings.TrimSpace(cmd.ID)
 		} else {
-			seq := b.reqSeq.Add(1)
-			cmd.RequestID = fmt.Sprintf("%s-cmd-%d", cmd.ClientID, seq)
+			cmd.RequestID = "cmd-" + rand.Text()
 		}
 	}
 	if cmd.BranchRef == "" && strings.TrimSpace(b.opts.BranchRef) != "" {
@@ -403,7 +406,7 @@ func (b *RemoteBridge) Send(cmd model.Command) error {
 
 // Subscribe registers a local listener channel for events streamed from Core.
 func (b *RemoteBridge) Subscribe() (<-chan model.Event, func()) {
-	ch := make(chan model.Event, 64)
+	ch := make(chan model.Event, 65) // 64 live events plus a refresh signal
 	b.subMu.Lock()
 	if b.subsClosed {
 		b.subMu.Unlock()
@@ -526,8 +529,7 @@ func (b *RemoteBridge) InvokeAction(ctx context.Context, caller model.CallerIden
 		if strings.TrimSpace(req.ID) != "" {
 			req.RequestID = strings.TrimSpace(req.ID)
 		} else {
-			seq := b.reqSeq.Add(1)
-			req.RequestID = fmt.Sprintf("%s-act-%d", req.ClientID, seq)
+			req.RequestID = "act-" + rand.Text()
 		}
 	}
 	if req.Workspace == "" && strings.TrimSpace(b.opts.WorkspaceID) != "" {
@@ -637,27 +639,31 @@ func (b *RemoteBridge) fetchSnapshot(ctx context.Context) (model.StateSnapshot, 
 }
 
 func (b *RemoteBridge) streamLoop() {
-	for {
+	for b.ctx.Err() == nil {
+		_ = b.consumeStreamOnce()
 		if b.ctx.Err() != nil {
 			return
 		}
-		err := b.consumeStreamOnce()
-		if b.ctx.Err() != nil {
-			return
-		}
-		if err != nil {
-			b.setConnected(false)
-			// Try rediscovering a restarted Core in dataDir, then backoff briefly.
-			b.tryRediscoverEndpoint()
-		}
-		select {
-		case <-b.ctx.Done():
-			return
-		case <-time.After(b.opts.ReconnectInterval):
-		}
-		b.tryRediscoverEndpoint()
-		// Re-attach on reconnect so Core knows this client is reachable again.
-		if attachResp, aErr := b.attach(b.ctx); aErr == nil {
+		b.setConnected(false)
+		// Rediscover at most once per attempt. A stopped Core should not
+		// cause continuous file probing or repeated connections to a dead port.
+		delay := b.opts.ReconnectInterval
+		for {
+			select {
+			case <-b.ctx.Done():
+				return
+			case <-time.After(delay):
+			}
+			if delay < 2*time.Second {
+				delay = min(2*delay, 2*time.Second)
+			}
+			if !b.tryRediscoverEndpoint() {
+				continue
+			}
+			attachResp, err := b.attach(b.ctx)
+			if err != nil {
+				continue
+			}
 			b.mu.Lock()
 			if attachResp.InstanceID != "" && b.instanceID != "" && attachResp.InstanceID != b.instanceID {
 				b.viewTokens = make(map[string]string)
@@ -665,6 +671,7 @@ func (b *RemoteBridge) streamLoop() {
 			b.clientID = attachResp.ClientID
 			b.attachInfo = attachResp
 			b.mu.Unlock()
+			break
 		}
 	}
 }
@@ -770,7 +777,9 @@ func (b *RemoteBridge) handleIncomingEvent(ev model.Event) {
 			b.instanceID = newInst
 		}
 		if ev.Snapshot != nil {
-			b.lastSnap = *ev.Snapshot
+			if instanceChanged || ev.Snapshot.LastEventSeq >= b.lastSnap.LastEventSeq {
+				b.lastSnap = *ev.Snapshot
+			}
 			if instanceChanged || ev.Snapshot.LastEventSeq > b.lastEventSeq {
 				b.lastEventSeq = ev.Snapshot.LastEventSeq
 			}
@@ -820,7 +829,11 @@ func (b *RemoteBridge) setConnected(v bool) {
 	b.mu.Lock()
 	changed := b.connected != v
 	b.connected = v
+	sameInstance := b.attachInfo.InstanceID == b.instanceID
 	b.mu.Unlock()
+	if changed && v && sameInstance {
+		b.emitLocal(model.Event{Kind: eventCoreReconnected, Timestamp: time.Now().UTC()})
+	}
 	if changed && !v {
 		b.emitLocal(model.Event{
 			Kind:      model.EventError,
@@ -830,36 +843,35 @@ func (b *RemoteBridge) setConnected(v bool) {
 	}
 }
 
-func (b *RemoteBridge) tryRediscoverEndpoint() {
+func (b *RemoteBridge) tryRediscoverEndpoint() bool {
 	if strings.TrimSpace(b.opts.DataDir) == "" {
-		return
+		return true
 	}
 	info, ok, err := ProbeLocalCore(b.ctx, b.opts.DataDir)
 	if err != nil || !ok {
-		return
+		return false
 	}
 	b.mu.Lock()
+	defer b.mu.Unlock()
 	nextAddr := strings.TrimRight(strings.TrimSpace(info.Addr), "/")
+	// Reconnecting to the same process should retain an explicitly supplied
+	// owner credential. Never carry it over to a different Core.
+	if nextAddr == b.addr && info.InstanceID != "" && info.InstanceID == b.instanceID && b.opts.Token != "" && b.token == strings.TrimSpace(b.opts.Token) {
+		return true
+	}
 	nextTok := strings.TrimSpace(info.Token)
-	if (nextAddr != "" && nextAddr != b.addr) || (nextTok != "" && nextTok != b.token) {
+	if nextAddr != b.addr || nextTok != b.token {
 		b.viewTokens = make(map[string]string)
 	}
-	b.addr = nextAddr
-	b.token = nextTok
-	b.mu.Unlock()
+	b.addr, b.token = nextAddr, nextTok
+	return true
 }
 
 func (b *RemoteBridge) emitLocal(ev model.Event) {
-	b.subMu.RLock()
-	defer b.subMu.RUnlock()
-	if b.subsClosed {
-		return
-	}
+	b.subMu.Lock()
+	defer b.subMu.Unlock()
 	for _, ch := range b.subscribers {
-		select {
-		case ch <- ev:
-		default:
-		}
+		model.QueueLocalEvent(ch, ev)
 	}
 }
 

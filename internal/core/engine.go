@@ -659,7 +659,7 @@ func (e *Engine) IPCInfo() model.IPCInfo {
 
 // Subscribe registers a non-blocking buffered event listener for UI updates.
 func (e *Engine) Subscribe() (<-chan model.Event, func()) {
-	ch := make(chan model.Event, defaultSubscriberBuffer)
+	ch := make(chan model.Event, defaultSubscriberBuffer+1)
 
 	e.subMu.Lock()
 	if e.subsClosed {

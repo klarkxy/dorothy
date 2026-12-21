@@ -464,7 +464,11 @@ func (s *State) renderInlineBanners(c *ui.Context, colors palette, enqueue func(
 				Border(1, colors.Danger.Alpha(0.18)).
 				Children(func() {
 					ui.Scroll(c.Key("error-body")).Grow(1).MinWidth(0).MaxHeight(56).Children(func() {
-						ui.Text(c, s.errorBanner).FontSize(12.5).LineHeight(1.45).TextColor(colors.Danger).Selectable()
+						message := s.errorBanner
+						if strings.HasPrefix(message, "core_offline:") {
+							message = "与本地 Core 的连接已断开，正在重连。草稿保留在当前窗口。"
+						}
+						ui.Text(c, message).FontSize(12.5).LineHeight(1.45).TextColor(colors.Danger).Selectable()
 					})
 					if uiButton(c, "dismiss-error", "关闭", nil, btnGhost, colors, false).Clicked() {
 						s.errorBanner = ""

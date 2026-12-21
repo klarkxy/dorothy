@@ -98,11 +98,9 @@ func connectOrStartCore(ctx context.Context, dataDir, doroBinDir string, opts cl
 		if err != nil {
 			return nil, err
 		}
-		snap := rb.Snapshot()
-		cfg := snap.Config
-		if strings.TrimSpace(cfg.DataDir) == "" {
-			cfg.DataDir = dataDir
-		}
+		// Window startup needs only the resolved directory. NewRemoteBridge
+		// already hydrated Core state, so avoid another full history read.
+		cfg := model.AppConfig{DataDir: dataDir}
 		return &connectedCore{
 			bridge:    rb,
 			cfg:       cfg,
@@ -431,11 +429,27 @@ func runHeadless(ctx context.Context, bridge ui.CoreBridge, closeConn func() err
 		return nil
 	}
 
+	writeSnapshot := func() error {
+		snap, err := ui.FreshSnapshot(ctx, bridge)
+		if err != nil {
+			return fmt.Errorf("read Core snapshot: %w", err)
+		}
+		return writeEvent(model.Event{
+			Kind: model.EventSnapshot, Seq: snap.LastEventSeq,
+			InstanceID: snap.InstanceID, Timestamp: time.Now().UTC(), Snapshot: &snap,
+		})
+	}
 	writerDone := make(chan struct{})
 	go func() {
 		defer close(writerDone)
 		for ev := range evCh {
-			if err := writeEvent(ev); err != nil {
+			var err error
+			if ev.Kind == model.EventSnapshot && ev.Snapshot == nil {
+				err = writeSnapshot()
+			} else {
+				err = writeEvent(ev)
+			}
+			if err != nil {
 				fmt.Fprintf(stderr, "dorothy: write headless event: %v\n", err)
 				return
 			}
@@ -458,6 +472,15 @@ func runHeadless(ctx context.Context, bridge ui.CoreBridge, closeConn func() err
 					Timestamp: time.Now().UTC(),
 					Error:     fmt.Sprintf("invalid command JSON: %v", err),
 				})
+				continue
+			}
+			// A piped one-shot reader can reach EOF before SSE delivers a
+			// broadcast. Answer read requests directly and only to this caller.
+			if cmd.Kind == model.CmdRequestSnapshot {
+				if err := writeSnapshot(); err != nil {
+					stdinDone <- err
+					return
+				}
 				continue
 			}
 			if err := bridge.Send(cmd); err != nil {
