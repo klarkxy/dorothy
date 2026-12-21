@@ -48,29 +48,7 @@ func (e *Engine) runReviewAnalyses(ctx context.Context) {
 		if ctx.Err() != nil {
 			return
 		}
-		if j.Analysis == nil {
-			continue
-		}
-		if j.Status == model.ReflexJudgmentResolved && j.AnsweredBy == "model" && j.HistoryMsgID == "" {
-			e.publishReviewAnswer(j)
-			continue
-		}
-		if j.Status != model.ReflexJudgmentPendingModel || j.AttemptID != "" {
-			continue
-		}
-		if !e.analysisPermitted(j) {
-			// A policy or driver change or a fresh observation will wake us.
-			continue
-		}
-		lease, err := e.Concurrency().AcquireTurnSlot(ctx, TurnAcquireRequest{
-			SlotClass: TurnSlotBackground, SegmentID: "review:" + j.ID, RefID: j.ID,
-			EventSource: "pr.review", Harness: j.Analysis.Harness,
-		})
-		if err != nil {
-			e.reviewPending.Store(true)
-			continue
-		}
-		e.analyzeReview(ctx, j, lease)
+		_ = e.lifeLoop(ctx, j)
 	}
 }
 
@@ -208,7 +186,7 @@ func (e *Engine) analyzeReview(parent context.Context, j model.ReflexPendingJudg
 		return
 	}
 	reason = ReleaseReasonSuccess
-	e.publishReviewAnswer(saved)
+	_ = e.lifeLoop(ctx, saved)
 }
 
 // Replies are local, attributed and idempotent. They never get submitted as

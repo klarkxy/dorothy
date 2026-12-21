@@ -335,6 +335,14 @@ func (e *Engine) executeAuthorizedAction(
 	targetID string,
 	targetWS string,
 ) (model.ActionInvokeResponse, *ActionExecError) {
+	in := authorizedAction{caller: caller, spec: spec, request: req, target: targetID, workspace: targetWS}
+	if err := e.lifeLoop(ctx, &in); err != nil {
+		return in.response, mapContextOrActionError(err)
+	}
+	return in.response, nil
+}
+
+func (e *Engine) applyAction(ctx context.Context, caller model.CallerIdentity, spec model.ActionSpec, req model.ActionInvokeRequest, targetID, targetWS string) (model.ActionInvokeResponse, *ActionExecError) {
 	source := caller.SourceLabel()
 	isExternalCaller := caller.Kind != model.CallerSegmentAttempt
 

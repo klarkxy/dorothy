@@ -57,7 +57,9 @@ func TestReplyExpectationRechecksEvidence(t *testing.T) {
 	send(old)
 	send(model.Command{Text: "快到了"})
 	send(model.Command{Text: "到了", OwnerSpan: &model.OwnerSpan{}})
-	send(model.Command{Text: "到了", BranchRef: "branch/other"})
+	if err := e.Send(model.Command{Kind: model.CmdSendMessage, Text: "到了", BranchRef: "branch/other"}); err == nil {
+		t.Fatal("missing branch fell back to main")
+	}
 	send(model.Command{Text: "他回复了吗？\n到了", OwnerSpan: &model.OwnerSpan{End: len("他回复了吗？")}})
 	check(home, model.ReminderActive, 0)
 	id1 := send(model.Command{Text: "  到了  ", RequestID: "a"})

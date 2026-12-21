@@ -1965,6 +1965,9 @@ func (d *SegmentDocStore) AppendSegmentMessage(node model.SegmentNode, msg model
 	now := d.nowFunc().UTC().Truncate(time.Second)
 
 	normText := normalizeNewlines(msg.Text)
+	if !msg.OwnerSpan.ValidFor(normText) {
+		return model.HistoryMessage{}, ErrInvalidSourceMessage
+	}
 	escapedBody := escapeSegmentBodyHeaders(normText)
 	cleanAnchor := sanitizeCommentValue(msg.AnchorMasterMsgID)
 	cleanSourceSeg := sanitizeCommentValue(msg.SourceSegmentID)
@@ -1973,6 +1976,9 @@ func (d *SegmentDocStore) AppendSegmentMessage(node model.SegmentNode, msg model
 
 	var b strings.Builder
 	b.WriteString(fmt.Sprintf("## [msg:%s] %s %s\n", msgID, now.Format(time.RFC3339), msg.Speaker))
+	if msg.OwnerSpan != nil {
+		b.WriteString(fmt.Sprintf("<!-- owner_span:%d:%d -->\n", msg.OwnerSpan.Start, msg.OwnerSpan.End))
+	}
 	if cleanAnchor != "" {
 		b.WriteString(fmt.Sprintf("<!-- anchor_master_msg:%s -->\n", cleanAnchor))
 	}
@@ -2013,6 +2019,7 @@ func (d *SegmentDocStore) AppendSegmentMessage(node model.SegmentNode, msg model
 		ResultSummary:      cleanSum,
 		SegmentID:          segID,
 		Kind:               msg.Kind,
+		OwnerSpan:          msg.OwnerSpan,
 		AnchorMasterMsgID:  cleanAnchor,
 		SourceSegmentID:    cleanSourceSeg,
 		MergeFromSegmentID: cleanMergeFrom,
@@ -2404,6 +2411,14 @@ func parseSegmentMarkdown(content string) (model.SegmentNode, []model.HistoryMes
 		}
 
 		var anchor, srcSeg, mergeFrom, summary string
+		var span *model.OwnerSpan
+		if cursor < endIdx && strings.HasPrefix(lines[cursor], "<!-- owner_span:") {
+			var parsed model.OwnerSpan
+			if _, err := fmt.Sscanf(lines[cursor], "<!-- owner_span:%d:%d -->", &parsed.Start, &parsed.End); err == nil {
+				span = &parsed
+				cursor++
+			}
+		}
 		for cursor < endIdx {
 			line := lines[cursor]
 			if anchor == "" {
@@ -2443,7 +2458,7 @@ func parseSegmentMarkdown(content string) (model.SegmentNode, []model.HistoryMes
 			bodyLines = bodyLines[:len(bodyLines)-1]
 		}
 		for idx, bl := range bodyLines {
-			if strings.HasPrefix(bl, zeroWidthEscape+"## [msg:") || strings.HasPrefix(bl, zeroWidthEscape+"## [handoff:") {
+			if strings.HasPrefix(bl, zeroWidthEscape+"## [msg:") || strings.HasPrefix(bl, zeroWidthEscape+"## [handoff:") || strings.HasPrefix(bl, zeroWidthEscape+"<!--") {
 				bodyLines[idx] = strings.TrimPrefix(bl, zeroWidthEscape)
 			}
 		}
@@ -2455,6 +2470,7 @@ func parseSegmentMarkdown(content string) (model.SegmentNode, []model.HistoryMes
 			Text:               strings.Join(bodyLines, "\n"),
 			ResultSummary:      summary,
 			SegmentID:          node.SegmentID,
+			OwnerSpan:          span,
 			AnchorMasterMsgID:  anchor,
 			SourceSegmentID:    srcSeg,
 			MergeFromSegmentID: mergeFrom,
@@ -2479,7 +2495,7 @@ func parseSegMsgID(msgID string) (string, int, bool) {
 func escapeSegmentBodyHeaders(body string) string {
 	lines := strings.Split(body, "\n")
 	for i, line := range lines {
-		if strings.HasPrefix(line, "## [msg:") || strings.HasPrefix(line, "## [handoff:") {
+		if strings.HasPrefix(line, "## [msg:") || strings.HasPrefix(line, "## [handoff:") || strings.HasPrefix(line, "<!--") {
 			lines[i] = zeroWidthEscape + line
 		}
 	}

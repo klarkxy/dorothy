@@ -269,6 +269,7 @@ const (
 	QueueDreamTick     QueueItemKind = "dream_tick"
 	QueueRotateSegment QueueItemKind = "rotate_segment"
 	QueueSystemEvent   QueueItemKind = "system_event"
+	QueueLifeFact      QueueItemKind = "life_fact"
 )
 
 // TurnPhase tracks the fine-grained lifecycle of an active foreground turn (D163).
@@ -336,6 +337,8 @@ const (
 
 // QueueItem is a persisted work item processed sequentially by the main conversation loop.
 type QueueItem struct {
+	// Empty on pre-routing queues, which always targeted the main conversation.
+	BranchRef    string          `json:"branch_ref,omitempty"`
 	ID           string          `json:"id"`
 	Kind         QueueItemKind   `json:"kind"`
 	Status       QueueItemStatus `json:"status"`

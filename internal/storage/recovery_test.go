@@ -245,3 +245,49 @@ func TestClaimNextInferenceStrictFIFO(t *testing.T) {
 		t.Fatalf("expected older parked m1 claimed ahead of pending m2, got ok=%v item=%+v err=%v", ok, claimed, err)
 	}
 }
+
+func TestBranchDriverWaitPreservesOnlyItsOwnFIFO(t *testing.T) {
+	st, _ := openTestStore(t)
+	add := func(branch, id string) uint64 {
+		t.Helper()
+		item, _, err := st.EnqueueOwnerMessage(id, id, "seg-"+branch, 1, branch, "", "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		seq, err := ParseQueueSeq(item.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return seq
+	}
+	first := add("branch/a", "first")
+	if err := st.ParkQueueItem(first, "offline"); err != nil {
+		t.Fatal(err)
+	}
+	add("branch/a", "second")
+	add("branch/b", "other")
+	claim := func(want string) {
+		t.Helper()
+		item, ok, err := st.ClaimBranchTurn(func(item model.QueueItem) bool { return item.BranchRef != "" })
+		if err != nil || ok != (want != "") || item.RefID != want {
+			t.Fatalf("want %q, got %+v %v", want, item, err)
+		}
+		if ok {
+			seq, _ := ParseQueueSeq(item.ID)
+			if err := st.MarkQueueDone(seq); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	claim("other")
+	claim("")
+	if n, err := st.ResumeWaitingMatching(func(it model.QueueItem) bool { return it.BranchRef == "main" }); err != nil || n != 0 {
+		t.Fatalf("main resumed branch: %d %v", n, err)
+	}
+	claim("")
+	if n, err := st.ResumeWaitingQueueItems(); err != nil || n != 1 {
+		t.Fatalf("resume: %d %v", n, err)
+	}
+	claim("first")
+	claim("second")
+}

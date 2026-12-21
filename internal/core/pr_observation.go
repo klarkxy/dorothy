@@ -13,13 +13,7 @@ import (
 // A readback belongs to the one watch that paid for and authorized it. A
 // different rule watching the same PR may require different evidence.
 func (e *Engine) dispatchPRObservation(ctx context.Context, expected model.ReflexRule, ev model.ReflexEvent) (model.ReflexEventDispatchResult, *ActionExecError) {
-	e.reflexRuleSchedMu.Lock()
-	defer e.reflexRuleSchedMu.Unlock()
-	live, err := e.livePRRule(expected)
-	if err != nil {
-		return model.ReflexEventDispatchResult{}, err
-	}
-	return e.dispatchReflexRulesLocked(ctx, ev, []model.ReflexRule{live})
+	return e.observe(ctx, ev, &expected)
 }
 
 func (e *Engine) livePRRule(expected model.ReflexRule) (model.ReflexRule, *ActionExecError) {

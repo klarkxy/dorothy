@@ -1282,10 +1282,10 @@ func (e *Engine) ProcessPRTrackingEvent(
 	if authErr := e.requireReflexOwner(caller, "pr_tracking.event"); authErr != nil {
 		return model.PRTrackingEventOutcome{}, authErr
 	}
-	if ctx == nil {
-		ctx = context.Background()
-	}
+	return e.routePR(ctx, prInput{ruleID: ruleID, webhook: &ev})
+}
 
+func (e *Engine) onPRWebhook(ctx context.Context, ruleID string, ev model.PRTrackingEvent) (model.PRTrackingEventOutcome, *ActionExecError) {
 	unlock := e.acquireReflexRequestLock(prTrackingMetaKey(ruleID))
 	defer unlock()
 
@@ -1489,10 +1489,10 @@ func (e *Engine) PollPRTrackingRule(
 }
 
 func (e *Engine) pollPRWatch(ctx context.Context, ruleID string, scheduled bool) (model.PRTrackingEventOutcome, *ActionExecError) {
-	if ctx == nil {
-		ctx = context.Background()
-	}
+	return e.routePR(ctx, prInput{ruleID: ruleID, scheduled: scheduled})
+}
 
+func (e *Engine) onPRPoll(ctx context.Context, ruleID string, scheduled bool) (model.PRTrackingEventOutcome, *ActionExecError) {
 	unlock := e.acquireReflexRequestLock(prTrackingMetaKey(ruleID))
 	defer unlock()
 

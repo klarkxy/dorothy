@@ -84,28 +84,28 @@ var (
 )
 
 var (
-	bucketAgreements       = []byte("agreements")
-	bucketCognitions       = []byte("cognitions")
-	bucketReminders        = []byte("reminders")
-	bucketReminderTriggers = []byte("reminder_triggers")
-	bucketQueue            = []byte("queue")
-	bucketIntents          = []byte("intents")
-	bucketReflexRuns       = []byte("reflex_runs")
-	bucketReflexGrants     = []byte("reflex_grants")
-	bucketReflexCandidates = []byte("reflex_candidates")
-	bucketReflexRules      = []byte("reflex_rules")
-	bucketReflexRuleRuns   = []byte("reflex_rule_runs")
-	bucketReflexJudgments  = []byte("reflex_judgments")
-	bucketSegment          = []byte("segment")
-	bucketSegments         = []byte("segments")
-	bucketDream            = []byte("dream")
-	bucketMeta             = []byte("meta")
-	bucketWorkspaces       = []byte("workspaces")
-	bucketBranches         = []byte("branches")
-	bucketTasks            = []byte("tasks")
-	bucketTaskAttempts     = []byte("task_attempts")
-	bucketRequestLedger    = []byte("request_ledger")
-	bucketNotifications    = []byte("notifications")
+	bucketAgreements             = []byte("agreements")
+	bucketCognitions             = []byte("cognitions")
+	bucketReminders              = []byte("reminders")
+	bucketReminderTriggers       = []byte("reminder_triggers")
+	bucketQueue                  = []byte("queue")
+	bucketIntents                = []byte("intents")
+	bucketReflexRuns             = []byte("reflex_runs")
+	bucketReflexGrants           = []byte("reflex_grants")
+	bucketReflexCandidates       = []byte("reflex_candidates")
+	bucketReflexRules            = []byte("reflex_rules")
+	bucketReflexRuleRuns         = []byte("reflex_rule_runs")
+	bucketReflexJudgments        = []byte("reflex_judgments")
+	bucketSegment                = []byte("segment")
+	bucketSegments               = []byte("segments")
+	bucketDream                  = []byte("dream")
+	bucketMeta                   = []byte("meta")
+	bucketWorkspaces             = []byte("workspaces")
+	bucketBranches               = []byte("branches")
+	bucketTasks                  = []byte("tasks")
+	bucketTaskAttempts           = []byte("task_attempts")
+	bucketRequestLedger          = []byte("request_ledger")
+	bucketNotifications          = []byte("notifications")
 	bucketCapabilities           = []byte("capabilities")
 	bucketCapabilityWaits        = []byte("capability_waits")
 	bucketWaitTickets            = []byte("wait_tickets")
@@ -1184,10 +1184,10 @@ func (s *Store) RecordCommandDedup(cmdID, resultID string) error {
 // wakeup role, segment ID, and driver epoch metadata. For QueueMasterMessage with
 // a non-empty refID, duplicate enqueues return the existing item idempotently.
 func (s *Store) EnqueueWithMeta(kind model.QueueItemKind, payload any, refID string, role model.WakeupRole, segmentID string, epoch uint64) (model.QueueItem, error) {
-	return s.enqueueWithMeta(kind, payload, refID, role, segmentID, epoch, nil)
+	return s.enqueueWithMeta(kind, payload, refID, role, segmentID, epoch, "", nil)
 }
 
-func (s *Store) enqueueWithMeta(kind model.QueueItemKind, payload any, refID string, role model.WakeupRole, segmentID string, epoch uint64, accepted func(*bbolt.Tx) error) (model.QueueItem, error) {
+func (s *Store) enqueueWithMeta(kind model.QueueItemKind, payload any, refID string, role model.WakeupRole, segmentID string, epoch uint64, branch string, accepted func(*bbolt.Tx) error) (model.QueueItem, error) {
 	payloadStr, err := encodeQueuePayload(payload)
 	if err != nil {
 		return model.QueueItem{}, err
@@ -1231,6 +1231,7 @@ func (s *Store) enqueueWithMeta(kind model.QueueItemKind, payload any, refID str
 		key := queueKey(seq)
 		now := time.Now().UTC()
 		out = model.QueueItem{
+			BranchRef:    branch,
 			ID:           string(key),
 			Kind:         kind,
 			Status:       model.QueuePending,
@@ -1493,6 +1494,17 @@ func (s *Store) ClaimNext() (model.QueueItem, bool, error) {
 // ClaimNextMatching atomically claims the oldest QueuePending item matching
 // predicate (or any QueuePending item if match is nil).
 func (s *Store) ClaimNextMatching(match func(model.QueueItem) bool) (model.QueueItem, bool, error) {
+	return s.claimNextPending(match, false)
+}
+
+// ClaimBranchTurn leaves a branch parked until its earlier driver wait is
+// resolved. A different project's model may still be available.
+func (s *Store) ClaimBranchTurn(match func(model.QueueItem) bool) (model.QueueItem, bool, error) {
+	return s.claimNextPending(match, true)
+}
+
+func (s *Store) claimNextPending(match func(model.QueueItem) bool, branchFIFO bool) (model.QueueItem, bool, error) {
+	blocked := make(map[string]bool)
 	var out model.QueueItem
 	var claimed bool
 	err := s.db.Update(func(tx *bbolt.Tx) error {
@@ -1502,6 +1514,12 @@ func (s *Store) ClaimNextMatching(match func(model.QueueItem) bool) (model.Queue
 			var item model.QueueItem
 			if err := json.Unmarshal(v, &item); err != nil {
 				return fmt.Errorf("storage: unmarshal queue item %q: %w", string(k), err)
+			}
+			if branchFIFO && item.Status == model.QueueWaitingDriver && item.Kind == model.QueueMasterMessage {
+				blocked[item.BranchRef] = true
+			}
+			if branchFIFO && blocked[item.BranchRef] {
+				continue
 			}
 			if item.Status != model.QueuePending {
 				continue
@@ -1649,6 +1667,11 @@ func (s *Store) ParkQueueItem(seq uint64, reason string) error {
 // ResumeWaitingQueueItems transitions all QueueWaitingDriver items back to
 // QueuePending in FIFO order without ever resurrecting QueueCancelled items.
 func (s *Store) ResumeWaitingQueueItems() (int, error) {
+	return s.ResumeWaitingMatching(nil)
+}
+
+// A successful main driver probe says nothing about an isolated task's driver.
+func (s *Store) ResumeWaitingMatching(match func(model.QueueItem) bool) (int, error) {
 	var resumed int
 	err := s.db.Update(func(tx *bbolt.Tx) error {
 		b := tx.Bucket(bucketQueue)
@@ -1659,7 +1682,7 @@ func (s *Store) ResumeWaitingQueueItems() (int, error) {
 			if err := json.Unmarshal(v, &item); err != nil {
 				return fmt.Errorf("storage: unmarshal queue item %q: %w", string(k), err)
 			}
-			if item.Status != model.QueueWaitingDriver {
+			if item.Status != model.QueueWaitingDriver || (match != nil && !match(item)) {
 				continue
 			}
 			item.Status = model.QueuePending

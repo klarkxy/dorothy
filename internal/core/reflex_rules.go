@@ -1876,10 +1876,12 @@ func (e *Engine) DispatchReflexEvent(ctx context.Context, caller model.CallerIde
 		ctx = context.Background()
 	}
 
-	e.reflexRuleSchedMu.Lock()
-	defer e.reflexRuleSchedMu.Unlock()
-
-	return e.dispatchReflexEventLocked(ctx, event)
+	if strings.TrimSpace(event.Source) == lifeSource {
+		return model.ReflexEventDispatchResult{}, &ActionExecError{Status: http.StatusBadRequest, Code: "reserved_source", Message: "life events are produced by Core"}
+	}
+	// Only a scoped readback can supply an authorized analysis request.
+	event.VerifiedAnalysis = nil
+	return e.observe(ctx, event, nil)
 }
 
 type readyRuleMatch struct {
@@ -2630,6 +2632,9 @@ func targetObjectsAllow(allowed []string, target string) bool {
 }
 
 func eventMatchesRuleTrigger(rule model.ReflexRule, ev model.ReflexEvent) bool {
+	if ev.Source == lifeSource && (rule.Trigger.Kind != model.ReflexTriggerEvent || strings.TrimSpace(rule.Trigger.Source) != lifeSource) {
+		return false
+	}
 	wantType := strings.TrimSpace(rule.Trigger.EventType)
 	if wantType != "" && wantType != "*" {
 		if strings.HasSuffix(wantType, ".*") {

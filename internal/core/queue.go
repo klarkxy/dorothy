@@ -50,6 +50,7 @@ func (e *Engine) signalQueue() {
 }
 
 func (e *Engine) signalTurn() {
+	e.signalBranches()
 	select {
 	case e.wakeTurn <- struct{}{}:
 	default:
@@ -76,7 +77,7 @@ func (e *Engine) enqueueMasterMessage(msg model.HistoryMessage, text, cmdID, bra
 	if branch == "main" {
 		reply = msg.OwnerWords()
 	}
-	_, changed, err := e.store.EnqueueOwnerMessage(masterMessagePayload{MsgID: msg.ID, Text: text}, msg.ID, msg.SegmentID, e.driverEpoch.Load(), cmdID, reply)
+	_, changed, err := e.store.EnqueueOwnerMessage(masterMessagePayload{MsgID: msg.ID, Text: text}, msg.ID, msg.SegmentID, e.driverEpoch.Load(), branch, cmdID, reply)
 	return changed, err
 }
 
@@ -143,29 +144,25 @@ func (e *Engine) enqueueSwitchHarness(reason string, targetEpoch uint64) error {
 	return nil
 }
 
-func isControlQueueItem(item model.QueueItem) bool {
-	switch item.Kind {
-	case model.QueueSystemEvent:
-		return true
-	case model.QueueRotateSegment:
-		var p rotateSegmentPayload
-		if err := json.Unmarshal([]byte(item.Payload), &p); err == nil && !p.Force {
-			return true
-		}
-		return false
-	default:
-		return false
-	}
-}
+func isControlQueueItem(item model.QueueItem) bool { return queuedReflex(item) == runControl }
 
 func isInferenceQueueItem(item model.QueueItem) bool {
-	return !isControlQueueItem(item)
+	next := queuedReflex(item)
+	return next != runControl && next != runBranch && next != matchRules
 }
 
 // queueLoop is the fast, non-blocking event-acknowledgement loop for control
 // events (e.g. harness switches, lazy rotations) so they never stall behind
 // long-running ACP model turns (P2-04).
 func (e *Engine) queueLoop(ctx context.Context) {
+	e.drainEvents(ctx, isControlQueueItem, e.wakeQueue)
+}
+
+func (e *Engine) factWorkerLoop(ctx context.Context) {
+	e.drainEvents(ctx, func(it model.QueueItem) bool { return queuedReflex(it) == matchRules }, e.wakeFacts)
+}
+
+func (e *Engine) drainEvents(ctx context.Context, match func(model.QueueItem) bool, wake <-chan struct{}) {
 	for {
 		if ctx.Err() != nil {
 			return
@@ -175,9 +172,9 @@ func (e *Engine) queueLoop(ctx context.Context) {
 			if ctx.Err() != nil {
 				return
 			}
-			item, ok, err := e.store.ClaimNextMatching(isControlQueueItem)
+			item, ok, err := e.store.ClaimNextMatching(match)
 			if err != nil {
-				e.emitError(fmt.Sprintf("claim control queue item: %v", err))
+				e.emitError(fmt.Sprintf("claim life event: %v", err))
 				break
 			}
 			if !ok {
@@ -185,22 +182,20 @@ func (e *Engine) queueLoop(ctx context.Context) {
 			}
 
 			seq, seqErr := storage.ParseQueueSeq(item.ID)
-			procErr := e.processQueueItem(ctx, item)
+			procErr := e.lifeLoop(ctx, item)
 			e.finalizeQueueItem(ctx, seq, seqErr, procErr)
 		}
 
 		select {
 		case <-ctx.Done():
 			return
-		case <-e.wakeQueue:
+		case <-wake:
 		}
 	}
 }
 
-// turnWorkerLoop is the single serialized consumer for inference-bound queue
-// items (master turns, proactive reminders, dream ticks, forced rotations).
-// Keeping exactly one worker enforces serial model execution (no agent pool)
-// while keeping event acknowledgement completely decoupled.
+// Main conversation FIFO. Project branches, wait continuations and PR reviews
+// use their own leases and do not queue behind a long foreground prompt.
 func (e *Engine) turnWorkerLoop(ctx context.Context) {
 	for {
 		if ctx.Err() != nil {
@@ -236,10 +231,10 @@ func (e *Engine) turnWorkerLoop(ctx context.Context) {
 				// Never let background-only inference follow-ups or deferred dreams
 				// head-of-line block master foreground messages or busy-loop when
 				// the target main segment or background slots are busy (D146, V3-02).
-				if it.Kind == model.QueueReminderFired && !canRunBg {
+				if queuedReflex(it) == runFollowUp && !canRunBg {
 					return false
 				}
-				if it.Kind == model.QueueDreamTick && deferDream {
+				if queuedReflex(it) == runDreamPass && deferDream {
 					return false
 				}
 				return true
@@ -253,7 +248,7 @@ func (e *Engine) turnWorkerLoop(ctx context.Context) {
 			}
 
 			seq, seqErr := storage.ParseQueueSeq(item.ID)
-			if item.Kind == model.QueueMasterMessage {
+			if queuedReflex(item) == runMain {
 				// Run master turns so a D163 passive preemption demoting S1 -> background
 				// wakes turnWorkerLoop immediately to dispatch S2 on the reserved foreground slot,
 				// while normal non-preempted turns remain strictly FIFO (waiting on doneCh).
@@ -268,14 +263,14 @@ func (e *Engine) turnWorkerLoop(ctx context.Context) {
 				go func(it model.QueueItem, qSeq uint64, qSeqErr error) {
 					defer e.wg.Done()
 					defer close(doneCh)
-					procErr := e.processQueueItem(itemCtx, it)
+					procErr := e.lifeLoop(itemCtx, it)
 					if isWaitingDriverError(procErr) {
 						waitDriver.Store(true)
 						_, _ = e.store.ParkPendingMatching(isInferenceQueueItem, procErr.Error())
 					}
 					e.finalizeQueueItem(ctx, qSeq, qSeqErr, procErr)
 					if procErr == nil {
-						_, _ = e.store.ResumeWaitingQueueItems()
+						_, _ = e.store.ResumeWaitingMatching(isInferenceQueueItem)
 					}
 				}(item, seq, seqErr)
 
@@ -293,7 +288,7 @@ func (e *Engine) turnWorkerLoop(ctx context.Context) {
 				continue
 			}
 
-			procErr := e.processQueueItem(ctx, item)
+			procErr := e.lifeLoop(ctx, item)
 			if item.Kind == model.QueueReminderFired && (errors.Is(procErr, ErrModelAutonomousForbidden) || errors.Is(procErr, ErrModelPolicyBlocked)) {
 				e.finalizeQueueItem(ctx, seq, seqErr, procErr)
 				continue
@@ -319,7 +314,7 @@ func (e *Engine) turnWorkerLoop(ctx context.Context) {
 			if procErr == nil {
 				// A previously parked item succeeded: resume any remaining parked
 				// items so they drain in strict FIFO order.
-				_, _ = e.store.ResumeWaitingQueueItems()
+				_, _ = e.store.ResumeWaitingMatching(isInferenceQueueItem)
 			}
 		}
 
@@ -381,8 +376,9 @@ func (e *Engine) processQueueItem(ctx context.Context, item model.QueueItem) err
 		return errQueueItemCancelled
 	}
 
-	switch item.Kind {
-	case model.QueueMasterMessage:
+	next := queuedReflex(item)
+	switch next {
+	case runMain, runBranch:
 		var p masterMessagePayload
 		if err := json.Unmarshal([]byte(item.Payload), &p); err != nil {
 			// Fallback to raw text if payload was not JSON.
@@ -392,9 +388,12 @@ func (e *Engine) processQueueItem(ctx context.Context, item model.QueueItem) err
 		if p.MsgID == "" {
 			p.MsgID = item.RefID
 		}
+		if next == runBranch {
+			return e.deliverBranch(ctx, item, p.Text, seq)
+		}
 		return e.deliverTurn(ctx, "master", p.MsgID, p.Text, seq, item.Attempts)
 
-	case model.QueueReminderFired:
+	case runFollowUp:
 		var p reminderFiredPayload
 		if err := json.Unmarshal([]byte(item.Payload), &p); err != nil {
 			p.Text = item.Payload
@@ -407,7 +406,7 @@ func (e *Engine) processQueueItem(ctx context.Context, item model.QueueItem) err
 			if err != nil {
 				return err
 			}
-			if !found || rem.Status == model.ReminderPaused || rem.Status == model.ReminderCancelled {
+			if !found || !rem.NeedsInference || rem.Status == model.ReminderPaused || rem.Status == model.ReminderCancelled || rem.Status == model.ReminderSatisfied {
 				return errQueueItemCancelled
 			}
 		}
@@ -416,23 +415,26 @@ func (e *Engine) processQueueItem(ctx context.Context, item model.QueueItem) err
 			if err != nil {
 				return err
 			}
-			if found && tr.Status == model.ReminderTriggerSkipped {
+			if !found || tr.ReminderID != p.ReminderID || tr.Status == model.ReminderTriggerSkipped {
 				return errQueueItemCancelled
 			}
 		}
 		return e.deliverTurn(ctx, "reminder", "", p.Text, seq, item.Attempts)
 
-	case model.QueueDreamTick:
+	case runDreamPass:
 		defer e.dreamQueued.Store(false)
 		var p dreamTickPayload
 		_ = json.Unmarshal([]byte(item.Payload), &p)
-		_, err := e.TriggerDream(ctx, p.Force)
+		_, err := e.runDream(ctx, p.Force)
 		if err != nil {
 			e.emitError(fmt.Sprintf("dream pass failed: %v", err))
 		}
 		return err
 
-	case model.QueueRotateSegment:
+	case runHandoff, runControl:
+		if item.Kind == model.QueueSystemEvent {
+			return e.applySystemEvent(item)
+		}
 		var p rotateSegmentPayload
 		if err := json.Unmarshal([]byte(item.Payload), &p); err != nil {
 			p.Reason = strings.TrimSpace(item.Payload)
@@ -441,25 +443,28 @@ func (e *Engine) processQueueItem(ctx context.Context, item model.QueueItem) err
 		if p.Reason == "" {
 			p.Reason = "manual_rotate"
 		}
-		_, err := e.RotateNow(ctx, p.Reason, p.Force)
+		_, err := e.rotateNow(ctx, p.Reason, p.Force)
 		if err != nil {
 			e.emitError(fmt.Sprintf("segment rotate failed: %v", err))
 		}
 		return err
 
-	case model.QueueSystemEvent:
-		var p systemEventPayload
-		if err := json.Unmarshal([]byte(item.Payload), &p); err != nil {
-			return fmt.Errorf("core: decode system queue payload: %w", err)
-		}
-		switch p.Action {
-		case systemActionSwitchHarness:
-			return e.handleSwitchHarness(p.Reason, item.AttemptEpoch)
-		default:
-			return nil
-		}
-
+	case matchRules:
+		return e.matchLifeFact(ctx, item)
 	default:
 		return fmt.Errorf("core: unknown queue item kind %q", item.Kind)
+	}
+}
+
+func (e *Engine) applySystemEvent(item model.QueueItem) error {
+	var p systemEventPayload
+	if err := json.Unmarshal([]byte(item.Payload), &p); err != nil {
+		return fmt.Errorf("core: decode system queue payload: %w", err)
+	}
+	switch p.Action {
+	case systemActionSwitchHarness:
+		return e.handleSwitchHarness(p.Reason, item.AttemptEpoch)
+	default:
+		return nil
 	}
 }

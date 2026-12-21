@@ -290,11 +290,9 @@ func (e *Engine) deliverTurn(ctx context.Context, triggerKind, msgID, text strin
 		if e.acpClient != nil && e.acpClient.Alive() && seg.ACPSessionID != "" && seg.TurnCount > 0 {
 			oldHarness := firstNonEmptyHarness(seg.ActualHarness, seg.Harness, cfg.Harness.Kind)
 			oldModel := firstNonEmptyString(seg.ActualModel, seg.Model)
-			if e.CanUseModelForHandoff(string(oldHarness), oldModel) {
-				if fresh, hErr := e.generateHandoffLocked(ctx, seg.ACPSessionID); hErr == nil && strings.TrimSpace(fresh) != "" {
-					handoff = strings.TrimSpace(fresh)
-					handoffSource = "model-cached"
-				}
+			if fresh := e.warmHandoff(ctx, e.acpClient, seg.ACPSessionID, oldHarness, oldModel); fresh != "" {
+				handoff = fresh
+				handoffSource = "model-cached"
 			} else {
 				// P2-08/D160 (V2-59): Old model revoked or unavailable — skip model-cached
 				// summary completely (zero new requests) and fall back to core-checkpoint!
@@ -1087,6 +1085,9 @@ func (e *Engine) deliverTurn(ctx context.Context, triggerKind, msgID, text strin
 	}
 	e.setLastError("")
 	e.emitStatusChanged()
+	if dotMsg.ID != "" {
+		e.recordLifeFact("agent.completed", dotMsg.ID, "", "main", mySegID)
+	}
 	return nil
 }
 
@@ -1097,6 +1098,12 @@ func (e *Engine) deliverTurn(ctx context.Context, triggerKind, msgID, text strin
 // NeedsRotation=true so the next turn opens a brand-new ACP session with a
 // full 3-tense wakeup prompt.
 func (e *Engine) RotateNow(ctx context.Context, reason string, force bool) (model.SegmentState, error) {
+	in := rotationInput{reason: reason, force: force}
+	err := e.lifeLoop(ctx, &in)
+	return in.state, err
+}
+
+func (e *Engine) rotateNow(ctx context.Context, reason string, force bool) (model.SegmentState, error) {
 	if err := e.ensureRunning(); err != nil {
 		return model.SegmentState{}, err
 	}
@@ -1132,11 +1139,8 @@ func (e *Engine) RotateNow(ctx context.Context, reason string, force bool) (mode
 	if e.acpClient != nil && e.acpClient.Alive() && seg.ACPSessionID != "" && seg.TurnCount > 0 {
 		oldHarness := firstNonEmptyHarness(seg.ActualHarness, seg.Harness, cfg.Harness.Kind)
 		oldModel := firstNonEmptyString(seg.ActualModel, seg.Model)
-		if e.CanUseModelForHandoff(string(oldHarness), oldModel) {
-			if h, hErr := e.generateHandoffLocked(ctx, seg.ACPSessionID); hErr == nil && strings.TrimSpace(h) != "" {
-				freshHandoff = strings.TrimSpace(h)
-			}
-		} else {
+		freshHandoff = e.warmHandoff(ctx, e.acpClient, seg.ACPSessionID, oldHarness, oldModel)
+		if freshHandoff == "" {
 			// P2-08 (D160, V2-59): Skip model summary on revoked/exhausted model; write core-checkpoint!
 			freshHandoff = BuildCoreCheckpointSummary(seg, nil, reason)
 		}
@@ -1200,26 +1204,6 @@ func (e *Engine) handleSwitchHarness(reason string, targetEpoch uint64) error {
 	})
 	e.emitStatusChanged()
 	return err
-}
-
-func (e *Engine) generateHandoffLocked(ctx context.Context, sessionID string) (string, error) {
-	if e.acpClient == nil || !e.acpClient.Alive() || strings.TrimSpace(sessionID) == "" {
-		return "", errors.New("core: no active session for handoff")
-	}
-
-	hCtx, cancel := context.WithTimeout(ctx, handoffTimeout)
-	defer cancel()
-
-	var buf strings.Builder
-	_, err := e.acpClient.Prompt(hCtx, sessionID, persona.BuildHandoffPrompt(), func(ev model.TurnEvent) {
-		if ev.Type == model.TurnEventTextDelta {
-			buf.WriteString(ev.Text)
-		}
-	})
-	if err != nil {
-		return "", err
-	}
-	return strings.TrimSpace(buf.String()), nil
 }
 
 func (e *Engine) startACPClientLocked(ctx context.Context, cfg model.AppConfig, segmentID string, epoch uint64) (acpclient.SessionRunner, error) {

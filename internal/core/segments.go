@@ -261,6 +261,12 @@ func (e *Engine) SegmentACPSessionID(segmentID string) string {
 // task/*, or dream) through the unified Segment DAG lifecycle with its own isolated ACP
 // session ID, attempt credential, and per-segment Markdown log (D159, V2-60).
 func (e *Engine) ExecuteSegmentTurn(ctx context.Context, segmentID, prompt string) (model.HistoryMessage, error) {
+	in := segmentInput{segment: segmentID, prompt: prompt}
+	err := e.lifeLoop(ctx, &in)
+	return in.reply, err
+}
+
+func (e *Engine) runSegmentTurn(ctx context.Context, segmentID, prompt, ownerMsgID string) (model.HistoryMessage, error) {
 	if err := e.ensureRunning(); err != nil {
 		return model.HistoryMessage{}, err
 	}
@@ -660,6 +666,18 @@ func (e *Engine) ExecuteSegmentTurn(ctx context.Context, segmentID, prompt strin
 		}
 	}
 
+	if err := turnCtx.Err(); err != nil {
+		return model.HistoryMessage{}, err
+	}
+	if ownerMsgID != "" {
+		latest, err := e.ownerTarget(model.Command{BranchRef: br.Ref, TaskID: node.TaskID, WorkspaceID: node.WorkspaceID})
+		if err != nil {
+			return model.HistoryMessage{}, err
+		}
+		if latest.HeadSegmentID != node.SegmentID {
+			return model.HistoryMessage{}, fmt.Errorf("core: branch %q no longer available", br.Ref)
+		}
+	}
 	_, promptErr := client.Prompt(turnCtx, sessID, effectivePrompt, func(ev model.TurnEvent) {
 		evCopy := ev
 		nowUTC := e.now().UTC()
@@ -743,6 +761,10 @@ func (e *Engine) ExecuteSegmentTurn(ctx context.Context, segmentID, prompt strin
 	}
 	e.RecordHarnessAvailability(string(harnessCfg.Kind), model.AvailabilityAvailable, "")
 
+	if ownerMsgID != "" && turnCtx.Err() != nil {
+		return model.HistoryMessage{}, turnCtx.Err()
+	}
+
 	// Consume one-shot manual model grant after its single turn completes (V2-58).
 	if node.ModelAuthGrant != nil && node.ModelAuthGrant.OneShot && !node.ModelAuthGrant.Revoked {
 		if updatedGrantNode, gErr := e.store.UpdateSegmentModelStateAtomic(node.SegmentID, storage.SegmentModelStatePatch{
@@ -778,10 +800,11 @@ func (e *Engine) ExecuteSegmentTurn(ctx context.Context, segmentID, prompt strin
 		}
 	}
 	msg, err := e.segDocs.AppendSegmentMessage(latestNode, model.HistoryMessage{
-		Speaker:       model.SpeakerDot,
-		Text:          replyText,
-		SegmentID:     latestNode.SegmentID,
-		ResultSummary: resSummary,
+		Speaker:           model.SpeakerDot,
+		AnchorMasterMsgID: ownerMsgID,
+		Text:              replyText,
+		SegmentID:         latestNode.SegmentID,
+		ResultSummary:     resSummary,
 	})
 	if err != nil {
 		return model.HistoryMessage{}, err
@@ -824,6 +847,7 @@ func (e *Engine) ExecuteSegmentTurn(ctx context.Context, segmentID, prompt strin
 		e.Concurrency().RecordForegroundFirstResponse(e.now().Sub(turnStartTime))
 	}
 	leaseReleaseReason = ReleaseReasonSuccess
+	e.recordLifeFact("agent.completed", msg.ID, latestNode.WorkspaceID, br.Ref, latestNode.SegmentID)
 	return msg, nil
 }
 
@@ -831,6 +855,12 @@ func (e *Engine) ExecuteSegmentTurn(ctx context.Context, segmentID, prompt strin
 // main-reachable, sealed, and not-yet-dreamed segments, isolating concurrent active
 // segments and unmerged/abandoned task forks. Dream cursor advances ONLY on success (V2-60).
 func (e *Engine) RunDreamOnSealedSegments(ctx context.Context) (model.DreamTriggerResponse, model.SegmentNode, error) {
+	in := dreamInput{sealed: true}
+	err := e.lifeLoop(ctx, &in)
+	return in.result, in.node, err
+}
+
+func (e *Engine) runSealedDream(ctx context.Context) (model.DreamTriggerResponse, model.SegmentNode, error) {
 	if e.standalone {
 		return model.DreamTriggerResponse{}, model.SegmentNode{}, ErrStandaloneInference
 	}

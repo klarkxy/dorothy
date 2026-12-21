@@ -122,11 +122,16 @@ func (e *Engine) registerLocalRoutes(mux *http.ServeMux, ownerToken string) {
 	}))
 	mux.HandleFunc("POST /v1/local/messages", owner(func(w http.ResponseWriter, r *http.Request) {
 		var req struct {
-			Text        string `json:"text"`
-			ClientID    string `json:"client_id,omitempty"`
-			RequestID   string `json:"request_id,omitempty"`
-			BranchRef   string `json:"branch_ref,omitempty"`
-			WorkspaceID string `json:"workspace_id,omitempty"`
+			// Addressed is an authenticated, asynchronously delivered owner request.
+			// It can narrow scheduling privileges but cannot grant owner identity.
+			Addressed   bool             `json:"addressed,omitempty"`
+			TaskID      string           `json:"task_id,omitempty"`
+			OwnerSpan   *model.OwnerSpan `json:"owner_span,omitempty"`
+			Text        string           `json:"text"`
+			ClientID    string           `json:"client_id,omitempty"`
+			RequestID   string           `json:"request_id,omitempty"`
+			BranchRef   string           `json:"branch_ref,omitempty"`
+			WorkspaceID string           `json:"workspace_id,omitempty"`
 		}
 		if err := decodeIPCJSON(r, &req); err != nil {
 			writeIPCError(w, http.StatusBadRequest, "invalid_body", err.Error())
@@ -146,7 +151,8 @@ func (e *Engine) registerLocalRoutes(mux *http.ServeMux, ownerToken string) {
 			req.WorkspaceID = strings.TrimSpace(r.Header.Get("X-Doro-Workspace"))
 		}
 		if err := e.Send(model.Command{
-			Kind:        model.CmdSendMessage,
+			Kind:   model.CmdSendMessage,
+			TaskID: req.TaskID, Addressed: req.Addressed, OwnerSpan: req.OwnerSpan,
 			Text:        req.Text,
 			ClientID:    req.ClientID,
 			RequestID:   req.RequestID,

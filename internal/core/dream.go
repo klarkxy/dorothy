@@ -24,6 +24,12 @@ const (
 // TriggerDream executes an isolated background cognition reflection pass (D37).
 // When force is false, normal interval/idle/cooldown gates apply.
 func (e *Engine) TriggerDream(ctx context.Context, force bool) (model.DreamTriggerResponse, error) {
+	in := dreamInput{force: force}
+	err := e.lifeLoop(ctx, &in)
+	return in.result, err
+}
+
+func (e *Engine) runDream(ctx context.Context, force bool) (model.DreamTriggerResponse, error) {
 	if e.standalone {
 		return model.DreamTriggerResponse{}, ErrStandaloneInference
 	}

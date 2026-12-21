@@ -55,6 +55,10 @@ const (
 
 // Command is a serializable message sent from the thin UI layer into Dorothy Core.
 type Command struct {
+	// Addressed is an authenticated, asynchronously delivered owner request.
+	// It can narrow scheduling privileges but cannot grant owner identity.
+	Addressed       bool                 `json:"addressed,omitempty"`
+	TaskID          string               `json:"task_id,omitempty"`
 	UnlessReply     string               `json:"unless_reply,omitempty"`
 	OwnerSpan       *OwnerSpan           `json:"owner_span,omitempty"`
 	ID              string               `json:"id,omitempty"`

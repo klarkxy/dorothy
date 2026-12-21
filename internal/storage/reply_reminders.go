@@ -15,9 +15,9 @@ var ErrReminderSettled = errors.New("reminder already satisfied by an owner repl
 // The message, acknowledgement key and any waiting reminders it settles
 // become actionable in one transaction. A retry returning an existing queue
 // item cannot satisfy a reminder that was only created after the original.
-func (s *Store) EnqueueOwnerMessage(payload any, msgID, segmentID string, epoch uint64, cmdID, reply string) (model.QueueItem, []model.Reminder, error) {
+func (s *Store) EnqueueOwnerMessage(payload any, msgID, segmentID string, epoch uint64, branch, cmdID, reply string) (model.QueueItem, []model.Reminder, error) {
 	var changed []model.Reminder
-	item, err := s.enqueueWithMeta(model.QueueMasterMessage, payload, msgID, model.WakeupRoleMaster, segmentID, epoch, func(tx *bbolt.Tx) error {
+	item, err := s.enqueueWithMeta(model.QueueMasterMessage, payload, msgID, model.WakeupRoleMaster, segmentID, epoch, branch, func(tx *bbolt.Tx) error {
 		if cmdID != "" {
 			if err := tx.Bucket(bucketMeta).Put([]byte("dedup:cmd:"+cmdID), []byte(msgID)); err != nil {
 				return err

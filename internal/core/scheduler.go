@@ -31,22 +31,7 @@ func (e *Engine) schedulerLoop(ctx context.Context) {
 }
 
 func (e *Engine) runSchedulerTick(ctx context.Context) {
-	if ctx.Err() != nil {
-		return
-	}
-	now := e.now()
-	e.checkDueReminders(ctx, now)
-	e.checkDueReflexRules(ctx, now)
-	e.checkDueWaitTickets(ctx, now)
-	e.checkPRWatches(ctx, now)
-	if e.caps != nil {
-		e.caps.ProcessDueWaitPolls(ctx, now)
-	}
-	if !e.standalone {
-		e.checkReviewAnalyses(ctx)
-		e.reapIdleAgent(now)
-		e.checkPeriodicDream(now)
-	}
+	_ = e.lifeLoop(ctx, clockInput{at: e.now()})
 }
 
 func (e *Engine) checkDueReminders(ctx context.Context, now time.Time) {
@@ -215,33 +200,15 @@ func (e *Engine) finalizeReminderTriggerLocked(ctx context.Context, tr model.Rem
 	// an async follow-up item BEFORE external notifier convergence so an external
 	// delivery failure never drops the local follow-up.
 	followUpQueueID := strings.TrimSpace(tr.FollowUpQueueID)
-	if curRem.NeedsInference && !e.standalone {
-		qItem, newlyEnqueued, qErr := e.store.EnqueueReminderFollowUpIdempotent(
-			tr.ReminderID,
-			tr.ID,
-			reminderFiredPayload{
-				ReminderID:  tr.ReminderID,
-				TriggerID:   tr.ID,
-				ScheduledAt: tr.ScheduledAt.UTC(),
-				Text:        tr.ReminderText,
-			},
-			e.currentSegmentID(),
-			e.driverEpoch.Load(),
-		)
-		if qErr != nil {
-			if errors.Is(qErr, storage.ErrReminderTriggerSkipped) {
-				return
-			}
-			// Leave trigger unconfirmed so a transient queue error never silently drops follow-up.
-			e.emitError(fmt.Sprintf("enqueue reminder follow-up %s: %v", tr.ID, qErr))
-			return
+	due := reminderDue{reminder: curRem, trigger: tr, queueID: followUpQueueID}
+	if err := e.lifeLoop(ctx, &due); err != nil {
+		if !errors.Is(err, storage.ErrReminderTriggerSkipped) {
+			e.emitError(fmt.Sprintf("enqueue reminder follow-up %s: %v", tr.ID, err))
 		}
-		followUpQueueID = qItem.ID
-		trSnapshot.FollowUpQueueID = followUpQueueID
-		if newlyEnqueued {
-			e.signalTurn()
-		}
+		return
 	}
+	followUpQueueID = due.queueID
+	trSnapshot.FollowUpQueueID = followUpQueueID
 
 	markUnverified := func(intentKey, detail string, emitNotif bool) {
 		unverified, uErr := e.store.MarkReminderTriggerUnverified(
@@ -371,6 +338,7 @@ func (e *Engine) finalizeReminderTriggerLocked(ctx context.Context, tr model.Rem
 		}
 	}
 
+	e.recordLifeFact("reminder.fired", tr.ID, "", "main", tr.ReminderID)
 	e.emitReminderChangedWithTrigger(&remCopy, &confirmed)
 	e.emitStatusChanged()
 }
