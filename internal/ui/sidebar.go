@@ -2905,7 +2905,7 @@ func (s *State) renderAppsDrawerPopover(c *ui.Context, colors palette, sb Sideba
 	dark := colors.Dark
 	catalog := s.sidebar.Catalog()
 
-	ui.Box(c.Key("apps-drawer-scrim")).
+	scrim := ui.Box(c.Key("apps-drawer-scrim")).
 		Absolute().
 		Top(TopBarHeight).
 		Right(0).
@@ -2915,6 +2915,10 @@ func (s *State) renderAppsDrawerPopover(c *ui.Context, colors palette, sb Sideba
 		OnClick(func() {
 			s.sidebar.SetDrawerOpen(false)
 		})
+	if scrim.OverlayShortcut(0, ui.KeyEscape) {
+		s.sidebar.SetDrawerOpen(false)
+		return
+	}
 
 	ui.Column(c.Key("apps-drawer-card")).
 		Absolute().

@@ -912,4 +912,55 @@ func TestWorkbenchTopbarNoOverlapAt920And760AndDorothyAppProtocolRegistered(t *t
 		"系统 App · 本地可信", "刷新", "固定", "关闭当前视图",
 		"最小化", "最大化或还原", "收起到托盘",
 	}, NarrowBreakpoint, TopBarHeight)
+
+	// 4. Narrow layout (<760px, e.g. 700px): one-click restore from chat to Settings,
+	//    then switch to Memory without closing Settings or resizing the window.
+	ttNarrow := ui.NewTester(st.Render, 700, CompactHeight)
+	ttNarrow.Frame()
+	assertNoPairwiseOverlap(t, ttNarrow, []string{
+		"返回对话", "切换应用", "设置",
+		"系统 App · 本地可信", "刷新", "固定", "关闭当前视图",
+		"最小化", "收起到托盘",
+	}, 700, TopBarHeight)
+
+	if err := ttNarrow.Click("返回对话"); err != nil {
+		t.Fatalf("narrow click 返回对话: %v", err)
+	}
+	ttNarrow.Frame()
+	if st.Sidebar().Snapshot().NarrowShowingSide {
+		t.Fatal("expected narrow chat view after clicking 返回对话")
+	}
+
+	// One-click restore back to Settings from compact chat header.
+	if err := ttNarrow.Click("工作台"); err != nil {
+		t.Fatalf("narrow click 工作台 to restore settings: %v", err)
+	}
+	ttNarrow.Frame()
+	if sbSnap := st.Sidebar().Snapshot(); !sbSnap.NarrowShowingSide || sbSnap.ActiveAppID != SystemAppSettingsID {
+		t.Fatalf("expected one-click restore to Settings, got showing=%v active=%q", sbSnap.NarrowShowingSide, sbSnap.ActiveAppID)
+	}
+
+	// Switch directly to Memory via narrow header app switcher without closing Settings.
+	if err := ttNarrow.Click("切换应用"); err != nil {
+		t.Fatalf("narrow click 切换应用: %v", err)
+	}
+	ttNarrow.Frame()
+	if err := ttNarrow.Click("记忆"); err != nil {
+		t.Fatalf("narrow switch to 记忆: %v", err)
+	}
+	ttNarrow.Frame()
+	sbSnap := st.Sidebar().Snapshot()
+	if !sbSnap.NarrowShowingSide || sbSnap.ActiveAppID != SystemAppMemoryID {
+		t.Fatalf("expected active app switched to Memory in narrow mode, got showing=%v active=%q", sbSnap.NarrowShowingSide, sbSnap.ActiveAppID)
+	}
+	settingsStillOpen := false
+	for _, tab := range sbSnap.OpenTabs {
+		if tab.AppID == SystemAppSettingsID {
+			settingsStillOpen = true
+			break
+		}
+	}
+	if !settingsStillOpen {
+		t.Fatalf("expected Settings to remain open while switching to Memory in narrow mode; openTabs=%+v", sbSnap.OpenTabs)
+	}
 }

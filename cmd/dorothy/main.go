@@ -572,7 +572,11 @@ func executeSmokeTray(bridge ui.CoreBridge, dataDir, outDir string, win *mygo.Wi
 		if evalErr != nil {
 			return recordSmokeFailure(outDir, summary, fmt.Errorf("eval settings webview: %w", evalErr))
 		}
-		fmt.Fprintf(stdout, "settings_webview status=%s url=%s eval=%v\n", cur.Status, cur.CurrentURL, res)
+		gotEval := strings.TrimSpace(fmt.Sprint(res))
+		if gotEval != "system-settings:true" {
+			return recordSmokeFailure(outDir, summary, fmt.Errorf("unexpected settings webview eval result: got %q want %q", gotEval, "system-settings:true"))
+		}
+		fmt.Fprintf(stdout, "settings_webview status=%s url=%s eval=%s\n", cur.Status, cur.CurrentURL, gotEval)
 		st.Sidebar().CloseAll()
 		win.Invalidate()
 	}

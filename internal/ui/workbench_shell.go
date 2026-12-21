@@ -385,7 +385,7 @@ func (s *State) renderWorkbenchActiveAppPane(
 	}
 	leftFixed := float32(0)
 	if narrow {
-		leftFixed += 96
+		leftFixed += 132 // "返回对话" + "切换应用" + gap
 	}
 	if focusCollapsed {
 		if compactReopenPill {
@@ -406,7 +406,7 @@ func (s *State) renderWorkbenchActiveAppPane(
 	container := ui.Column(c.Key("side-app-container")).
 		Fill().
 		Background(colors.Canvas)
-	if narrow && container.OverlayShortcut(0, ui.KeyEscape) {
+	if narrow && !sb.DrawerOpen && container.OverlayShortcut(0, ui.KeyEscape) {
 		s.restoreChatScrollPending = true
 		s.restoreComposerFocus = true
 		if s.sidebar != nil {
@@ -435,6 +435,11 @@ func (s *State) renderWorkbenchActiveAppPane(
 						if s.sidebar != nil {
 							s.sidebar.BackToChat()
 						}
+					}
+					if uiIconButton(c, "narrow-app-switcher", "切换应用", iconFolder, iconBtnWindow, colors, sb.DrawerOpen).
+						Tooltip("打开应用目录切换其他视图").
+						Clicked() && s.sidebar != nil {
+						s.sidebar.SetDrawerOpen(!sb.DrawerOpen)
 					}
 				}
 
