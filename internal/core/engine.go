@@ -746,6 +746,9 @@ func (e *Engine) Send(cmd model.Command) error {
 	if reqID == "" {
 		reqID = strings.TrimSpace(cmd.ID)
 	}
+	if cmd.Kind == model.CmdSendMessage && cmd.RequestID != "" && cmd.ClientID == "" {
+		cmd.ClientID = "embedded"
+	}
 	if strings.TrimSpace(cmd.ClientID) != "" && reqID != "" && cmd.Kind != model.CmdRequestSnapshot {
 		rawCmd, _ := json.Marshal(cmd)
 		_, _, _, execErr := e.executeIdempotent(
@@ -783,6 +786,10 @@ func (e *Engine) sendDirect(cmd model.Command) error {
 func (e *Engine) sendDirectWithCaller(caller model.CallerIdentity, cmd model.Command) error {
 	switch cmd.Kind {
 	case model.CmdSendMessage:
+		cmd.Text = model.NormalizeMessageLines(cmd.Text)
+		if !cmd.OwnerSpan.ValidFor(cmd.Text) {
+			return errors.New("core: invalid owner text range")
+		}
 		text := strings.TrimSpace(cmd.Text)
 		if text == "" {
 			return errors.New("core: message text must not be empty")
@@ -813,12 +820,13 @@ func (e *Engine) sendDirectWithCaller(caller model.CallerIdentity, cmd model.Com
 				segID = newFGID
 			}
 		}
-		msg, err := e.history.Append(model.SpeakerMaster, cmd.Text, segID, "")
+		msg, err := e.history.AppendMessage(model.HistoryMessage{Speaker: model.SpeakerMaster, Text: cmd.Text, SegmentID: segID, OwnerSpan: cmd.OwnerSpan})
 		if err != nil {
 			return fmt.Errorf("core: append master message: %w", err)
 		}
-		if cmdID != "" {
-			_ = e.store.RecordCommandDedup(cmdID, msg.ID)
+		changed, err := e.enqueueMasterMessage(msg, persona.MessageForReasoning(msg), cmdID, branchRef)
+		if err != nil {
+			return fmt.Errorf("core: enqueue master message: %w", err)
 		}
 		if ws := strings.TrimSpace(cmd.WorkspaceID); ws != "" {
 			e.TagMessageWorkspace(msg.ID, ws)
@@ -831,9 +839,10 @@ func (e *Engine) sendDirectWithCaller(caller model.CallerIdentity, cmd model.Com
 			WorkspaceID: strings.TrimSpace(cmd.WorkspaceID),
 			Message:     &msg,
 		})
-		if err := e.enqueueMasterMessage(msg.ID, msg.Text); err != nil {
-			return fmt.Errorf("core: enqueue master message: %w", err)
+		for _, rem := range changed {
+			e.emitReminderChanged(&rem)
 		}
+		e.signalTurn()
 		e.emitStatusChanged()
 		return nil
 
@@ -991,6 +1000,7 @@ func (e *Engine) sendDirectWithCaller(caller model.CallerIdentity, cmd model.Com
 			Timezone:       tzName,
 			MissedPolicy:   policy,
 			NeedsInference: cmd.NeedsInference,
+			UnlessReply:    cmd.UnlessReply,
 		})
 		if err != nil {
 			return err
@@ -1448,9 +1458,12 @@ func (e *Engine) WithdrawPendingMessage(msgID string) error {
 	if msgID == "" {
 		return errors.New("core: target_id (msg_id) is required")
 	}
-	cancelled, err := e.store.CancelQueueItemByRef(msgID, "withdrawn_by_master")
+	cancelled, changed, err := e.store.WithdrawOwnerMessage(msgID)
 	if err != nil {
 		return err
+	}
+	for _, r := range changed {
+		e.emitReminderChanged(&r)
 	}
 	concCancelled := 0
 	if e.concurrency != nil {

@@ -52,6 +52,7 @@ type PlanEntry struct {
 
 // HistoryMessage is a single append-only entry recorded in daily or per-segment history markdown.
 type HistoryMessage struct {
+	OwnerSpan          *OwnerSpan  `json:"owner_span,omitempty"`
 	ID                 string      `json:"id"`
 	Timestamp          time.Time   `json:"timestamp"`
 	Speaker            Speaker     `json:"speaker"`
@@ -146,6 +147,7 @@ const (
 	ReminderActive    ReminderStatus = "active"
 	ReminderPaused    ReminderStatus = "paused"
 	ReminderFired     ReminderStatus = "fired"
+	ReminderSatisfied ReminderStatus = "satisfied"
 	ReminderCancelled ReminderStatus = "cancelled"
 )
 
@@ -159,6 +161,8 @@ func (s ReminderStatus) NaturalZH() string {
 		return "已暂停"
 	case ReminderFired:
 		return "已触发"
+	case ReminderSatisfied:
+		return "已收到回复"
 	case ReminderCancelled:
 		return "已取消"
 	default:
@@ -199,6 +203,8 @@ func NormalizeReminderMissedPolicy(p ReminderMissedPolicy) (ReminderMissedPolicy
 
 // Reminder represents a one-shot or recurring scheduled reminder owned by Dorothy Core (D20, D37, P2-05).
 type Reminder struct {
+	UnlessReply    string               `json:"unless_reply,omitempty"`
+	ReplyIDs       []string             `json:"reply_ids,omitempty"`
 	ID             string               `json:"id"`
 	Text           string               `json:"text"`
 	FireAt         time.Time            `json:"fire_at,omitempty"`

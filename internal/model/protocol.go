@@ -55,6 +55,8 @@ const (
 
 // Command is a serializable message sent from the thin UI layer into Dorothy Core.
 type Command struct {
+	UnlessReply     string               `json:"unless_reply,omitempty"`
+	OwnerSpan       *OwnerSpan           `json:"owner_span,omitempty"`
 	ID              string               `json:"id,omitempty"`
 	ClientID        string               `json:"client_id,omitempty"`
 	RequestID       string               `json:"request_id,omitempty"`
@@ -258,6 +260,7 @@ type CognitionUpdateRequest struct {
 
 // ReminderAddRequest is the HTTP body for POST /v1/reminders.
 type ReminderAddRequest struct {
+	UnlessReply    string               `json:"unless_reply,omitempty"`
 	Text           string               `json:"text"`
 	When           string               `json:"when,omitempty"`
 	FireAt         *time.Time           `json:"fire_at,omitempty"`

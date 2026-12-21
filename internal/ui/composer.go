@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/rand"
 	"crypto/sha256"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"slices"
@@ -12,11 +13,11 @@ import (
 	"dorothy/internal/model"
 )
 
-// Keep just the fingerprint for an unacknowledged send. An unchanged retry
-// uses Core's existing request ledger even when the first reply was lost.
+// Compare the original inputs, then replay the exact previously submitted
+// bytes. Re-rendering an external attachment creates a different fence nonce.
 type composerRetry struct {
-	digest    [sha256.Size]byte
-	requestID string
+	digest [sha256.Size]byte
+	cmd    model.Command
 }
 
 type desktopComposerPlan struct {
@@ -120,26 +121,37 @@ func (s *State) prepareDesktopSubmit(text string) desktopComposerPlan {
 		}
 		plan.kanban, plan.frozenRef = kb, frozenCancel
 	} else {
+		prefix := ""
 		composed := s.composeOutgoingMessageLocked(text)
 		if strings.TrimSpace(s.steeringForkID) != "" && composed != "" {
 			plan.steeringID = s.steeringForkID
-			composed = fmt.Sprintf("[插话引导 · %s] %s", strings.TrimSpace(plan.steeringID), composed)
+			prefix = fmt.Sprintf("[插话引导 · %s] ", strings.TrimSpace(plan.steeringID))
 		}
 		if plan.quote != nil {
-			composed = strings.TrimSpace(plan.quote.FormatQuote() + "\n\n" + composed)
+			prefix = plan.quote.FormatQuote() + "\n\n" + prefix
 		} else if kanbanRefTag != "" {
-			composed = kanbanRefTag + "\n\n" + composed
+			prefix = kanbanRefTag + "\n\n" + prefix
 		}
-		if composed == "" {
+		if composed == "" && prefix == "" {
 			s.mu.Unlock()
 			return desktopComposerPlan{}
 		}
-		digest := sha256.Sum256([]byte(composed))
-		if s.composerRetry.requestID != "" && s.composerRetry.digest == digest {
-			reqID = s.composerRetry.requestID
+		stable, _ := json.Marshal([]any{trimmed, prefix, plan.quote, s.attachments})
+		digest := sha256.Sum256(stable)
+		if s.composerRetry.cmd.RequestID != "" && s.composerRetry.digest == digest {
+			plan.cmd = s.composerRetry.cmd
+		} else {
+			body := model.NormalizeMessageLines(strings.TrimSpace(prefix + composed))
+			plan.cmd = model.Command{Kind: model.CmdSendMessage, Text: body, RequestID: reqID}
+			if prefix != "" || len(s.attachments) > 0 {
+				start := len(model.NormalizeMessageLines(prefix))
+				if trimmed == "" {
+					start = 0
+				}
+				plan.cmd.OwnerSpan = &model.OwnerSpan{Start: start, End: start + len(model.NormalizeMessageLines(trimmed))}
+			}
+			s.composerRetry = composerRetry{digest: digest, cmd: plan.cmd}
 		}
-		s.composerRetry = composerRetry{digest: digest, requestID: reqID}
-		plan.cmd = model.Command{Kind: model.CmdSendMessage, Text: composed, RequestID: reqID}
 		plan.attachments = slices.Clone(s.attachments)
 	}
 	s.composerSending = true

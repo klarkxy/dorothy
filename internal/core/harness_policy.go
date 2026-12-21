@@ -455,7 +455,7 @@ func (e *Engine) EvaluateModelInvocation(
 
 	// 3. Purpose-specific authorization (V2-58, V2-59).
 	switch purpose {
-	case model.CallPurposeAutonomousFork, model.CallPurposeAutonomousTakeover, model.CallPurposeDream, model.CallPurposeReviewAnalysis:
+	case model.CallPurposeAutonomousFork, model.CallPurposeAutonomousTakeover, model.CallPurposeDream, model.CallPurposeReviewAnalysis, model.CallPurposeReminder:
 		if !eff.AllowAutonomous {
 			dec.Allowed = false
 			dec.Code = "model_autonomous_forbidden"

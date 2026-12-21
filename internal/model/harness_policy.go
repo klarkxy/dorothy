@@ -60,6 +60,7 @@ const (
 	CallPurposeAutonomousTakeover  ModelCallPurpose = "autonomous_takeover"
 	CallPurposeDream               ModelCallPurpose = "dream"
 	CallPurposeReviewAnalysis      ModelCallPurpose = "review_analysis"
+	CallPurposeReminder            ModelCallPurpose = "reminder"
 	CallPurposeHandoffSummary      ModelCallPurpose = "handoff_summary"
 )
 
@@ -67,7 +68,7 @@ const (
 // therefore requires both allow_use and allow_autonomous (V2-58).
 func (p ModelCallPurpose) RequiresAutonomous() bool {
 	switch p {
-	case CallPurposeAutonomousFork, CallPurposeAutonomousTakeover, CallPurposeDream, CallPurposeReviewAnalysis:
+	case CallPurposeAutonomousFork, CallPurposeAutonomousTakeover, CallPurposeDream, CallPurposeReviewAnalysis, CallPurposeReminder:
 		return true
 	default:
 		return false

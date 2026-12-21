@@ -155,6 +155,7 @@ type State struct {
 	personaInput           string
 	reminderWhenInput      string
 	reminderTextInput      string
+	reminderUnlessReply    string
 	reminderCustomTimeOpen bool
 	reminderFormError      string
 	magpieURLInput         string

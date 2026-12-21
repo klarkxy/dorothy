@@ -603,7 +603,9 @@ func (e *Engine) executeAuthorizedAction(
 		}
 		quote := strings.TrimSpace(in.SourceQuote)
 		if quote == "" {
-			quote = srcMsg.Text
+			quote = srcMsg.OwnerWords()
+		} else if !strings.Contains(srcMsg.OwnerWords(), model.NormalizeMessageLines(quote)) {
+			return model.ActionInvokeResponse{}, &ActionExecError{Status: http.StatusBadRequest, Code: "invalid_source_quote", Message: "source_quote must be an excerpt of the owner's own words"}
 		}
 		created, err := e.store.AddAgreement(in.Text, srcMsg.ID, quote)
 		if err != nil {
@@ -751,7 +753,12 @@ func (e *Engine) executeAuthorizedAction(
 		if err != nil {
 			return model.ActionInvokeResponse{}, &ActionExecError{Status: http.StatusBadRequest, Code: "invalid_schedule", Message: err.Error()}
 		}
+		phrase, validationErr := model.NormalizeReplyCondition(in.UnlessReply, in.CronExpr)
+		if validationErr != nil {
+			return model.ActionInvokeResponse{}, &ActionExecError{Status: http.StatusBadRequest, Code: "invalid_reply_condition", Message: validationErr.Error()}
+		}
 		created, err := e.store.AddReminderWithOptions(model.Reminder{
+			UnlessReply:    phrase,
 			Text:           in.Text,
 			FireAt:         fireAt,
 			CronExpr:       in.CronExpr,
@@ -781,6 +788,9 @@ func (e *Engine) executeAuthorizedAction(
 			return model.ActionInvokeResponse{ID: req.ID, Action: req.Action, Source: source, Changed: false, Data: before}, nil
 		}
 		updated, err := e.store.SetReminderStatus(targetID, model.ReminderPaused)
+		if errors.Is(err, storage.ErrReminderSettled) {
+			return model.ActionInvokeResponse{}, &ActionExecError{Status: http.StatusConflict, Code: "reminder_settled", Message: err.Error()}
+		}
 		if err != nil {
 			if errors.Is(err, storage.ErrNotFound) {
 				return model.ActionInvokeResponse{}, &ActionExecError{Status: http.StatusNotFound, Code: "not_found", Message: "reminder not found"}

@@ -212,9 +212,9 @@ func writeRecentMessagesExcluding(b *strings.Builder, msgs []model.HistoryMessag
 	for _, m := range ordered {
 		speaker := speakerLabelZH(m.Speaker, masterLabel)
 		if id := strings.TrimSpace(m.ID); id != "" {
-			fmt.Fprintf(b, "- [msg:%s] %s：%s\n", id, speaker, m.Text)
+			fmt.Fprintf(b, "- [msg:%s] %s：%s\n", id, speaker, MessageForReasoning(m))
 		} else {
-			fmt.Fprintf(b, "- %s：%s\n", speaker, m.Text)
+			fmt.Fprintf(b, "- %s：%s\n", speaker, MessageForReasoning(m))
 		}
 	}
 }
@@ -250,6 +250,9 @@ func writeActiveReminders(b *strings.Builder, reminders []model.Reminder) {
 		count++
 		var meta []string
 		meta = append(meta, r.Status.NaturalZH())
+		if r.UnlessReply != "" {
+			meta = append(meta, fmt.Sprintf("若此前未收到主人回复 %q 才提醒", r.UnlessReply))
+		}
 		if !r.FireAt.IsZero() {
 			meta = append(meta, "时间："+r.FireAt.Format("2006-01-02 15:04"))
 		}

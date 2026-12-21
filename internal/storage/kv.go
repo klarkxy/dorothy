@@ -938,6 +938,10 @@ func (s *Store) AddReminder(text string, fireAt time.Time, cronExpr string) (mod
 // AddReminderWithOptions creates a new active Reminder preserving optional
 // Timezone, MissedPolicy, and NeedsInference settings (P2-05).
 func (s *Store) AddReminderWithOptions(r model.Reminder) (model.Reminder, error) {
+	phrase, replyErr := model.NormalizeReplyCondition(r.UnlessReply, r.CronExpr)
+	if replyErr != nil {
+		return model.Reminder{}, replyErr
+	}
 	if strings.TrimSpace(r.Text) == "" {
 		return model.Reminder{}, errors.New("storage: reminder text must not be empty")
 	}
@@ -964,6 +968,7 @@ func (s *Store) AddReminderWithOptions(r model.Reminder) (model.Reminder, error)
 			Timezone:       strings.TrimSpace(r.Timezone),
 			MissedPolicy:   policy,
 			NeedsInference: r.NeedsInference,
+			UnlessReply:    phrase,
 			Status:         model.ReminderActive,
 			CreatedAt:      now,
 			UpdatedAt:      now,
@@ -1053,6 +1058,9 @@ func (s *Store) SetReminderStatus(id string, st model.ReminderStatus) (model.Rem
 		}
 		if !ok {
 			return ErrNotFound
+		}
+		if r.Status == model.ReminderSatisfied && st != model.ReminderCancelled {
+			return ErrReminderSettled
 		}
 		r.Status = st
 		r.UpdatedAt = s.now()
@@ -1176,6 +1184,10 @@ func (s *Store) RecordCommandDedup(cmdID, resultID string) error {
 // wakeup role, segment ID, and driver epoch metadata. For QueueMasterMessage with
 // a non-empty refID, duplicate enqueues return the existing item idempotently.
 func (s *Store) EnqueueWithMeta(kind model.QueueItemKind, payload any, refID string, role model.WakeupRole, segmentID string, epoch uint64) (model.QueueItem, error) {
+	return s.enqueueWithMeta(kind, payload, refID, role, segmentID, epoch, nil)
+}
+
+func (s *Store) enqueueWithMeta(kind model.QueueItemKind, payload any, refID string, role model.WakeupRole, segmentID string, epoch uint64, accepted func(*bbolt.Tx) error) (model.QueueItem, error) {
 	payloadStr, err := encodeQueuePayload(payload)
 	if err != nil {
 		return model.QueueItem{}, err
@@ -1229,6 +1241,11 @@ func (s *Store) EnqueueWithMeta(kind model.QueueItemKind, payload any, refID str
 			AttemptEpoch: epoch,
 			CreatedAt:    now,
 			UpdatedAt:    now,
+		}
+		if accepted != nil {
+			if err := accepted(tx); err != nil {
+				return err
+			}
 		}
 		return putJSON(bq, key, out)
 	})
@@ -1684,9 +1701,19 @@ func (s *Store) CancelQueueItem(seq uint64, reason string) error {
 // QueueCancelled and cancels any pending turn_reply write intent for that refID
 // without cancelling unrelated external write intents (V2-12, V2-36).
 func (s *Store) CancelQueueItemByRef(refID, reason string) (int, error) {
+	cancelled, _, err := s.cancelQueueItemByRef(refID, reason, false)
+	return cancelled, err
+}
+
+func (s *Store) WithdrawOwnerMessage(refID string) (int, []model.Reminder, error) {
+	return s.cancelQueueItemByRef(refID, "withdrawn_by_master", true)
+}
+
+func (s *Store) cancelQueueItemByRef(refID, reason string, withdraw bool) (int, []model.Reminder, error) {
+	var changed []model.Reminder
 	refID = strings.TrimSpace(refID)
 	if refID == "" {
-		return 0, nil
+		return 0, nil, nil
 	}
 	var cancelled int
 	err := s.db.Update(func(tx *bbolt.Tx) error {
@@ -1736,9 +1763,14 @@ func (s *Store) CancelQueueItemByRef(refID, reason string) (int, error) {
 				}
 			}
 		}
+		if withdraw && cancelled > 0 {
+			var err error
+			changed, err = s.withdrawReply(tx, refID)
+			return err
+		}
 		return nil
 	})
-	return cancelled, err
+	return cancelled, changed, err
 }
 
 // RequeueItem resets a QueueProcessing item back to QueuePending (e.g. when a

@@ -181,8 +181,15 @@ func (e *Engine) deliverTurn(ctx context.Context, triggerKind, msgID, text strin
 
 	// P2-08 (V2-57, V2-58, V2-59): Pre-dispatch policy check BEFORE starting/reusing any driver.
 	// Main segment NEVER auto-switches harness or model without owner approval (V2-51).
-	preDec := e.EvaluateModelInvocation(string(cfg.Harness.Kind), cfg.Harness.Model, model.CallPurposeMainChat, nil, seg.SegmentID, "", nil)
+	purpose := model.CallPurposeMainChat
+	if triggerKind == "reminder" {
+		purpose = model.CallPurposeReminder
+	}
+	preDec := e.EvaluateModelInvocation(string(cfg.Harness.Kind), cfg.Harness.Model, purpose, nil, seg.SegmentID, "", nil)
 	if !preDec.Allowed {
+		if purpose == model.CallPurposeReminder {
+			return fmt.Errorf("%w: %s", ErrModelPolicyBlocked, preDec.Reason)
+		}
 		_, _ = e.updateSegmentState(func(st *model.SegmentState) {
 			if st.DriverEpoch > turnEpoch {
 				return
@@ -528,7 +535,7 @@ func (e *Engine) deliverTurn(ctx context.Context, triggerKind, msgID, text strin
 		cfg.Harness.Model,
 		actualModel,
 		hasMeta,
-		model.CallPurposeMainChat,
+		purpose,
 		nil,
 		seg.SegmentID,
 		"",
@@ -673,7 +680,7 @@ func (e *Engine) deliverTurn(ctx context.Context, triggerKind, msgID, text strin
 	// Final TOCTOU barrier right before Prompt: if policy was revoked or driverEpoch
 	// bumped while NewSession/setup held acpMu (before turnCancel was registered),
 	// abort cleanly with ZERO Prompt calls to the revoked or superseded model (V2-59).
-	if reDec := e.EvaluateModelInvocation(string(cfg.Harness.Kind), effectiveActualModel, model.CallPurposeMainChat, nil, seg.SegmentID, "", nil); !reDec.Allowed {
+	if reDec := e.EvaluateModelInvocation(string(cfg.Harness.Kind), effectiveActualModel, purpose, nil, seg.SegmentID, "", nil); !reDec.Allowed {
 		if intentKey != "" && e.store != nil {
 			_ = e.store.CancelWriteIntent(intentKey, "policy_revoked_before_prompt")
 		}

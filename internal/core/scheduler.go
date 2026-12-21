@@ -533,7 +533,7 @@ func (e *Engine) resumeReminder(id string) (model.Reminder, bool, error) {
 	switch rem.Status {
 	case model.ReminderActive:
 		return rem, false, nil
-	case model.ReminderCancelled, model.ReminderFired:
+	case model.ReminderCancelled, model.ReminderFired, model.ReminderSatisfied:
 		return model.Reminder{}, false, fmt.Errorf("%w (%s)", errReminderNotResumable, rem.Status)
 	}
 	now := e.now()

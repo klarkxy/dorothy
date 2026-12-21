@@ -71,23 +71,13 @@ func (e *Engine) currentSegmentID() string {
 	return ""
 }
 
-func (e *Engine) enqueueMasterMessage(msgID, text string) error {
-	_, err := e.store.EnqueueWithMeta(
-		model.QueueMasterMessage,
-		masterMessagePayload{
-			MsgID: msgID,
-			Text:  text,
-		},
-		msgID,
-		model.WakeupRoleMaster,
-		e.currentSegmentID(),
-		e.driverEpoch.Load(),
-	)
-	if err != nil {
-		return err
+func (e *Engine) enqueueMasterMessage(msg model.HistoryMessage, text, cmdID, branch string) ([]model.Reminder, error) {
+	reply := ""
+	if branch == "main" {
+		reply = msg.OwnerWords()
 	}
-	e.signalTurn()
-	return nil
+	_, changed, err := e.store.EnqueueOwnerMessage(masterMessagePayload{MsgID: msg.ID, Text: text}, msg.ID, msg.SegmentID, e.driverEpoch.Load(), cmdID, reply)
+	return changed, err
 }
 
 func (e *Engine) enqueueDreamTick(force bool) error {
@@ -230,7 +220,14 @@ func (e *Engine) turnWorkerLoop(ctx context.Context) {
 			if mainSegID == "" {
 				mainSegID = e.currentSegmentID()
 			}
-			canRunBg := e.Concurrency().CanAdmitBackgroundForSegment(mainSegID, e.getConfig().Harness.Kind)
+			harness := e.getConfig().Harness
+			canRunBg := e.Concurrency().CanAdmitBackgroundForSegment(mainSegID, harness.Kind)
+			// A fixed reminder has already been delivered. Its optional question
+			// can wait without parking independent foreground owner messages.
+			if d := e.EvaluateModelInvocation(string(harness.Kind), harness.Model, model.CallPurposeReminder, nil, mainSegID, "", nil); !d.Allowed {
+				canRunBg = false
+				_, _ = e.store.ParkPendingMatching(func(it model.QueueItem) bool { return it.Kind == model.QueueReminderFired }, d.Reason)
+			}
 			deferDream := e.Concurrency().ShouldDeferDream()
 			item, ok, err := e.store.ClaimNextInferenceStrictFIFO(func(it model.QueueItem) bool {
 				if !isInferenceQueueItem(it) {
@@ -297,6 +294,10 @@ func (e *Engine) turnWorkerLoop(ctx context.Context) {
 			}
 
 			procErr := e.processQueueItem(ctx, item)
+			if item.Kind == model.QueueReminderFired && (errors.Is(procErr, ErrModelAutonomousForbidden) || errors.Is(procErr, ErrModelPolicyBlocked)) {
+				e.finalizeQueueItem(ctx, seq, seqErr, procErr)
+				continue
+			}
 			if isWaitingDriverError(procErr) {
 				// Park any remaining pending inference items BEFORE finalizing/parking
 				// seq so a concurrent NotifyDriverAvailable() observing seq in

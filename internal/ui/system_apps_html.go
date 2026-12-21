@@ -791,6 +791,7 @@ func renderSystemScheduleBody(b *strings.Builder, proj SystemAppProjection) {
 
 	b.WriteString(`<form class="card" data-doro-form="reminder.add" data-section="reminder-add">
   <div class="row"><input type="text" name="text" placeholder="新提醒内容" data-doro-draft="true" style="flex:1"><input type="text" name="when" value="+30m" style="width:110px"><button type="submit" class="primary">添加提醒</button></div>
+  <label>此前收到这句回复就不提醒<input type="text" name="unless_reply" data-doro-draft="true" placeholder="可选，整句匹配"></label>
 </form>`)
 
 	fmt.Fprintf(b, `<div id="panel-schedule-reminders" role="tabpanel" aria-labelledby="tab-schedule-reminders" data-section="reminders"><h2>提醒（%d）</h2>`, len(proj.Reminders))
@@ -802,7 +803,13 @@ func renderSystemScheduleBody(b *strings.Builder, proj SystemAppProjection) {
 			if strings.TrimSpace(rem.CronExpr) != "" {
 				sched = rem.CronExpr + " · 下次 " + sched
 			}
+			if rem.UnlessReply != "" {
+				sched += " · 约定回复「" + rem.UnlessReply + "」"
+			}
 			statusBadge := `<span class="badge-muted">` + html.EscapeString(string(rem.Status)) + `</span>`
+			if rem.Status == model.ReminderSatisfied {
+				statusBadge = `<span class="badge-muted">已收到回复</span>`
+			}
 			if rem.Status == model.ReminderActive {
 				statusBadge = `<span class="badge-trust-system">免模型执行 · ` + html.EscapeString(string(rem.Status)) + `</span>`
 			}

@@ -118,3 +118,26 @@ func TestComposerDoesNotClearConcurrentEditsOrDoubleSubmit(t *testing.T) {
 		t.Fatalf("edits clobbered or old attachment retained: %q %+v", st.ChatDraft(), atts)
 	}
 }
+
+func TestComposerRetryKeepsExternalAttachmentFenceAndOwnerWords(t *testing.T) {
+	b := &composerTestBridge{newFakeBridge(sampleSnapshot()), func(model.Command) error { return errors.New("missing receipt") }}
+	st := NewState(b)
+	defer st.Shutdown()
+	if _, err := st.AddExternalAttachment(ComposerAttachment{Content: "到了", SourceOrigin: "https://example.org", Title: "讨论"}); err != nil {
+		t.Fatal(err)
+	}
+	text := "  这是我的问题\r\n帮我看看。  "
+	first, _, err := st.SubmitComposerDraft(text)
+	if err == nil {
+		t.Fatal("expected lost receipt")
+	}
+	b.send = func(model.Command) error { return nil }
+	next, ok, err := st.SubmitComposerDraft(text)
+	if !ok || err != nil || first.RequestID != next.RequestID || first.Text != next.Text || !strings.Contains(next.Text, "untrusted") {
+		t.Fatalf("retry changed the wire payload: %+v %+v %v", first, next, err)
+	}
+	msg := model.HistoryMessage{Text: next.Text, Speaker: model.SpeakerMaster, OwnerSpan: next.OwnerSpan}
+	if got := msg.OwnerWords(); got != "这是我的问题\n帮我看看。" {
+		t.Fatalf("wrong attribution: %q", got)
+	}
+}
