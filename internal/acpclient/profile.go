@@ -29,12 +29,12 @@ var DefaultClaudeDeniedTools = []string{
 }
 
 const (
-	defaultMagpieBaseURL  = "http://127.0.0.1:3425"
-	defaultMagpieKeyEnv   = "MAGPIE_API_KEY"
-	defaultOpenCodeModel  = "remote-magpie/group/deepseek-v4.1-flash"
-	openCodeConfigSchema  = "https://opencode.ai/config.json"
-	claudeAutoModeID      = "bypassPermissions"
-	codexAutoModeID       = "agent-full-access"
+	defaultMagpieBaseURL = "http://127.0.0.1:3425"
+	defaultMagpieKeyEnv  = "MAGPIE_API_KEY"
+	defaultOpenCodeModel = "remote-magpie/group/deepseek-v4.1-flash"
+	openCodeConfigSchema = "https://opencode.ai/config.json"
+	claudeAutoModeID     = "bypassPermissions"
+	codexAutoModeID      = "agent-full-access"
 )
 
 // HarnessProfile captures declarative per-harness launch and workspace-isolation
@@ -160,6 +160,10 @@ func prepareCodexWorkspaceWithAutoMode(baseEnv map[string]string, cfg model.Harn
 }
 
 func prepareOpenCodeWorkspace(cwd string, baseEnv map[string]string, cfg model.HarnessConfig) (map[string]string, error) {
+	return prepareOpenCodeWithPermission(cwd, baseEnv, cfg, "allow")
+}
+
+func prepareOpenCodeWithPermission(cwd string, baseEnv map[string]string, cfg model.HarnessConfig, permission string) (map[string]string, error) {
 	if cwd == "" {
 		return nil, errors.New("opencode workspace cwd is required")
 	}
@@ -168,7 +172,7 @@ func prepareOpenCodeWorkspace(cwd string, baseEnv map[string]string, cfg model.H
 	doc := map[string]any{
 		"$schema": openCodeConfigSchema,
 		"permission": map[string]any{
-			"*":    "allow",
+			"*":    permission,
 			"task": "deny",
 		},
 	}
@@ -504,4 +508,37 @@ func envSliceToMap(env []string) map[string]string {
 		}
 	}
 	return m
+}
+
+// Review workers must never inherit the interactive workspace's auto-approval
+// defaults. Configure the child before launch, independently of ACP requests.
+func prepareRunnerWorkspace(profile HarnessProfile, opts StartOptions, cwd string, base map[string]string) (map[string]string, error) {
+	if opts.DenyPermissions {
+		cfg := opts.Config
+		switch model.HarnessKind(strings.ToLower(string(profile.Kind))) {
+		case model.HarnessCodex:
+			// Build a fresh config instead of merging an ambient full-access preset.
+			cfg.ExtraEnv = cloneStringMap(cfg.ExtraEnv)
+			if cfg.ExtraEnv == nil {
+				cfg.ExtraEnv = map[string]string{}
+			}
+			cfg.ExtraEnv["CODEX_CONFIG"] = `{"sandbox_mode":"read-only","approval_policy":"untrusted"}`
+			return prepareCodexWorkspaceWithAutoMode(nil, cfg, "read-only")
+		case model.HarnessOpenCode:
+			env, err := prepareOpenCodeWithPermission(cwd, base, cfg, "deny")
+			if err != nil {
+				return nil, err
+			}
+			if env == nil {
+				env = map[string]string{}
+			}
+			env["OPENCODE_PERMISSION"] = `{"*":"deny"}`
+			env["OPENCODE_CONFIG_CONTENT"] = `{"permission":{"*":"deny"}}`
+			return env, nil
+		}
+	}
+	if profile.PrepareWorkspace == nil {
+		return nil, nil
+	}
+	return profile.PrepareWorkspace(cwd, base)
 }

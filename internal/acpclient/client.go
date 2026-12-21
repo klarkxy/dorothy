@@ -83,17 +83,18 @@ type EffortSetter interface {
 
 // StartOptions configures spawning and initializing an ACP subprocess.
 type StartOptions struct {
-	CWD            string
-	Config         model.HarnessConfig
-	CustomAgents   []model.CustomAgentConfig
-	AgentsDir      string
-	DoroAddr       string
-	DoroToken      string
-	DoroHome       string
-	DoroBinDir     string
-	DoroRestricted bool
-	ExtraEnv       map[string]string
-	Stderr         io.Writer
+	CWD             string
+	Config          model.HarnessConfig
+	CustomAgents    []model.CustomAgentConfig
+	AgentsDir       string
+	DoroAddr        string
+	DoroToken       string
+	DoroHome        string
+	DoroBinDir      string
+	DoroRestricted  bool
+	DenyPermissions bool
+	ExtraEnv        map[string]string
+	Stderr          io.Writer
 }
 
 // Capabilities summarizes the agent capabilities discovered during Initialize.
@@ -187,12 +188,9 @@ func (c *Client) Start(ctx context.Context, opts StartOptions) error {
 		baseEnvMap[k] = v
 	}
 
-	var profileEnv map[string]string
-	if profile.PrepareWorkspace != nil {
-		profileEnv, err = profile.PrepareWorkspace(absCWD, baseEnvMap)
-		if err != nil {
-			return fmt.Errorf("prepare %s workspace: %w", profile.Kind, err)
-		}
+	profileEnv, err := prepareRunnerWorkspace(profile, opts, absCWD, baseEnvMap)
+	if err != nil {
+		return fmt.Errorf("prepare %s workspace: %w", profile.Kind, err)
 	}
 
 	mergedOverrides := make(map[string]string, len(opts.ExtraEnv)+len(profileEnv)+3)
@@ -201,6 +199,21 @@ func (c *Client) Start(ctx context.Context, opts StartOptions) error {
 	}
 	for k, v := range profileEnv {
 		mergedOverrides[k] = v
+	}
+	if opts.DenyPermissions {
+		// Do not let differently cased Windows environment aliases override
+		// the review policy when constructing the final process environment.
+		for key := range mergedOverrides {
+			upper := strings.ToUpper(key)
+			if key != upper {
+				switch upper {
+				case "CODEX_CONFIG", "INITIAL_AGENT_MODE", "OPENCODE_PERMISSION", "OPENCODE_CONFIG_CONTENT":
+					if _, fixed := profileEnv[upper]; fixed {
+						delete(mergedOverrides, key)
+					}
+				}
+			}
+		}
 	}
 	if opts.DoroAddr != "" {
 		mergedOverrides["DORO_ADDR"] = opts.DoroAddr
@@ -268,8 +281,9 @@ func (c *Client) Start(ctx context.Context, opts StartOptions) error {
 	go c.drainStderr(stderr, opts.Stderr)
 
 	adapter := &acpClientAdapter{
-		onConfigUpdate: c.handleConfigOptionUpdate,
-		onModeUpdate:   c.handleCurrentModeUpdate,
+		denyPermissions: opts.DenyPermissions,
+		onConfigUpdate:  c.handleConfigOptionUpdate,
+		onModeUpdate:    c.handleCurrentModeUpdate,
 	}
 	conn := newACPConn(adapter, stdin, stdout)
 
@@ -936,7 +950,7 @@ func (c *Client) applySessionOptions(
 	modelID, effort string,
 ) error {
 	// 1. Dynamically match auto-approve mode against advertised modes (or fallbackID if none advertised).
-	if autoMode := SelectAutoApproveMode(meta.Modes, profile.PreferredAutoModes, profile.AutoModeID); autoMode != "" && ctx.Err() == nil {
+	if autoMode := SelectAutoApproveMode(meta.Modes, profile.PreferredAutoModes, profile.AutoModeID); autoMode != "" && ctx.Err() == nil && !conn.adapter.denyPermissions {
 		if _, err := conn.SetSessionMode(ctx, acp.SetSessionModeRequest{
 			SessionId: sid,
 			ModeId:    acp.SessionModeId(autoMode),
@@ -1239,6 +1253,7 @@ type eventHandlerBox struct {
 }
 
 type acpClientAdapter struct {
+	denyPermissions   bool
 	suppressReplay    atomic.Bool
 	suppressedReplays atomic.Int64
 	handler           atomic.Pointer[eventHandlerBox]
@@ -1265,7 +1280,7 @@ func (a *acpClientAdapter) emit(ev model.TurnEvent) {
 
 func (a *acpClientAdapter) RequestPermission(ctx context.Context, p acp.RequestPermissionRequest) (acp.RequestPermissionResponse, error) {
 	opt := SelectPermissionOption(p.Options)
-	if opt == nil {
+	if a.denyPermissions || opt == nil {
 		return acp.RequestPermissionResponse{
 			Outcome: acp.RequestPermissionOutcome{
 				Cancelled: &acp.RequestPermissionOutcomeCancelled{},

@@ -73,7 +73,7 @@ Commands:
   doro history read --segment <id>
 
   doro reminder list [--all]
-  doro reminder add (--when <time> | --cron <expr>) [--tz <iana>] [--missed-policy coalesce|skip|catch_up] (--text <text> | --stdin | --file <path> | --json-stdin)
+  doro reminder add (--when <time> | --cron <expr>) [--tz <iana>] [--missed-policy coalesce|skip|catch_up] [--unless-reply <exact-text>] (--text <text> | --stdin | --file <path> | --json-stdin)
   doro reminder pause --id <id>
   doro reminder resume --id <id>
   doro reminder delete --id <id>
@@ -120,7 +120,10 @@ Commands:
   doro reflex candidate (list | add | test-run | promote) ...
   doro reflex grant (list | add | narrow | revoke) ...
   doro reflex emit (--file <path> | --json-stdin | --stdin)
+  doro reflex watch-pr (--json-stdin | --file <path>)   create a draft read-only watch
+  doro reflex show-pr|poll-pr --id <rule-id>
   doro reflex judgments [--rule <rule-id>]
+  doro reflex resolve --id <judgment-id> --answer <text>
   doro task list [--workspace <ws>] [--status <s>] [--page <n>] [--page-size <n>]
 
   doro app list [--all]
@@ -833,7 +836,7 @@ func handleReminder(ctx context.Context, args []string, global ClientConfig, std
 	case "add":
 		pf, help, err := parseFlags(rest,
 			map[string]bool{"stdin": true, "json-stdin": true},
-			map[string]bool{"when": true, "cron": true, "text": true, "file": true, "tz": true, "timezone": true, "missed-policy": true},
+			map[string]bool{"when": true, "cron": true, "text": true, "file": true, "tz": true, "timezone": true, "missed-policy": true, "unless-reply": true},
 			&global,
 		)
 		if err != nil {
@@ -859,6 +862,12 @@ func handleReminder(ctx context.Context, args []string, global ClientConfig, std
 		} else {
 			body.Text = src.text
 		}
+		if pf.has("unless-reply") {
+			if body.UnlessReply != "" || strings.TrimSpace(pf.strVal("unless-reply")) == "" {
+				return usageErr(stderr, errors.New("supply one non-empty --unless-reply"))
+			}
+			body.UnlessReply = pf.strVal("unless-reply")
+		}
 		if pf.has("when") && pf.has("cron") {
 			return usageErr(stderr, errors.New("reminder add: --when and --cron are mutually exclusive"))
 		}
@@ -883,6 +892,9 @@ func handleReminder(ctx context.Context, args []string, global ClientConfig, std
 		}
 		if strings.TrimSpace(body.Text) == "" {
 			return usageErr(stderr, errors.New("reminder add requires non-empty text"))
+		}
+		if _, err := model.NormalizeReplyCondition(body.UnlessReply, body.CronExpr); err != nil {
+			return usageErr(stderr, err)
 		}
 		return callAndPrint(ctx, global, http.MethodPost, "/v1/reminders", body, stdout, stderr)
 

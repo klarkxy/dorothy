@@ -12,6 +12,8 @@ Dorothy（命令行 `doro`）是一个运行在桌面端的 personal agent：一
 
 [Personal Agent 的哲学](philosophy/README.md) · [第一篇　生命与 Loop](philosophy/01-life-and-loop.md) · [第二篇　会话与 Segments](philosophy/02-sessions-and-segments.md) · [第三篇　事件与 Reflex](philosophy/03-events-and-reflex.md)
 
+[Life Loop 如何选择 Agent Loop](docs/life-loop.md)
+
 ## 状态
 
 阶段 1（单个 bot 形态）可运行原型已完成并通过实机验收（AC-1 ～ AC-8 全通过）。设计与验收记录见 [plan/](plan/README.md) 与 [plan/p1-single-bot/progress.md](plan/p1-single-bot/progress.md)。
@@ -27,7 +29,7 @@ Dorothy（命令行 `doro`）是一个运行在桌面端的 personal agent：一
 
 当前独立 Core 不运行推理，即使已有模型配置；收到的消息保留为待处理。桌面模式沿用原访问方式，不提供这些新增的主人命令。关闭普通 CLI 不会停止服务。
 
-同一目录只有一个 Core 能持有数据。第二次启动会报目录被占用，不会替换运行实例。桌面自动接入独立 Core 及到期提醒的免模型执行是后续阶段的工作。
+同一目录只有一个 Core 能持有数据。第二次启动会报目录被占用，不会替换运行实例。固定提醒可以在没有模型时执行。桌面自动接入独立 Core 仍是后续工作。
 
 独立入口可通过 `python scripts/check-headless.py <doro路径>` 在临时目录中验证。
 

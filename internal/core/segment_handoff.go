@@ -239,19 +239,9 @@ func (e *Engine) SealSegmentWithHandoffRequest(
 			cfg := e.getConfig()
 			hKind := firstNonEmptyHarness(node.ActualHarness, node.Harness, cfg.Harness.Kind)
 			mID := firstNonEmptyString(node.ActualModel, node.Model, cfg.Harness.Model)
-			if e.CanUseModelForHandoff(string(hKind), mID) {
-				hCtx, cancel := context.WithTimeout(ctx, handoffTimeout)
-				var buf strings.Builder
-				_, pErr := liveClient.Prompt(hCtx, liveSessID, persona.BuildHandoffPrompt(), func(ev model.TurnEvent) {
-					if ev.Type == model.TurnEventTextDelta {
-						buf.WriteString(ev.Text)
-					}
-				})
-				cancel()
-				if pErr == nil && strings.TrimSpace(buf.String()) != "" {
-					req.HandoffSource = "model-cached"
-					req.Summary = strings.TrimSpace(buf.String())
-				}
+			if summary := e.warmHandoff(ctx, liveClient, liveSessID, hKind, mID); summary != "" {
+				req.HandoffSource = "model-cached"
+				req.Summary = summary
 			}
 		}
 	}
@@ -1223,19 +1213,9 @@ func (e *Engine) MergeSegmentDynamic(
 		if liveClient != nil && liveSessID != "" {
 			hKind := firstNonEmptyHarness(dstNode.ActualHarness, dstNode.Harness, cfg.Harness.Kind)
 			mID := firstNonEmptyString(dstNode.ActualModel, dstNode.Model, cfg.Harness.Model)
-			if e.CanUseModelForHandoff(string(hKind), mID) {
-				hCtx, cancel := context.WithTimeout(ctx, handoffTimeout)
-				var buf strings.Builder
-				_, pErr := liveClient.Prompt(hCtx, liveSessID, persona.BuildHandoffPrompt(), func(ev model.TurnEvent) {
-					if ev.Type == model.TurnEventTextDelta {
-						buf.WriteString(ev.Text)
-					}
-				})
-				cancel()
-				if pErr == nil && strings.TrimSpace(buf.String()) != "" {
-					handoffSource = "model-cached"
-					oldTargetSummary = strings.TrimSpace(buf.String())
-				}
+			if summary := e.warmHandoff(ctx, liveClient, liveSessID, hKind, mID); summary != "" {
+				handoffSource = "model-cached"
+				oldTargetSummary = summary
 			}
 		}
 	}

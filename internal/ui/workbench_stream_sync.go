@@ -267,7 +267,7 @@ func BuildBackgroundForkItems(branches []model.BranchRefState, tasks []model.Man
 			Title:       ref,
 			StatusLabel: "运行中",
 		}
-		if item.SegmentID == "" && len(b.BackgroundSegments) > 0 {
+		if (item.SegmentID == "" || ref == "main") && len(b.BackgroundSegments) > 0 {
 			item.SegmentID = strings.TrimSpace(b.BackgroundSegments[0])
 		}
 		if item.ID == "" {
@@ -354,6 +354,7 @@ func (s *State) SteeringForkTarget() (id, title string) {
 // ClearSteeringFork clears the composer steering target chip.
 func (s *State) ClearSteeringFork() {
 	s.mu.Lock()
+	s.steeringTarget = BackgroundForkItem{}
 	s.steeringForkID = ""
 	s.steeringForkTitle = ""
 	s.mu.Unlock()
@@ -482,6 +483,7 @@ func (s *State) renderBackgroundForkStrip(c *ui.Context, colors palette, sb Side
 					}
 				}
 				if uiChipButton(c, "fork-strip-steer", "插话引导", false, colors).Clicked() {
+					s.steeringTarget = top
 					s.steeringForkID = top.ID
 					s.steeringForkTitle = top.Title
 					s.restoreComposerFocus = true
@@ -558,6 +560,7 @@ func (s *State) renderSteeringTargetChip(c *ui.Context, colors palette) {
 		ui.Row(c).FillWidth().AlignItems(ui.Center).Justify(ui.SpaceBetween).Gap(6).Children(func() {
 			ui.Text(c, label).FontSize(11.5).FontWeight(500).TextColor(colors.OnAccentSoft).MaxLines(1).Ellipsis("…").Grow(1).MinWidth(0)
 			if uiIconButton(c, "steering-fork-clear", "取消插话引导", iconX, iconBtnSmall, colors, false).Clicked() {
+				s.steeringTarget = BackgroundForkItem{}
 				s.steeringForkID = ""
 				s.steeringForkTitle = ""
 			}

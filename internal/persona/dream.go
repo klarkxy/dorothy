@@ -183,9 +183,9 @@ func writeDreamHistory(b *strings.Builder, msgs []model.HistoryMessage, excerpt 
 			}
 			speaker := speakerLabelZH(m.Speaker, model.DefaultAddress)
 			if id := strings.TrimSpace(m.ID); id != "" {
-				fmt.Fprintf(b, "- [msg:%s] %s%s：%s\n", id, ts, speaker, m.Text)
+				fmt.Fprintf(b, "- [msg:%s] %s%s：%s\n", id, ts, speaker, MessageForReasoning(m))
 			} else {
-				fmt.Fprintf(b, "- %s%s：%s\n", ts, speaker, m.Text)
+				fmt.Fprintf(b, "- %s%s：%s\n", ts, speaker, MessageForReasoning(m))
 			}
 		}
 		return

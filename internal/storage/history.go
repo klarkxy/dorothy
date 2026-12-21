@@ -33,6 +33,7 @@ var (
 )
 
 type historyMeta struct {
+	OwnerSpan      *model.OwnerSpan  `json:"owner_span,omitempty"`
 	Kind           model.MessageKind `json:"kind,omitempty"`
 	Thought        string            `json:"thought,omitempty"`
 	ThoughtSeconds int               `json:"thought_seconds,omitempty"`
@@ -44,7 +45,7 @@ type historyMeta struct {
 }
 
 func (m historyMeta) isEmpty() bool {
-	return m.Kind == "" &&
+	return m.OwnerSpan == nil && m.Kind == "" &&
 		m.Thought == "" &&
 		m.ThoughtSeconds == 0 &&
 		len(m.Tools) == 0 &&
@@ -171,6 +172,9 @@ func (h *HistoryLog) AppendMessage(msg model.HistoryMessage) (model.HistoryMessa
 	cleanSeg := sanitizeCommentValue(msg.SegmentID)
 	cleanSum := sanitizeCommentValue(msg.ResultSummary)
 	normText := normalizeNewlines(msg.Text)
+	if !msg.OwnerSpan.ValidFor(normText) {
+		return model.HistoryMessage{}, ErrInvalidSourceMessage
+	}
 	escapedBody := escapeBodyHeaders(normText)
 
 	var toolsCopy []model.ToolStep
@@ -180,6 +184,7 @@ func (h *HistoryLog) AppendMessage(msg model.HistoryMessage) (model.HistoryMessa
 	}
 
 	meta := historyMeta{
+		OwnerSpan:      msg.OwnerSpan,
 		Kind:           msg.Kind,
 		Thought:        msg.Thought,
 		ThoughtSeconds: msg.ThoughtSeconds,
@@ -242,6 +247,7 @@ func (h *HistoryLog) AppendMessage(msg model.HistoryMessage) (model.HistoryMessa
 		TriggerID:      meta.TriggerID,
 		RotationReason: meta.RotationReason,
 		ReplyToMsgID:   meta.ReplyToMsgID,
+		OwnerSpan:      meta.OwnerSpan,
 	}, nil
 }
 
@@ -308,7 +314,7 @@ func (h *HistoryLog) VerifyMasterMessage(msgID string) (model.HistoryMessage, er
 	if err != nil {
 		return model.HistoryMessage{}, err
 	}
-	if !found || msg.Speaker != model.SpeakerMaster {
+	if !found || strings.TrimSpace(msg.OwnerWords()) == "" {
 		return model.HistoryMessage{}, ErrInvalidSourceMessage
 	}
 	return msg, nil
@@ -616,6 +622,7 @@ func parseHistoryMarkdown(content string) ([]model.HistoryMessage, error) {
 			TriggerID:      meta.TriggerID,
 			RotationReason: meta.RotationReason,
 			ReplyToMsgID:   meta.ReplyToMsgID,
+			OwnerSpan:      meta.OwnerSpan,
 		})
 	}
 	return msgs, nil
@@ -634,8 +641,7 @@ func parseMsgID(msgID string) (string, int, bool) {
 }
 
 func normalizeNewlines(s string) string {
-	s = strings.ReplaceAll(s, "\r\n", "\n")
-	return strings.ReplaceAll(s, "\r", "\n")
+	return model.NormalizeMessageLines(s)
 }
 
 func sanitizeCommentValue(s string) string {

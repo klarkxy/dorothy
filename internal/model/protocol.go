@@ -27,6 +27,7 @@ type CommandKind string
 
 const (
 	CmdSendMessage     CommandKind = "send_message"
+	CmdSteerSegment    CommandKind = "steer_segment"
 	CmdWithdrawMessage CommandKind = "withdraw_message"
 	CmdCancelTurn      CommandKind = "cancel_turn"
 	CmdRequestSnapshot CommandKind = "request_snapshot"
@@ -55,6 +56,12 @@ const (
 
 // Command is a serializable message sent from the thin UI layer into Dorothy Core.
 type Command struct {
+	// Addressed is an authenticated, asynchronously delivered owner request.
+	// It can narrow scheduling privileges but cannot grant owner identity.
+	Addressed       bool                 `json:"addressed,omitempty"`
+	TaskID          string               `json:"task_id,omitempty"`
+	UnlessReply     string               `json:"unless_reply,omitempty"`
+	OwnerSpan       *OwnerSpan           `json:"owner_span,omitempty"`
 	ID              string               `json:"id,omitempty"`
 	ClientID        string               `json:"client_id,omitempty"`
 	RequestID       string               `json:"request_id,omitempty"`
@@ -258,6 +265,7 @@ type CognitionUpdateRequest struct {
 
 // ReminderAddRequest is the HTTP body for POST /v1/reminders.
 type ReminderAddRequest struct {
+	UnlessReply    string               `json:"unless_reply,omitempty"`
 	Text           string               `json:"text"`
 	When           string               `json:"when,omitempty"`
 	FireAt         *time.Time           `json:"fire_at,omitempty"`

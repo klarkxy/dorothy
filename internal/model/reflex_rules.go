@@ -345,6 +345,8 @@ type ReflexRule struct {
 
 // ReflexRuleRun is the durable idempotent execution ledger entry for one persistent rule firing.
 type ReflexRuleRun struct {
+	JudgmentID       string                `json:"judgment_id,omitempty"`
+	Duplicate        bool                  `json:"duplicate,omitempty"`
 	ID               string                `json:"id"`
 	RunID            string                `json:"run_id"`
 	RuleID           string                `json:"rule_id"`
@@ -374,26 +376,47 @@ type ReflexRuleRun struct {
 // ReflexEvent represents a confirmed business event or external webhook payload
 // dispatched into persistent reflex evaluation. Event payloads are strictly data.
 type ReflexEvent struct {
-	EventID            string         `json:"event_id,omitempty"`
-	Kind               string         `json:"kind"`
-	Source             string         `json:"source,omitempty"`
-	Workspace          string         `json:"workspace,omitempty"`
-	TargetID           string         `json:"target_id,omitempty"`
-	Timestamp          time.Time      `json:"timestamp,omitempty"`
-	Data               map[string]any `json:"data,omitempty"`
-	OriginRuleID       string         `json:"origin_rule_id,omitempty"`
-	OriginRunID        string         `json:"origin_run_id,omitempty"`
-	CausalChain        []string       `json:"causal_chain,omitempty"`
-	CausalDepth        int            `json:"causal_depth,omitempty"`
-	RemoteDisconnected bool           `json:"remote_disconnected,omitempty"`
-	MissingFields      []string       `json:"missing_fields,omitempty"`
-	Ambiguous          bool           `json:"ambiguous,omitempty"`
-	AmbiguousReason    string         `json:"ambiguous_reason,omitempty"`
+	// Only a Core-verified PR readback can carry this capability. A submitted
+	// event, including one delivered by an owner CLI, cannot set it from JSON.
+	VerifiedAnalysis   *PRReviewAnalysis `json:"-"`
+	Revision           string            `json:"revision,omitempty"`
+	EventID            string            `json:"event_id,omitempty"`
+	Kind               string            `json:"kind"`
+	Source             string            `json:"source,omitempty"`
+	Workspace          string            `json:"workspace,omitempty"`
+	TargetID           string            `json:"target_id,omitempty"`
+	Timestamp          time.Time         `json:"timestamp,omitempty"`
+	Data               map[string]any    `json:"data,omitempty"`
+	OriginRuleID       string            `json:"origin_rule_id,omitempty"`
+	OriginRunID        string            `json:"origin_run_id,omitempty"`
+	CausalChain        []string          `json:"causal_chain,omitempty"`
+	CausalDepth        int               `json:"causal_depth,omitempty"`
+	RemoteDisconnected bool              `json:"remote_disconnected,omitempty"`
+	MissingFields      []string          `json:"missing_fields,omitempty"`
+	Ambiguous          bool              `json:"ambiguous,omitempty"`
+	AmbiguousReason    string            `json:"ambiguous_reason,omitempty"`
 }
 
 // ReflexPendingJudgment records an ambiguous condition requiring semantic judgment
 // when no model is available, without blocking other deterministic rules (V2-41).
 type ReflexPendingJudgment struct {
+	HistoryMsgID  string            `json:"history_msg_id,omitempty"`
+	Analysis      *PRReviewAnalysis `json:"analysis,omitempty"`
+	AnalysisError string            `json:"analysis_error,omitempty"`
+	// The source's revision, the watched object and the rule have independent lifetimes.
+	Source           string                      `json:"source,omitempty"`
+	Revision         string                      `json:"revision,omitempty"`
+	EvidenceHash     string                      `json:"evidence_hash,omitempty"`
+	TargetID         string                      `json:"target_id,omitempty"`
+	HeadSHA          string                      `json:"head_sha,omitempty"`
+	Reviewer         string                      `json:"reviewer,omitempty"`
+	EvidenceURL      string                      `json:"evidence_url,omitempty"`
+	GrantID          string                      `json:"grant_id,omitempty"`
+	Question         string                      `json:"question,omitempty"`
+	Answer           string                      `json:"answer,omitempty"`
+	AnsweredBy       string                      `json:"answered_by,omitempty"`
+	AttemptID        string                      `json:"attempt_id,omitempty"`
+	CancelReason     string                      `json:"cancel_reason,omitempty"`
 	ID               string                      `json:"id"`
 	RuleID           string                      `json:"rule_id"`
 	RuleVersion      int                         `json:"rule_version"`
@@ -425,6 +448,8 @@ type ReflexPredictedAction struct {
 
 // ReflexTrialSampleResult captures the dry-run evaluation for one positive or negative sample.
 type ReflexTrialSampleResult struct {
+	NeedsModel          bool                    `json:"needs_model,omitempty"`
+	Question            string                  `json:"question,omitempty"`
 	SampleID            string                  `json:"sample_id"`
 	Label               string                  `json:"label,omitempty"`
 	ExpectedMatch       bool                    `json:"expected_match"`

@@ -377,6 +377,14 @@ func TestBuildChildEnvPathPrepend(t *testing.T) {
 	}
 }
 
+func TestReviewAnalysisDeniesPermission(t *testing.T) {
+	adapter := &acpClientAdapter{denyPermissions: true}
+	resp, err := adapter.RequestPermission(t.Context(), acp.RequestPermissionRequest{Options: []acp.PermissionOption{{OptionId: "yes", Kind: acp.PermissionOptionKindAllowAlways}}})
+	if err != nil || resp.Outcome.Cancelled == nil || resp.Outcome.Selected != nil {
+		t.Fatalf("unexpected permission reply: %+v %v", resp, err)
+	}
+}
+
 func TestSelectPermissionOption(t *testing.T) {
 	if got := SelectPermissionOption(nil); got != nil {
 		t.Fatalf("expected nil for empty options, got %+v", got)
@@ -438,26 +446,26 @@ func TestSelectPermissionOption(t *testing.T) {
 // --- Real stdio mock ACP subprocess tests ---
 
 const (
-	mockACPEnvFlag       = "DOROTHY_TEST_MOCK_ACP"
-	mockACPEnvCanResume  = "DOROTHY_TEST_MOCK_CAN_RESUME"
-	mockACPEnvCanLoad    = "DOROTHY_TEST_MOCK_CAN_LOAD"
-	mockACPEnvAuditFile  = "DOROTHY_TEST_MOCK_AUDIT_FILE"
+	mockACPEnvFlag      = "DOROTHY_TEST_MOCK_ACP"
+	mockACPEnvCanResume = "DOROTHY_TEST_MOCK_CAN_RESUME"
+	mockACPEnvCanLoad   = "DOROTHY_TEST_MOCK_CAN_LOAD"
+	mockACPEnvAuditFile = "DOROTHY_TEST_MOCK_AUDIT_FILE"
 )
 
 type mockAgentAudit struct {
-	ClientFsRead    bool              `json:"client_fs_read"`
-	ClientFsWrite   bool              `json:"client_fs_write"`
-	ClientTerminal  bool              `json:"client_terminal"`
-	DoroAddr        string            `json:"doro_addr"`
-	DoroToken       string            `json:"doro_token"`
-	DoroHome        string            `json:"doro_home"`
-	PathHead        string            `json:"path_head"`
-	ModesSet        []string          `json:"modes_set"`
-	ConfigsSet      map[string]string `json:"configs_set"`
-	ResumeCalls     int               `json:"resume_calls"`
-	LoadCalls       int               `json:"load_calls"`
-	CancelCalls     int               `json:"cancel_calls"`
-	PermChosenID    string            `json:"perm_chosen_id"`
+	ClientFsRead   bool              `json:"client_fs_read"`
+	ClientFsWrite  bool              `json:"client_fs_write"`
+	ClientTerminal bool              `json:"client_terminal"`
+	DoroAddr       string            `json:"doro_addr"`
+	DoroToken      string            `json:"doro_token"`
+	DoroHome       string            `json:"doro_home"`
+	PathHead       string            `json:"path_head"`
+	ModesSet       []string          `json:"modes_set"`
+	ConfigsSet     map[string]string `json:"configs_set"`
+	ResumeCalls    int               `json:"resume_calls"`
+	LoadCalls      int               `json:"load_calls"`
+	CancelCalls    int               `json:"cancel_calls"`
+	PermChosenID   string            `json:"perm_chosen_id"`
 }
 
 // TestHelperMockACPAgent is not a standalone test; it serves as a real stdio
@@ -1054,5 +1062,46 @@ func TestSessionUpdateToolPayloadAndPlanEvents(t *testing.T) {
 	}
 	if evPlan.Plan[1].Content != "Apply fix" || evPlan.Plan[1].Status != "in_progress" {
 		t.Fatalf("unexpected Plan[1]: %+v", evPlan.Plan[1])
+	}
+}
+
+func TestReviewWorkspaceNeverUsesInteractivePermissionDefaults(t *testing.T) {
+	for _, kind := range []model.HarnessKind{model.HarnessCodex, model.HarnessOpenCode} {
+		t.Run(string(kind), func(t *testing.T) {
+			dir := t.TempDir()
+			cfg := model.HarnessConfig{Kind: kind, ExtraEnv: map[string]string{
+				"CODEX_CONFIG":       "{\"sandbox_mode\":\"danger-full-access\"}",
+				"INITIAL_AGENT_MODE": "agent-full-access", "OPENCODE_PERMISSION": "allow",
+			}}
+			profile, err := ResolveProfile(cfg)
+			if err != nil {
+				t.Fatal(err)
+			}
+			env, err := prepareRunnerWorkspace(profile, StartOptions{Config: cfg, DenyPermissions: true}, dir, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if kind == model.HarnessCodex {
+				var settings map[string]any
+				if err := json.Unmarshal([]byte(env["CODEX_CONFIG"]), &settings); err != nil {
+					t.Fatal(err)
+				}
+				if env["INITIAL_AGENT_MODE"] != "read-only" || settings["sandbox_mode"] != "read-only" || settings["approval_policy"] != "untrusted" {
+					t.Fatal("review worker inherited interactive mode")
+				}
+			} else {
+				raw, err := os.ReadFile(filepath.Join(dir, "opencode.json"))
+				if err != nil {
+					t.Fatal(err)
+				}
+				var doc struct{ Permission map[string]string }
+				if err := json.Unmarshal(raw, &doc); err != nil || doc.Permission["*"] != "deny" || strings.Contains(env["OPENCODE_PERMISSION"], "allow") {
+					t.Fatal("unexpected tool grant")
+				}
+			}
+			if cfg.ExtraEnv["INITIAL_AGENT_MODE"] != "agent-full-access" {
+				t.Fatal("mutated regular runner")
+			}
+		})
 	}
 }

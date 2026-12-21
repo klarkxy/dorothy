@@ -1337,7 +1337,7 @@ func (e *Engine) evaluateDryRun(
 	grantID := firstNonEmpty(overrideGrantID, rule.GrantID)
 	var verifiedGrant *model.ReflexAuthGrant
 	var verifiedActions []model.ActionName
-	allowLiveReadPreview := true
+	allowLiveReadPreview := localPreviewPlan(rule.Plan)
 	if grantID != "" {
 		if g, effActs, gErr := e.verifyRuleGrant(rule, grantID, now); gErr != nil {
 			report.AuthOK = false
@@ -1390,7 +1390,11 @@ func (e *Engine) evaluateDryRun(
 			if verifiedGrant != nil {
 				grantTargets = verifiedGrant.AllowedTargets
 			}
-			matched, skipReason, _, _ := evaluateEventAgainstRuleDry(rule, ev, wsCopy, grantTargets)
+			matched, skipReason, needsModel, _ := evaluateEventAgainstRuleDry(rule, ev, wsCopy, grantTargets)
+			sr.NeedsModel = needsModel
+			if needsModel {
+				sr.Question = reflexQuestion(rule, ev)
+			}
 			sr.ActualMatch = matched
 			sr.SkipReason = skipReason
 			if matched {
@@ -1872,10 +1876,12 @@ func (e *Engine) DispatchReflexEvent(ctx context.Context, caller model.CallerIde
 		ctx = context.Background()
 	}
 
-	e.reflexRuleSchedMu.Lock()
-	defer e.reflexRuleSchedMu.Unlock()
-
-	return e.dispatchReflexEventLocked(ctx, event)
+	if strings.TrimSpace(event.Source) == lifeSource {
+		return model.ReflexEventDispatchResult{}, &ActionExecError{Status: http.StatusBadRequest, Code: "reserved_source", Message: "life events are produced by Core"}
+	}
+	// Only a scoped readback can supply an authorized analysis request.
+	event.VerifiedAnalysis = nil
+	return e.observe(ctx, event, nil)
 }
 
 type readyRuleMatch struct {
@@ -1896,7 +1902,7 @@ type mutatingTargetOp struct {
 func (e *Engine) dispatchReflexEventLocked(ctx context.Context, event model.ReflexEvent) (model.ReflexEventDispatchResult, *ActionExecError) {
 	now := e.now().UTC()
 	if strings.TrimSpace(event.EventID) == "" {
-		event.EventID = fmt.Sprintf("ev-%06d", e.reflexRunSeq.Add(1))
+		event.EventID = fmt.Sprintf("ev-%s-%06d", e.instanceID, e.reflexRunSeq.Add(1))
 	}
 	if event.Timestamp.IsZero() {
 		event.Timestamp = now
@@ -1909,6 +1915,11 @@ func (e *Engine) dispatchReflexEventLocked(ctx context.Context, event model.Refl
 		return model.ReflexEventDispatchResult{}, &ActionExecError{Status: http.StatusInternalServerError, Code: "storage_error", Message: err.Error()}
 	}
 
+	return e.dispatchReflexRulesLocked(ctx, event, rules)
+}
+
+func (e *Engine) dispatchReflexRulesLocked(ctx context.Context, event model.ReflexEvent, rules []model.ReflexRule) (model.ReflexEventDispatchResult, *ActionExecError) {
+	now := e.now().UTC()
 	out := model.ReflexEventDispatchResult{
 		EventID:        event.EventID,
 		EventKind:      event.Kind,
@@ -2008,22 +2019,10 @@ func (e *Engine) dispatchReflexEventLocked(ctx context.Context, event model.Refl
 		matched, skipReason, needsModel, bKey := evaluateEventAgainstRule(rule, event, wsCopy)
 
 		if needsModel {
-			nextStep := "connect a model or ask master to interpret the ambiguous comment"
-			ambigText := firstNonEmpty(event.AmbiguousReason, stringField(event.Data, "comment"), stringField(event.Data, "body"))
-			rule.BlockedReason = "ambiguous_comment_needs_model"
-			rule.BlockedNextStep = nextStep
-			_ = e.store.SaveReflexRule(rule)
-			run := e.recordNonExecutingRun(rule, event, "ambig:"+event.EventID, model.ReflexRuleRunBlockedNeedsModel, "ambiguous_comment_needs_model", nextStep)
-			_, _ = e.store.CreateReflexPendingJudgment(model.ReflexPendingJudgment{
-				RuleID:           rule.ID,
-				RuleVersion:      rule.Version,
-				EventID:          event.EventID,
-				RunID:            run.RunID,
-				Reason:           "ambiguous_comment_needs_model",
-				AmbiguousContent: ambigText,
-				NextStep:         nextStep,
-				Status:           model.ReflexJudgmentPendingModel,
-			})
+			run, err := e.recordReflexQuestion(rule, event)
+			if err != nil {
+				return out, err
+			}
 			out.Runs = append(out.Runs, run)
 			continue
 		}
@@ -2032,7 +2031,9 @@ func (e *Engine) dispatchReflexEventLocked(ctx context.Context, event model.Refl
 		if wsCopy != nil && !waitStateEqual(rule.WaitState, wsCopy) {
 			wsCopy.LastEventAt = now
 			rule.WaitState = wsCopy
-			_ = e.store.SaveReflexRule(rule)
+			if err := e.store.SaveReflexRule(rule); err != nil {
+				return out, judgmentError(err)
+			}
 		}
 
 		if !matched {
@@ -2417,7 +2418,13 @@ func (e *Engine) finalizeReflexRuleRunLocked(
 		planCopy.DryRun = false
 
 		// Bind event data into plan if needed? Event payloads are strictly data, never actions.
-		res, execErr := e.ExecuteTemporaryReflex(ctx, scopedGrant.Identity, planCopy)
+		// Carry the cause through task mutations so completion events cannot
+		// recursively run the originating rule, including after a restart.
+		if ctx == nil {
+			ctx = context.Background()
+		}
+		runCtx := context.WithValue(ctx, lifeOriginKey{}, run)
+		res, execErr := e.ExecuteTemporaryReflex(runCtx, scopedGrant.Identity, planCopy)
 		if execErr != nil {
 			if execErr.Status == http.StatusForbidden {
 				run.Status = model.ReflexRuleRunBlockedAuth
@@ -2631,6 +2638,9 @@ func targetObjectsAllow(allowed []string, target string) bool {
 }
 
 func eventMatchesRuleTrigger(rule model.ReflexRule, ev model.ReflexEvent) bool {
+	if ev.Source == lifeSource && (rule.Trigger.Kind != model.ReflexTriggerEvent || strings.TrimSpace(rule.Trigger.Source) != lifeSource) {
+		return false
+	}
 	wantType := strings.TrimSpace(rule.Trigger.EventType)
 	if wantType != "" && wantType != "*" {
 		if strings.HasSuffix(wantType, ".*") {
@@ -2769,12 +2779,22 @@ func evaluatePRReadyCondition(cond *model.ReflexConditionSpec, ev model.ReflexEv
 		evSHA = strings.TrimSpace(stringField(ev.Data, "commit_sha"))
 	}
 
-	// Ambiguous comment without structured approval conclusion (V2-41, reflex.md §3).
+	// A comment is reference material even if its body or an adjacent field says "approved".
 	if ev.Ambiguous || ev.Kind == "pr.comment" {
-		reviewState := strings.ToLower(strings.TrimSpace(stringField(ev.Data, "review_state")))
-		if reviewState != "approved" {
-			return false, "ambiguous_comment_unstructured", cond.EscalateAmbiguous, ""
+		if evSHA == "" {
+			return false, "missing_head_sha", false, ""
 		}
+		if ws.CurrentHeadSHA != "" && evSHA != ws.CurrentHeadSHA {
+			return false, "stale_commit_sha", false, ""
+		}
+		reviewer := strings.TrimSpace(stringField(ev.Data, "reviewer"))
+		if reviewer != "" && len(cond.RequiredReviewers) > 0 && !slices.Contains(cond.RequiredReviewers, reviewer) {
+			return false, "unrelated_reviewer", false, ""
+		}
+		if reviewer != "" && ws.Approvals[reviewer] == "approved" {
+			return false, "already_approved", false, ""
+		}
+		return false, "ambiguous_comment_unstructured", cond.EscalateAmbiguous, ""
 	}
 
 	// Commit synchronization / new push invalidates previous commit's approvals & checks (V2-11, V2-38).
@@ -3013,6 +3033,8 @@ func (e *Engine) withReflexCallerAuth(next authedIPCHandler) http.HandlerFunc {
 }
 
 func (e *Engine) registerReflexRuleRoutes(mux *http.ServeMux) {
+	e.registerJudgmentRoutes(mux)
+	e.registerPRWatchRoutes(mux)
 	// Durable authorization grants
 	mux.HandleFunc("GET /v1/reflex/grants", e.withReflexCallerAuth(func(w http.ResponseWriter, r *http.Request, caller model.CallerIdentity) {
 		items, execErr := e.ListReflexGrants(caller)

@@ -145,6 +145,9 @@ type State struct {
 	probedOnOpen          map[string]bool
 
 	// Composer & form drafts
+	composerSending        bool
+	composerRetry          composerRetry
+	composerError          string
 	chatInput              string
 	attachments            []ComposerAttachment
 	addressInput           string
@@ -152,11 +155,13 @@ type State struct {
 	personaInput           string
 	reminderWhenInput      string
 	reminderTextInput      string
+	reminderUnlessReply    string
 	reminderCustomTimeOpen bool
 	reminderFormError      string
 	magpieURLInput         string
 	settingsSaved          string
 	connectURLDraft        string
+	steeringTarget         BackgroundForkItem
 	steeringForkID         string
 	steeringForkTitle      string
 	summaryCards           []SummaryCardTarget
@@ -1380,6 +1385,10 @@ func (s *State) applyEventLocked(ev model.Event, syncHost **MCPAppHost, syncApp 
 		}
 
 	case model.EventMessageAdded:
+		if !s.isActiveConversationLocked(ev) {
+			*syncKanban = s.kanban
+			return false, s.systemApps
+		}
 		if ev.Message != nil {
 			msg := *ev.Message
 			s.upsertMessageLocked(msg)
@@ -1422,6 +1431,9 @@ func (s *State) applyEventLocked(ev model.Event, syncHost **MCPAppHost, syncApp 
 		}
 
 	case model.EventTurnDelta:
+		if !s.isActiveConversationLocked(ev) {
+			return false, nil
+		}
 		if ev.Turn != nil {
 			ts := s.eventTimeLocked(ev.Timestamp)
 			switch ev.Turn.Type {
@@ -1456,6 +1468,9 @@ func (s *State) applyEventLocked(ev model.Event, syncHost **MCPAppHost, syncApp 
 		}
 
 	case model.EventTurnPlan:
+		if !s.isActiveConversationLocked(ev) {
+			return false, nil
+		}
 		if ev.Turn != nil {
 			if len(ev.Turn.Plan) > 0 {
 				s.ensureActiveStreamTurnLocked()
@@ -1467,6 +1482,9 @@ func (s *State) applyEventLocked(ev model.Event, syncHost **MCPAppHost, syncApp 
 		}
 
 	case model.EventTurnTool:
+		if !s.isActiveConversationLocked(ev) {
+			return false, nil
+		}
 		if ev.Turn != nil {
 			ts := s.eventTimeLocked(ev.Timestamp)
 			s.upsertStreamingToolLocked(*ev.Turn, ts)
@@ -1484,6 +1502,9 @@ func (s *State) applyEventLocked(ev model.Event, syncHost **MCPAppHost, syncApp 
 		}
 
 	case model.EventTurnDone:
+		if !s.isActiveConversationLocked(ev) {
+			return false, nil
+		}
 		if ev.Turn != nil && isAbortedStopReason(ev.Turn.StopReason) {
 			s.abortActiveStreamTurnLocked(false)
 		} else if s.activeStreamTurnID != "" {
@@ -1750,13 +1771,38 @@ func (s *State) LocalSelection() string {
 	return s.localSelection
 }
 
+// The cursor is shared, but the stream buffer belongs to one conversation.
+func (s *State) isActiveConversationLocked(ev model.Event) bool {
+	active := model.NormalizeBranchRef(s.activeBranchRef)
+	if model.NormalizeBranchRef(ev.BranchRef) != active {
+		return false
+	}
+	if ev.SegmentID != "" {
+		for _, b := range s.branches {
+			if b.Ref != active || b.HeadSegmentID == ev.SegmentID {
+				continue
+			}
+			for _, id := range b.BackgroundSegments {
+				if id == ev.SegmentID {
+					return false
+				}
+			}
+		}
+	}
+	return true
+}
+
 func (s *State) SetActiveBranch(ref string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if strings.TrimSpace(ref) == "" {
 		ref = "main"
 	}
-	s.activeBranchRef = strings.TrimSpace(ref)
+	if model.NormalizeBranchRef(ref) != model.NormalizeBranchRef(s.activeBranchRef) {
+		s.abortActiveStreamTurnLocked(false)
+		s.clearStreamingStateLocked()
+	}
+	s.activeBranchRef = model.NormalizeBranchRef(ref)
 }
 
 func (s *State) ActiveBranch() string {
@@ -2210,177 +2256,6 @@ func (s *State) Attachments() []ComposerAttachment {
 	out := make([]ComposerAttachment, len(s.attachments))
 	copy(out, s.attachments)
 	return out
-}
-
-type desktopComposerPlan struct {
-	cmd          model.Command
-	hasCmd       bool
-	directCancel bool
-	kanban       *KanbanApp
-	frozenRef    *KanbanTaskRef
-	cancelReason string
-}
-
-func isKanbanDirectCancelIntent(text string) bool {
-	trimmed := strings.TrimSpace(text)
-	if trimmed == "" {
-		return false
-	}
-	// Questions (e.g. "取消这个任务？", "cancel this task?") must never trigger direct cancellation.
-	if strings.HasSuffix(trimmed, "?") || strings.HasSuffix(trimmed, "？") {
-		return false
-	}
-	norm := strings.ToLower(strings.TrimRight(trimmed, "。.!！"))
-	switch norm {
-	case "/cancel",
-		"取消", "取消任务", "取消这个任务", "取消当前任务", "取消选中任务", "取消该任务", "取消它",
-		"停止这个任务", "停止当前任务", "终止这个任务", "终止当前任务",
-		"cancel", "cancel task", "cancel this task", "cancel selected task", "cancel current task", "cancel it":
-		return true
-	}
-	return false
-}
-
-// prepareDesktopSubmit freezes any active Kanban card selection at submit time
-// (V2-20, V2-23) and routes explicit cancellation of the selected Kanban task
-// onto Core's immediate control path (V2-16) instead of queueing behind a busy
-// model turn. Must be called without holding s.mu.
-func (s *State) prepareDesktopSubmit(text string) desktopComposerPlan {
-	trimmed := strings.TrimSpace(text)
-
-	s.mu.Lock()
-	if s.activeOverlay != OverlayNone {
-		s.mu.Unlock()
-		return desktopComposerPlan{}
-	}
-	kb := s.kanban
-	sb := s.sidebar
-	hasAttachments := len(s.attachments) > 0
-	reqID := fmt.Sprintf("desktop-submit-%d", s.now().UnixNano())
-	s.mu.Unlock()
-
-	var (
-		kanbanRefTag string
-		frozenCancel *KanbanTaskRef
-	)
-	if kb != nil && sb != nil && trimmed != "" {
-		sbSnap := sb.Snapshot()
-		if sbSnap.ActiveAppID == kb.AppID() {
-			dlv := kb.Deliverables()
-			if !hasAttachments && sbSnap.PendingDraftQuote == nil && kb.SelectedTaskID() != "" && isKanbanDirectCancelIntent(trimmed) {
-				if ref, err := kb.FreezeSelectedTaskRef(reqID); err == nil && ref != nil {
-					frozenCancel = ref
-				}
-			} else if sbSnap.PendingDraftQuote == nil && dlv != nil && dlv.IsDeliverablesSubViewActive() && dlv.ActiveDiffSessionID() != "" {
-				if diffRef, err := dlv.FreezeDiffRef(reqID, dlv.ActiveDiffSessionID(), "", ""); err == nil && diffRef != nil {
-					if qCtx, qErr := dlv.ResolveDiffQuestion(diffRef.RequestID, trimmed); qErr == nil && qCtx.Ref != nil {
-						kanbanRefTag = qCtx.Ref.LightweightSummary()
-					}
-					dlv.ReleaseDiffRef(diffRef.RequestID)
-				}
-			} else if sbSnap.PendingDraftQuote == nil && kb.SelectedTaskID() != "" {
-				if ref, err := kb.FreezeSelectedTaskRef(reqID); err == nil && ref != nil {
-					if qCtx, qErr := kb.ResolveQueryRef(ref.RequestID); qErr == nil && qCtx.Ref != nil {
-						kanbanRefTag = qCtx.Ref.LightweightSummary()
-					}
-					kb.ReleaseQueryRef(ref.RequestID)
-				}
-			}
-		}
-	}
-
-	if frozenCancel != nil {
-		s.mu.Lock()
-		if s.activeOverlay != OverlayNone {
-			s.mu.Unlock()
-			kb.ReleaseQueryRef(frozenCancel.RequestID)
-			return desktopComposerPlan{}
-		}
-		s.chatInput = ""
-		s.pendingDeepViewDraft = nil
-		s.dismissedWelcome = true
-		s.mu.Unlock()
-		return desktopComposerPlan{
-			directCancel: true,
-			kanban:       kb,
-			frozenRef:    frozenCancel,
-			cancelReason: trimmed,
-		}
-	}
-
-	s.mu.Lock()
-	cmd, ok := s.takeMessageLocked(text)
-	s.mu.Unlock()
-	if !ok {
-		return desktopComposerPlan{}
-	}
-	if kanbanRefTag != "" {
-		if strings.TrimSpace(cmd.Text) != "" {
-			cmd.Text = kanbanRefTag + "\n\n" + cmd.Text
-		} else {
-			cmd.Text = kanbanRefTag
-		}
-	}
-	return desktopComposerPlan{
-		cmd:    cmd,
-		hasCmd: true,
-	}
-}
-
-func (s *State) executeDesktopSubmit(text string, asyncCancel bool) bool {
-	plan := s.prepareDesktopSubmit(text)
-	if plan.directCancel && plan.kanban != nil && plan.frozenRef != nil {
-		runCancel := func() {
-			defer plan.kanban.ReleaseQueryRef(plan.frozenRef.RequestID)
-			if _, err := plan.kanban.CancelTaskFromChat(context.Background(), plan.frozenRef, plan.cancelReason); err != nil {
-				s.mu.Lock()
-				s.errorBanner = err.Error()
-				ctrl := s.windowControls
-				s.mu.Unlock()
-				if ctrl != nil && ctrl.Invalidate != nil {
-					ctrl.Invalidate()
-				}
-			}
-		}
-		if asyncCancel {
-			go runCancel()
-		} else {
-			runCancel()
-		}
-		return true
-	}
-	if plan.hasCmd {
-		s.sendCommands([]model.Command{plan.cmd})
-		return true
-	}
-	return false
-}
-
-// SubmitComposerDraft submits the current composer draft (and any staged attachments,
-// side-view quotes, or active Kanban selected-card reference) through the desktop
-// submission path. Direct cancellation of a selected Kanban task executes immediately
-// on Core's managed control path without queueing behind a busy model turn (V2-16, V2-20, V2-23).
-func (s *State) SubmitComposerDraft(text string) (model.Command, bool, error) {
-	plan := s.prepareDesktopSubmit(text)
-	if plan.directCancel && plan.kanban != nil && plan.frozenRef != nil {
-		defer plan.kanban.ReleaseQueryRef(plan.frozenRef.RequestID)
-		if _, err := plan.kanban.CancelTaskFromChat(context.Background(), plan.frozenRef, plan.cancelReason); err != nil {
-			return model.Command{}, true, err
-		}
-		return model.Command{}, true, nil
-	}
-	if !plan.hasCmd {
-		return model.Command{}, false, nil
-	}
-	s.mu.Lock()
-	bridge := s.bridge
-	s.mu.Unlock()
-	if bridge != nil {
-		if err := bridge.Send(plan.cmd); err != nil {
-			return plan.cmd, false, err
-		}
-	}
-	return plan.cmd, true, nil
 }
 
 func (s *State) removeAttachmentLocked(path string) {

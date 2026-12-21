@@ -285,11 +285,20 @@ func (e *Engine) RegisterAndYieldWait(
 	}
 
 	e.syncWaitTicketTaskCache(resp.Ticket.TaskID)
+	if resp.Ticket.TargetKind == model.WaitTargetChildTask && resp.Ticket.Status == model.WaitTicketStatusArmed {
+		if paired := e.matchCompletedChild(ctx, resp.Ticket); paired != nil {
+			resp.Ticket = *paired
+			resp.TriggeredWakeup = paired.WakeupCount == 1
+			// Delivery already scheduled the unique continuation.
+			e.emitStatusChanged()
+			return resp, nil
+		}
+	}
 	e.emitStatusChanged()
 
 	// Step 3: If an early receipt already paired atomically during registration
 	// (or deadline had already elapsed), trigger the SINGLE effective wakeup!
-	if resp.TriggeredWakeup && e.waitTicketMgr().isAutoResume() {
+	if resp.TriggeredWakeup {
 		e.dispatchWaitTicketWakeup(resp.Ticket)
 	}
 
@@ -304,6 +313,12 @@ func (e *Engine) DeliverWaitResult(ctx context.Context, req model.WaitResultDeli
 	if err := e.ensureRunning(); err != nil {
 		return model.WaitResultDeliveryResponse{}, err
 	}
+	in := waitReceipt{delivery: req}
+	err := e.lifeLoop(ctx, &in)
+	return in.result, err
+}
+
+func (e *Engine) acceptWaitResult(req model.WaitResultDelivery) (model.WaitResultDeliveryResponse, error) {
 	outcome, err := e.store.DeliverWaitResultAtomic(req)
 	if err != nil {
 		return model.WaitResultDeliveryResponse{}, err
@@ -324,7 +339,7 @@ func (e *Engine) DeliverWaitResult(ctx context.Context, req model.WaitResultDeli
 	if outcome.Ticket != nil {
 		e.syncWaitTicketTaskCache(outcome.Ticket.TaskID)
 	}
-	if outcome.TriggeredWakeup && outcome.Ticket != nil && e.waitTicketMgr().isAutoResume() {
+	if outcome.TriggeredWakeup && outcome.Ticket != nil {
 		e.dispatchWaitTicketWakeup(*outcome.Ticket)
 	}
 	return resp, nil
@@ -397,9 +412,7 @@ func (e *Engine) CheckDueWaitTickets(ctx context.Context, now time.Time) ([]mode
 	}
 	for _, t := range expired {
 		e.syncWaitTicketTaskCache(t.TaskID)
-		if t.WakeupCount == 1 && t.ResumeStatus == model.WaitResumePending && e.waitTicketMgr().isAutoResume() {
-			e.dispatchWaitTicketWakeup(t)
-		}
+		e.dispatchWaitTicketWakeup(t)
 	}
 	if len(expired) > 0 {
 		e.emitStatusChanged()
@@ -536,6 +549,12 @@ func (e *Engine) ResumeWaitTicket(ctx context.Context, ticketID string) (model.W
 		ctx = context.Background()
 	}
 
+	in := waitResume{id: ticketID}
+	err := e.lifeLoop(ctx, &in)
+	return in.result, err
+}
+
+func (e *Engine) resumeWait(ctx context.Context, ticketID string) (model.WaitTicketResumeResult, error) {
 	ticket, found, err := e.store.GetWaitTicket(ticketID)
 	if err != nil {
 		return model.WaitTicketResumeResult{}, err
@@ -897,6 +916,10 @@ func (e *Engine) WaitTicketCounters() (model.WaitTicketCounters, error) {
 }
 
 func (e *Engine) dispatchWaitTicketWakeup(ticket model.WaitTicket) {
+	_ = e.lifeLoop(context.Background(), ticket)
+}
+
+func (e *Engine) scheduleWaitResume(ticket model.WaitTicket) {
 	if e == nil || ticket.TicketID == "" || ticket.Status == model.WaitTicketStatusCancelled {
 		return
 	}

@@ -899,7 +899,7 @@ func (s *State) renderComposer(c *ui.Context, colors palette, sb SidebarSnapshot
 					if k.Key != ui.KeyEnter || k.Mods != 0 {
 						return false
 					}
-					if s.executeDesktopSubmit(k.Text(), true) {
+					if s.executeDesktopSubmit(k.Text()) {
 						k.SetText("")
 					}
 					return true
@@ -1018,13 +1018,16 @@ func (s *State) renderComposer(c *ui.Context, colors palette, sb SidebarSnapshot
 								ui.Icon(c, iconSquare).FontSize(12).TextColor(colors.Canvas)
 							})
 							if stopBtn.Clicked() {
-								enqueue(model.Command{Kind: model.CmdCancelTurn})
+								enqueue(model.Command{Kind: model.CmdCancelTurn, BranchRef: s.activeBranchRef})
 							}
 						}
 						if !busy || canSend {
 							sendLabel := "发送"
 							if busy {
 								sendLabel = "排队发送"
+							}
+							if s.composerSending {
+								sendLabel = "正在发送"
 							}
 							sendBtn := ui.ButtonBase(c.Key("chat-send")).
 								Size(32, 32).
@@ -1034,10 +1037,10 @@ func (s *State) renderComposer(c *ui.Context, colors palette, sb SidebarSnapshot
 								Tooltip(sendLabel + " (Enter) · Shift+Enter 换行").
 								Cursor(ui.CursorPointer).
 								Transition(uiColorTransition).
-								Disabled(!canSend).
+								Disabled(!canSend || s.composerSending).
 								Shrink(0)
 							bg, fg := colors.Surface2, colors.Text3
-							if canSend {
+							if canSend && !s.composerSending {
 								bg, fg = colors.Accent, colors.OnAccent
 								if sendBtn.Hovered() || sendBtn.Pressed() {
 									bg = colors.AccentHover
@@ -1046,10 +1049,10 @@ func (s *State) renderComposer(c *ui.Context, colors palette, sb SidebarSnapshot
 							sendBtn.Background(bg).Children(func() {
 								ui.Icon(c, iconArrowUp).FontSize(16).TextColor(fg)
 							})
-							if sendBtn.Clicked() && canSend {
+							if sendBtn.Clicked() && canSend && !s.composerSending {
 								draft := s.chatInput
 								deferAction(func() {
-									s.executeDesktopSubmit(draft, true)
+									s.executeDesktopSubmit(draft)
 								})
 							}
 						}
@@ -1057,46 +1060,6 @@ func (s *State) renderComposer(c *ui.Context, colors palette, sb SidebarSnapshot
 			})
 			card.Border(1, borderCol)
 		})
-}
-
-// Both Enter and the toolbar submit the same draft, including path-only messages
-// and explicitly attached provenance-tagged side-view quotes.
-// The core serializes new messages behind an active turn.
-func (s *State) takeMessageLocked(text string) (model.Command, bool) {
-	if s.activeOverlay != OverlayNone {
-		return model.Command{}, false
-	}
-	text = strings.TrimSpace(text)
-	var quote *ViewSelectionRef
-	if s.sidebar != nil {
-		quote = s.sidebar.TakePendingDraftQuote()
-	}
-	if text == "" && len(s.attachments) == 0 && quote == nil {
-		return model.Command{}, false
-	}
-	composed := s.composeOutgoingMessageLocked(text)
-	if strings.TrimSpace(s.steeringForkID) != "" && composed != "" {
-		composed = fmt.Sprintf("[插话引导 · %s] %s", strings.TrimSpace(s.steeringForkID), composed)
-	}
-	if quote != nil {
-		if composed != "" {
-			composed = quote.FormatQuote() + "\n\n" + composed
-		} else {
-			composed = quote.FormatQuote()
-		}
-	}
-	cmd := model.Command{Kind: model.CmdSendMessage, Text: composed}
-	s.chatInput = ""
-	s.steeringForkID = ""
-	s.steeringForkTitle = ""
-	s.pendingDeepViewDraft = nil
-	s.attachments = nil
-	s.dismissedWelcome = true
-	s.chatFollowEnd = true
-	s.chatScrollSavedRow = -1
-	s.chatList.FollowEnd = true
-	s.chatList.ScrollToEnd()
-	return cmd, true
 }
 
 func (s *State) activeAgreementsLocked() []model.Agreement {

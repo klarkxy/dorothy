@@ -1901,21 +1901,27 @@ func (m *SidebarManager) ClearPendingDraftQuote() {
 	}
 }
 
-// TakePendingDraftQuote consumes and returns the pending draft quote if its
-// underlying view binding is still valid; expired quotes are discarded safely.
-func (m *SidebarManager) TakePendingDraftQuote() *ViewSelectionRef {
+// Validate at dispatch time and retain the reference until Core accepts it.
+// A later attachment (even to the same view) owns a different pointer.
+func (m *SidebarManager) validDraftQuote() *ViewSelectionRef {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	if m.pendingDraftQuote == nil {
-		return nil
+	q := m.pendingDraftQuote
+	if q != nil {
+		if b, ok := m.bindings[q.ViewID]; !ok || q.Validate(*b) != nil {
+			m.pendingDraftQuote = nil
+			return nil
+		}
 	}
-	q := *m.pendingDraftQuote
-	m.pendingDraftQuote = nil
-	b, ok := m.bindings[q.ViewID]
-	if !ok || q.Validate(*b) != nil {
-		return nil
+	return q
+}
+
+func (m *SidebarManager) consumeDraftQuote(submitted *ViewSelectionRef) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.pendingDraftQuote == submitted {
+		m.pendingDraftQuote = nil
 	}
-	return &q
 }
 
 // ResolveSelection verifies that a previously captured ViewSelectionRef is still
@@ -2922,7 +2928,7 @@ func (s *State) renderAppsDrawerPopover(c *ui.Context, colors palette, sb Sideba
 
 	ui.Column(c.Key("apps-drawer-card")).
 		Absolute().
-		Top(TopBarHeight + 6).
+		Top(TopBarHeight+6).
 		Right(12).
 		Width(272).
 		Padding(12).

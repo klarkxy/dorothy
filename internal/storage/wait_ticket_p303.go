@@ -835,7 +835,10 @@ func (s *Store) ArmWaitTicketAtomic(in model.WaitTicket) (WaitTicketArmResult, e
 
 		// Guard against deadline already elapsed at arm time.
 		if !ticket.DeadlineAt.IsZero() && !now.Before(ticket.DeadlineAt) {
-			trig := transitionTicketToTimedOutTx(be, &ticket, &counters, now, "arm_deadline_elapsed")
+			trig, waitErr := settleDueWaitTx(tx, be, &ticket, &counters, now, "arm_deadline_elapsed")
+			if waitErr != nil {
+				return waitErr
+			}
 			ticket.Version++
 			ticket.UpdatedAt = now
 			if err := putJSON(bt, []byte(ticket.TicketID), ticket); err != nil {
@@ -1150,7 +1153,10 @@ func (s *Store) DeliverWaitResultAtomic(in model.WaitResultDelivery) (WaitResult
 				return nil
 			}
 			if !ticket.DeadlineAt.IsZero() && !now.Before(ticket.DeadlineAt) {
-				trig := transitionTicketToTimedOutTx(be, &ticket, &counters, now, "pending_arm_deadline_exceeded")
+				trig, waitErr := settleDueWaitTx(tx, be, &ticket, &counters, now, "pending_arm_deadline_exceeded")
+				if waitErr != nil {
+					return waitErr
+				}
 				ticket.LateDeliveries++
 				counters.ExpiredReceiptsIgnored++
 				appendWaitEvidence(&ticket, model.WaitEvidenceRecord{
@@ -1180,7 +1186,7 @@ func (s *Store) DeliverWaitResultAtomic(in model.WaitResultDelivery) (WaitResult
 					Ticket:             &tCopy,
 					Accepted:           false,
 					TriggeredWakeup:    trig,
-					TimedOutOnDelivery: true,
+					TimedOutOnDelivery: ticket.Status == model.WaitTicketStatusTimedOut,
 					Disposition:        model.WaitEvidenceExpiredReceipt,
 					Reason:             "pending_arm ticket expired before receipt delivery; expired receipt retained as evidence only",
 				}
@@ -1441,7 +1447,10 @@ func (s *Store) DeliverWaitResultAtomic(in model.WaitResultDelivery) (WaitResult
 
 		// Guard B: Deadline already elapsed before/at delivery -> timeout wins; late receipt is evidence only!
 		if !ticket.DeadlineAt.IsZero() && !now.Before(ticket.DeadlineAt) {
-			trig := transitionTicketToTimedOutTx(be, &ticket, &counters, now, "deadline_exceeded_before_receipt")
+			trig, waitErr := settleDueWaitTx(tx, be, &ticket, &counters, now, "deadline_exceeded_before_receipt")
+			if waitErr != nil {
+				return waitErr
+			}
 			ticket.LateDeliveries++
 			counters.ExpiredReceiptsIgnored++
 			appendWaitEvidence(&ticket, model.WaitEvidenceRecord{
@@ -1455,7 +1464,7 @@ func (s *Store) DeliverWaitResultAtomic(in model.WaitResultDelivery) (WaitResult
 				Payload:       in.Payload,
 				Fields:        in.Fields,
 				Disposition:   model.WaitEvidenceExpiredReceipt,
-				Reason:        "receipt arrived at or after ticket deadline; timeout won competition",
+				Reason:        "receipt arrived at or after ticket deadline; recorded as late evidence",
 				ReceivedAt:    recvAt,
 			}, now)
 			ticket.Version++
@@ -1471,7 +1480,7 @@ func (s *Store) DeliverWaitResultAtomic(in model.WaitResultDelivery) (WaitResult
 				Ticket:             &tCopy,
 				Accepted:           false,
 				TriggeredWakeup:    trig,
-				TimedOutOnDelivery: true,
+				TimedOutOnDelivery: ticket.Status == model.WaitTicketStatusTimedOut,
 				Disposition:        model.WaitEvidenceExpiredReceipt,
 				Reason:             "ticket deadline already elapsed; expired receipt retained as evidence only",
 			}
@@ -1585,46 +1594,9 @@ func (s *Store) DeliverWaitResultAtomic(in model.WaitResultDelivery) (WaitResult
 			return nil
 		}
 
-		// Authoritative Winner! Commit fulfilled + single wakeup atomically.
-		ticket.Status = model.WaitTicketStatusFulfilled
-		ticket.ClosedAt = now
-		ticket.WakeupID = "wakeup:" + ticket.TicketID
-		ticket.WakeupCount = 1
-		ticket.ResumeStatus = model.WaitResumePending
-		if in.Ambiguous {
-			ticket.PendingJudgmentReason = "ambiguous_receipt"
-		}
-		ticket.Outcome = &model.WaitOutcome{
-			Kind:          model.WaitOutcomeCompleted,
-			ReceiptID:     receiptID,
-			TargetVersion: strings.TrimSpace(in.TargetVersion),
-			Status:        strings.TrimSpace(in.Status),
-			Summary:       strings.TrimSpace(in.Summary),
-			Payload:       in.Payload,
-			Fields:        cloneStringMap(in.Fields),
-			ArtifactRefs:  slices.Clone(in.ArtifactRefs),
-			Ambiguous:     in.Ambiguous,
-			DecidedAt:     now,
-			DecidedBy:     firstNonEmpty(in.Source, "wait_result_delivery"),
-		}
-		appendWaitEvidence(&ticket, model.WaitEvidenceRecord{
-			ReceiptID:     receiptID,
-			TicketID:      ticket.TicketID,
-			TargetKey:     firstNonEmpty(targetKey, ticket.TargetKey),
-			TargetRef:     firstNonEmpty(targetRef, ticket.TargetRef),
-			TargetVersion: strings.TrimSpace(in.TargetVersion),
-			Status:        strings.TrimSpace(in.Status),
-			Summary:       strings.TrimSpace(in.Summary),
-			Payload:       in.Payload,
-			Fields:        in.Fields,
-			Disposition:   model.WaitEvidenceAcceptedWinner,
-			Reason:        "authoritative matching result accepted",
-			ReceivedAt:    recvAt,
-		}, now)
+		fulfillWait(&ticket, &counters, in, receiptID, targetKey, targetRef, recvAt, now)
 		ticket.Version++
 		ticket.UpdatedAt = now
-		counters.TicketsFulfilled++
-		counters.EffectiveWakeups++
 
 		if err := putJSON(bt, []byte(ticket.TicketID), ticket); err != nil {
 			return err
@@ -1686,7 +1658,9 @@ func (s *Store) ExpireDueWaitTicketsAtomic(now time.Time) ([]model.WaitTicket, e
 			if cancelled, cancelReason := isWaiterCancelledTx(tx, t.TaskID, t.SegmentID); cancelled {
 				transitionTicketToCancelledTx(be, bj, &t, &counters, now, cancelReason, "core:deadline_cancel_guard")
 			} else {
-				transitionTicketToTimedOutTx(be, &t, &counters, now, "deadline_scheduler")
+				if _, err := settleDueWaitTx(tx, be, &t, &counters, now, "deadline_scheduler"); err != nil {
+					return err
+				}
 				expired = append(expired, t)
 			}
 			t.Version++
@@ -2344,8 +2318,12 @@ func (s *Store) ReconcileWaitTicketsForStartupAtomic(
 					report.CancelledOnStartup++
 					ticketChanged = true
 				} else if !ticket.DeadlineAt.IsZero() && !now.Before(ticket.DeadlineAt) {
-					transitionTicketToTimedOutTx(be, &ticket, &counters, now, "startup_deadline_reconcile")
-					report.ExpiredOnStartup++
+					if _, err := settleDueWaitTx(tx, be, &ticket, &counters, now, "startup_deadline_reconcile"); err != nil {
+						return err
+					}
+					if ticket.Status == model.WaitTicketStatusTimedOut {
+						report.ExpiredOnStartup++
+					}
 					ticketChanged = true
 				} else {
 					ticket.Status = model.WaitTicketStatusArmed
@@ -2370,8 +2348,12 @@ func (s *Store) ReconcileWaitTicketsForStartupAtomic(
 					report.CancelledOnStartup++
 					ticketChanged = true
 				} else if !ticket.DeadlineAt.IsZero() && !now.Before(ticket.DeadlineAt) {
-					transitionTicketToTimedOutTx(be, &ticket, &counters, now, "startup_deadline_reconcile")
-					report.ExpiredOnStartup++
+					if _, err := settleDueWaitTx(tx, be, &ticket, &counters, now, "startup_deadline_reconcile"); err != nil {
+						return err
+					}
+					if ticket.Status == model.WaitTicketStatusTimedOut {
+						report.ExpiredOnStartup++
+					}
 					ticketChanged = true
 				} else if paired, _, pErr := pairEarlyReceiptsIntoTicketTx(be, &ticket, &counters, now); pErr == nil && paired {
 					report.PairedEarlyReceipts++

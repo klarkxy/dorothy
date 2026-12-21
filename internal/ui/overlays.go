@@ -1139,6 +1139,7 @@ func (s *State) renderRemindersPage(c *ui.Context, colors palette, enqueue func(
 				// Quick-add card
 				uiCard(c, "rem-new-card", colors).Padding(12).Gap(10).Children(func() {
 					uiField(c, "rem-text", &s.reminderTextInput, "要提醒什么", "提醒内容", false, colors)
+					uiField(c, "rem-reply", &s.reminderUnlessReply, "收到整句就不提醒，例如「到了」（可选）", "此前收到这句回复就不提醒", false, colors)
 
 					whenTrim := strings.TrimSpace(s.reminderWhenInput)
 					showCustomInput := s.reminderCustomTimeOpen || (whenTrim != "" && whenTrim != "+30m" && whenTrim != "明天 09:00")
@@ -1169,18 +1170,23 @@ func (s *State) renderRemindersPage(c *ui.Context, colors palette, enqueue func(
 								s.reminderFormError = "请输入提醒内容"
 							} else {
 								fireAt, cronExpr, err := parseReminderSchedule(when, now)
+								phrase, conditionErr := model.NormalizeReplyCondition(s.reminderUnlessReply, cronExpr)
 								if err != nil {
 									s.reminderFormError = err.Error()
+								} else if conditionErr != nil {
+									s.reminderFormError = conditionErr.Error()
 								} else {
+									s.reminderUnlessReply = ""
 									s.reminderWhenInput = "+30m"
 									s.reminderTextInput = ""
 									s.reminderCustomTimeOpen = false
 									s.reminderFormError = ""
 									enqueue(model.Command{
-										Kind:     model.CmdAddReminder,
-										Text:     text,
-										FireAt:   fireAt,
-										CronExpr: cronExpr,
+										Kind:        model.CmdAddReminder,
+										UnlessReply: phrase,
+										Text:        text,
+										FireAt:      fireAt,
+										CronExpr:    cronExpr,
 									})
 								}
 							}
@@ -1218,7 +1224,7 @@ func (s *State) renderRemindersPage(c *ui.Context, colors palette, enqueue func(
 
 				if len(doneList) > 0 {
 					ui.Column(c).FillWidth().Gap(8).Children(func() {
-						uiSectionLabel(c, "已提醒", fmt.Sprintf("%d", len(doneList)), colors)
+						uiSectionLabel(c, "已结束", fmt.Sprintf("%d", len(doneList)), colors)
 						uiCard(c, "rem-done-card", colors).Children(func() {
 							for i, item := range doneList {
 								if i > 0 {
@@ -1279,6 +1285,9 @@ func (s *State) renderReminderRow(c *ui.Context, rem model.Reminder, now time.Ti
 					LineHeight(1.5).
 					TextColor(primaryFg).
 					Selectable()
+				if rem.UnlessReply != "" {
+					ui.Text(c, "约定回复「"+rem.UnlessReply+"」").FontSize(11.5).TextColor(colors.Text2).Selectable()
+				}
 
 				ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(8).Margin(6, 0, 0, 0).Children(func() {
 					ui.Row(c).AlignItems(ui.Center).Gap(5).Children(func() {

@@ -84,28 +84,28 @@ var (
 )
 
 var (
-	bucketAgreements       = []byte("agreements")
-	bucketCognitions       = []byte("cognitions")
-	bucketReminders        = []byte("reminders")
-	bucketReminderTriggers = []byte("reminder_triggers")
-	bucketQueue            = []byte("queue")
-	bucketIntents          = []byte("intents")
-	bucketReflexRuns       = []byte("reflex_runs")
-	bucketReflexGrants     = []byte("reflex_grants")
-	bucketReflexCandidates = []byte("reflex_candidates")
-	bucketReflexRules      = []byte("reflex_rules")
-	bucketReflexRuleRuns   = []byte("reflex_rule_runs")
-	bucketReflexJudgments  = []byte("reflex_judgments")
-	bucketSegment          = []byte("segment")
-	bucketSegments         = []byte("segments")
-	bucketDream            = []byte("dream")
-	bucketMeta             = []byte("meta")
-	bucketWorkspaces       = []byte("workspaces")
-	bucketBranches         = []byte("branches")
-	bucketTasks            = []byte("tasks")
-	bucketTaskAttempts     = []byte("task_attempts")
-	bucketRequestLedger    = []byte("request_ledger")
-	bucketNotifications    = []byte("notifications")
+	bucketAgreements             = []byte("agreements")
+	bucketCognitions             = []byte("cognitions")
+	bucketReminders              = []byte("reminders")
+	bucketReminderTriggers       = []byte("reminder_triggers")
+	bucketQueue                  = []byte("queue")
+	bucketIntents                = []byte("intents")
+	bucketReflexRuns             = []byte("reflex_runs")
+	bucketReflexGrants           = []byte("reflex_grants")
+	bucketReflexCandidates       = []byte("reflex_candidates")
+	bucketReflexRules            = []byte("reflex_rules")
+	bucketReflexRuleRuns         = []byte("reflex_rule_runs")
+	bucketReflexJudgments        = []byte("reflex_judgments")
+	bucketSegment                = []byte("segment")
+	bucketSegments               = []byte("segments")
+	bucketDream                  = []byte("dream")
+	bucketMeta                   = []byte("meta")
+	bucketWorkspaces             = []byte("workspaces")
+	bucketBranches               = []byte("branches")
+	bucketTasks                  = []byte("tasks")
+	bucketTaskAttempts           = []byte("task_attempts")
+	bucketRequestLedger          = []byte("request_ledger")
+	bucketNotifications          = []byte("notifications")
 	bucketCapabilities           = []byte("capabilities")
 	bucketCapabilityWaits        = []byte("capability_waits")
 	bucketWaitTickets            = []byte("wait_tickets")
@@ -938,6 +938,10 @@ func (s *Store) AddReminder(text string, fireAt time.Time, cronExpr string) (mod
 // AddReminderWithOptions creates a new active Reminder preserving optional
 // Timezone, MissedPolicy, and NeedsInference settings (P2-05).
 func (s *Store) AddReminderWithOptions(r model.Reminder) (model.Reminder, error) {
+	phrase, replyErr := model.NormalizeReplyCondition(r.UnlessReply, r.CronExpr)
+	if replyErr != nil {
+		return model.Reminder{}, replyErr
+	}
 	if strings.TrimSpace(r.Text) == "" {
 		return model.Reminder{}, errors.New("storage: reminder text must not be empty")
 	}
@@ -964,6 +968,7 @@ func (s *Store) AddReminderWithOptions(r model.Reminder) (model.Reminder, error)
 			Timezone:       strings.TrimSpace(r.Timezone),
 			MissedPolicy:   policy,
 			NeedsInference: r.NeedsInference,
+			UnlessReply:    phrase,
 			Status:         model.ReminderActive,
 			CreatedAt:      now,
 			UpdatedAt:      now,
@@ -1053,6 +1058,9 @@ func (s *Store) SetReminderStatus(id string, st model.ReminderStatus) (model.Rem
 		}
 		if !ok {
 			return ErrNotFound
+		}
+		if r.Status == model.ReminderSatisfied && st != model.ReminderCancelled {
+			return ErrReminderSettled
 		}
 		r.Status = st
 		r.UpdatedAt = s.now()
@@ -1176,6 +1184,10 @@ func (s *Store) RecordCommandDedup(cmdID, resultID string) error {
 // wakeup role, segment ID, and driver epoch metadata. For QueueMasterMessage with
 // a non-empty refID, duplicate enqueues return the existing item idempotently.
 func (s *Store) EnqueueWithMeta(kind model.QueueItemKind, payload any, refID string, role model.WakeupRole, segmentID string, epoch uint64) (model.QueueItem, error) {
+	return s.enqueueWithMeta(kind, payload, refID, role, segmentID, epoch, "", nil)
+}
+
+func (s *Store) enqueueWithMeta(kind model.QueueItemKind, payload any, refID string, role model.WakeupRole, segmentID string, epoch uint64, branch string, accepted func(*bbolt.Tx) error) (model.QueueItem, error) {
 	payloadStr, err := encodeQueuePayload(payload)
 	if err != nil {
 		return model.QueueItem{}, err
@@ -1219,6 +1231,7 @@ func (s *Store) EnqueueWithMeta(kind model.QueueItemKind, payload any, refID str
 		key := queueKey(seq)
 		now := time.Now().UTC()
 		out = model.QueueItem{
+			BranchRef:    branch,
 			ID:           string(key),
 			Kind:         kind,
 			Status:       model.QueuePending,
@@ -1229,6 +1242,11 @@ func (s *Store) EnqueueWithMeta(kind model.QueueItemKind, payload any, refID str
 			AttemptEpoch: epoch,
 			CreatedAt:    now,
 			UpdatedAt:    now,
+		}
+		if accepted != nil {
+			if err := accepted(tx); err != nil {
+				return err
+			}
 		}
 		return putJSON(bq, key, out)
 	})
@@ -1476,6 +1494,17 @@ func (s *Store) ClaimNext() (model.QueueItem, bool, error) {
 // ClaimNextMatching atomically claims the oldest QueuePending item matching
 // predicate (or any QueuePending item if match is nil).
 func (s *Store) ClaimNextMatching(match func(model.QueueItem) bool) (model.QueueItem, bool, error) {
+	return s.claimNextPending(match, false)
+}
+
+// ClaimBranchTurn leaves a branch parked until its earlier driver wait is
+// resolved. A different project's model may still be available.
+func (s *Store) ClaimBranchTurn(match func(model.QueueItem) bool) (model.QueueItem, bool, error) {
+	return s.claimNextPending(match, true)
+}
+
+func (s *Store) claimNextPending(match func(model.QueueItem) bool, branchFIFO bool) (model.QueueItem, bool, error) {
+	blocked := make(map[string]bool)
 	var out model.QueueItem
 	var claimed bool
 	err := s.db.Update(func(tx *bbolt.Tx) error {
@@ -1485,6 +1514,12 @@ func (s *Store) ClaimNextMatching(match func(model.QueueItem) bool) (model.Queue
 			var item model.QueueItem
 			if err := json.Unmarshal(v, &item); err != nil {
 				return fmt.Errorf("storage: unmarshal queue item %q: %w", string(k), err)
+			}
+			if branchFIFO && item.Status == model.QueueWaitingDriver && item.Kind == model.QueueMasterMessage {
+				blocked[item.BranchRef] = true
+			}
+			if branchFIFO && blocked[item.BranchRef] {
+				continue
 			}
 			if item.Status != model.QueuePending {
 				continue
@@ -1632,6 +1667,33 @@ func (s *Store) ParkQueueItem(seq uint64, reason string) error {
 // ResumeWaitingQueueItems transitions all QueueWaitingDriver items back to
 // QueuePending in FIFO order without ever resurrecting QueueCancelled items.
 func (s *Store) ResumeWaitingQueueItems() (int, error) {
+	return s.ResumeWaitingMatching(nil)
+}
+
+func (s *Store) ResumeWaitingMatching(match func(model.QueueItem) bool) (int, error) {
+	return s.resumeWaiting(func(_ *bbolt.Tx, item model.QueueItem) (bool, error) { return match == nil || match(item), nil })
+}
+
+// Resume only the branches that use the recovered harness. Check the segment
+// binding in the same transaction as the status change.
+func (s *Store) ResumeBranchDriver(harness string, fallback model.HarnessKind) (int, error) {
+	return s.resumeWaiting(func(tx *bbolt.Tx, item model.QueueItem) (bool, error) {
+		if item.Kind != model.QueueMasterMessage || model.NormalizeBranchRef(item.BranchRef) == "main" {
+			return false, nil
+		}
+		node, ok, err := getJSON[model.SegmentNode](tx.Bucket(bucketSegments), []byte(item.SegmentID))
+		if err != nil || !ok {
+			return false, err
+		}
+		kind := node.Harness
+		if kind == "" {
+			kind = fallback
+		}
+		return model.NormalizeHarnessID(string(kind)) == harness, nil
+	})
+}
+
+func (s *Store) resumeWaiting(eligible func(*bbolt.Tx, model.QueueItem) (bool, error)) (int, error) {
 	var resumed int
 	err := s.db.Update(func(tx *bbolt.Tx) error {
 		b := tx.Bucket(bucketQueue)
@@ -1643,6 +1705,13 @@ func (s *Store) ResumeWaitingQueueItems() (int, error) {
 				return fmt.Errorf("storage: unmarshal queue item %q: %w", string(k), err)
 			}
 			if item.Status != model.QueueWaitingDriver {
+				continue
+			}
+			matched, err := eligible(tx, item)
+			if err != nil {
+				return err
+			}
+			if !matched {
 				continue
 			}
 			item.Status = model.QueuePending
@@ -1684,9 +1753,19 @@ func (s *Store) CancelQueueItem(seq uint64, reason string) error {
 // QueueCancelled and cancels any pending turn_reply write intent for that refID
 // without cancelling unrelated external write intents (V2-12, V2-36).
 func (s *Store) CancelQueueItemByRef(refID, reason string) (int, error) {
+	cancelled, _, err := s.cancelQueueItemByRef(refID, reason, false)
+	return cancelled, err
+}
+
+func (s *Store) WithdrawOwnerMessage(refID string) (int, []model.Reminder, error) {
+	return s.cancelQueueItemByRef(refID, "withdrawn_by_master", true)
+}
+
+func (s *Store) cancelQueueItemByRef(refID, reason string, withdraw bool) (int, []model.Reminder, error) {
+	var changed []model.Reminder
 	refID = strings.TrimSpace(refID)
 	if refID == "" {
-		return 0, nil
+		return 0, nil, nil
 	}
 	var cancelled int
 	err := s.db.Update(func(tx *bbolt.Tx) error {
@@ -1736,9 +1815,14 @@ func (s *Store) CancelQueueItemByRef(refID, reason string) (int, error) {
 				}
 			}
 		}
+		if withdraw && cancelled > 0 {
+			var err error
+			changed, err = s.withdrawReply(tx, refID)
+			return err
+		}
 		return nil
 	})
-	return cancelled, err
+	return cancelled, changed, err
 }
 
 // RequeueItem resets a QueueProcessing item back to QueuePending (e.g. when a

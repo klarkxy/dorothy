@@ -178,8 +178,11 @@ type Engine struct {
 	dreamCancelMu sync.Mutex
 	dreamCancel   context.CancelFunc
 
-	wakeQueue chan struct{}
-	wakeTurn  chan struct{}
+	wakeFacts     chan struct{}
+	wakeBranches  chan struct{}
+	branchCancels sync.Map // message ID -> branchDelivery, including driver startup
+	wakeQueue     chan struct{}
+	wakeTurn      chan struct{}
 
 	taskMu          sync.RWMutex
 	tasks           map[string]model.ManagedTask
@@ -203,6 +206,9 @@ type Engine struct {
 
 	reflexMu              sync.Mutex
 	reflexRuleSchedMu     sync.Mutex
+	reviewPending         atomic.Bool
+	reviewActive          atomic.Bool
+	watchingPRs           atomic.Bool
 	reflexRunSeq          atomic.Uint64
 	reflexReqLocks        map[string]*reflexRequestLock
 	reflexWriteVerifier   ReflexWriteVerifier
@@ -335,6 +341,8 @@ func NewEngine(opts EngineOptions) (*Engine, error) {
 		extWriteVerifier:         opts.ExternalWriteVerifier,
 		takeoverJudge:            opts.DotTakeoverJudge,
 		takeoverEnvInspector:     opts.TakeoverEnvInspector,
+		wakeFacts:                make(chan struct{}, 1),
+		wakeBranches:             make(chan struct{}, 1),
 		wakeQueue:                make(chan struct{}, 1),
 		wakeTurn:                 make(chan struct{}, 1),
 		subscribers:              make(map[uint64]*eventSubscriber),
@@ -400,6 +408,17 @@ func (e *Engine) startLifeLoop(ctx context.Context, store *storage.Store) error 
 
 	if _, err := store.RecoverProcessingWithEvidence(func(item model.QueueItem) (bool, string) {
 		if item.Kind != model.QueueMasterMessage || strings.TrimSpace(item.RefID) == "" || history == nil {
+			return false, ""
+		}
+		if isBranchItem(item) {
+			_, messages, _, readErr := history.Segments().ReadSegmentDoc(item.SegmentID)
+			if readErr == nil {
+				for _, m := range messages {
+					if m.Speaker == model.SpeakerDot && m.AnchorMasterMsgID == item.RefID {
+						return true, m.ID
+					}
+				}
+			}
 			return false, ""
 		}
 		msgs, err := history.Since(item.RefID, 1000)
@@ -485,10 +504,19 @@ func (e *Engine) startLifeLoop(ctx context.Context, store *storage.Store) error 
 		e.lifeMu.Unlock()
 		return err
 	}
+	if err := e.store.RecoverReviewAnalyses(); err != nil {
+		e.lifeMu.Unlock()
+		_ = e.Close()
+		return fmt.Errorf("recover review analyses: %w", err)
+	}
+	e.reviewPending.Store(true)
 	e.started = true
+	e.wg.Add(1)
+	go func() { defer e.wg.Done(); e.factWorkerLoop(runCtx) }()
 
 	if !e.standalone {
-		e.wg.Add(2)
+		e.wg.Add(3)
+		go func() { defer e.wg.Done(); e.branchWorkerLoop(runCtx) }()
 		go func() {
 			defer e.wg.Done()
 			e.queueLoop(runCtx)
@@ -510,9 +538,7 @@ func (e *Engine) startLifeLoop(ctx context.Context, store *storage.Store) error 
 
 	// Immediately reconcile interrupted reminder triggers, persistent reflex rules,
 	// and P3-03 durable wait tickets across restarts (V2-35, V2-77, V3-03).
-	e.checkDueReminders(runCtx, e.now())
-	e.checkDueReflexRules(runCtx, e.now())
-	_, _ = e.ReconcileWaitTicketsOnStartup(runCtx)
+	_ = e.lifeLoop(runCtx, clockInput{at: e.now(), startup: true})
 	if !e.standalone {
 		// Discover ACP and wake both control and turn queues only in desktop/runtime mode.
 		e.emitAgentsUpdated(e.refreshAgents())
@@ -737,6 +763,9 @@ func (e *Engine) Send(cmd model.Command) error {
 	if reqID == "" {
 		reqID = strings.TrimSpace(cmd.ID)
 	}
+	if (cmd.Kind == model.CmdSendMessage || cmd.Kind == model.CmdSteerSegment) && cmd.RequestID != "" && cmd.ClientID == "" {
+		cmd.ClientID = "embedded"
+	}
 	if strings.TrimSpace(cmd.ClientID) != "" && reqID != "" && cmd.Kind != model.CmdRequestSnapshot {
 		rawCmd, _ := json.Marshal(cmd)
 		_, _, _, execErr := e.executeIdempotent(
@@ -772,67 +801,25 @@ func (e *Engine) sendDirect(cmd model.Command) error {
 }
 
 func (e *Engine) sendDirectWithCaller(caller model.CallerIdentity, cmd model.Command) error {
-	switch cmd.Kind {
-	case model.CmdSendMessage:
-		text := strings.TrimSpace(cmd.Text)
-		if text == "" {
-			return errors.New("core: message text must not be empty")
-		}
-		cmdID := strings.TrimSpace(cmd.ID)
-		if cmdID != "" {
-			e.sendDedupMu.Lock()
-			defer e.sendDedupMu.Unlock()
-			if existingMsgID, ok, err := e.store.GetCommandDedup(cmdID); err == nil && ok && existingMsgID != "" {
-				return nil
-			}
-		}
-		branchRef := strings.TrimSpace(cmd.BranchRef)
-		if branchRef == "" {
-			branchRef = "main"
-		}
-		seg, _ := e.store.GetSegmentState()
-		segID := seg.SegmentID
-		if br, ok, err := e.store.GetBranch(branchRef); err == nil && ok && br.HeadSegmentID != "" {
-			segID = br.HeadSegmentID
-		}
-		// P3-02 (D146, D163): When master sends a new UI message on main while the
-		// current foreground head S1 is actively constructing (running tools), smoothly
-		// demote S1 to a background slot and advance HEAD(main) to fresh foreground S2
-		// so the interrupting message runs immediately with zero waiting.
-		if !e.standalone && branchRef == "main" && segID != "" && e.getSegmentTurnPhase(segID) == model.TurnPhaseConstructing {
-			if newFGID, okPreempt := e.tryPreemptMainForegroundForMaster(segID, cmd.Text); okPreempt && newFGID != "" {
-				segID = newFGID
-			}
-		}
-		msg, err := e.history.Append(model.SpeakerMaster, cmd.Text, segID, "")
-		if err != nil {
-			return fmt.Errorf("core: append master message: %w", err)
-		}
-		if cmdID != "" {
-			_ = e.store.RecordCommandDedup(cmdID, msg.ID)
-		}
-		if ws := strings.TrimSpace(cmd.WorkspaceID); ws != "" {
-			e.TagMessageWorkspace(msg.ID, ws)
-		}
-		e.broadcast(model.Event{
-			Kind:        model.EventMessageAdded,
-			Timestamp:   e.now().UTC(),
-			BranchRef:   branchRef,
-			SegmentID:   segID,
-			WorkspaceID: strings.TrimSpace(cmd.WorkspaceID),
-			Message:     &msg,
-		})
-		if err := e.enqueueMasterMessage(msg.ID, msg.Text); err != nil {
-			return fmt.Errorf("core: enqueue master message: %w", err)
-		}
-		e.emitStatusChanged()
-		return nil
+	return e.lifeLoop(context.Background(), ownerCommand{caller, cmd})
+}
 
+func (e *Engine) applyControl(caller model.CallerIdentity, cmd model.Command) error {
+	switch cmd.Kind {
 	case model.CmdWithdrawMessage:
 		return e.WithdrawPendingMessage(cmd.TargetID)
 
 	case model.CmdCancelTurn:
-		e.cancelCurrentTurn()
+		target, err := e.ownerTarget(cmd)
+		if err != nil {
+			return err
+		}
+		if target.Ref == "main" {
+			e.cancelCurrentTurn()
+		} else {
+			e.cancelBranchDelivery(target.HeadSegmentID)
+			e.cancelSegmentSlotTurn(target.HeadSegmentID)
+		}
 		return nil
 
 	case model.CmdRequestSnapshot:
@@ -876,27 +863,6 @@ func (e *Engine) sendDirectWithCaller(caller model.CallerIdentity, cmd model.Com
 		updated := e.getConfig()
 		updated.Harness = cloneHarnessConfig(*cmd.Harness)
 		return e.applyConfigUpdate(updated, "harness_switched")
-
-	case model.CmdRotateSegment:
-		reason := strings.TrimSpace(cmd.Reason)
-		if reason == "" {
-			reason = "manual_rotate"
-		}
-		if _, err := e.markNeedsRotation(reason); err != nil {
-			return err
-		}
-		if err := e.enqueueRotateSegment(reason, true); err != nil {
-			return err
-		}
-		e.emitStatusChanged()
-		return nil
-
-	case model.CmdTriggerDream:
-		if err := e.enqueueDreamTick(true); err != nil {
-			return err
-		}
-		e.emitStatusChanged()
-		return nil
 
 	case model.CmdRemoveAgreement:
 		_, execErr := e.ExecuteAction(context.Background(), caller, model.ActionInvokeRequest{
@@ -982,6 +948,7 @@ func (e *Engine) sendDirectWithCaller(caller model.CallerIdentity, cmd model.Com
 			Timezone:       tzName,
 			MissedPolicy:   policy,
 			NeedsInference: cmd.NeedsInference,
+			UnlessReply:    cmd.UnlessReply,
 		})
 		if err != nil {
 			return err
@@ -1439,9 +1406,12 @@ func (e *Engine) WithdrawPendingMessage(msgID string) error {
 	if msgID == "" {
 		return errors.New("core: target_id (msg_id) is required")
 	}
-	cancelled, err := e.store.CancelQueueItemByRef(msgID, "withdrawn_by_master")
+	cancelled, changed, err := e.store.WithdrawOwnerMessage(msgID)
 	if err != nil {
 		return err
+	}
+	for _, r := range changed {
+		e.emitReminderChanged(&r)
 	}
 	concCancelled := 0
 	if e.concurrency != nil {
@@ -1462,6 +1432,10 @@ func (e *Engine) WithdrawPendingMessage(msgID string) error {
 			return nil
 		}
 		return ErrMessageNotWithdrawable
+	}
+	e.signalBranches()
+	if cancel, ok := e.branchCancels.Load(msgID); ok {
+		cancel.(branchDelivery).cancel()
 	}
 	if matchesActive {
 		e.cancelCurrentTurn()
@@ -1494,6 +1468,7 @@ func (e *Engine) isMessageWithdrawn(msgID string) bool {
 // NotifyDriverAvailable resumes all queue items parked in waiting_driver state
 // in their original FIFO order without resurrecting cancelled items (V2-36).
 func (e *Engine) NotifyDriverAvailable() (int, error) {
+	e.reviewPending.Store(true)
 	if err := e.ensureRunning(); err != nil {
 		return 0, err
 	}

@@ -222,6 +222,14 @@ func (s *Store) NarrowReflexGrant(id string, req model.ReflexGrantNarrowRequest)
 			g.AllowedTargets = cleaned
 		}
 		g.UpdatedAt = s.now()
+		if err := cancelQuestions(tx, g.UpdatedAt, func(j model.ReflexPendingJudgment) string {
+			if j.GrantID == g.ID {
+				return "grant_narrowed"
+			}
+			return ""
+		}); err != nil {
+			return err
+		}
 		if err := putJSON(b, key, g); err != nil {
 			return err
 		}
@@ -387,10 +395,24 @@ func (s *Store) SaveReflexRule(r model.ReflexRule) error {
 			return errors.New("storage: reflex_rules bucket missing")
 		}
 		key := []byte(strings.TrimSpace(r.ID))
-		if b.Get(key) == nil {
+		prev, ok, err := getJSON[model.ReflexRule](b, key)
+		if err != nil {
+			return err
+		}
+		if !ok {
 			return ErrNotFound
 		}
 		r.UpdatedAt = s.now()
+		if r.Version != prev.Version || r.GrantID != prev.GrantID || r.Status != prev.Status || questionHead(r) != questionHead(prev) || approvalsChanged(prev.WaitState, r.WaitState) {
+			if err := cancelQuestions(tx, r.UpdatedAt, func(j model.ReflexPendingJudgment) string {
+				if j.RuleID != r.ID {
+					return ""
+				}
+				return questionInvalid(r, j, r.UpdatedAt)
+			}); err != nil {
+				return err
+			}
+		}
 		return putJSON(b, key, r)
 	})
 }
@@ -903,24 +925,14 @@ func (s *Store) CancelReflexRuleFollowUps(ruleID, reason string) (int, error) {
 			}
 		}
 
-		bj := tx.Bucket(bucketReflexJudgments)
-		if bj != nil {
-			c := bj.Cursor()
-			for k, v := c.First(); k != nil; k, v = c.Next() {
-				var j model.ReflexPendingJudgment
-				if err := json.Unmarshal(v, &j); err != nil {
-					continue
-				}
-				if j.RuleID != ruleID || j.Status == model.ReflexJudgmentResolved || j.Status == model.ReflexJudgmentCancelled {
-					continue
-				}
-				j.Status = model.ReflexJudgmentCancelled
-				j.UpdatedAt = now
-				if err := putJSON(bj, k, j); err != nil {
-					return err
-				}
-				cancelled++
+		if err := cancelQuestions(tx, now, func(j model.ReflexPendingJudgment) string {
+			if j.RuleID != ruleID {
+				return ""
 			}
+			cancelled++
+			return reason
+		}); err != nil {
+			return err
 		}
 		return nil
 	})
@@ -930,32 +942,8 @@ func (s *Store) CancelReflexRuleFollowUps(ruleID, reason string) (int, error) {
 // --- Pending Semantic Judgments (reflex_judgments) ---
 
 func (s *Store) CreateReflexPendingJudgment(j model.ReflexPendingJudgment) (model.ReflexPendingJudgment, error) {
-	var out model.ReflexPendingJudgment
-	err := s.db.Update(func(tx *bbolt.Tx) error {
-		b := tx.Bucket(bucketReflexJudgments)
-		if b == nil {
-			return errors.New("storage: reflex_judgments bucket missing")
-		}
-		now := s.now()
-		if strings.TrimSpace(j.ID) == "" {
-			seq, err := nextCounter(tx, keySeqReflexJudgment)
-			if err != nil {
-				return err
-			}
-			j.ID = fmt.Sprintf("rjudg-%04d", seq)
-		}
-		if j.Status == "" {
-			j.Status = model.ReflexJudgmentPendingModel
-		}
-		j.CreatedAt = now
-		j.UpdatedAt = now
-		if err := putJSON(b, []byte(j.ID), j); err != nil {
-			return err
-		}
-		out = j
-		return nil
-	})
-	return out, err
+	err := s.db.Update(func(tx *bbolt.Tx) error { return createQuestion(tx, &j, s.now()) })
+	return j, err
 }
 
 func (s *Store) ListReflexPendingJudgments(ruleID string) ([]model.ReflexPendingJudgment, error) {

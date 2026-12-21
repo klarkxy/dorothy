@@ -98,8 +98,17 @@ func RenderSystemAppHTML(appID string, proj SystemAppProjection, dark bool) stri
   function restoreDraftAndScroll(b) {
     if (!b) return;
     if (b.local_draft) {
+      var reminder = document.querySelector('form[data-doro-form="reminder.add"]');
       var draftEl = document.querySelector("[data-doro-draft]");
-      if (draftEl && "value" in draftEl) draftEl.value = b.local_draft;
+      if (reminder && b.local_draft.indexOf("reminder-v1:") === 0) {
+        try {
+          var pair = JSON.parse(b.local_draft.slice("reminder-v1:".length));
+          if (typeof pair.text === "string" && typeof pair.unless_reply === "string") {
+            reminder.elements.namedItem("text").value = pair.text;
+            reminder.elements.namedItem("unless_reply").value = pair.unless_reply;
+          } else if (draftEl) draftEl.value = b.local_draft;
+        } catch (_) { if (draftEl) draftEl.value = b.local_draft; }
+      } else if (draftEl && "value" in draftEl) draftEl.value = b.local_draft;
     }
     if (typeof b.scroll_y === "number" && b.scroll_y > 0) {
       try { window.scrollTo(0, b.scroll_y); } catch (e) {}
@@ -394,7 +403,13 @@ func RenderSystemAppHTML(appID string, proj SystemAppProjection, dark bool) stri
   document.addEventListener("input", function(ev) {
     var el = ev.target;
     if (!el || !el.hasAttribute || !el.hasAttribute("data-doro-draft")) return;
-    invokeHost({ kind: "local_draft", user_draft: String(el.value || ""), scroll_y: window.scrollY || 0 });
+    var draft = String(el.value || "");
+    if (el.form && el.form.getAttribute("data-doro-form") === "reminder.add") {
+      var text = el.form.elements.namedItem("text").value;
+      var reply = el.form.elements.namedItem("unless_reply").value;
+      draft = text || reply ? "reminder-v1:" + JSON.stringify({text: text, unless_reply: reply}) : "";
+    }
+    invokeHost({ kind: "local_draft", user_draft: draft, scroll_y: window.scrollY || 0 });
   });
 })();
 </script>
@@ -791,6 +806,7 @@ func renderSystemScheduleBody(b *strings.Builder, proj SystemAppProjection) {
 
 	b.WriteString(`<form class="card" data-doro-form="reminder.add" data-section="reminder-add">
   <div class="row"><input type="text" name="text" placeholder="新提醒内容" data-doro-draft="true" style="flex:1"><input type="text" name="when" value="+30m" style="width:110px"><button type="submit" class="primary">添加提醒</button></div>
+  <label>此前收到这句回复就不提醒<input type="text" name="unless_reply" data-doro-draft="true" placeholder="可选，整句匹配"></label>
 </form>`)
 
 	fmt.Fprintf(b, `<div id="panel-schedule-reminders" role="tabpanel" aria-labelledby="tab-schedule-reminders" data-section="reminders"><h2>提醒（%d）</h2>`, len(proj.Reminders))
@@ -802,7 +818,13 @@ func renderSystemScheduleBody(b *strings.Builder, proj SystemAppProjection) {
 			if strings.TrimSpace(rem.CronExpr) != "" {
 				sched = rem.CronExpr + " · 下次 " + sched
 			}
+			if rem.UnlessReply != "" {
+				sched += " · 约定回复「" + rem.UnlessReply + "」"
+			}
 			statusBadge := `<span class="badge-muted">` + html.EscapeString(string(rem.Status)) + `</span>`
+			if rem.Status == model.ReminderSatisfied {
+				statusBadge = `<span class="badge-muted">已收到回复</span>`
+			}
 			if rem.Status == model.ReminderActive {
 				statusBadge = `<span class="badge-trust-system">免模型执行 · ` + html.EscapeString(string(rem.Status)) + `</span>`
 			}

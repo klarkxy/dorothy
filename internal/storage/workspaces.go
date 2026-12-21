@@ -405,7 +405,7 @@ func (s *Store) MarkWorktreeLeaseNeedsVerification(workspaceID string, req model
 				}
 				t.Version++
 				t.UpdatedAt = now
-				if err := putJSON(bt, []byte(t.ID), t); err != nil {
+				if err := s.putTask(bt, &t); err != nil {
 					return err
 				}
 				tCopy := t
@@ -478,7 +478,7 @@ func (s *Store) VerifyWorktreeLease(workspaceID string, req model.WorktreeLeaseV
 				}
 				t.Version++
 				t.UpdatedAt = now
-				if err := putJSON(bt, []byte(t.ID), t); err != nil {
+				if err := s.putTask(bt, &t); err != nil {
 					return err
 				}
 				tCopy := t
@@ -720,7 +720,7 @@ func (s *Store) CreateTask(task model.ManagedTask) (model.ManagedTask, error) {
 	if task.Version <= 0 {
 		task.Version = 1
 	}
-	now := time.Now().UTC()
+	now := s.now()
 	if task.CreatedAt.IsZero() {
 		task.CreatedAt = now
 	}
@@ -739,7 +739,7 @@ func (s *Store) CreateTask(task model.ManagedTask) (model.ManagedTask, error) {
 		} else if bt.Get([]byte(task.ID)) != nil {
 			return ErrAlreadyExists
 		}
-		if err := putJSON(bt, []byte(task.ID), task); err != nil {
+		if err := s.putTask(bt, &task); err != nil {
 			return err
 		}
 		out = task
@@ -758,7 +758,7 @@ func (s *Store) SaveTask(task model.ManagedTask) (model.ManagedTask, error) {
 	if task.Version <= 0 {
 		task.Version = 1
 	}
-	now := time.Now().UTC()
+	now := s.now()
 	if task.CreatedAt.IsZero() {
 		task.CreatedAt = now
 	}
@@ -775,7 +775,7 @@ func (s *Store) SaveTask(task model.ManagedTask) (model.ManagedTask, error) {
 			}
 			task.ID = fmt.Sprintf("task-%03d", seq)
 		}
-		if err := putJSON(bt, []byte(task.ID), task); err != nil {
+		if err := s.putTask(bt, &task); err != nil {
 			return err
 		}
 		out = task
@@ -861,8 +861,8 @@ func (s *Store) UpdateTaskWithVersion(id string, expectedVersion *int, updatedBy
 		}
 		t.UpdatedBy = updatedBy
 		t.Version++
-		t.UpdatedAt = time.Now().UTC()
-		if err := putJSON(bt, []byte(t.ID), t); err != nil {
+		t.UpdatedAt = s.now()
+		if err := s.putTask(bt, &t); err != nil {
 			return err
 		}
 		out = t

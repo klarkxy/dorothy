@@ -251,9 +251,9 @@ func setupP219WritingHarness(t *testing.T, withProvider bool) (
 		t.Fatal("missing binding for ext-writer")
 	}
 	if err := tsHost.ConfigureViewGrant(TSBridgeGrant{
-		ViewID:         binding.ViewID,
-		Origin:         binding.Origin,
-		Enabled:        true,
+		ViewID:  binding.ViewID,
+		Origin:  binding.Origin,
+		Enabled: true,
 		AllowedMethods: map[BridgeMethod]bool{
 			BridgeMethodContextProvide: withProvider,
 			BridgeMethodChatAttach:     true,
@@ -877,14 +877,8 @@ func TestP219_V225_ExternalChatAttachRemoveReattachSingleProvenanceSend(t *testi
 		t.Fatalf("chat.attach #2 failed: %+v", resp2)
 	}
 
-	st.mu.Lock()
-	cmd, ok := st.takeMessageLocked("请参考这段材料帮我改写")
-	st.mu.Unlock()
-	if !ok {
-		t.Fatal("expected takeMessageLocked to produce one command")
-	}
-	if err := bridge.Send(cmd); err != nil {
-		t.Fatalf("bridge.Send: %v", err)
+	if _, ok, err := st.SubmitComposerDraft("请参考这段材料帮我改写"); !ok || err != nil {
+		t.Fatalf("SubmitComposerDraft: submitted=%v err=%v", ok, err)
 	}
 	cmds := bridge.Commands()
 	if len(cmds) != 1 || cmds[0].Kind != model.CmdSendMessage {
@@ -1505,4 +1499,3 @@ func TestP219_Verifier2Regressions(t *testing.T) {
 		}
 	})
 }
-

@@ -335,6 +335,14 @@ func (e *Engine) executeAuthorizedAction(
 	targetID string,
 	targetWS string,
 ) (model.ActionInvokeResponse, *ActionExecError) {
+	in := authorizedAction{caller: caller, spec: spec, request: req, target: targetID, workspace: targetWS}
+	if err := e.lifeLoop(ctx, &in); err != nil {
+		return in.response, mapContextOrActionError(err)
+	}
+	return in.response, nil
+}
+
+func (e *Engine) applyAction(ctx context.Context, caller model.CallerIdentity, spec model.ActionSpec, req model.ActionInvokeRequest, targetID, targetWS string) (model.ActionInvokeResponse, *ActionExecError) {
 	source := caller.SourceLabel()
 	isExternalCaller := caller.Kind != model.CallerSegmentAttempt
 
@@ -603,7 +611,9 @@ func (e *Engine) executeAuthorizedAction(
 		}
 		quote := strings.TrimSpace(in.SourceQuote)
 		if quote == "" {
-			quote = srcMsg.Text
+			quote = srcMsg.OwnerWords()
+		} else if !strings.Contains(srcMsg.OwnerWords(), model.NormalizeMessageLines(quote)) {
+			return model.ActionInvokeResponse{}, &ActionExecError{Status: http.StatusBadRequest, Code: "invalid_source_quote", Message: "source_quote must be an excerpt of the owner's own words"}
 		}
 		created, err := e.store.AddAgreement(in.Text, srcMsg.ID, quote)
 		if err != nil {
@@ -751,7 +761,12 @@ func (e *Engine) executeAuthorizedAction(
 		if err != nil {
 			return model.ActionInvokeResponse{}, &ActionExecError{Status: http.StatusBadRequest, Code: "invalid_schedule", Message: err.Error()}
 		}
+		phrase, validationErr := model.NormalizeReplyCondition(in.UnlessReply, in.CronExpr)
+		if validationErr != nil {
+			return model.ActionInvokeResponse{}, &ActionExecError{Status: http.StatusBadRequest, Code: "invalid_reply_condition", Message: validationErr.Error()}
+		}
 		created, err := e.store.AddReminderWithOptions(model.Reminder{
+			UnlessReply:    phrase,
 			Text:           in.Text,
 			FireAt:         fireAt,
 			CronExpr:       in.CronExpr,
@@ -781,6 +796,9 @@ func (e *Engine) executeAuthorizedAction(
 			return model.ActionInvokeResponse{ID: req.ID, Action: req.Action, Source: source, Changed: false, Data: before}, nil
 		}
 		updated, err := e.store.SetReminderStatus(targetID, model.ReminderPaused)
+		if errors.Is(err, storage.ErrReminderSettled) {
+			return model.ActionInvokeResponse{}, &ActionExecError{Status: http.StatusConflict, Code: "reminder_settled", Message: err.Error()}
+		}
 		if err != nil {
 			if errors.Is(err, storage.ErrNotFound) {
 				return model.ActionInvokeResponse{}, &ActionExecError{Status: http.StatusNotFound, Code: "not_found", Message: "reminder not found"}
@@ -1154,15 +1172,7 @@ func (e *Engine) executeAuthorizedAction(
 			return model.ActionInvokeResponse{}, translateStorageError(err)
 		}
 		e.syncTaskCache(created)
-		tCopy := created
-		e.broadcast(model.Event{
-			Kind:        model.EventTaskChanged,
-			Timestamp:   now,
-			WorkspaceID: created.Workspace,
-			BranchRef:   created.BranchRef,
-			SegmentID:   created.SegmentID,
-			Task:        &tCopy,
-		})
+		e.broadcastTaskChanged(created)
 		return model.ActionInvokeResponse{ID: req.ID, Action: req.Action, Source: source, Changed: true, Data: created}, nil
 
 	case model.ActionTaskGet:
@@ -1201,6 +1211,7 @@ func (e *Engine) executeAuthorizedAction(
 			v := int(*req.ExpectedVersion)
 			expVer = &v
 		}
+		justCompleted := false
 		updated, err := e.store.UpdateTaskWithVersion(targetID, expVer, source, func(t *model.ManagedTask) error {
 			if in.Title != nil {
 				trimmed := strings.TrimSpace(*in.Title)
@@ -1215,6 +1226,7 @@ func (e *Engine) executeAuthorizedAction(
 					if t.NeedsVerification && trimmed != "needs_verification" && trimmed != "cancelled" {
 						return storage.ErrTaskNeedsVerification
 					}
+					justCompleted = t.Status != "completed" && trimmed == "completed"
 					t.Status = trimmed
 				}
 			}
@@ -1233,15 +1245,11 @@ func (e *Engine) executeAuthorizedAction(
 			return model.ActionInvokeResponse{}, translateStorageError(err)
 		}
 		e.syncTaskCache(updated)
-		tCopy := updated
-		e.broadcast(model.Event{
-			Kind:        model.EventTaskChanged,
-			Timestamp:   e.now().UTC(),
-			WorkspaceID: updated.Workspace,
-			BranchRef:   updated.BranchRef,
-			SegmentID:   updated.SegmentID,
-			Task:        &tCopy,
-		})
+		if justCompleted {
+			_ = e.lifeLoop(ctx, updated)
+		} else {
+			e.publishTaskChange(updated)
+		}
 		return model.ActionInvokeResponse{ID: req.ID, Action: req.Action, Source: source, Changed: true, Data: updated}, nil
 
 	case model.ActionTaskReport:
@@ -1266,15 +1274,7 @@ func (e *Engine) executeAuthorizedAction(
 			return model.ActionInvokeResponse{}, translateStorageError(err)
 		}
 		e.syncTaskCache(updated)
-		tCopy := updated
-		e.broadcast(model.Event{
-			Kind:        model.EventTaskChanged,
-			Timestamp:   e.now().UTC(),
-			WorkspaceID: updated.Workspace,
-			BranchRef:   updated.BranchRef,
-			SegmentID:   updated.SegmentID,
-			Task:        &tCopy,
-		})
+		e.publishTaskChange(updated)
 		return model.ActionInvokeResponse{ID: req.ID, Action: req.Action, Source: source, Changed: true, Data: updated}, nil
 
 	case model.ActionTaskComplete:
@@ -1286,10 +1286,12 @@ func (e *Engine) executeAuthorizedAction(
 			v := int(*req.ExpectedVersion)
 			expVer = &v
 		}
+		justCompleted := false
 		updated, err := e.store.UpdateTaskWithVersion(targetID, expVer, source, func(t *model.ManagedTask) error {
 			if t.NeedsVerification {
 				return storage.ErrTaskNeedsVerification
 			}
+			justCompleted = t.Status != "completed"
 			t.Status = "completed"
 			return nil
 		})
@@ -1298,15 +1300,11 @@ func (e *Engine) executeAuthorizedAction(
 		}
 		e.revokeTaskSegmentCredentials(updated.ID)
 		e.syncTaskCache(updated)
-		tCopy := updated
-		e.broadcast(model.Event{
-			Kind:        model.EventTaskChanged,
-			Timestamp:   e.now().UTC(),
-			WorkspaceID: updated.Workspace,
-			BranchRef:   updated.BranchRef,
-			SegmentID:   updated.SegmentID,
-			Task:        &tCopy,
-		})
+		if justCompleted {
+			_ = e.lifeLoop(ctx, updated)
+		} else {
+			e.publishTaskChange(updated)
+		}
 		return model.ActionInvokeResponse{ID: req.ID, Action: req.Action, Source: source, Changed: true, Data: updated}, nil
 
 	case model.ActionTaskCancel:
