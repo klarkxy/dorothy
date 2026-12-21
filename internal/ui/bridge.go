@@ -81,6 +81,7 @@ type WindowControls struct {
 	Resize         func(width, height int)
 	Size           func() (width, height int)
 	Invalidate     func()
+	Update         func(func())
 	PickImages     func(onPick func([]string))
 	PickFiles      func(onPick func([]string))
 	PickFolder     func(onPick func([]string))

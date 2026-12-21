@@ -802,7 +802,7 @@ func TestP214_WindowExpandRestoreAndDeepViewSideDetail(t *testing.T) {
 			ID:        "msg-dv-1",
 			Speaker:   model.SpeakerDot,
 			Timestamp: time.Now(),
-			Text: "结果摘要如下：\n```deepui\ntitle = \"任务进度表\"\nroot = Callout(\"待办 2 项\")\n```",
+			Text:      "结果摘要如下：\n```deepui\ntitle = \"任务进度表\"\nroot = Callout(\"待办 2 项\")\n```",
 		},
 	}
 	bridge := newFakeBridge(snap)
@@ -1184,7 +1184,7 @@ func TestP214_Verifier2Regressions(t *testing.T) {
 		}
 	})
 
-	t.Run("takeMessageLocked_preserves_pending_draft_quote_while_overlay_open", func(t *testing.T) {
+	t.Run("SubmitComposerDraft_preserves_pending_draft_quote_while_overlay_open", func(t *testing.T) {
 		st := NewState(newFakeBridge(snap))
 		st.SetWebViewBackend(NewFakeWebViewBackend())
 		defer st.Shutdown()
@@ -1200,20 +1200,16 @@ func TestP214_Verifier2Regressions(t *testing.T) {
 		}
 
 		st.SetOverlay(OverlaySettings)
-		st.mu.Lock()
-		_, sent := st.takeMessageLocked("不应发送")
-		st.mu.Unlock()
+		_, sent, _ := st.SubmitComposerDraft("不应发送")
 		if sent {
-			t.Fatal("takeMessageLocked must not send while overlay is open")
+			t.Fatal("SubmitComposerDraft must not send while overlay is open")
 		}
 		if st.Sidebar().Snapshot().PendingDraftQuote == nil {
 			t.Fatal("PendingDraftQuote was dropped while overlay blocked sending")
 		}
 
 		st.SetOverlay(OverlayNone)
-		st.mu.Lock()
-		cmd, sent := st.takeMessageLocked("恢复后发送")
-		st.mu.Unlock()
+		cmd, sent, _ := st.SubmitComposerDraft("恢复后发送")
 		if !sent || !strings.Contains(cmd.Text, "受保护的外部引用") || !strings.Contains(cmd.Text, "恢复后发送") {
 			t.Fatalf("expected preserved quote included once overlay closed, sent=%v cmd=%+v", sent, cmd)
 		}
