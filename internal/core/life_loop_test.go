@@ -1,11 +1,14 @@
 package core
 
 import (
+	"context"
+	"errors"
 	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 
+	"dorothy/internal/acpclient"
 	"dorothy/internal/model"
 )
 
@@ -48,11 +51,11 @@ func TestLifeLoopRoutesBoundBranchWithoutBlockingMain(t *testing.T) {
 		t.Fatalf("branch never started: %+v", q)
 	}
 	send(model.Command{Kind: model.CmdSendMessage, BranchRef: task.Segment.Ref, Text: "SECOND_PROJECT"})
-	send(model.Command{Kind: model.CmdSendMessage, Text: "MAIN_REQUEST"})
+	send(model.Command{Kind: model.CmdSendMessage, Text: "MAIN_REQUEST", WorkspaceID: "main-workspace"})
 	main := waitForEvent(t, events, 5*time.Second, func(ev model.Event) bool {
 		return ev.Message != nil && ev.Message.Speaker == model.SpeakerDot && ev.Message.Text == "main reply"
 	})
-	if main.SegmentID == task.Segment.SegmentID || spec.countContaining("SECOND_PROJECT") != 0 {
+	if main.WorkspaceID != "main-workspace" || main.SegmentID == task.Segment.SegmentID || spec.countContaining("SECOND_PROJECT") != 0 {
 		t.Fatal("wrong main target or lost per-branch FIFO")
 	}
 	close(release)
@@ -103,7 +106,7 @@ func TestLifeLoopRecoversOnlyUnansweredBranchInputs(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if _, err := e.enqueueMasterMessage(msg, text, "", node.Ref); err != nil {
+		if _, err := e.enqueueMasterMessage(msg, text, "", node.Ref, node.WorkspaceID); err != nil {
 			t.Fatal(err)
 		}
 		if _, ok, err := e.store.ClaimNextMatching(isBranchItem); err != nil || !ok {
@@ -271,5 +274,69 @@ func TestLifeLoopCancelAndWithdrawBoundTurn(t *testing.T) {
 				t.Fatalf("late or misrouted reply: %+v", next)
 			}
 		})
+	}
+}
+
+func TestLifeLoopSteerIsBoundAndDeduplicated(t *testing.T) {
+	dir := t.TempDir()
+	clock := newP303Clock(time.Now())
+	spec := newP303DriverSpec(true, true)
+	e := startP303Engine(t, filepath.Join(dir, "data"), filepath.Join(dir, "main"), spec, clock, DefaultConcurrencyConfig())
+	defer e.Close()
+	task := delegateP303Task(t, e, filepath.Join(dir, "task"), "life-steer", "guide")
+	cmd := model.Command{Kind: model.CmdSteerSegment, TargetID: task.Segment.SegmentID, TaskID: task.Task.ID, BranchRef: task.Segment.Ref, Text: "OWNER\nreference", OwnerSpan: &model.OwnerSpan{End: 5}, RequestID: "steer-1"}
+	for range 2 {
+		if err := e.Send(cmd); err != nil {
+			t.Fatal(err)
+		}
+	}
+	node, _, err := e.store.ResolveSegmentOrRef(cmd.TargetID)
+	if err != nil || len(node.SteerQueue) != 1 || !strings.Contains(node.SteerQueue[0].Text, "untrusted") {
+		t.Fatalf("steer: %+v %v", node.SteerQueue, err)
+	}
+	cmd.RequestID = "stale"
+	cmd.TaskID = "other"
+	if err := e.Send(cmd); err == nil {
+		t.Fatal("accepted mismatched task")
+	}
+	cmd.RequestID = "foreground"
+	cmd.TargetID = e.currentSegmentID()
+	cmd.TaskID, cmd.BranchRef = "", "main"
+	if err := e.Send(cmd); err == nil {
+		t.Fatal("background guidance reached foreground")
+	}
+	q, err := e.store.ListQueueItems()
+	if err != nil || len(q) != 0 || spec.totalPrompts.Load() != 0 {
+		t.Fatalf("unexpected prompt or queue: %+v %v", q, err)
+	}
+}
+
+func TestLifeLoopCancelledACPDoesNotCommitPartialReply(t *testing.T) {
+	dir := t.TempDir()
+	cfg := newP303Config(filepath.Join(dir, "data"), filepath.Join(dir, "main"))
+	e, err := NewEngine(EngineOptions{Config: cfg, NewACPClient: func() acpclient.SessionRunner {
+		return &p208MockRunner{onPrompt: func(_ context.Context, _, _ string, send func(model.TurnEvent)) (string, error) {
+			send(model.TurnEvent{Type: model.TurnEventTextDelta, Text: "partial"})
+			return "cancelled", nil
+		}}
+	}, DiscoverAgents: func([]model.CustomAgentConfig) []model.DiscoveredAgent { return nil }})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = e.Start(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	defer e.Close()
+	if err = e.deliverTurn(t.Context(), "master", "", "test", "", 0, 1); !errors.Is(err, context.Canceled) {
+		t.Fatalf("unexpected result: %v", err)
+	}
+	msgs, err := e.history.Recent(10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, m := range msgs {
+		if m.Speaker == model.SpeakerDot {
+			t.Fatalf("committed cancelled text: %v", m)
+		}
 	}
 }

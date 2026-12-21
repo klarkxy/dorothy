@@ -190,12 +190,13 @@ func (e *Engine) lifeLoop(ctx context.Context, event any) error {
 		promptCtx, cancel := context.WithTimeout(ctx, handoffTimeout)
 		defer cancel()
 		var buf strings.Builder
-		_, err = in.runner.Prompt(promptCtx, in.session, persona.BuildHandoffPrompt(), func(ev model.TurnEvent) {
+		var stop string
+		stop, err = in.runner.Prompt(promptCtx, in.session, persona.BuildHandoffPrompt(), func(ev model.TurnEvent) {
 			if ev.Type == model.TurnEventTextDelta {
 				buf.WriteString(ev.Text)
 			}
 		})
-		if err == nil {
+		if err == nil && stop == "end_turn" && promptCtx.Err() == nil {
 			in.summary = strings.TrimSpace(buf.String())
 		}
 	case *rotationInput:

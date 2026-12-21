@@ -763,7 +763,7 @@ func (e *Engine) Send(cmd model.Command) error {
 	if reqID == "" {
 		reqID = strings.TrimSpace(cmd.ID)
 	}
-	if cmd.Kind == model.CmdSendMessage && cmd.RequestID != "" && cmd.ClientID == "" {
+	if (cmd.Kind == model.CmdSendMessage || cmd.Kind == model.CmdSteerSegment) && cmd.RequestID != "" && cmd.ClientID == "" {
 		cmd.ClientID = "embedded"
 	}
 	if strings.TrimSpace(cmd.ClientID) != "" && reqID != "" && cmd.Kind != model.CmdRequestSnapshot {

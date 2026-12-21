@@ -48,7 +48,7 @@ func needsRotationBeforeDeliveryWithInput(seg model.SegmentState, cfg model.AppC
 
 // deliverTurn executes a single master message or proactive reminder turn on
 // the hidden continuous ACP session, rotating or restoring per D39/D40.
-func (e *Engine) deliverTurn(ctx context.Context, triggerKind, msgID, text string, queueSeq uint64, attempts int) error {
+func (e *Engine) deliverTurn(ctx context.Context, triggerKind, msgID, text, workspace string, queueSeq uint64, attempts int) error {
 	if queueSeq != 0 && e.isQueueItemCancelled(queueSeq) {
 		return errQueueItemCancelled
 	}
@@ -831,6 +831,9 @@ func (e *Engine) deliverTurn(ctx context.Context, triggerKind, msgID, text strin
 		}
 	})
 
+	if promptErr == nil && (stopReason == "cancelled" || turnCtx.Err() != nil) {
+		promptErr = context.Canceled
+	}
 	if e.driverEpoch.Load() != turnEpoch {
 		if intentKey != "" && e.store != nil {
 			_ = e.store.CancelWriteIntent(intentKey, "stale_driver_epoch")
@@ -1076,17 +1079,19 @@ func (e *Engine) deliverTurn(ctx context.Context, triggerKind, msgID, text strin
 	e.endMainTurnBusy(turnToken)
 	turnLease.Release(leaseReleaseReason)
 	if replyText != "" {
+		e.TagMessageWorkspace(dotMsg.ID, workspace)
 		e.broadcast(model.Event{
-			Kind:      model.EventMessageAdded,
-			Timestamp: doneTime,
-			SegmentID: mySegID,
-			Message:   &dotMsg,
+			WorkspaceID: workspace,
+			Kind:        model.EventMessageAdded,
+			Timestamp:   doneTime,
+			SegmentID:   mySegID,
+			Message:     &dotMsg,
 		})
 	}
 	e.setLastError("")
 	e.emitStatusChanged()
-	if dotMsg.ID != "" {
-		e.recordLifeFact("agent.completed", dotMsg.ID, "", "main", mySegID)
+	if dotMsg.ID != "" && stopReason == "end_turn" {
+		e.recordLifeFact("agent.completed", dotMsg.ID, workspace, "main", mySegID)
 	}
 	return nil
 }

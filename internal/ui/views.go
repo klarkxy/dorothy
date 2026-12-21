@@ -1018,7 +1018,7 @@ func (s *State) renderComposer(c *ui.Context, colors palette, sb SidebarSnapshot
 								ui.Icon(c, iconSquare).FontSize(12).TextColor(colors.Canvas)
 							})
 							if stopBtn.Clicked() {
-								enqueue(model.Command{Kind: model.CmdCancelTurn})
+								enqueue(model.Command{Kind: model.CmdCancelTurn, BranchRef: s.activeBranchRef})
 							}
 						}
 						if !busy || canSend {

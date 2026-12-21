@@ -87,7 +87,7 @@ func TestReviewAnalysisAuthorizedOnceAfterRestart(t *testing.T) {
 }
 
 func TestReviewAnalysisFailureAndInvalidation(t *testing.T) {
-	for _, kind := range []string{"turn_error", "tool", "wrong_model", "head_changed", "revoked", "owner_answer", "interrupted"} {
+	for _, kind := range []string{"turn_error", "cancelled", "max_tokens", "tool", "wrong_model", "head_changed", "revoked", "owner_answer", "interrupted"} {
 		t.Run(kind, func(t *testing.T) {
 			w := newReviewWatch(t, reviewModelChoice)
 			w.fixture.SetPayload(w.snapshot(review("a", "有意见。")))
@@ -95,6 +95,9 @@ func TestReviewAnalysisFailureAndInvalidation(t *testing.T) {
 			var calls atomic.Int32
 			runner := &p208MockRunner{promptCount: &calls, onPrompt: func(ctx context.Context, sid, text string, send func(model.TurnEvent)) (string, error) {
 				switch kind {
+				case "cancelled", "max_tokens":
+					send(model.TurnEvent{Type: model.TurnEventTextDelta, Text: "partial answer"})
+					return kind, nil
 				case "turn_error":
 					return "", errors.New("unavailable")
 				case "tool":

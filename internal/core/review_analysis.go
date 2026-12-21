@@ -149,7 +149,7 @@ func (e *Engine) analyzeReview(parent context.Context, j model.ReflexPendingJudg
 	var mu sync.Mutex
 	var output strings.Builder
 	blocked := ""
-	_, err = runner.Prompt(ctx, sid, prompt, func(ev model.TurnEvent) {
+	stop, err := runner.Prompt(ctx, sid, prompt, func(ev model.TurnEvent) {
 		mu.Lock()
 		defer mu.Unlock()
 		switch ev.Type {
@@ -172,7 +172,7 @@ func (e *Engine) analyzeReview(parent context.Context, j model.ReflexPendingJudg
 		park(failure)
 		return
 	}
-	if err != nil || answer == "" {
+	if err != nil || stop != "end_turn" || answer == "" {
 		park("analysis_incomplete")
 		return
 	}

@@ -161,6 +161,7 @@ type State struct {
 	magpieURLInput         string
 	settingsSaved          string
 	connectURLDraft        string
+	steeringTarget         BackgroundForkItem
 	steeringForkID         string
 	steeringForkTitle      string
 	summaryCards           []SummaryCardTarget
@@ -1384,6 +1385,10 @@ func (s *State) applyEventLocked(ev model.Event, syncHost **MCPAppHost, syncApp 
 		}
 
 	case model.EventMessageAdded:
+		if !s.isActiveConversationLocked(ev) {
+			*syncKanban = s.kanban
+			return false, s.systemApps
+		}
 		if ev.Message != nil {
 			msg := *ev.Message
 			s.upsertMessageLocked(msg)
@@ -1426,6 +1431,9 @@ func (s *State) applyEventLocked(ev model.Event, syncHost **MCPAppHost, syncApp 
 		}
 
 	case model.EventTurnDelta:
+		if !s.isActiveConversationLocked(ev) {
+			return false, nil
+		}
 		if ev.Turn != nil {
 			ts := s.eventTimeLocked(ev.Timestamp)
 			switch ev.Turn.Type {
@@ -1460,6 +1468,9 @@ func (s *State) applyEventLocked(ev model.Event, syncHost **MCPAppHost, syncApp 
 		}
 
 	case model.EventTurnPlan:
+		if !s.isActiveConversationLocked(ev) {
+			return false, nil
+		}
 		if ev.Turn != nil {
 			if len(ev.Turn.Plan) > 0 {
 				s.ensureActiveStreamTurnLocked()
@@ -1471,6 +1482,9 @@ func (s *State) applyEventLocked(ev model.Event, syncHost **MCPAppHost, syncApp 
 		}
 
 	case model.EventTurnTool:
+		if !s.isActiveConversationLocked(ev) {
+			return false, nil
+		}
 		if ev.Turn != nil {
 			ts := s.eventTimeLocked(ev.Timestamp)
 			s.upsertStreamingToolLocked(*ev.Turn, ts)
@@ -1488,6 +1502,9 @@ func (s *State) applyEventLocked(ev model.Event, syncHost **MCPAppHost, syncApp 
 		}
 
 	case model.EventTurnDone:
+		if !s.isActiveConversationLocked(ev) {
+			return false, nil
+		}
 		if ev.Turn != nil && isAbortedStopReason(ev.Turn.StopReason) {
 			s.abortActiveStreamTurnLocked(false)
 		} else if s.activeStreamTurnID != "" {
@@ -1754,13 +1771,38 @@ func (s *State) LocalSelection() string {
 	return s.localSelection
 }
 
+// The cursor is shared, but the stream buffer belongs to one conversation.
+func (s *State) isActiveConversationLocked(ev model.Event) bool {
+	active := model.NormalizeBranchRef(s.activeBranchRef)
+	if model.NormalizeBranchRef(ev.BranchRef) != active {
+		return false
+	}
+	if ev.SegmentID != "" {
+		for _, b := range s.branches {
+			if b.Ref != active || b.HeadSegmentID == ev.SegmentID {
+				continue
+			}
+			for _, id := range b.BackgroundSegments {
+				if id == ev.SegmentID {
+					return false
+				}
+			}
+		}
+	}
+	return true
+}
+
 func (s *State) SetActiveBranch(ref string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if strings.TrimSpace(ref) == "" {
 		ref = "main"
 	}
-	s.activeBranchRef = strings.TrimSpace(ref)
+	if model.NormalizeBranchRef(ref) != model.NormalizeBranchRef(s.activeBranchRef) {
+		s.abortActiveStreamTurnLocked(false)
+		s.clearStreamingStateLocked()
+	}
+	s.activeBranchRef = model.NormalizeBranchRef(ref)
 }
 
 func (s *State) ActiveBranch() string {

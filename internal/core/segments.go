@@ -678,7 +678,7 @@ func (e *Engine) runSegmentTurn(ctx context.Context, segmentID, prompt, ownerMsg
 			return model.HistoryMessage{}, fmt.Errorf("core: branch %q no longer available", br.Ref)
 		}
 	}
-	_, promptErr := client.Prompt(turnCtx, sessID, effectivePrompt, func(ev model.TurnEvent) {
+	stopReason, promptErr := client.Prompt(turnCtx, sessID, effectivePrompt, func(ev model.TurnEvent) {
 		evCopy := ev
 		nowUTC := e.now().UTC()
 		switch ev.Type {
@@ -730,6 +730,9 @@ func (e *Engine) runSegmentTurn(ctx context.Context, segmentID, prompt, ownerMsg
 			})
 		}
 	})
+	if promptErr == nil && (stopReason == "cancelled" || turnCtx.Err() != nil) {
+		promptErr = context.Canceled
+	}
 	if promptErr != nil {
 		if errors.Is(promptErr, ErrTurnYielded) {
 			leaseReleaseReason = ReleaseReasonYielded
@@ -760,10 +763,6 @@ func (e *Engine) runSegmentTurn(ctx context.Context, segmentID, prompt, ownerMsg
 		activeSlot.stateMu.Unlock()
 	}
 	e.RecordHarnessAvailability(string(harnessCfg.Kind), model.AvailabilityAvailable, "")
-
-	if ownerMsgID != "" && turnCtx.Err() != nil {
-		return model.HistoryMessage{}, turnCtx.Err()
-	}
 
 	// Consume one-shot manual model grant after its single turn completes (V2-58).
 	if node.ModelAuthGrant != nil && node.ModelAuthGrant.OneShot && !node.ModelAuthGrant.Revoked {
@@ -847,7 +846,9 @@ func (e *Engine) runSegmentTurn(ctx context.Context, segmentID, prompt, ownerMsg
 		e.Concurrency().RecordForegroundFirstResponse(e.now().Sub(turnStartTime))
 	}
 	leaseReleaseReason = ReleaseReasonSuccess
-	e.recordLifeFact("agent.completed", msg.ID, latestNode.WorkspaceID, br.Ref, latestNode.SegmentID)
+	if stopReason == "end_turn" {
+		e.recordLifeFact("agent.completed", msg.ID, latestNode.WorkspaceID, br.Ref, latestNode.SegmentID)
+	}
 	return msg, nil
 }
 

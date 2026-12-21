@@ -141,3 +141,51 @@ func TestComposerRetryKeepsExternalAttachmentFenceAndOwnerWords(t *testing.T) {
 		t.Fatalf("wrong attribution: %q", got)
 	}
 }
+
+func TestLifeLoopComposerTargetAndRetry(t *testing.T) {
+	b := &composerTestBridge{newFakeBridge(sampleSnapshot()), func(model.Command) error { return errors.New("lost receipt") }}
+	st := NewState(b)
+	defer st.Shutdown()
+	st.SetActiveBranch("branch/one")
+	a, _, _ := st.SubmitComposerDraft("hello")
+	st.SetActiveBranch("branch/two")
+	bcmd, _, _ := st.SubmitComposerDraft("hello")
+	if a.BranchRef != "branch/one" || bcmd.BranchRef != "branch/two" || a.RequestID == bcmd.RequestID {
+		t.Fatalf("wrong retry target: %+v %+v", a, bcmd)
+	}
+	st.SetActiveBranch("main")
+	st.steeringTarget = BackgroundForkItem{ID: "task/bg", BranchRef: "task/bg", TaskID: "job", SegmentID: "seg-1"}
+	st.steeringForkID = st.steeringTarget.ID
+	first, _, _ := st.SubmitComposerDraft("guide")
+	if first.Kind != model.CmdSteerSegment || first.TargetID != "seg-1" || first.BranchRef != "task/bg" || first.TaskID != "job" || first.Text != "guide" {
+		t.Fatalf("lost steering destination: %+v", first)
+	}
+	st.steeringTarget.SegmentID = "seg-2"
+	retry, _, _ := st.SubmitComposerDraft("guide")
+	if retry.RequestID == first.RequestID || retry.TargetID != "seg-2" {
+		t.Fatalf("steered old segment: %+v", retry)
+	}
+}
+
+func TestLifeLoopBackgroundDoesNotEndForegroundStream(t *testing.T) {
+	st := NewState(newFakeBridge(sampleSnapshot()))
+	defer st.Shutdown()
+	count := len(st.Messages())
+	seq := st.LastEventSeq()
+	send := func(ev model.Event) {
+		seq++
+		ev.Seq = seq
+		st.ApplyEvent(ev)
+	}
+	send(model.Event{Kind: model.EventTurnDelta, SegmentID: "main-1", Turn: &model.TurnEvent{Type: model.TurnEventTextDelta, Text: "main"}})
+	send(model.Event{Kind: model.EventTurnDelta, BranchRef: "task/job", SegmentID: "bg", Turn: &model.TurnEvent{Type: model.TurnEventTextDelta, Text: "private"}})
+	send(model.Event{Kind: model.EventTurnDone, BranchRef: "task/job", SegmentID: "bg", Turn: &model.TurnEvent{Type: model.TurnEventTurnDone}})
+	send(model.Event{Kind: model.EventMessageAdded, BranchRef: "task/job", SegmentID: "bg", Message: &model.HistoryMessage{ID: "bg#001", SegmentID: "bg", Speaker: model.SpeakerDot, Text: "private"}})
+	if st.StreamingText != "main" || len(st.Messages()) != count || st.LastEventSeq() != seq {
+		t.Fatalf("main stream crossed branches: %q %d %d", st.StreamingText, len(st.Messages()), st.LastEventSeq())
+	}
+	send(model.Event{Kind: model.EventTurnDone, SegmentID: "main-1", Turn: &model.TurnEvent{Type: model.TurnEventTurnDone}})
+	if st.StreamingText != "" {
+		t.Fatal("main stream not finalized")
+	}
+}

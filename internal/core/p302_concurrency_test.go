@@ -1677,7 +1677,7 @@ func TestP302_ReviewRegressions_ReleaseReasonsReminderHOLRotateCancelAndSegmentB
 		eng.acpMu.Lock()
 		remErrCh := make(chan error, 1)
 		go func() {
-			remErrCh <- eng.deliverTurn(context.Background(), "reminder", "", "REM_WAIT_ACPMU", 0, 1)
+			remErrCh <- eng.deliverTurn(context.Background(), "reminder", "", "REM_WAIT_ACPMU", "", 0, 1)
 		}()
 		time.Sleep(50 * time.Millisecond)
 		if bg := eng.ConcurrencySnapshot().BackgroundActive; bg != 0 {

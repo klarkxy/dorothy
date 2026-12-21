@@ -67,6 +67,7 @@ func (s *State) prepareDesktopSubmit(text string) desktopComposerPlan {
 	kb := s.kanban
 	sb := s.sidebar
 	hasAttachments := len(s.attachments) > 0
+	steering := s.steeringForkID != ""
 	reqID := "desktop-submit-" + rand.Text()
 	s.mu.Unlock()
 
@@ -74,7 +75,7 @@ func (s *State) prepareDesktopSubmit(text string) desktopComposerPlan {
 		kanbanRefTag string
 		frozenCancel *KanbanTaskRef
 	)
-	if kb != nil && sb != nil && trimmed != "" {
+	if !steering && kb != nil && sb != nil && trimmed != "" {
 		sbSnap := sb.Snapshot()
 		if sbSnap.ActiveAppID == kb.AppID() {
 			dlv := kb.Deliverables()
@@ -114,7 +115,7 @@ func (s *State) prepareDesktopSubmit(text string) desktopComposerPlan {
 		plan.quote = sb.validDraftQuote()
 	}
 	if frozenCancel != nil {
-		if len(s.attachments) != 0 || plan.quote != nil {
+		if len(s.attachments) != 0 || plan.quote != nil || s.steeringForkID != "" {
 			s.mu.Unlock()
 			kb.ReleaseQueryRef(frozenCancel.RequestID)
 			return desktopComposerPlan{}
@@ -122,10 +123,18 @@ func (s *State) prepareDesktopSubmit(text string) desktopComposerPlan {
 		plan.kanban, plan.frozenRef = kb, frozenCancel
 	} else {
 		prefix := ""
+		cmd := model.Command{Kind: model.CmdSendMessage}
+		if ref := model.NormalizeBranchRef(s.activeBranchRef); ref != "main" {
+			cmd.BranchRef = ref
+		}
 		composed := s.composeOutgoingMessageLocked(text)
-		if strings.TrimSpace(s.steeringForkID) != "" && composed != "" {
+		if strings.TrimSpace(s.steeringForkID) != "" {
 			plan.steeringID = s.steeringForkID
-			prefix = fmt.Sprintf("[插话引导 · %s] ", strings.TrimSpace(plan.steeringID))
+			target := s.steeringTarget
+			cmd.Kind = model.CmdSteerSegment
+			cmd.BranchRef = target.BranchRef
+			cmd.TaskID = target.TaskID
+			cmd.TargetID = target.SegmentID
 		}
 		if plan.quote != nil {
 			prefix = plan.quote.FormatQuote() + "\n\n" + prefix
@@ -136,13 +145,14 @@ func (s *State) prepareDesktopSubmit(text string) desktopComposerPlan {
 			s.mu.Unlock()
 			return desktopComposerPlan{}
 		}
-		stable, _ := json.Marshal([]any{trimmed, prefix, plan.quote, s.attachments})
+		stable, _ := json.Marshal([]any{cmd, plan.steeringID, trimmed, prefix, plan.quote, s.attachments})
 		digest := sha256.Sum256(stable)
 		if s.composerRetry.cmd.RequestID != "" && s.composerRetry.digest == digest {
 			plan.cmd = s.composerRetry.cmd
 		} else {
 			body := model.NormalizeMessageLines(strings.TrimSpace(prefix + composed))
-			plan.cmd = model.Command{Kind: model.CmdSendMessage, Text: body, RequestID: reqID}
+			cmd.Text, cmd.RequestID = body, reqID
+			plan.cmd = cmd
 			if prefix != "" || len(s.attachments) > 0 {
 				start := len(model.NormalizeMessageLines(prefix))
 				if trimmed == "" {
@@ -193,7 +203,8 @@ func (s *State) finishDesktopSubmit(plan desktopComposerPlan, err error) bool {
 	if plan.quote != nil {
 		s.sidebar.consumeDraftQuote(plan.quote)
 	}
-	if plan.steeringID != "" && s.steeringForkID == plan.steeringID {
+	if plan.steeringID != "" && s.steeringForkID == plan.steeringID && s.steeringTarget.SegmentID == plan.cmd.TargetID {
+		s.steeringTarget = BackgroundForkItem{}
 		s.steeringForkID = ""
 		s.steeringForkTitle = ""
 	}

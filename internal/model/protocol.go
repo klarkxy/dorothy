@@ -27,6 +27,7 @@ type CommandKind string
 
 const (
 	CmdSendMessage     CommandKind = "send_message"
+	CmdSteerSegment    CommandKind = "steer_segment"
 	CmdWithdrawMessage CommandKind = "withdraw_message"
 	CmdCancelTurn      CommandKind = "cancel_turn"
 	CmdRequestSnapshot CommandKind = "request_snapshot"

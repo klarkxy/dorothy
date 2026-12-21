@@ -15,8 +15,9 @@ import (
 )
 
 type masterMessagePayload struct {
-	MsgID string `json:"msg_id"`
-	Text  string `json:"text"`
+	Workspace string `json:"workspace,omitempty"`
+	MsgID     string `json:"msg_id"`
+	Text      string `json:"text"`
 }
 
 type reminderFiredPayload struct {
@@ -72,12 +73,12 @@ func (e *Engine) currentSegmentID() string {
 	return ""
 }
 
-func (e *Engine) enqueueMasterMessage(msg model.HistoryMessage, text, cmdID, branch string) ([]model.Reminder, error) {
+func (e *Engine) enqueueMasterMessage(msg model.HistoryMessage, text, cmdID, branch, workspace string) ([]model.Reminder, error) {
 	reply := ""
 	if branch == "main" {
 		reply = msg.OwnerWords()
 	}
-	_, changed, err := e.store.EnqueueOwnerMessage(masterMessagePayload{MsgID: msg.ID, Text: text}, msg.ID, msg.SegmentID, e.driverEpoch.Load(), branch, cmdID, reply)
+	_, changed, err := e.store.EnqueueOwnerMessage(masterMessagePayload{MsgID: msg.ID, Text: text, Workspace: workspace}, msg.ID, msg.SegmentID, e.driverEpoch.Load(), branch, cmdID, reply)
 	return changed, err
 }
 
@@ -391,7 +392,7 @@ func (e *Engine) processQueueItem(ctx context.Context, item model.QueueItem) err
 		if next == runBranch {
 			return e.deliverBranch(ctx, item, p.Text, seq)
 		}
-		return e.deliverTurn(ctx, "master", p.MsgID, p.Text, seq, item.Attempts)
+		return e.deliverTurn(ctx, "master", p.MsgID, p.Text, p.Workspace, seq, item.Attempts)
 
 	case runFollowUp:
 		var p reminderFiredPayload
@@ -419,7 +420,7 @@ func (e *Engine) processQueueItem(ctx context.Context, item model.QueueItem) err
 				return errQueueItemCancelled
 			}
 		}
-		return e.deliverTurn(ctx, "reminder", "", p.Text, seq, item.Attempts)
+		return e.deliverTurn(ctx, "reminder", "", p.Text, "", seq, item.Attempts)
 
 	case runDreamPass:
 		defer e.dreamQueued.Store(false)

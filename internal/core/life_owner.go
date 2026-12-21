@@ -23,6 +23,42 @@ func (e *Engine) onOwnerCommand(in ownerCommand) error {
 	switch cmd.Kind {
 	case model.CmdSendMessage:
 		return e.acceptOwnerMessage(cmd)
+	case model.CmdSteerSegment:
+		// A steering chip pins the segment selected at click time. It must never
+		// become an ordinary main message, even when the branch has rotated.
+		text := model.NormalizeMessageLines(cmd.Text)
+		if !cmd.OwnerSpan.ValidFor(text) || strings.TrimSpace(text) == "" {
+			return errors.New("core: invalid steering message")
+		}
+		if strings.TrimSpace(cmd.TargetID) == "" {
+			return errors.New("core: steering requires the selected segment")
+		}
+		node, br, err := e.store.ResolveSegmentOrRef(cmd.TargetID)
+		if err != nil {
+			return err
+		}
+		if node.SegmentID != cmd.TargetID || br.Archived || (br.Ref == "main" && (!node.Background || node.SegmentID == br.HeadSegmentID)) ||
+			(cmd.BranchRef != "" && model.NormalizeBranchRef(cmd.BranchRef) != br.Ref) ||
+			(cmd.TaskID != "" && cmd.TaskID != node.TaskID) || (cmd.WorkspaceID != "" && cmd.WorkspaceID != node.WorkspaceID) {
+			return errors.New("core: steering target is no longer available")
+		}
+		if br.Ref != "main" {
+			target, err := e.ownerTarget(model.Command{BranchRef: br.Ref, TaskID: node.TaskID, WorkspaceID: node.WorkspaceID})
+			if err != nil {
+				return err
+			}
+			if target.HeadSegmentID != node.SegmentID {
+				return errors.New("core: steering target changed")
+			}
+		}
+		msg := model.HistoryMessage{Speaker: model.SpeakerMaster, Text: text, OwnerSpan: cmd.OwnerSpan}
+		_, failure := e.SteerSegment(context.Background(), in.caller, model.SegmentSteerRequest{
+			TargetSegmentID: node.SegmentID, Text: persona.MessageForReasoning(msg), ExpectedVersion: cmd.ExpectedVersion,
+		})
+		if failure != nil {
+			return failure
+		}
+		return nil
 	case model.CmdRotateSegment:
 		reason := strings.TrimSpace(cmd.Reason)
 		if reason == "" {
@@ -61,7 +97,7 @@ func (e *Engine) ownerTarget(cmd model.Command) (model.BranchRefState, error) {
 		if err != nil {
 			return model.BranchRefState{}, err
 		}
-		if !ok || task.Status == "completed" || task.Status == "cancelled" || task.SegmentID == "" || task.BranchRef == "" {
+		if !ok || task.Cancelling || task.Status == "completed" || task.Status == "cancelled" || task.SegmentID == "" || task.BranchRef == "" {
 			return model.BranchRefState{}, fmt.Errorf("core: no active segment for task %q", id)
 		}
 		taskRef := model.NormalizeBranchRef(task.BranchRef)
@@ -81,7 +117,7 @@ func (e *Engine) ownerTarget(cmd model.Command) (model.BranchRefState, error) {
 		}
 		return br, nil
 	}
-	if !ok || br.HeadSegmentID == "" || br.Ref != ref {
+	if !ok || br.Archived || br.ReadOnly || br.HeadSegmentID == "" || br.Ref != ref {
 		return br, fmt.Errorf("core: unknown branch %q", ref)
 	}
 	node, _, err := e.store.ResolveSegmentOrRef(br.HeadSegmentID)
@@ -147,7 +183,7 @@ func (e *Engine) acceptOwnerMessage(cmd model.Command) error {
 	if err != nil {
 		return fmt.Errorf("core: append master message: %w", err)
 	}
-	changed, err := e.enqueueMasterMessage(msg, persona.MessageForReasoning(msg), cmdID, branchRef)
+	changed, err := e.enqueueMasterMessage(msg, persona.MessageForReasoning(msg), cmdID, branchRef, strings.TrimSpace(cmd.WorkspaceID))
 	if err != nil {
 		return fmt.Errorf("core: enqueue master message: %w", err)
 	}
