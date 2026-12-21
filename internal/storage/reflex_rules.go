@@ -455,7 +455,11 @@ func (s *Store) DueReflexRules(now time.Time) ([]model.ReflexRule, error) {
 		if b == nil {
 			return nil
 		}
-		return b.ForEach(func(k, v []byte) error {
+		if s.ruleIdle.idle(tx, now) {
+			return nil
+		}
+		var next time.Time
+		err := b.ForEach(func(k, v []byte) error {
 			var r model.ReflexRule
 			if err := json.Unmarshal(v, &r); err != nil {
 				return fmt.Errorf("storage: unmarshal reflex rule %q: %w", string(k), err)
@@ -463,12 +467,20 @@ func (s *Store) DueReflexRules(now time.Time) ([]model.ReflexRule, error) {
 			if r.Status != model.ReflexRuleEnabled || r.Trigger.Kind != model.ReflexTriggerSchedule {
 				return nil
 			}
-			if r.NextFireAt.IsZero() || r.NextFireAt.After(nowUTC) {
+			if r.NextFireAt.IsZero() {
+				return nil
+			}
+			if r.NextFireAt.After(nowUTC) {
+				next = earlierDeadline(next, r.NextFireAt)
 				return nil
 			}
 			out = append(out, r)
 			return nil
 		})
+		if err == nil && len(out) == 0 {
+			s.ruleIdle.remember(tx, next)
+		}
+		return err
 	})
 	if err != nil {
 		return nil, err
@@ -842,7 +854,10 @@ func (s *Store) ListIncompleteReflexRuleRuns() ([]model.ReflexRuleRun, error) {
 		if b == nil {
 			return nil
 		}
-		return b.ForEach(func(k, v []byte) error {
+		if s.runIdle.idle(tx, time.Time{}) {
+			return nil
+		}
+		err := b.ForEach(func(k, v []byte) error {
 			var r model.ReflexRuleRun
 			if err := json.Unmarshal(v, &r); err != nil {
 				return fmt.Errorf("storage: unmarshal reflex rule run %q: %w", string(k), err)
@@ -852,6 +867,10 @@ func (s *Store) ListIncompleteReflexRuleRuns() ([]model.ReflexRuleRun, error) {
 			}
 			return nil
 		})
+		if err == nil && len(out) == 0 {
+			s.runIdle.remember(tx, time.Time{})
+		}
+		return err
 	})
 	if err != nil {
 		return nil, err

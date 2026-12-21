@@ -208,7 +208,10 @@ func (s *Store) ListIncompleteReminderTriggers() ([]model.ReminderTrigger, error
 	out := make([]model.ReminderTrigger, 0)
 	err := s.db.View(func(tx *bbolt.Tx) error {
 		b := tx.Bucket(bucketReminderTriggers)
-		return b.ForEach(func(k, v []byte) error {
+		if s.triggerIdle.idle(tx, time.Time{}) {
+			return nil
+		}
+		err := b.ForEach(func(k, v []byte) error {
 			var tr model.ReminderTrigger
 			if err := json.Unmarshal(v, &tr); err != nil {
 				return fmt.Errorf("storage: unmarshal reminder trigger %q: %w", string(k), err)
@@ -218,6 +221,10 @@ func (s *Store) ListIncompleteReminderTriggers() ([]model.ReminderTrigger, error
 			}
 			return nil
 		})
+		if err == nil && len(out) == 0 {
+			s.triggerIdle.remember(tx, time.Time{})
+		}
+		return err
 	})
 	if err != nil {
 		return nil, err

@@ -27,9 +27,10 @@ def verify(binary, root):
 
     owner_env = dict(env)
 
-    def cli(*args, owner=False):
+    def cli(*args, owner=False, payload=None):
         child = subprocess.run([binary, *args], env=owner_env if owner else env, text=True,
-                               capture_output=True, timeout=12, check=True)
+                               capture_output=True, timeout=12, check=True, encoding="utf-8",
+                               input=json.dumps(payload) if payload is not None else None)
         return json.loads(child.stdout)
 
     def serve():
@@ -70,6 +71,43 @@ def verify(binary, root):
         assert owner.poll() is None and descriptor.read_bytes() == before
         print("PASS: simultaneous serves produce one owner; the loser did not replace discovery")
 
+        # A local catalog is enough. Nothing probes or launches these operations.
+        cli("app", "register", "--json-stdin", owner=True, payload={
+            "name": "local-check", "kind": "cli", "command": binary, "enabled": True,
+            "operations": [{"name": f"inspect-{i}", "exposure": "on_demand"} for i in range(21)],
+        })
+        query = ("app", "list", "--search", "LOCAL-check inspect")
+        page = cli(*query)
+        assert len(page["operations"]) == 20 and "connections" not in page
+        last = cli(*query, "--offset", str(page["next_offset"]))
+        assert len(last["operations"]) == 1 and "next_offset" not in last
+        assert len({op["address"] for op in page["operations"] + last["operations"]}) == 21
+
+        steps = [
+            {"id": "catalog", "op": "app.list"},
+            {"id": "one", "op": "app.list", "params": {"search": "local-check inspect-20"}},
+        ]
+        run = ("reflex", "run", "--json-stdin", "--request-id", "bounded-search",
+               "--max-output-bytes", "2048")
+        result = cli(*run, payload=steps, owner=True)
+        assert result["budget_used"]["output_bytes"] <= 2048
+        assert result["steps"][0]["data"]["truncated"]
+        assert result["steps"][1]["data"]["operations"][0]["operation"] == "inspect-20"
+        print("PASS: paged discovery and bounded reflex preserve the small result")
+
+        # Cross multiple scheduler ticks before the deadline, without an ACP process.
+        wake = datetime.datetime.now(datetime.timezone.utc) + datetime.timedelta(seconds=4)
+        cli("reminder", "add", "--when", wake.isoformat(), "--text", "idle deadline")
+        time.sleep(2.2)
+        early = cli("history", "recent")
+        if datetime.datetime.now(datetime.timezone.utc) < wake:
+            assert "idle deadline" not in json.dumps(early)
+        deadline = time.monotonic() + 10
+        while "idle deadline" not in json.dumps(cli("history", "recent")):
+            assert time.monotonic() < deadline, "missed a deadline after idle ticks"
+            time.sleep(0.25)
+        print("PASS: an idle Core wakes at the deadline without inference")
+
         assert cli("message", "--text", "P2-02 durable note", owner=True)["status"] == "accepted"
         due = datetime.datetime.now(datetime.timezone.utc) + datetime.timedelta(hours=1)
         cli("reminder", "add", "--when", due.isoformat(), "--text", "P2-02 future reminder")
@@ -91,8 +129,13 @@ def verify(binary, root):
         assert not cli("settings", owner=True)["model_available"]
         status = cli("status")
         assert status["status"]["pending_queue"] == 1 and not status["status"]["agent_connected"], status
+        replay = cli(*run, payload=steps, owner=True)
+        assert replay["replayed"] and replay["run_id"] == result["run_id"]
+        assert replay["steps"] == result["steps"]
+        print("PASS: restart replays the bounded receipt without rerunning the batch")
         history = cli("history", "recent")
         reminders = cli("reminder", "list")
+        assert json.dumps(history).count("idle deadline") == 1, history
         assert json.dumps(history).count("P2-02 durable note") == 1, history
         assert json.dumps(reminders).count("P2-02 future reminder") == 1, reminders
         assert cli("stop", owner=True)["status"] == "stopping"
