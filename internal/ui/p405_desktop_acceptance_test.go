@@ -452,7 +452,7 @@ func TestP405_V405_BrowserFallbackDegradationAndOffscreenPNGLayoutMatrix(t *test
 		defer stCompact.Shutdown()
 		ttCompact := ui.NewTester(stCompact.Render, CompactWidth, CompactHeight)
 		ttCompact.Frame()
-		assertNoPairwiseOverlap(t, ttCompact, []string{"桃乐丝", "记忆", "提醒", "设置", "侧边 App", "最小化", "收起到托盘"}, CompactWidth, TopBarHeight)
+		assertNoPairwiseOverlap(t, ttCompact, []string{"桃乐丝", "工作台", "最小化", "收起到托盘"}, CompactWidth, TopBarHeight)
 
 		// E. 1440x900 Offline Model-Free Recovery via RenderSideAppPNG.
 		offlineSnap := p90WorkbenchSnapshot(false)

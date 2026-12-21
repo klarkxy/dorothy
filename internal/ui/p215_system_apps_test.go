@@ -1661,8 +1661,8 @@ func TestP215_ScheduleAppPersistentReflexTestRunPauseHitReasonAndRevoke(t *testi
 	}
 }
 
-// Verify legacy header buttons ("设置", "记忆", "提醒") redirect directly to
-// built-in local System WebView Apps when WebView is available (Issue #17 step 3).
+// Verify the unified workbench header button expands the sidebar catalog and
+// opens built-in local System WebView Apps when WebView is available (Issue #17 step 3).
 func TestP215_LegacyHeaderButtonsRedirectToSystemWebViewApps(t *testing.T) {
 	eng := newP215Engine(t, true, nil)
 	st := NewState(eng)
@@ -1673,16 +1673,24 @@ func TestP215_LegacyHeaderButtonsRedirectToSystemWebViewApps(t *testing.T) {
 	tt := ui.NewTester(st.Render, defaultWidth+sidePaneDefaultWidth, defaultHeight)
 	tt.Frame()
 
+	if err := tt.Click("工作台"); err != nil {
+		t.Fatalf("click header button 工作台: %v", err)
+	}
+	tt.Frame()
+	if sbSnap := st.Sidebar().Snapshot(); sbSnap.ActivePanel == nil || sbSnap.ActivePanel.Status != ViewStatusReady {
+		t.Fatalf("clicking 工作台 expected active system WebView App ready, got snap=%+v", sbSnap)
+	}
+
 	for _, tc := range []struct {
 		btn   string
 		appID string
 	}{
 		{"设置", SystemAppSettingsID},
 		{"记忆", SystemAppMemoryID},
-		{"提醒", SystemAppScheduleID},
+		{"日程", SystemAppScheduleID},
 	} {
 		if err := tt.Click(tc.btn); err != nil {
-			t.Fatalf("click header button %s: %v", tc.btn, err)
+			t.Fatalf("click catalog entry %s: %v", tc.btn, err)
 		}
 		tt.Frame()
 		sbSnap := st.Sidebar().Snapshot()

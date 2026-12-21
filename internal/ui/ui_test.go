@@ -469,8 +469,11 @@ func TestMemoryOverlayAgreementsCognitionsAndDream(t *testing.T) {
 	tt := ui.NewTester(st.Render, defaultWidth, defaultHeight)
 	defer tt.Frame()
 
+	if err := tt.Click("工作台"); err != nil {
+		t.Fatalf("click 工作台 trigger: %v", err)
+	}
 	if err := tt.Click("记忆"); err != nil {
-		t.Fatalf("click 记忆 trigger: %v", err)
+		t.Fatalf("click 记忆 in drawer: %v", err)
 	}
 	if st.ActiveOverlay() != OverlayMemory {
 		t.Fatalf("expected OverlayMemory, got %q", st.ActiveOverlay())
@@ -541,8 +544,11 @@ func TestRemindersOverlayStatusAndQuickAdd(t *testing.T) {
 	tt := ui.NewTester(st.Render, defaultWidth, defaultHeight)
 	defer tt.Frame()
 
-	if err := tt.Click("提醒"); err != nil {
-		t.Fatalf("click 提醒 trigger: %v", err)
+	if err := tt.Click("工作台"); err != nil {
+		t.Fatalf("click 工作台 trigger: %v", err)
+	}
+	if err := tt.Click("日程"); err != nil {
+		t.Fatalf("click 日程 in drawer: %v", err)
 	}
 	if st.ActiveOverlay() != OverlayReminders {
 		t.Fatalf("expected OverlayReminders, got %q", st.ActiveOverlay())
@@ -636,8 +642,11 @@ func TestSettingsOverlayThemeAndCollapsedAdvanced(t *testing.T) {
 	tt := ui.NewTester(st.Render, defaultWidth, defaultHeight)
 	defer tt.Frame()
 
+	if err := tt.Click("工作台"); err != nil {
+		t.Fatalf("click 工作台 trigger: %v", err)
+	}
 	if err := tt.Click("设置"); err != nil {
-		t.Fatalf("click 设置 trigger: %v", err)
+		t.Fatalf("click 设置 in drawer: %v", err)
 	}
 	if st.ActiveOverlay() != OverlaySettings {
 		t.Fatalf("expected OverlaySettings, got %q", st.ActiveOverlay())
@@ -1057,6 +1066,9 @@ func TestSettingsV2ControlsAndMemoryDreamToggle(t *testing.T) {
 	tt := ui.NewTester(st.Render, defaultWidth, defaultHeight)
 	defer tt.Frame()
 
+	if err := tt.Click("工作台"); err != nil {
+		t.Fatalf("open workbench drawer: %v", err)
+	}
 	if err := tt.Click("设置"); err != nil {
 		t.Fatalf("open settings: %v", err)
 	}
@@ -1109,6 +1121,9 @@ func TestSettingsV2ControlsAndMemoryDreamToggle(t *testing.T) {
 	// 5. Memory page 自动整理 switch
 	if err := tt.Click("返回对话"); err != nil {
 		t.Fatalf("return to chat: %v", err)
+	}
+	if err := tt.Click("工作台"); err != nil {
+		t.Fatalf("open workbench drawer for memory: %v", err)
 	}
 	if err := tt.Click("记忆"); err != nil {
 		t.Fatalf("open memory: %v", err)

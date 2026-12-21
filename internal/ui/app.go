@@ -55,6 +55,7 @@ func Run(bridge CoreBridge, opts RunOptions) error {
 	}
 
 	st := NewState(bridge)
+	registerDorothyAppProtocol()
 	registerMyGoSystemAppRPC(st)
 	registerMyGoKanbanRPC(st)
 	registerMyGoDeepViewRPC(st)

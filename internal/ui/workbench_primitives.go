@@ -25,11 +25,43 @@ func uiTopBarShell(c *ui.Context, key string, colors palette, content func()) ui
 	return row
 }
 
+type trustBadgeDisplayMode int
+
+const (
+	trustBadgeFull trustBadgeDisplayMode = iota
+	trustBadgeShort
+	trustBadgeDot
+)
+
 // uiTrustDomainBadge renders a rounded-full 3-tier trust badge aligned with
 // DESIGN.md (System App emerald, MCP App rose-purple, External Sandbox warm amber).
 func uiTrustDomainBadge(c *ui.Context, domain WorkbenchTrustDomain, detail string, colors palette) ui.Element {
+	return uiTrustDomainBadgeAdaptive(c, domain, detail, trustBadgeFull, colors)
+}
+
+// uiTrustDomainBadgeAdaptive renders the 3-tier trust badge in full, short, or
+// dot-only form so narrow active-app headers never overflow onto toolbar controls
+// while always preserving the full trust text in its accessible label and tooltip.
+func uiTrustDomainBadgeAdaptive(c *ui.Context, domain WorkbenchTrustDomain, detail string, mode trustBadgeDisplayMode, colors palette) ui.Element {
 	tok := trustDomainTokensForPalette(domain, colors)
-	text := TrustDomainBadgeText(domain, detail)
+	fullText := TrustDomainBadgeText(domain, detail)
+	if mode == trustBadgeDot {
+		dotBox := ui.Box(c).
+			Size(16, 16).
+			Center().
+			Role(ui.RoleStatus).
+			Label(fullText).
+			Tooltip(fullText).
+			Shrink(0)
+		dotBox.Children(func() {
+			uiDot(c, tok.Dot, 8)
+		})
+		return dotBox
+	}
+	displayText := fullText
+	if mode == trustBadgeShort {
+		displayText = tok.Label
+	}
 	pill := ui.Row(c).
 		Padding(2, WorkbenchSpaceSM).
 		Gap(WorkbenchSpaceXS).
@@ -37,13 +69,14 @@ func uiTrustDomainBadge(c *ui.Context, domain WorkbenchTrustDomain, detail strin
 		Radius(WorkbenchRadiusFull).
 		Background(tok.Background).
 		Role(ui.RoleStatus).
-		Label(text).
+		Label(fullText).
+		Tooltip(fullText).
 		Shrink(0)
 	if tok.Border.A > 0 {
 		pill.Border(1, tok.Border)
 	}
 	pill.Children(func() {
-		ui.Text(c, text).
+		ui.Text(c, displayText).
 			FontSize(11).
 			FontWeight(500).
 			TextColor(tok.Foreground).

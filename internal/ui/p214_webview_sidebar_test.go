@@ -1396,16 +1396,9 @@ func TestP214_GeminiAppReviewRegressions(t *testing.T) {
 			t.Fatalf("click 返回对话: %v", err)
 		}
 		tt.Frame()
-		// Open top "侧边 App" drawer and return to the open detail:* panel!
-		if err := tt.Click("侧边 App"); err != nil {
-			t.Fatalf("click 侧边 App drawer: %v", err)
-		}
-		tt.Frame()
-		if !tt.HasText("回到已打开面板 · 日报详情卡") {
-			t.Fatalf("expected drawer return entry for open detail:* panel, texts=%v", tt.Texts())
-		}
-		if err := tt.Click("回到已打开面板 · 日报详情卡"); err != nil {
-			t.Fatalf("click return to detail panel: %v", err)
+		// Clicking the unified "工作台" toggle on narrow screen immediately restores the open detail:* panel!
+		if err := tt.Click("工作台"); err != nil {
+			t.Fatalf("click 工作台 toggle: %v", err)
 		}
 		tt.Frame()
 		if !st.Sidebar().Snapshot().NarrowShowingSide || !tt.HasText("只读正文") {

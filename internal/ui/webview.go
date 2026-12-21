@@ -11,6 +11,8 @@ import (
 	"image"
 	"image/color"
 	"image/png"
+	"log"
+	"net/http"
 	"net/url"
 	"os"
 	"runtime"
@@ -424,10 +426,28 @@ type MyGoWebViewBackend struct {
 	overrideReason   string
 }
 
+// dorothyAppProtocolOnce registers the built-in "dorothy-app" scheme with mygo
+// before any window or WebView is created. On Windows WebView2, mygo only maps
+// LoadHTML(..., "dorothy-app://<host>/") onto http://<host>.dorothy-app.localhost/
+// and intercepts WebResourceRequested when the scheme is registered in
+// mygo.Protocol; without this registration, WebView2 rejects navigation to
+// unregistered custom schemes and leaves built-in system views blank.
+// Any direct non-LoadHTML request fails closed with 404 Not Found.
+var dorothyAppProtocolOnce sync.Once
+
+func registerDorothyAppProtocol() {
+	dorothyAppProtocolOnce.Do(func() {
+		if err := mygo.Protocol.HandleFunc("dorothy-app", http.NotFound); err != nil {
+			log.Printf("ui: register dorothy-app protocol failed: %v", err)
+		}
+	})
+}
+
 // NewMyGoWebViewBackend constructs the desktop WebView backend bound to win.
 // Setting forceUnavailable (or env DOROTHY_DISABLE_WEBVIEW=1) forces graceful
 // native degradation even on hosts that have a system WebView runtime (V2-44).
 func NewMyGoWebViewBackend(win *mygo.Window, forceUnavailable bool) *MyGoWebViewBackend {
+	registerDorothyAppProtocol()
 	envDisabled := strings.TrimSpace(os.Getenv("DOROTHY_DISABLE_WEBVIEW"))
 	disabled := forceUnavailable || envDisabled == "1" || strings.EqualFold(envDisabled, "true")
 	reason := ""

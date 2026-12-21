@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/egoist/mygo"
 	"github.com/egoist/mygo/ui"
 
 	"dorothy/internal/model"
@@ -245,7 +246,12 @@ func TestP90StageB_ThreePaneShellWindowControlIsolationAndFocusCollapse(t *testi
 	st.Sidebar().CloseAll()
 	ttCompact := ui.NewTester(st.Render, CompactWidth, CompactHeight)
 	ttCompact.Frame()
-	assertNoPairwiseOverlap(t, ttCompact, []string{"桃乐丝", "记忆", "提醒", "设置", "侧边 App", "最小化", "收起到托盘"}, CompactWidth, TopBarHeight)
+	assertNoPairwiseOverlap(t, ttCompact, []string{"桃乐丝", "工作台", "最小化", "收起到托盘"}, CompactWidth, TopBarHeight)
+	for _, redundant := range []string{"记忆", "提醒", "设置", "侧边 App"} {
+		if _, found := ttCompact.Find(redundant); found {
+			t.Fatalf("compact 460x780 topbar should not render redundant button %q alongside unified 工作台 button", redundant)
+		}
+	}
 	if _, hasMax := ttCompact.Find("最大化或还原"); hasMax {
 		t.Fatal("compact 460x780 single-column mode should omit maximize button per Screen 04")
 	}
@@ -848,7 +854,113 @@ func TestP90StageBC_RenderViewPNGOffscreenAndZeroClippingOverlap(t *testing.T) {
 		_, _ = st.OpenSystemApp(SystemAppBoardID)
 		tt := ui.NewTester(st.Render, NarrowBreakpoint, CompactHeight)
 		tt.Frame()
-		assertNoPairwiseOverlap(t, tt, []string{"桃乐丝", "应用目录", "刷新", "固定", "关闭当前视图", "最小化", "最大化或还原", "收起到托盘"}, NarrowBreakpoint, TopBarHeight)
+		assertNoPairwiseOverlap(t, tt, []string{"桃乐丝", "应用目录", "系统 App · 本地可信", "刷新", "固定", "关闭当前视图", "最小化", "最大化或还原", "收起到托盘"}, NarrowBreakpoint, TopBarHeight)
 		renderStatePNG(st, NarrowBreakpoint, CompactHeight, "10-wide-breakpoint-760x780.png")
 	})
+}
+
+func TestWorkbenchTopbarNoOverlapAt920And760AndDorothyAppProtocolRegistered(t *testing.T) {
+	// 1. Registering dorothy-app scheme ensures Windows WebView2 can serve LoadHTML("dorothy-app://...").
+	registerDorothyAppProtocol()
+	if !mygo.Protocol.IsHandled("dorothy-app") {
+		t.Fatal("expected dorothy-app custom scheme registered in mygo.Protocol")
+	}
+
+	// 2. System theme preference follows OS dark mode when opening system Apps.
+	if !resolveDarkModePref("system", true) || resolveDarkModePref("system", false) {
+		t.Fatal("resolveDarkModePref(system) should follow systemDark")
+	}
+	if !resolveDarkModePref("dark", false) || resolveDarkModePref("light", true) {
+		t.Fatal("explicit dark/light theme preference must override systemDark")
+	}
+
+	// 3. Default expanded width (920x780) in FocusCollapsed and ExpandedThreePane:
+	//    title and trust badge must NEVER overlap toolbar buttons or OS window controls.
+	snap := p90WorkbenchSnapshot(true)
+	st := NewState(newFakeBridge(snap))
+	st.SetWebViewBackend(NewFakeWebViewBackend())
+	defer st.Shutdown()
+
+	if _, err := st.OpenSystemApp(SystemAppSettingsID); err != nil {
+		t.Fatalf("OpenSystemApp settings: %v", err)
+	}
+
+	// ExpandedThreePane at 920x780
+	tt3 := ui.NewTester(st.Render, defaultWidth+sidePaneDefaultWidth, defaultHeight)
+	tt3.Frame()
+	assertNoPairwiseOverlap(t, tt3, []string{
+		"桃乐丝", "收起工作台", "应用目录", "收起目录",
+		"系统 App · 本地可信", "刷新", "固定", "关闭当前视图",
+		"最小化", "最大化或还原", "收起到托盘",
+	}, defaultWidth+sidePaneDefaultWidth, TopBarHeight)
+
+	// FocusCollapsed at 920x780 (exact screenshot scenario)
+	st.Sidebar().SetCatalogCollapsed(true)
+	ttFocus920 := ui.NewTester(st.Render, defaultWidth+sidePaneDefaultWidth, defaultHeight)
+	ttFocus920.Frame()
+	assertNoPairwiseOverlap(t, ttFocus920, []string{
+		"桃乐丝", "收起工作台", "展开应用目录", "设置",
+		"系统 App · 本地可信", "刷新", "固定", "关闭当前视图",
+		"最小化", "最大化或还原", "收起到托盘",
+	}, defaultWidth+sidePaneDefaultWidth, TopBarHeight)
+
+	// FocusCollapsed at 760x780 narrowest wide-split breakpoint
+	ttFocus760 := ui.NewTester(st.Render, NarrowBreakpoint, CompactHeight)
+	ttFocus760.Frame()
+	assertNoPairwiseOverlap(t, ttFocus760, []string{
+		"桃乐丝", "收起工作台", "展开应用目录", "设置",
+		"系统 App · 本地可信", "刷新", "固定", "关闭当前视图",
+		"最小化", "最大化或还原", "收起到托盘",
+	}, NarrowBreakpoint, TopBarHeight)
+
+	// 4. Narrow layout (<760px, e.g. 700px): one-click restore from chat to Settings,
+	//    then switch to Memory without closing Settings or resizing the window.
+	ttNarrow := ui.NewTester(st.Render, 700, CompactHeight)
+	ttNarrow.Frame()
+	assertNoPairwiseOverlap(t, ttNarrow, []string{
+		"返回对话", "切换应用", "设置",
+		"系统 App · 本地可信", "刷新", "固定", "关闭当前视图",
+		"最小化", "收起到托盘",
+	}, 700, TopBarHeight)
+
+	if err := ttNarrow.Click("返回对话"); err != nil {
+		t.Fatalf("narrow click 返回对话: %v", err)
+	}
+	ttNarrow.Frame()
+	if st.Sidebar().Snapshot().NarrowShowingSide {
+		t.Fatal("expected narrow chat view after clicking 返回对话")
+	}
+
+	// One-click restore back to Settings from compact chat header.
+	if err := ttNarrow.Click("工作台"); err != nil {
+		t.Fatalf("narrow click 工作台 to restore settings: %v", err)
+	}
+	ttNarrow.Frame()
+	if sbSnap := st.Sidebar().Snapshot(); !sbSnap.NarrowShowingSide || sbSnap.ActiveAppID != SystemAppSettingsID {
+		t.Fatalf("expected one-click restore to Settings, got showing=%v active=%q", sbSnap.NarrowShowingSide, sbSnap.ActiveAppID)
+	}
+
+	// Switch directly to Memory via narrow header app switcher without closing Settings.
+	if err := ttNarrow.Click("切换应用"); err != nil {
+		t.Fatalf("narrow click 切换应用: %v", err)
+	}
+	ttNarrow.Frame()
+	if err := ttNarrow.Click("记忆"); err != nil {
+		t.Fatalf("narrow switch to 记忆: %v", err)
+	}
+	ttNarrow.Frame()
+	sbSnap := st.Sidebar().Snapshot()
+	if !sbSnap.NarrowShowingSide || sbSnap.ActiveAppID != SystemAppMemoryID {
+		t.Fatalf("expected active app switched to Memory in narrow mode, got showing=%v active=%q", sbSnap.NarrowShowingSide, sbSnap.ActiveAppID)
+	}
+	settingsStillOpen := false
+	for _, tab := range sbSnap.OpenTabs {
+		if tab.AppID == SystemAppSettingsID {
+			settingsStillOpen = true
+			break
+		}
+	}
+	if !settingsStillOpen {
+		t.Fatalf("expected Settings to remain open while switching to Memory in narrow mode; openTabs=%+v", sbSnap.OpenTabs)
+	}
 }
