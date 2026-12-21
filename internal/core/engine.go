@@ -180,7 +180,7 @@ type Engine struct {
 
 	wakeFacts     chan struct{}
 	wakeBranches  chan struct{}
-	branchCancels sync.Map // message ID -> context.CancelFunc, active branch deliveries only
+	branchCancels sync.Map // message ID -> branchDelivery, including driver startup
 	wakeQueue     chan struct{}
 	wakeTurn      chan struct{}
 
@@ -817,6 +817,7 @@ func (e *Engine) applyControl(caller model.CallerIdentity, cmd model.Command) er
 		if target.Ref == "main" {
 			e.cancelCurrentTurn()
 		} else {
+			e.cancelBranchDelivery(target.HeadSegmentID)
 			e.cancelSegmentSlotTurn(target.HeadSegmentID)
 		}
 		return nil
@@ -1434,7 +1435,7 @@ func (e *Engine) WithdrawPendingMessage(msgID string) error {
 	}
 	e.signalBranches()
 	if cancel, ok := e.branchCancels.Load(msgID); ok {
-		cancel.(context.CancelFunc)()
+		cancel.(branchDelivery).cancel()
 	}
 	if matchesActive {
 		e.cancelCurrentTurn()

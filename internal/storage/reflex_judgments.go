@@ -37,6 +37,11 @@ func (s *Store) RecordReflexQuestion(run model.ReflexRuleRun, j model.ReflexPend
 				run.Status = model.ReflexRuleRunSkipped
 				run.Reason = "judgment_" + string(saved.Status)
 				run.NextStep = ""
+			} else if rule, err := currentQuestionRule(tx, saved, s.now()); err == nil && rule.BlockedReason == "" {
+				// A fresh snapshot may have cleared the presentation fields
+				// even though this same question is still awaiting an answer.
+				rule.BlockedReason, rule.BlockedNextStep = saved.Reason, saved.NextStep
+				return putJSON(rb, []byte(rule.ID), rule)
 			}
 			return nil
 		}
@@ -236,20 +241,22 @@ func (s *Store) ResolveReflexJudgment(id, attempt, answer, actor string) (model.
 			return err
 		}
 		out = j
-		if rule.BlockedReason != j.Reason {
-			return nil
-		}
 		c := b.Cursor()
 		for k, _ := c.First(); k != nil; k, _ = c.Next() {
 			other, _, err := getJSON[model.ReflexPendingJudgment](b, k)
 			if err != nil {
 				return err
 			}
-			if other.RuleID == rule.ID && judgmentOpen(other) {
+			if other.RuleID == rule.ID && judgmentOpen(other) && questionInvalid(rule, other, now) == "" {
 				return nil
 			}
 		}
-		rule.BlockedReason, rule.BlockedNextStep, rule.UpdatedAt = "", "", now
+		if rule.BlockedReason == j.Reason {
+			rule.BlockedReason, rule.BlockedNextStep, rule.UpdatedAt = "", "", now
+			if err := putJSON(tx.Bucket(bucketReflexRules), []byte(rule.ID), rule); err != nil {
+				return err
+			}
+		}
 		mb := tx.Bucket(bucketMeta)
 		key := []byte(PRTrackingMetaPrefix + rule.ID)
 		rec, found, readErr := getJSON[model.PRTrackingRecord](mb, key)
@@ -263,7 +270,7 @@ func (s *Store) ResolveReflexJudgment(id, attempt, answer, actor string) (model.
 				return err
 			}
 		}
-		return putJSON(tx.Bucket(bucketReflexRules), []byte(rule.ID), rule)
+		return nil
 	})
 	return out, err
 }

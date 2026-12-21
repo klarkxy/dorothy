@@ -2298,7 +2298,23 @@ func (e *Engine) dispatchAndSyncPRTracking(
 		isBlockedState := rec.VerificationState == model.PRVerifyBackoffWaiting ||
 			rec.VerificationState == model.PRVerifyNeedsVerification ||
 			rec.VerificationState == model.PRVerifyFailed
-		if rec.VerificationState != model.PRVerifyNotified && (readbackPerformed || !isBlockedState) {
+		// A check update is independent of a pending interpretation on the same
+		// revision. Approval and revision changes invalidate old questions.
+		if rec.VerificationState == model.PRVerifyNeedsModel {
+			questions, err := e.store.ListReflexPendingJudgments(rule.ID)
+			if err != nil {
+				return model.PRTrackingEventOutcome{}, judgmentError(err)
+			}
+			for _, j := range questions {
+				if j.RuleVersion == updatedRule.Version && j.HeadSHA == curSHA && (j.Status == model.ReflexJudgmentPendingModel || j.Status == model.ReflexJudgmentQueued) {
+					rec.BlockedReason, rec.BlockedNextStep = j.Reason, j.NextStep
+					blockedReason, nextStep = j.Reason, j.NextStep
+					outcomeLabel = "needs_model"
+					break
+				}
+			}
+		}
+		if outcomeLabel != "needs_model" && rec.VerificationState != model.PRVerifyNotified && (readbackPerformed || !isBlockedState) {
 			rec.VerificationState = model.PRVerifyWatching
 			rec.BlockedReason, rec.BlockedNextStep = "", ""
 		}

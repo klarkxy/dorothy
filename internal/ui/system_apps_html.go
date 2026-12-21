@@ -98,8 +98,17 @@ func RenderSystemAppHTML(appID string, proj SystemAppProjection, dark bool) stri
   function restoreDraftAndScroll(b) {
     if (!b) return;
     if (b.local_draft) {
+      var reminder = document.querySelector('form[data-doro-form="reminder.add"]');
       var draftEl = document.querySelector("[data-doro-draft]");
-      if (draftEl && "value" in draftEl) draftEl.value = b.local_draft;
+      if (reminder && b.local_draft.indexOf("reminder-v1:") === 0) {
+        try {
+          var pair = JSON.parse(b.local_draft.slice("reminder-v1:".length));
+          if (typeof pair.text === "string" && typeof pair.unless_reply === "string") {
+            reminder.elements.namedItem("text").value = pair.text;
+            reminder.elements.namedItem("unless_reply").value = pair.unless_reply;
+          } else if (draftEl) draftEl.value = b.local_draft;
+        } catch (_) { if (draftEl) draftEl.value = b.local_draft; }
+      } else if (draftEl && "value" in draftEl) draftEl.value = b.local_draft;
     }
     if (typeof b.scroll_y === "number" && b.scroll_y > 0) {
       try { window.scrollTo(0, b.scroll_y); } catch (e) {}
@@ -394,7 +403,13 @@ func RenderSystemAppHTML(appID string, proj SystemAppProjection, dark bool) stri
   document.addEventListener("input", function(ev) {
     var el = ev.target;
     if (!el || !el.hasAttribute || !el.hasAttribute("data-doro-draft")) return;
-    invokeHost({ kind: "local_draft", user_draft: String(el.value || ""), scroll_y: window.scrollY || 0 });
+    var draft = String(el.value || "");
+    if (el.form && el.form.getAttribute("data-doro-form") === "reminder.add") {
+      var text = el.form.elements.namedItem("text").value;
+      var reply = el.form.elements.namedItem("unless_reply").value;
+      draft = text || reply ? "reminder-v1:" + JSON.stringify({text: text, unless_reply: reply}) : "";
+    }
+    invokeHost({ kind: "local_draft", user_draft: draft, scroll_y: window.scrollY || 0 });
   });
 })();
 </script>

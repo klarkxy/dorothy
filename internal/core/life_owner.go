@@ -262,10 +262,26 @@ func (e *Engine) branchWorkerLoop(ctx context.Context) {
 	}
 }
 
+type branchDelivery struct {
+	segment string
+	cancel  context.CancelFunc
+}
+
+func (e *Engine) cancelBranchDelivery(segment string) {
+	e.branchCancels.Range(func(_, value any) bool {
+		d := value.(branchDelivery)
+		if d.segment == segment {
+			d.cancel()
+			return false
+		}
+		return true
+	})
+}
+
 func (e *Engine) deliverBranch(ctx context.Context, item model.QueueItem, prompt string, seq uint64) error {
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
-	e.branchCancels.Store(item.RefID, cancel)
+	e.branchCancels.Store(item.RefID, branchDelivery{item.SegmentID, cancel})
 	defer e.branchCancels.Delete(item.RefID)
 	if e.isQueueItemCancelled(seq) {
 		return errQueueItemCancelled
@@ -278,8 +294,22 @@ func (e *Engine) deliverBranch(ctx context.Context, item model.QueueItem, prompt
 		return fmt.Errorf("core: branch %q changed before delivery", item.BranchRef)
 	}
 	_, err = e.runSegmentTurn(ctx, item.SegmentID, prompt, item.RefID)
+	if ctx.Err() != nil && err != nil {
+		return ctx.Err()
+	}
 	if e.isQueueItemCancelled(seq) {
 		return errQueueItemCancelled
 	}
 	return err
+}
+
+func (e *Engine) resumeBranchDriver(harness string) {
+	n, err := e.store.ResumeBranchDriver(harness, e.getConfig().Harness.Kind)
+	if err != nil {
+		e.emitError(err.Error())
+		return
+	}
+	if n > 0 {
+		e.signalBranches()
+	}
 }

@@ -104,6 +104,12 @@ func (e *Engine) finishReflexJudgment(id, attempt, answer, actor string) (model.
 	if id == "" || answer == "" || len(answer) > 8192 {
 		return model.ReflexPendingJudgment{}, &ActionExecError{Status: http.StatusBadRequest, Code: "invalid_answer", Message: "judgment id and a non-empty answer of at most 8192 bytes are required"}
 	}
+	// Serialize with the watch's final metadata write, using the same lock
+	// order as polling. Otherwise an in-flight read can undo resolution.
+	if saved, ok, readErr := e.store.GetReflexJudgment(id); readErr == nil && ok {
+		unlock := e.acquireReflexRequestLock(prTrackingMetaKey(saved.RuleID))
+		defer unlock()
+	}
 	e.reflexRuleSchedMu.Lock()
 	defer e.reflexRuleSchedMu.Unlock()
 	j, found, err := e.store.GetReflexJudgment(id)

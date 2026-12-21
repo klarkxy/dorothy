@@ -676,6 +676,9 @@ func (e *Engine) RecordHarnessAvailability(harnessID string, status model.Harnes
 		}
 	}
 	e.agentsMu.Unlock()
+	if status == model.AvailabilityAvailable && e.store != nil {
+		e.resumeBranchDriver(normID)
+	}
 }
 
 // OtherAvailableHarnesses lists installed local harnesses (excluding excludeID)

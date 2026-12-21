@@ -189,3 +189,56 @@ func TestReviewWatchCoalescesMissedPolls(t *testing.T) {
 		t.Fatalf("expected one catch-up and no paused reads: %d", n)
 	}
 }
+
+func TestReviewStateSurvivesDuplicateAndCheck(t *testing.T) {
+	w := newReviewWatch(t, reviewModelChoice)
+	w.fixture.SetPayload(w.snapshot(review("a", "look into this")))
+	id := w.poll(t).PendingJudgmentID
+	if repeat := w.poll(t); !repeat.Deduplicated || repeat.PendingJudgmentID != id {
+		t.Fatalf("duplicate: %+v", repeat)
+	}
+	if r, ok, err := w.store.GetReflexRule(w.rule.ID); err != nil || !ok || r.BlockedReason != "ambiguous_comment_needs_model" {
+		t.Fatalf("lost rule after repeated poll: %s %v", r.BlockedReason, err)
+	}
+	ev := model.PRTrackingEvent{EventID: "ci", Repo: "team/project", PRNumber: 7, HeadSHA: "sha1", Kind: "pr.check", CheckName: "test", CheckStatus: "pending"}
+	out, err := w.ProcessPRTrackingEvent(t.Context(), w.owner, w.rule.ID, ev)
+	if err != nil || out.ReadbackPerformed || out.VerificationState != model.PRVerifyNeedsModel {
+		t.Fatalf("lost pending judgment: %+v %v", out, err)
+	}
+	var calls atomic.Int32
+	w.restartWithModel(t, &p208MockRunner{promptCount: &calls}, true)
+	w.runReviewAnalyses(t.Context())
+	rec, ok, getErr := w.GetPRTrackingRecord(w.rule.ID)
+	if getErr != nil || !ok || calls.Load() != 1 || rec.VerificationState != model.PRVerifyWatching || rec.BlockedReason != "" {
+		t.Fatalf("watch did not settle: %+v %v", rec, getErr)
+	}
+	if j := w.judgments(t, 1)[0]; j.Status != model.ReflexJudgmentResolved || j.ID != id {
+		t.Fatalf("wrong judgment: %+v", j)
+	}
+}
+
+func TestReviewResolutionPreservesUnrelatedRuleBlock(t *testing.T) {
+	w := newReviewWatch(t, nil)
+	w.fixture.SetPayload(w.snapshot(review("a", "check")))
+	id := w.poll(t).PendingJudgmentID
+	w.poll(t)
+	rule, _, err := w.store.GetReflexRule(w.rule.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rule.BlockedReason = "other"
+	if err = w.store.SaveReflexRule(rule); err != nil {
+		t.Fatal(err)
+	}
+	if _, failure := w.ResolveReflexJudgment(w.owner, id, "checked"); failure != nil {
+		t.Fatal(failure)
+	}
+	rec, _, err := w.GetPRTrackingRecord(rule.ID)
+	if err != nil || rec.VerificationState != model.PRVerifyWatching {
+		t.Fatalf("stale watch: %+v %v", rec, err)
+	}
+	rule, _, err = w.store.GetReflexRule(rule.ID)
+	if err != nil || rule.BlockedReason != "other" {
+		t.Fatalf("lost rule block: %+v %v", rule, err)
+	}
+}

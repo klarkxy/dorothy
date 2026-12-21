@@ -1078,6 +1078,9 @@ func (e *Engine) deliverTurn(ctx context.Context, triggerKind, msgID, text, work
 	finishSlot()
 	e.endMainTurnBusy(turnToken)
 	turnLease.Release(leaseReleaseReason)
+	if !staleEpoch && e.driverEpoch.Load() == turnEpoch && stopReason == "end_turn" {
+		e.RecordHarnessAvailability(string(cfg.Harness.Kind), model.AvailabilityAvailable, "")
+	}
 	if replyText != "" {
 		e.TagMessageWorkspace(dotMsg.ID, workspace)
 		e.broadcast(model.Event{

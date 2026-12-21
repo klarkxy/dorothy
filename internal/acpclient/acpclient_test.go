@@ -1064,3 +1064,44 @@ func TestSessionUpdateToolPayloadAndPlanEvents(t *testing.T) {
 		t.Fatalf("unexpected Plan[1]: %+v", evPlan.Plan[1])
 	}
 }
+
+func TestReviewWorkspaceNeverUsesInteractivePermissionDefaults(t *testing.T) {
+	for _, kind := range []model.HarnessKind{model.HarnessCodex, model.HarnessOpenCode} {
+		t.Run(string(kind), func(t *testing.T) {
+			dir := t.TempDir()
+			cfg := model.HarnessConfig{Kind: kind, ExtraEnv: map[string]string{
+				"CODEX_CONFIG":       "{\"sandbox_mode\":\"danger-full-access\"}",
+				"INITIAL_AGENT_MODE": "agent-full-access", "OPENCODE_PERMISSION": "allow",
+			}}
+			profile, err := ResolveProfile(cfg)
+			if err != nil {
+				t.Fatal(err)
+			}
+			env, err := prepareRunnerWorkspace(profile, StartOptions{Config: cfg, DenyPermissions: true}, dir, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if kind == model.HarnessCodex {
+				var settings map[string]any
+				if err := json.Unmarshal([]byte(env["CODEX_CONFIG"]), &settings); err != nil {
+					t.Fatal(err)
+				}
+				if env["INITIAL_AGENT_MODE"] != "read-only" || settings["sandbox_mode"] != "read-only" || settings["approval_policy"] != "untrusted" {
+					t.Fatal("review worker inherited interactive mode")
+				}
+			} else {
+				raw, err := os.ReadFile(filepath.Join(dir, "opencode.json"))
+				if err != nil {
+					t.Fatal(err)
+				}
+				var doc struct{ Permission map[string]string }
+				if err := json.Unmarshal(raw, &doc); err != nil || doc.Permission["*"] != "deny" || strings.Contains(env["OPENCODE_PERMISSION"], "allow") {
+					t.Fatal("unexpected tool grant")
+				}
+			}
+			if cfg.ExtraEnv["INITIAL_AGENT_MODE"] != "agent-full-access" {
+				t.Fatal("mutated regular runner")
+			}
+		})
+	}
+}

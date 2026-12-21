@@ -188,12 +188,9 @@ func (c *Client) Start(ctx context.Context, opts StartOptions) error {
 		baseEnvMap[k] = v
 	}
 
-	var profileEnv map[string]string
-	if profile.PrepareWorkspace != nil {
-		profileEnv, err = profile.PrepareWorkspace(absCWD, baseEnvMap)
-		if err != nil {
-			return fmt.Errorf("prepare %s workspace: %w", profile.Kind, err)
-		}
+	profileEnv, err := prepareRunnerWorkspace(profile, opts, absCWD, baseEnvMap)
+	if err != nil {
+		return fmt.Errorf("prepare %s workspace: %w", profile.Kind, err)
 	}
 
 	mergedOverrides := make(map[string]string, len(opts.ExtraEnv)+len(profileEnv)+3)
@@ -202,6 +199,21 @@ func (c *Client) Start(ctx context.Context, opts StartOptions) error {
 	}
 	for k, v := range profileEnv {
 		mergedOverrides[k] = v
+	}
+	if opts.DenyPermissions {
+		// Do not let differently cased Windows environment aliases override
+		// the review policy when constructing the final process environment.
+		for key := range mergedOverrides {
+			upper := strings.ToUpper(key)
+			if key != upper {
+				switch upper {
+				case "CODEX_CONFIG", "INITIAL_AGENT_MODE", "OPENCODE_PERMISSION", "OPENCODE_CONFIG_CONTENT":
+					if _, fixed := profileEnv[upper]; fixed {
+						delete(mergedOverrides, key)
+					}
+				}
+			}
+		}
 	}
 	if opts.DoroAddr != "" {
 		mergedOverrides["DORO_ADDR"] = opts.DoroAddr

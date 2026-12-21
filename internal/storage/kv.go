@@ -1670,8 +1670,30 @@ func (s *Store) ResumeWaitingQueueItems() (int, error) {
 	return s.ResumeWaitingMatching(nil)
 }
 
-// A successful main driver probe says nothing about an isolated task's driver.
 func (s *Store) ResumeWaitingMatching(match func(model.QueueItem) bool) (int, error) {
+	return s.resumeWaiting(func(_ *bbolt.Tx, item model.QueueItem) (bool, error) { return match == nil || match(item), nil })
+}
+
+// Resume only the branches that use the recovered harness. Check the segment
+// binding in the same transaction as the status change.
+func (s *Store) ResumeBranchDriver(harness string, fallback model.HarnessKind) (int, error) {
+	return s.resumeWaiting(func(tx *bbolt.Tx, item model.QueueItem) (bool, error) {
+		if item.Kind != model.QueueMasterMessage || model.NormalizeBranchRef(item.BranchRef) == "main" {
+			return false, nil
+		}
+		node, ok, err := getJSON[model.SegmentNode](tx.Bucket(bucketSegments), []byte(item.SegmentID))
+		if err != nil || !ok {
+			return false, err
+		}
+		kind := node.Harness
+		if kind == "" {
+			kind = fallback
+		}
+		return model.NormalizeHarnessID(string(kind)) == harness, nil
+	})
+}
+
+func (s *Store) resumeWaiting(eligible func(*bbolt.Tx, model.QueueItem) (bool, error)) (int, error) {
 	var resumed int
 	err := s.db.Update(func(tx *bbolt.Tx) error {
 		b := tx.Bucket(bucketQueue)
@@ -1682,7 +1704,14 @@ func (s *Store) ResumeWaitingMatching(match func(model.QueueItem) bool) (int, er
 			if err := json.Unmarshal(v, &item); err != nil {
 				return fmt.Errorf("storage: unmarshal queue item %q: %w", string(k), err)
 			}
-			if item.Status != model.QueueWaitingDriver || (match != nil && !match(item)) {
+			if item.Status != model.QueueWaitingDriver {
+				continue
+			}
+			matched, err := eligible(tx, item)
+			if err != nil {
+				return err
+			}
+			if !matched {
 				continue
 			}
 			item.Status = model.QueuePending

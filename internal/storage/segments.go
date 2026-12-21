@@ -2454,7 +2454,8 @@ func parseSegmentMarkdown(content string) (model.SegmentNode, []model.HistoryMes
 
 		bodyLines := make([]string, len(lines[cursor:endIdx]))
 		copy(bodyLines, lines[cursor:endIdx])
-		for len(bodyLines) > 0 && bodyLines[len(bodyLines)-1] == "" {
+		// Remove only the separator appended by AppendSegmentMessage. OwnerSpan uses the original byte offsets.
+		if len(bodyLines) > 0 && bodyLines[len(bodyLines)-1] == "" {
 			bodyLines = bodyLines[:len(bodyLines)-1]
 		}
 		for idx, bl := range bodyLines {

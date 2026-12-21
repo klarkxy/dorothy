@@ -448,6 +448,9 @@ func (e *Engine) runSegmentTurn(ctx context.Context, segmentID, prompt, ownerMsg
 				DoroRestricted: true,
 			}); err != nil {
 				_ = newClient.Close()
+				if ctx.Err() != nil {
+					return model.HistoryMessage{}, ctx.Err()
+				}
 				avail, availReason := ClassifyDriverError(err)
 				e.RecordHarnessAvailability(string(harnessCfg.Kind), avail, availReason)
 				if avail == model.AvailabilityQuotaExhausted {
@@ -462,6 +465,9 @@ func (e *Engine) runSegmentTurn(ctx context.Context, segmentID, prompt, ownerMsg
 			newSessID, sErr := newClient.NewSession(ctx, cwd, harnessCfg.Model, harnessCfg.Effort)
 			if sErr != nil {
 				_ = newClient.Close()
+				if ctx.Err() != nil {
+					return model.HistoryMessage{}, ctx.Err()
+				}
 				avail, availReason := ClassifyDriverError(sErr)
 				e.RecordHarnessAvailability(string(harnessCfg.Kind), avail, availReason)
 				if errors.Is(sErr, acpclient.ErrModelApplyFailed) {
@@ -670,7 +676,9 @@ func (e *Engine) runSegmentTurn(ctx context.Context, segmentID, prompt, ownerMsg
 		return model.HistoryMessage{}, err
 	}
 	if ownerMsgID != "" {
-		latest, err := e.ownerTarget(model.Command{BranchRef: br.Ref, TaskID: node.TaskID, WorkspaceID: node.WorkspaceID})
+		// The request was accepted while the task was active. Its final
+		// status alone does not close the segment or redirect a queued reply.
+		latest, err := e.ownerTarget(model.Command{BranchRef: br.Ref, WorkspaceID: node.WorkspaceID})
 		if err != nil {
 			return model.HistoryMessage{}, err
 		}

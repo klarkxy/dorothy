@@ -46,10 +46,10 @@ func TestSegmentDocStoreSandwichSealedReadOnlyAndRebuild(t *testing.T) {
 
 	for _, sp := range []model.Speaker{model.SpeakerForkBrief, model.SpeakerSteer, model.SpeakerDot, model.SpeakerMerge, model.SpeakerSystem} {
 		m, err := docs.AppendSegmentMessage(mainNode, model.HistoryMessage{
-			Speaker:           sp,
-			Text:              "non-master role " + string(sp),
-			AnchorMasterMsgID: mMaster.ID,
-			SourceSegmentID:   mainNode.SegmentID,
+			Speaker:            sp,
+			Text:               "non-master role " + string(sp),
+			AnchorMasterMsgID:  mMaster.ID,
+			SourceSegmentID:    mainNode.SegmentID,
 			MergeFromSegmentID: "seg-9999",
 		})
 		if err != nil {
@@ -119,5 +119,27 @@ func TestSegmentDocStoreSandwichSealedReadOnlyAndRebuild(t *testing.T) {
 	}
 	if nextFork.SegmentID == mainNode.SegmentID {
 		t.Fatalf("new segment after rebuild collided with restored %q!", mainNode.SegmentID)
+	}
+}
+
+func TestBranchOwnerSpanTrailingNewlines(t *testing.T) {
+	docs, err := NewSegmentDocStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	node := model.SegmentNode{SegmentID: "seg-newlines", Ref: "branch/a", CreatedAt: time.Now()}
+	var msgs []model.HistoryMessage
+	for _, text := range []string{"ok\n", "到了\n\n", "final\n"} {
+		m, err := docs.AppendSegmentMessage(node, model.HistoryMessage{Speaker: model.SpeakerMaster, Text: text, OwnerSpan: &model.OwnerSpan{End: len(text)}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		msgs = append(msgs, m)
+	}
+	for _, m := range msgs {
+		got, found, err := docs.GetMessageByID(m.ID)
+		if err != nil || !found || got.Text != m.Text || got.OwnerWords() != m.Text {
+			t.Fatalf("want %q, got %q / %q %v", m.Text, got.Text, got.OwnerWords(), err)
+		}
 	}
 }

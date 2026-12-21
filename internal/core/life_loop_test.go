@@ -5,6 +5,7 @@ import (
 	"errors"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -338,5 +339,114 @@ func TestLifeLoopCancelledACPDoesNotCommitPartialReply(t *testing.T) {
 		if m.Speaker == model.SpeakerDot {
 			t.Fatalf("committed cancelled text: %v", m)
 		}
+	}
+}
+
+type branchStartRunner struct {
+	*p303MockRunner
+	start func(context.Context) error
+}
+
+func (r *branchStartRunner) Start(ctx context.Context, opts acpclient.StartOptions) error {
+	if err := r.start(ctx); err != nil {
+		return err
+	}
+	return r.p303MockRunner.Start(ctx, opts)
+}
+
+func TestLifeLoopStartCancellationAndRecovery(t *testing.T) {
+	for _, mode := range []string{"stop", "recover", "completed"} {
+		t.Run(mode, func(t *testing.T) {
+			dir := t.TempDir()
+			spec := newP303DriverSpec(true, true)
+			cfg := newP303Config(filepath.Join(dir, "data"), filepath.Join(dir, "main"))
+			entered, release := make(chan struct{}), make(chan struct{})
+			var tries atomic.Int32
+			start := func(ctx context.Context) error {
+				if tries.Add(1) > 1 {
+					return nil
+				}
+				close(entered)
+				if mode == "recover" {
+					return errors.New("temporary start failure")
+				}
+				select {
+				case <-ctx.Done():
+					return ctx.Err()
+				case <-release:
+					return nil
+				}
+			}
+			e, err := NewEngine(EngineOptions{Config: cfg, NewACPClient: func() acpclient.SessionRunner {
+				return &branchStartRunner{p303MockRunner: &p303MockRunner{spec: spec}, start: start}
+			}, DiscoverAgents: func([]model.CustomAgentConfig) []model.DiscoveredAgent { return nil }, SchedulerInterval: time.Hour})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err = e.Start(t.Context()); err != nil {
+				t.Fatal(err)
+			}
+			defer e.Close()
+			task := e.RegisterTask(model.ManagedTask{ID: "delivery", Title: "test", BranchRef: "task/delivery"})
+			fork, _, failure := e.ForkSegmentWithGrant(t.Context(), p303OwnerCaller(), model.SegmentForkRequest{
+				ParentSegmentID: "main", Role: model.SegmentRoleTask, TaskID: task.ID, BranchRef: task.BranchRef,
+			})
+			if failure != nil {
+				t.Fatal(failure)
+			}
+			task.SegmentID = fork.Segment.SegmentID
+			task.Workspace = fork.Segment.WorkspaceID
+			task = e.RegisterTask(task)
+			if err := e.Send(model.Command{Kind: model.CmdSendMessage, TaskID: task.ID, Text: "BRANCH_START"}); err != nil {
+				t.Fatal(err)
+			}
+			select {
+			case <-entered:
+			case <-time.After(4 * time.Second):
+				t.Fatal("driver not started")
+			}
+			waitStatus := func(status model.QueueItemStatus) {
+				t.Helper()
+				deadline := time.Now().Add(5 * time.Second)
+				for time.Now().Before(deadline) {
+					list, _ := e.store.ListQueueItems()
+					for _, it := range list {
+						if isBranchItem(it) && it.Status == status {
+							return
+						}
+					}
+					time.Sleep(5 * time.Millisecond)
+				}
+				list, _ := e.store.ListQueueItems()
+				t.Fatalf("want %s, got %+v", status, list)
+			}
+			switch mode {
+			case "stop":
+				if err := e.Send(model.Command{Kind: model.CmdCancelTurn, TaskID: task.ID}); err != nil {
+					t.Fatal(err)
+				}
+				waitStatus(model.QueueFailed)
+				if spec.totalPrompts.Load() != 0 {
+					t.Fatal("prompt after stop")
+				}
+				return
+			case "recover":
+				waitStatus(model.QueueWaitingDriver)
+				e.RecordHarnessAvailability("other", model.AvailabilityAvailable, "")
+				waitStatus(model.QueueWaitingDriver)
+				if err := e.Send(model.Command{Kind: model.CmdSendMessage, Text: "MAIN_OK"}); err != nil {
+					t.Fatal(err)
+				}
+			case "completed":
+				if _, err := e.store.UpdateTaskWithVersion(task.ID, nil, "test", func(task *model.ManagedTask) error { task.Status = "completed"; return nil }); err != nil {
+					t.Fatal(err)
+				}
+				close(release)
+			}
+			waitStatus(model.QueueDone)
+			if spec.countContaining("BRANCH_START") != 1 {
+				t.Fatal("incorrect branch prompt count")
+			}
+		})
 	}
 }
