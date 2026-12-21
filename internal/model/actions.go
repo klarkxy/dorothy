@@ -710,6 +710,11 @@ type ConfigSetRequest struct {
 }
 
 type ManagedTask struct {
+	// The first verified completion of this run survives later edits to the task.
+	CompletionVersion   int                         `json:"completion_version,omitempty"`
+	CompletedAt         time.Time                   `json:"completed_at,omitzero"`
+	CompletionAttemptID string                      `json:"completion_attempt_id,omitempty"`
+
 	ID                 string                      `json:"id"`
 	Kind               TaskKind                    `json:"kind,omitempty"`
 	Workspace          string                      `json:"workspace"`

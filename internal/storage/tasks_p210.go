@@ -135,7 +135,7 @@ func (s *Store) CreateTaskAttemptAtomic(
 		task.Version++
 		task.UpdatedAt = now
 
-		if err := putJSON(bt, []byte(task.ID), task); err != nil {
+		if err := s.putTask(bt, &task); err != nil {
 			return err
 		}
 		outTask = task
@@ -272,7 +272,7 @@ func (s *Store) UpdateTaskAndAttemptAtomic(
 		}
 		task.Version++
 		task.UpdatedAt = now
-		if err := putJSON(bt, []byte(task.ID), task); err != nil {
+		if err := s.putTask(bt, &task); err != nil {
 			return err
 		}
 		outTask = task
@@ -456,7 +456,7 @@ func (s *Store) BeginTaskPendingOpAtomic(
 		task.AvailableActions = model.ComputeTaskAvailableActions(task)
 		task.Version++
 		task.UpdatedAt = now
-		if err := putJSON(bt, []byte(task.ID), task); err != nil {
+		if err := s.putTask(bt, &task); err != nil {
 			return err
 		}
 
@@ -621,7 +621,7 @@ func (s *Store) ResolveTaskPendingOpAtomic(
 		}
 		task.Version++
 		task.UpdatedAt = now
-		if err := putJSON(bt, []byte(task.ID), task); err != nil {
+		if err := s.putTask(bt, &task); err != nil {
 			return err
 		}
 		outTask = task
@@ -659,7 +659,7 @@ func (s *Store) RecordStaleReceiptAtomic(taskID string, receipt model.StaleRecei
 		}
 		task.StaleReceipts = append(task.StaleReceipts, receipt)
 		task.UpdatedAt = now
-		if err := putJSON(bt, []byte(task.ID), task); err != nil {
+		if err := s.putTask(bt, &task); err != nil {
 			return err
 		}
 		out = task

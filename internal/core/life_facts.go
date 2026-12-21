@@ -99,7 +99,11 @@ func (e *Engine) onTaskChange(ctx context.Context, task model.ManagedTask) {
 		if task.ParentTaskID != "" {
 			e.reconcileChildWaits(ctx, task.ID)
 		}
-		e.recordLifeFact(ctx, "task.completed", fmt.Sprintf("%s@%d", task.ID, task.Version), task.Workspace, task.BranchRef, task.ID)
+		version := task.CompletionVersion
+		if version == 0 {
+			version = task.Version
+		}
+		e.recordLifeFact(ctx, "task.completed", fmt.Sprintf("%s@%d", task.ID, version), task.Workspace, task.BranchRef, task.ID)
 	}
 }
 

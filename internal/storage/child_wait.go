@@ -10,6 +10,32 @@ import (
 	"go.etcd.io/bbolt"
 )
 
+// Save the transition with the task, before a callback can be interrupted.
+// The prior durable row owns the stamp, never a value supplied by a caller.
+func (s *Store) putTask(b *bbolt.Bucket, task *model.ManagedTask) error {
+	task.CompletionVersion, task.CompletedAt, task.CompletionAttemptID = 0, time.Time{}, ""
+	if task.Status == "completed" && !task.NeedsVerification {
+		prev, ok, err := getJSON[model.ManagedTask](b, []byte(task.ID))
+		if err != nil {
+			return err
+		}
+		if ok && prev.Status == "completed" && !prev.NeedsVerification && prev.ParentTaskID == task.ParentTaskID && prev.Workspace == task.Workspace {
+			task.CompletionVersion, task.CompletedAt, task.CompletionAttemptID = completionStamp(prev)
+		} else {
+			task.CompletionVersion, task.CompletedAt, task.CompletionAttemptID = task.Version, s.now(), task.ActiveAttemptID
+		}
+	}
+	return putJSON(b, []byte(task.ID), *task)
+}
+
+func completionStamp(task model.ManagedTask) (int, time.Time, string) {
+	if task.CompletionVersion > 0 && !task.CompletedAt.IsZero() {
+		return task.CompletionVersion, task.CompletedAt, task.CompletionAttemptID
+	}
+	// Rows written before completion stamps have only the last saved revision.
+	return task.Version, task.UpdatedAt, task.ActiveAttemptID
+}
+
 // CompletedChildReceipt derives a receipt only from Core's saved task record.
 // External receipt timestamps cannot move the deadline or win retroactively.
 func CompletedChildReceipt(w model.WaitTicket, child model.ManagedTask) (model.WaitResultDelivery, bool) {
@@ -19,15 +45,16 @@ func CompletedChildReceipt(w model.WaitTicket, child model.ManagedTask) (model.W
 	if child.ID != w.TargetRef || child.ParentTaskID != w.TaskID || child.Status != "completed" || child.NeedsVerification || child.Workspace != w.WorkspaceID {
 		return model.WaitResultDelivery{}, false
 	}
-	version := fmt.Sprintf("v%d", child.Version)
+	ver, at, attempt := completionStamp(child)
+	version := fmt.Sprintf("v%d", ver)
 	if w.ExpectedTargetVersion != "" && w.ExpectedTargetVersion != version {
 		return model.WaitResultDelivery{}, false
 	}
 	return model.WaitResultDelivery{
 		TicketID: w.TicketID, TargetKind: w.TargetKind, TargetRef: child.ID, TargetVersion: version, Source: "life",
 		ReceiptID: "child:" + child.ID + ":" + version + ":" + w.TicketID, Status: "completed",
-		Summary: "Child task completed", Fields: map[string]string{"task_id": child.ID, "attempt_id": child.ActiveAttemptID},
-		ReceivedAt: child.UpdatedAt,
+		Summary: "Child task completed", Fields: map[string]string{"task_id": child.ID, "attempt_id": attempt},
+		ReceivedAt: at,
 	}, true
 }
 
@@ -40,8 +67,8 @@ func settleDueWaitTx(tx *bbolt.Tx, be *bbolt.Bucket, ticket *model.WaitTicket, c
 		if err != nil {
 			return false, err
 		}
-		if ok && !child.UpdatedAt.IsZero() && child.UpdatedAt.Before(ticket.DeadlineAt) {
-			if in, match := CompletedChildReceipt(*ticket, child); match {
+		if ok {
+			if in, match := CompletedChildReceipt(*ticket, child); match && !in.ReceivedAt.IsZero() && in.ReceivedAt.Before(ticket.DeadlineAt) {
 				if allowed, _ := matchesWakeupCondition(ticket.Condition, in.Status, in.Fields); allowed {
 					fulfillWait(ticket, counters, in, in.ReceiptID, ticket.TargetKey, in.TargetRef, in.ReceivedAt, now)
 					return true, nil
