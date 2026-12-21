@@ -5,6 +5,7 @@ package ui
 
 import (
 	"context"
+	"time"
 
 	"github.com/egoist/mygo"
 
@@ -17,6 +18,17 @@ type CoreBridge interface {
 	Send(cmd model.Command) error
 	Subscribe() (<-chan model.Event, func())
 	Snapshot() model.StateSnapshot
+}
+
+// FreshSnapshot is for gap recovery and explicit reads. A stale offline
+// cache cannot satisfy either, even when it is useful for initial rendering.
+func FreshSnapshot(ctx context.Context, bridge CoreBridge) (model.StateSnapshot, error) {
+	if remote, ok := bridge.(*RemoteBridge); ok {
+		readCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
+		defer cancel()
+		return remote.fetchSnapshot(readCtx)
+	}
+	return bridge.Snapshot(), nil
 }
 
 // ActionBridge is an optional extension of CoreBridge satisfied by both

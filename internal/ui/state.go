@@ -101,6 +101,8 @@ type State struct {
 	coreOffline         bool
 
 	// Live streaming turn buffer
+	streamTextBuffer          strings.Builder
+	streamThoughtBuffer       strings.Builder
 	StreamingText             string
 	StreamingThought          string
 	StreamingThoughtStartedAt time.Time
@@ -643,6 +645,10 @@ func (s *State) Hydrate(snap model.StateSnapshot) {
 	var syncApp MCPAppHostAppearance
 	var syncKanban *KanbanApp
 	s.mu.Lock()
+	if s.staleSnapshotLocked(snap) {
+		s.mu.Unlock()
+		return
+	}
 	s.applySnapshotLocked(snap)
 	if s.mcpApps != nil {
 		syncHost = s.mcpApps
@@ -658,8 +664,20 @@ func (s *State) Hydrate(snap model.StateSnapshot) {
 	}
 }
 
+// A cached HTTP response or a delayed stream snapshot cannot undo newer
+// events. Sequence numbers are only comparable within one Core lifetime.
+func (s *State) staleSnapshotLocked(snap model.StateSnapshot) bool {
+	return snap.InstanceID != "" && snap.InstanceID == s.instanceID && snap.LastEventSeq < s.lastEventSeq
+}
+
 func (s *State) applySnapshotLocked(snap model.StateSnapshot) {
 	instanceChanged := snap.InstanceID != "" && s.instanceID != "" && snap.InstanceID != s.instanceID
+	// A missed turn_done must not leave the streamed preview below the
+	// completed history message. A restart also ends the old stream.
+	if instanceChanged || (!snap.Status.Busy && snap.LastEventSeq > s.lastEventSeq) {
+		s.abortActiveStreamTurnLocked(false)
+		s.clearStreamingStateLocked()
+	}
 	if snap.InstanceID != "" {
 		s.instanceID = snap.InstanceID
 	}
@@ -838,6 +856,8 @@ func (s *State) clearStreamingStateLocked() {
 		s.activeStreamTurnID = ""
 		s.activeStreamAborted = false
 	}
+	s.streamTextBuffer.Reset()
+	s.streamThoughtBuffer.Reset()
 	s.StreamingText = ""
 	s.StreamingThought = ""
 	s.StreamingThoughtStartedAt = time.Time{}
@@ -1305,6 +1325,10 @@ func (s *State) upsertStreamingToolLocked(turn model.TurnEvent, ts time.Time) {
 	}
 }
 
+// A same-instance reconnect can be completely idle. Clear the local
+// transport warning without inventing a business event or moving the cursor.
+const eventCoreReconnected model.EventKind = "core_reconnected"
+
 // ApplyEvent applies a single Core event to the UI projection. It deduplicates
 // already-processed cursor sequence numbers (V2-47), notifies SystemAppHost for
 // echo deduplication, and pushes live re-rendered HTML into affected mounted
@@ -1316,8 +1340,6 @@ func (s *State) ApplyEvent(ev model.Event) bool {
 	s.mu.Lock()
 	needsHydrate, sysApps := s.applyEventLocked(ev, &syncHost, &syncApp, &syncKanban)
 	sb := s.sidebar
-	proj := s.sanitizedViewProjectionLocked()
-	dark := resolveDarkModePref(s.config.Theme, s.lastSystemDark)
 	s.mu.Unlock()
 	if syncHost != nil {
 		syncHost.SyncAppearance(syncApp)
@@ -1346,6 +1368,12 @@ func (s *State) ApplyEvent(ev model.Event) bool {
 				}
 			}
 			if len(filtered) > 0 {
+				// Build the task and reminder projection only for a mounted
+				// system view that actually needs fresh content.
+				s.mu.Lock()
+				proj := s.sanitizedViewProjectionLocked()
+				dark := resolveDarkModePref(s.config.Theme, s.lastSystemDark)
+				s.mu.Unlock()
 				sb.RefreshOpenSystemViews(filtered, proj, dark)
 			}
 		}
@@ -1367,8 +1395,17 @@ func (s *State) applyEventLocked(ev model.Event, syncHost **MCPAppHost, syncApp 
 	}
 
 	switch ev.Kind {
+	case eventCoreReconnected:
+		s.coreOffline = false
+		if strings.HasPrefix(s.errorBanner, "core_offline:") {
+			s.errorBanner = ""
+		}
+		return false, nil
 	case model.EventSnapshot:
 		if ev.Snapshot != nil {
+			if s.staleSnapshotLocked(*ev.Snapshot) {
+				return false, nil
+			}
 			s.applySnapshotLocked(*ev.Snapshot)
 			if s.mcpApps != nil {
 				*syncHost = s.mcpApps
@@ -1427,7 +1464,8 @@ func (s *State) applyEventLocked(ev model.Event, syncHost **MCPAppHost, syncApp 
 			switch ev.Turn.Type {
 			case model.TurnEventTextDelta:
 				s.ensureActiveStreamTurnLocked()
-				s.StreamingText += ev.Turn.Text
+				s.streamTextBuffer.WriteString(ev.Turn.Text)
+				s.StreamingText = s.streamTextBuffer.String()
 				s.streamingActive = true
 			case model.TurnEventThoughtDelta:
 				s.ensureActiveStreamTurnLocked()
@@ -1435,7 +1473,8 @@ func (s *State) applyEventLocked(ev model.Event, syncHost **MCPAppHost, syncApp 
 					s.StreamingThoughtStartedAt = ts
 				}
 				s.StreamingThoughtEndedAt = ts
-				s.StreamingThought += ev.Turn.Text
+				s.streamThoughtBuffer.WriteString(ev.Turn.Text)
+				s.StreamingThought = s.streamThoughtBuffer.String()
 				s.streamingActive = true
 			case model.TurnEventError:
 				if ev.Turn.Text != "" {
@@ -1613,6 +1652,9 @@ func (s *State) applyEventLocked(ev model.Event, syncHost **MCPAppHost, syncApp 
 			s.errorBanner = ev.Error
 			if strings.HasPrefix(ev.Error, "core_offline:") {
 				s.coreOffline = true
+				// Transport loss need not abort the current model turn. The
+				// stream may resume at its previous cursor on the same Core.
+				return false, s.systemApps
 			}
 		}
 		if s.streamingActive || s.activeStreamTurnID != "" || s.pendingMigrationTurnID != "" {

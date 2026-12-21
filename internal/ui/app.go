@@ -54,6 +54,14 @@ func Run(bridge CoreBridge, opts RunOptions) error {
 		app.SetPath(mygo.PathUserData, userDataDir)
 	}
 
+	// Subscribe before hydrating. Events that arrive while constructing
+	// the native window are buffered and deduplicated by the snapshot cursor.
+	var evCh <-chan model.Event
+	if bridge != nil {
+		var unsubscribe func()
+		evCh, unsubscribe = bridge.Subscribe()
+		defer unsubscribe()
+	}
 	st := NewState(bridge)
 	registerDorothyAppProtocol()
 	registerMyGoSystemAppRPC(st)
@@ -189,11 +197,8 @@ func Run(bridge CoreBridge, opts RunOptions) error {
 
 		var stopOnce sync.Once
 		done := make(chan struct{})
-		var unsub func()
 
 		if bridge != nil {
-			var evCh <-chan model.Event
-			evCh, unsub = bridge.Subscribe()
 			go func() {
 				for {
 					select {
@@ -204,7 +209,12 @@ func Run(bridge CoreBridge, opts RunOptions) error {
 							return
 						}
 						if st.ApplyEvent(ev) {
-							st.Hydrate(bridge.Snapshot())
+							snap, err := FreshSnapshot(context.Background(), bridge)
+							if err == nil {
+								st.ApplyEvent(model.Event{Kind: model.EventSnapshot, InstanceID: snap.InstanceID, Seq: snap.LastEventSeq, Snapshot: &snap})
+							} else {
+								st.ApplyEvent(model.Event{Kind: model.EventError, Error: "core_offline: snapshot unavailable"})
+							}
 						}
 						if ev.Kind == model.EventReminderNotification && ev.Reminder != nil {
 							if tray != nil {
@@ -223,9 +233,6 @@ func Run(bridge CoreBridge, opts RunOptions) error {
 		app.OnQuit(func() {
 			stopOnce.Do(func() {
 				close(done)
-				if unsub != nil {
-					unsub()
-				}
 				st.Shutdown()
 				if tray != nil {
 					tray.Destroy()
@@ -322,6 +329,7 @@ func RenderViewPNG(snap model.StateSnapshot, view OverlayKind, width, height int
 	}
 
 	st := NewStateFromSnapshot(snap, view)
+	defer st.Shutdown()
 	img := ui.Render(st.Render, width, height, 1)
 
 	if dir := filepath.Dir(outPath); dir != "" && dir != "." {

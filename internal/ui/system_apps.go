@@ -1411,6 +1411,8 @@ func (h *SystemAppHost) HandleCoreEvent(ev model.Event) SystemAppEventOutcome {
 		targetApps = []string{SystemAppBoardID}
 	case model.EventSnapshot:
 		targetApps = []string{SystemAppSettingsID, SystemAppMemoryID, SystemAppScheduleID, SystemAppBoardID}
+	default:
+		return out
 	}
 
 	sbSnap := h.sidebar.Snapshot()

@@ -49,6 +49,7 @@ type eventSubscriber struct {
 	id         uint64
 	ch         chan model.Event
 	filter     EventFilter
+	replayable bool
 	clientID   string
 	notifiable bool
 }
@@ -77,13 +78,19 @@ func (e *Engine) ReplayEvents(afterSeq uint64, limit int, expectedInstanceID str
 	e.subMu.RLock()
 	defer e.subMu.RUnlock()
 
+	return e.replayEventsLocked(instanceID, afterSeq, limit, expectedInstanceID, filter)
+}
+
+// Both replay and stream attachment must see the same bounded window. Sequence
+// numbers are contiguous and start at one, even when a reader filters events.
+func (e *Engine) replayEventsLocked(instanceID string, afterSeq uint64, limit int, expectedInstanceID string, filter EventFilter) model.EventReplayResponse {
 	resp := model.EventReplayResponse{
 		InstanceID:   instanceID,
 		LastEventSeq: e.eventSeq,
 		Events:       []model.Event{},
 	}
 	if len(e.eventLog) > 0 {
-		resp.OldestSeq = e.eventLog[0].Seq
+		resp.OldestSeq = e.eventSeq - uint64(len(e.eventLog)) + 1
 	}
 
 	if exp := strings.TrimSpace(expectedInstanceID); exp != "" && exp != instanceID {
@@ -106,17 +113,15 @@ func (e *Engine) ReplayEvents(afterSeq uint64, limit int, expectedInstanceID str
 		}
 		return resp
 	}
-	oldest := e.eventLog[0].Seq
+	oldest := resp.OldestSeq
 	if afterSeq+1 < oldest {
 		resp.SnapshotRequired = true
 		resp.Reason = fmt.Sprintf("cursor_gap_exceeded_buffer (after_seq=%d, oldest=%d)", afterSeq, oldest)
 		return resp
 	}
 
-	for _, ev := range e.eventLog {
-		if ev.Seq <= afterSeq {
-			continue
-		}
+	for offset := afterSeq; offset < e.eventSeq; offset++ {
+		ev := e.eventLog[offset%uint64(len(e.eventLog))]
 		if !filter.matches(ev) {
 			continue
 		}
@@ -142,28 +147,15 @@ func (e *Engine) SubscribeFrom(afterSeq uint64, expectedInstanceID, clientID str
 		return nil, false, outCh, func() {}
 	}
 
-	if exp := strings.TrimSpace(expectedInstanceID); exp != "" && exp != instanceID {
-		snapshotRequired = true
-	} else if afterSeq > e.eventSeq {
-		snapshotRequired = true
-	} else if afterSeq < e.eventSeq {
-		if len(e.eventLog) == 0 || afterSeq+1 < e.eventLog[0].Seq {
-			snapshotRequired = true
-		} else {
-			for _, ev := range e.eventLog {
-				if ev.Seq > afterSeq && filter.matches(ev) {
-					replay = append(replay, ev)
-				}
-			}
-		}
-	}
-
+	window := e.replayEventsLocked(instanceID, afterSeq, 0, expectedInstanceID, filter)
+	replay, snapshotRequired = window.Events, window.SnapshotRequired
 	e.nextSubID++
 	id := e.nextSubID
 	e.subscribers[id] = &eventSubscriber{
 		id:         id,
 		ch:         outCh,
 		filter:     filter,
+		replayable: true,
 		clientID:   strings.TrimSpace(clientID),
 		notifiable: notifiable,
 	}
@@ -228,30 +220,38 @@ func (e *Engine) broadcastWithCount(ev model.Event) int {
 	if capSize <= 0 {
 		capSize = defaultEventBufferSize
 	}
-	e.eventLog = append(e.eventLog, ev)
-	if len(e.eventLog) > capSize {
-		excess := len(e.eventLog) - capSize
-		copy(e.eventLog, e.eventLog[excess:])
-		e.eventLog = e.eventLog[:capSize]
+	// Grow lazily, then overwrite only the oldest slot. Never shift the
+	// entire replay window under subMu for every streaming token.
+	if len(e.eventLog) < capSize {
+		e.eventLog = append(e.eventLog, ev)
+	} else {
+		e.eventLog[(ev.Seq-1)%uint64(capSize)] = ev
 	}
-
 	inProcNotifiable := 0
 	deliveredStreamClients := make(map[string]struct{})
 	for _, sub := range e.subscribers {
 		if !sub.filter.matches(ev) {
 			continue
 		}
-		select {
-		case sub.ch <- ev:
-			if sub.notifiable {
-				if sub.clientID == "" {
-					inProcNotifiable++
-				} else {
-					deliveredStreamClients[sub.clientID] = struct{}{}
-				}
+		if sub.replayable {
+			select {
+			case sub.ch <- ev:
+			default:
+				// Finish the buffered prefix and close SSE. Reconnect starts at
+				// the last delivered sequence or requests a full snapshot.
+				delete(e.subscribers, sub.id)
+				close(sub.ch)
+				continue
 			}
-		default:
-			// Drop for slow subscribers so Core never blocks; do not count dropped delivery as reached.
+		} else if !model.QueueLocalEvent(sub.ch, ev) {
+			continue
+		}
+		if sub.notifiable {
+			if sub.clientID == "" {
+				inProcNotifiable++
+			} else {
+				deliveredStreamClients[sub.clientID] = struct{}{}
+			}
 		}
 	}
 	e.subMu.Unlock()
