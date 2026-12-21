@@ -2,7 +2,6 @@ package acpclient
 
 import (
 	"bufio"
-	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -17,7 +16,6 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
-	"unicode/utf8"
 
 	acp "github.com/coder/acp-go-sdk"
 
@@ -1350,7 +1348,7 @@ func (a *acpClientAdapter) SessionUpdate(ctx context.Context, n acp.SessionNotif
 			ToolKind:   string(tc.Kind),
 			ToolStatus: string(tc.Status),
 			ToolInput:  summarizeRawJSON(tc.RawInput, maxToolPayloadBytes),
-			ToolOutput: extractToolOutput(tc.RawOutput, tc.Content, maxToolPayloadBytes),
+			ToolOutput: extractToolOutput(tc.RawOutput, tc.Content, maxToolOutputBytes),
 		})
 	case u.ToolCallUpdate != nil:
 		tu := u.ToolCallUpdate
@@ -1367,7 +1365,7 @@ func (a *acpClientAdapter) SessionUpdate(ctx context.Context, n acp.SessionNotif
 			ToolKind:   string(kind),
 			ToolStatus: string(status),
 			ToolInput:  summarizeRawJSON(rawInput, maxToolPayloadBytes),
-			ToolOutput: extractToolOutput(rawOutput, content, maxToolPayloadBytes),
+			ToolOutput: extractToolOutput(rawOutput, content, maxToolOutputBytes),
 		})
 	case u.Plan != nil:
 		entries := make([]model.PlanEntry, 0, len(u.Plan.Entries))
@@ -1384,99 +1382,6 @@ func (a *acpClientAdapter) SessionUpdate(ctx context.Context, n acp.SessionNotif
 		})
 	}
 	return nil
-}
-
-func summarizeRawJSON(raw json.RawMessage, maxBytes int) string {
-	trimmed := bytes.TrimSpace(raw)
-	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) || bytes.Equal(trimmed, []byte("{}")) {
-		return ""
-	}
-	var strVal string
-	if err := json.Unmarshal(trimmed, &strVal); err == nil {
-		strVal = strings.TrimSpace(strVal)
-		if strVal == "" {
-			return ""
-		}
-		return truncateUTF8Bytes(strVal, maxBytes)
-	}
-	var compacted bytes.Buffer
-	if err := json.Compact(&compacted, trimmed); err == nil {
-		return truncateUTF8Bytes(compacted.String(), maxBytes)
-	}
-	return truncateUTF8Bytes(string(trimmed), maxBytes)
-}
-
-func summarizeToolContent(items []acp.ToolCallContent, maxBytes int) string {
-	if len(items) == 0 {
-		return ""
-	}
-	parts := make([]string, 0, len(items))
-	for _, item := range items {
-		switch {
-		case item.Content != nil:
-			block := item.Content.Content
-			switch {
-			case block.Text != nil && strings.TrimSpace(block.Text.Text) != "":
-				parts = append(parts, strings.TrimSpace(block.Text.Text))
-			case block.ResourceLink != nil:
-				label := strings.TrimSpace(block.ResourceLink.Name)
-				uri := strings.TrimSpace(block.ResourceLink.Uri)
-				if label != "" && uri != "" {
-					parts = append(parts, label+" ("+uri+")")
-				} else if uri != "" {
-					parts = append(parts, uri)
-				} else if label != "" {
-					parts = append(parts, label)
-				}
-			case block.Image != nil:
-				parts = append(parts, "[image]")
-			}
-		case item.Diff != nil:
-			if p := strings.TrimSpace(item.Diff.Path); p != "" {
-				parts = append(parts, "diff: "+p)
-			}
-		case item.Terminal != nil:
-			if tid := strings.TrimSpace(string(item.Terminal.TerminalId)); tid != "" {
-				parts = append(parts, "terminal: "+tid)
-			}
-		}
-	}
-	if len(parts) == 0 {
-		return ""
-	}
-	return truncateUTF8Bytes(strings.Join(parts, "\n"), maxBytes)
-}
-
-func extractToolOutput(rawOutput json.RawMessage, content []acp.ToolCallContent, maxBytes int) string {
-	contentSummary := summarizeToolContent(content, maxBytes)
-	rawSummary := summarizeRawJSON(rawOutput, maxBytes)
-	switch {
-	case contentSummary == "":
-		return rawSummary
-	case rawSummary == "":
-		return contentSummary
-	case contentSummary == rawSummary || strings.Contains(contentSummary, rawSummary):
-		return contentSummary
-	case strings.Contains(rawSummary, contentSummary):
-		return rawSummary
-	default:
-		return truncateUTF8Bytes(contentSummary+"\n"+rawSummary, maxBytes)
-	}
-}
-
-func truncateUTF8Bytes(s string, maxBytes int) string {
-	if maxBytes <= 0 || len(s) <= maxBytes {
-		return s
-	}
-	const ellipsis = "..."
-	if maxBytes <= len(ellipsis) {
-		return ellipsis[:maxBytes]
-	}
-	cut := maxBytes - len(ellipsis)
-	for cut > 0 && !utf8.RuneStart(s[cut]) {
-		cut--
-	}
-	return s[:cut] + ellipsis
 }
 
 func (a *acpClientAdapter) ReadTextFile(ctx context.Context, p acp.ReadTextFileRequest) (acp.ReadTextFileResponse, error) {

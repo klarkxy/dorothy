@@ -727,32 +727,36 @@ func (b *RemoteBridge) consumeStreamOnce() error {
 
 	scanner := bufio.NewScanner(resp.Body)
 	scanner.Buffer(make([]byte, 0, 64*1024), 8*1024*1024)
-	var dataLines []string
+	var payload []byte
 
 	flush := func() {
-		if len(dataLines) == 0 {
+		if len(payload) == 0 {
 			return
 		}
-		payload := strings.Join(dataLines, "\n")
-		dataLines = dataLines[:0]
 		var ev model.Event
-		if err := json.Unmarshal([]byte(payload), &ev); err != nil {
+		err := json.Unmarshal(payload, &ev)
+		if cap(payload) > 64*1024 {
+			payload = nil
+		} else {
+			payload = payload[:0]
+		}
+		if err != nil {
 			return
 		}
 		b.handleIncomingEvent(ev)
 	}
 
 	for scanner.Scan() {
-		line := scanner.Text()
-		if line == "" {
+		line := scanner.Bytes()
+		if len(line) == 0 {
 			flush()
 			continue
 		}
-		if strings.HasPrefix(line, ":") {
-			continue
-		}
-		if strings.HasPrefix(line, "data:") {
-			dataLines = append(dataLines, strings.TrimSpace(strings.TrimPrefix(line, "data:")))
+		if part, ok := bytes.CutPrefix(line, []byte("data:")); ok {
+			if len(payload) > 0 {
+				payload = append(payload, '\n')
+			}
+			payload = append(payload, bytes.TrimSpace(part)...)
 		}
 	}
 	flush()

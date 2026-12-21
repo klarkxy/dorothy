@@ -425,7 +425,7 @@ func (e *Engine) registerClientAndSyncRoutes(mux *http.ServeMux) {
 			if mErr != nil {
 				return false
 			}
-			if _, wErr := fmt.Fprintf(w, "id: %d\nevent: %s\ndata: %s\n\n", ev.Seq, ev.Kind, data); wErr != nil {
+			if wErr := writeEventFrame(w, ev.Seq, string(ev.Kind), data); wErr != nil {
 				return false
 			}
 			flusher.Flush()
