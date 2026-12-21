@@ -377,6 +377,14 @@ func TestBuildChildEnvPathPrepend(t *testing.T) {
 	}
 }
 
+func TestReviewAnalysisDeniesPermission(t *testing.T) {
+	adapter := &acpClientAdapter{denyPermissions: true}
+	resp, err := adapter.RequestPermission(t.Context(), acp.RequestPermissionRequest{Options: []acp.PermissionOption{{OptionId: "yes", Kind: acp.PermissionOptionKindAllowAlways}}})
+	if err != nil || resp.Outcome.Cancelled == nil || resp.Outcome.Selected != nil {
+		t.Fatalf("unexpected permission reply: %+v %v", resp, err)
+	}
+}
+
 func TestSelectPermissionOption(t *testing.T) {
 	if got := SelectPermissionOption(nil); got != nil {
 		t.Fatalf("expected nil for empty options, got %+v", got)
@@ -438,26 +446,26 @@ func TestSelectPermissionOption(t *testing.T) {
 // --- Real stdio mock ACP subprocess tests ---
 
 const (
-	mockACPEnvFlag       = "DOROTHY_TEST_MOCK_ACP"
-	mockACPEnvCanResume  = "DOROTHY_TEST_MOCK_CAN_RESUME"
-	mockACPEnvCanLoad    = "DOROTHY_TEST_MOCK_CAN_LOAD"
-	mockACPEnvAuditFile  = "DOROTHY_TEST_MOCK_AUDIT_FILE"
+	mockACPEnvFlag      = "DOROTHY_TEST_MOCK_ACP"
+	mockACPEnvCanResume = "DOROTHY_TEST_MOCK_CAN_RESUME"
+	mockACPEnvCanLoad   = "DOROTHY_TEST_MOCK_CAN_LOAD"
+	mockACPEnvAuditFile = "DOROTHY_TEST_MOCK_AUDIT_FILE"
 )
 
 type mockAgentAudit struct {
-	ClientFsRead    bool              `json:"client_fs_read"`
-	ClientFsWrite   bool              `json:"client_fs_write"`
-	ClientTerminal  bool              `json:"client_terminal"`
-	DoroAddr        string            `json:"doro_addr"`
-	DoroToken       string            `json:"doro_token"`
-	DoroHome        string            `json:"doro_home"`
-	PathHead        string            `json:"path_head"`
-	ModesSet        []string          `json:"modes_set"`
-	ConfigsSet      map[string]string `json:"configs_set"`
-	ResumeCalls     int               `json:"resume_calls"`
-	LoadCalls       int               `json:"load_calls"`
-	CancelCalls     int               `json:"cancel_calls"`
-	PermChosenID    string            `json:"perm_chosen_id"`
+	ClientFsRead   bool              `json:"client_fs_read"`
+	ClientFsWrite  bool              `json:"client_fs_write"`
+	ClientTerminal bool              `json:"client_terminal"`
+	DoroAddr       string            `json:"doro_addr"`
+	DoroToken      string            `json:"doro_token"`
+	DoroHome       string            `json:"doro_home"`
+	PathHead       string            `json:"path_head"`
+	ModesSet       []string          `json:"modes_set"`
+	ConfigsSet     map[string]string `json:"configs_set"`
+	ResumeCalls    int               `json:"resume_calls"`
+	LoadCalls      int               `json:"load_calls"`
+	CancelCalls    int               `json:"cancel_calls"`
+	PermChosenID   string            `json:"perm_chosen_id"`
 }
 
 // TestHelperMockACPAgent is not a standalone test; it serves as a real stdio

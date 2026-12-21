@@ -203,6 +203,9 @@ type Engine struct {
 
 	reflexMu              sync.Mutex
 	reflexRuleSchedMu     sync.Mutex
+	reviewPending         atomic.Bool
+	reviewActive          atomic.Bool
+	watchingPRs           atomic.Bool
 	reflexRunSeq          atomic.Uint64
 	reflexReqLocks        map[string]*reflexRequestLock
 	reflexWriteVerifier   ReflexWriteVerifier
@@ -485,6 +488,12 @@ func (e *Engine) startLifeLoop(ctx context.Context, store *storage.Store) error 
 		e.lifeMu.Unlock()
 		return err
 	}
+	if err := e.store.RecoverReviewAnalyses(); err != nil {
+		e.lifeMu.Unlock()
+		_ = e.Close()
+		return fmt.Errorf("recover review analyses: %w", err)
+	}
+	e.reviewPending.Store(true)
 	e.started = true
 
 	if !e.standalone {
@@ -1494,6 +1503,7 @@ func (e *Engine) isMessageWithdrawn(msgID string) bool {
 // NotifyDriverAvailable resumes all queue items parked in waiting_driver state
 // in their original FIFO order without resurrecting cancelled items (V2-36).
 func (e *Engine) NotifyDriverAvailable() (int, error) {
+	e.reviewPending.Store(true)
 	if err := e.ensureRunning(); err != nil {
 		return 0, err
 	}

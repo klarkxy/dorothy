@@ -20,7 +20,7 @@ func handleBatch(ctx context.Context, args []string, global ClientConfig, stdin 
 
 func handleReflex(ctx context.Context, args []string, global ClientConfig, stdin io.Reader, stdout, stderr io.Writer) int {
 	if len(args) == 0 {
-		return usageErr(stderr, errors.New("reflex requires a subcommand: run, status, list, show, save, test-run, enable, update, pause, resume, rollback, revoke, runs, candidate, grant, emit, or judgments"))
+		return usageErr(stderr, errors.New("reflex requires a subcommand: run, status, list, show, save, test-run, enable, update, pause, resume, rollback, revoke, runs, candidate, grant, emit, watch-pr, show-pr, poll-pr, judgments, or resolve"))
 	}
 	sub := args[0]
 	rest := args[1:]

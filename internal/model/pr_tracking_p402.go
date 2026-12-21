@@ -11,6 +11,7 @@ import (
 type PRVerificationState string
 
 const (
+	PRVerifyFinished          PRVerificationState = "finished"
 	PRVerifyWatching          PRVerificationState = "watching"
 	PRVerifyConfirmed         PRVerificationState = "confirmed"
 	PRVerifyBackoffWaiting    PRVerificationState = "backoff_waiting"
@@ -61,6 +62,8 @@ type PRPermissionBoundary struct {
 // PRReviewRecord captures one structured review or commentary item returned by a
 // read-only GitHub CLI/MCP snapshot or sanitized replay fixture.
 type PRReviewRecord struct {
+	ID          string     `json:"id,omitempty"`
+	Revision    string     `json:"revision,omitempty"`
 	Reviewer    string     `json:"reviewer"`
 	State       string     `json:"state"`
 	CommitSHA   string     `json:"commit_sha,omitempty"`
@@ -142,8 +145,17 @@ func (p PRBackoffPolicy) Normalize() PRBackoffPolicy {
 	return out
 }
 
+// PRReviewAnalysis permits disclosing the matched review text to one named
+// model. It does not authorize code changes, external replies, or approvals.
+type PRReviewAnalysis struct {
+	Harness HarnessKind `json:"harness"`
+	Model   string      `json:"model"`
+}
+
 // PRTrackingSpec configures a one-shot PR query or persistent PR tracking rule.
 type PRTrackingSpec struct {
+	PollInterval          string                     `json:"poll_interval,omitempty"`
+	ReviewAnalysis        *PRReviewAnalysis          `json:"review_analysis,omitempty"`
 	Name                  string                     `json:"name,omitempty"`
 	Description           string                     `json:"description,omitempty"`
 	Workspace             string                     `json:"workspace,omitempty"`
@@ -191,6 +203,9 @@ func DefaultPREvidenceURL(repo string, prNumber int, commitSHA string) string {
 // ReflexRule for P4-02 PR tracking, readback, backoff, evidence links, and
 // optional P3-03 WaitTicket coordination.
 type PRTrackingRecord struct {
+	WatchVersion            int                    `json:"watch_version,omitempty"`
+	PollInterval            string                 `json:"poll_interval,omitempty"`
+	ReviewAnalysis          *PRReviewAnalysis      `json:"review_analysis,omitempty"`
 	RuleID                  string                 `json:"rule_id"`
 	GrantID                 string                 `json:"grant_id"`
 	Workspace               string                 `json:"workspace,omitempty"`
@@ -234,6 +249,7 @@ type PRTrackingRecord struct {
 // PRTrackingEvent represents an inbound PR event (webhook/replay/polled signal)
 // routed through the P4-02 PR tracking pipeline.
 type PRTrackingEvent struct {
+	Revision           string            `json:"revision,omitempty"`
 	EventID            string            `json:"event_id,omitempty"`
 	Kind               string            `json:"kind"`
 	Repo               string            `json:"repo,omitempty"`
@@ -301,6 +317,7 @@ type PRDryRunReport struct {
 // PRTrackingEventOutcome describes the deterministic result of processing an
 // inbound PR event or bounded poll tick against a PR tracking rule.
 type PRTrackingEventOutcome struct {
+	PendingJudgmentIDs  []string            `json:"pending_judgment_ids,omitempty"`
 	RuleID              string              `json:"rule_id"`
 	EventID             string              `json:"event_id,omitempty"`
 	Outcome             string              `json:"outcome"`

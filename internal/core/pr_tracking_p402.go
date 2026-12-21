@@ -17,7 +17,7 @@ import (
 	"dorothy/internal/storage"
 )
 
-const prTrackingMetaPrefix = "p402:pr_track:"
+const prTrackingMetaPrefix = storage.PRTrackingMetaPrefix
 
 // savePRTrackingRecordHook allows unit tests in package core to deterministically
 // inject persistence failures to verify compensating rollback and error propagation.
@@ -683,6 +683,9 @@ func (e *Engine) CreatePRTrackingRule(
 	if authErr := e.requireReflexOwner(caller, "pr_tracking.create"); authErr != nil {
 		return model.PRTrackingRecord{}, model.ReflexRule{}, authErr
 	}
+	if specErr := validatePRWatch(spec); specErr != nil {
+		return model.PRTrackingRecord{}, model.ReflexRule{}, specErr
+	}
 
 	permBoundary, capKind, bErr := e.ValidatePRNotifyOnlyBoundary(spec)
 	if bErr != nil {
@@ -808,6 +811,9 @@ func (e *Engine) CreatePRTrackingRule(
 	now := e.now().UTC()
 	backoff := spec.Backoff.Normalize()
 	rec := model.PRTrackingRecord{
+		WatchVersion:            rule.Version,
+		PollInterval:            strings.TrimSpace(spec.PollInterval),
+		ReviewAnalysis:          spec.ReviewAnalysis,
 		RuleID:                  rule.ID,
 		GrantID:                 grantID,
 		Workspace:               strings.TrimSpace(spec.Workspace),
@@ -1327,7 +1333,7 @@ func (e *Engine) ProcessPRTrackingEvent(
 		ev.Timestamp = now
 	}
 	if strings.TrimSpace(ev.EventID) == "" {
-		ev.EventID = fmt.Sprintf("pr-ev-%06d", e.reflexRunSeq.Add(1))
+		ev.EventID = fmt.Sprintf("pr-ev-%s-%06d", e.instanceID, e.reflexRunSeq.Add(1))
 	}
 
 	// Target mismatch check before any capability call.
@@ -1389,13 +1395,12 @@ func (e *Engine) ProcessPRTrackingEvent(
 
 	// 1. Explicit remote disconnect event -> bounded exponential backoff.
 	if ev.RemoteDisconnected || strings.EqualFold(strings.TrimSpace(ev.Kind), "pr.disconnected") {
-		return e.handlePRDisconnectEvent(ctx, caller, rule, &rec, ev, now)
+		return e.handlePRDisconnectEvent(ctx, rule, &rec, ev, now)
 	}
 
 	// 2. Ambiguous review comment -> D41 untrusted fencing + defer to Dot (pending_model when model-free).
-	reviewState := strings.ToLower(strings.TrimSpace(ev.ReviewState))
-	if ev.Ambiguous || (strings.EqualFold(strings.TrimSpace(ev.Kind), "pr.comment") && reviewState != "approved") {
-		return e.handlePRAmbiguousCommentEvent(ctx, caller, rule, &rec, ev, now)
+	if ev.Ambiguous || strings.EqualFold(strings.TrimSpace(ev.Kind), "pr.comment") {
+		return e.handlePRAmbiguousCommentEvent(ctx, rule, &rec, ev, now, nil)
 	}
 
 	// 3. Missing critical fields -> respect backoff cooldown before automatic readback!
@@ -1404,7 +1409,7 @@ func (e *Engine) ProcessPRTrackingEvent(
 		if prTrackingInBackoffCooldown(rec, now) {
 			return backoffCooldownOutcome(rule, rec, ev.EventID), nil
 		}
-		return e.performReadbackAndEvaluate(ctx, caller, rule, &rec, ev.EventID, missingFields, now)
+		return e.performReadbackAndEvaluate(ctx, rule, &rec, ev.EventID, missingFields, now)
 	}
 
 	// 4. Complete event: check whether already deduplicated for this (rule, PR, head_sha).
@@ -1412,7 +1417,7 @@ func (e *Engine) ProcessPRTrackingEvent(
 	isSync := reflexEv.Kind == "pr.synchronize" || reflexEv.Kind == "pr.updated"
 	alreadyNotifiedForSHA := !isSync && ev.HeadSHA != "" && e.isPRHeadSHANotified(rule, rec, ev.HeadSHA)
 	if alreadyNotifiedForSHA {
-		return e.dispatchAndSyncPRTracking(ctx, caller, rule, &rec, reflexEv, 0, false, now)
+		return e.dispatchAndSyncPRTracking(ctx, rule, &rec, reflexEv, 0, false, now)
 	}
 
 	// 5. Verify-before-notify: if this complete event would satisfy readiness,
@@ -1434,7 +1439,7 @@ func (e *Engine) ProcessPRTrackingEvent(
 				if rbExecErr.Code == "storage_error" {
 					return model.PRTrackingEventOutcome{}, rbExecErr
 				}
-				return e.handlePRReadbackFailure(ctx, caller, rule, &rec, ev.EventID, rbExecErr.Code, rbExecErr.Message, false, capCalls, now)
+				return e.handlePRReadbackFailure(ctx, rule, &rec, ev.EventID, rbExecErr.Code, rbExecErr.Message, false, capCalls, now)
 			}
 			// Re-verify rule was not paused/revoked concurrently during readback.
 			if liveRule, ok, _ := e.store.GetReflexRule(rule.ID); !ok || liveRule.Status != model.ReflexRuleEnabled {
@@ -1451,7 +1456,7 @@ func (e *Engine) ProcessPRTrackingEvent(
 				}, nil
 			}
 			if capRes.State != model.CapabilityStateOK {
-				return e.handleNonOKReadbackResult(ctx, caller, rule, &rec, ev.EventID, capRes, capCalls, now)
+				return e.handleNonOKReadbackResult(ctx, rule, &rec, ev.EventID, capRes, capCalls, now)
 			}
 			snap := ParsePRSnapshotFromCapability(rec.Repo, rec.PRNumber, rec.DirectEvidenceURL, capRes)
 			if strings.TrimSpace(snap.HeadSHA) == "" {
@@ -1459,11 +1464,11 @@ func (e *Engine) ProcessPRTrackingEvent(
 			}
 			// Always evaluate against the authoritative readback snapshot so stale/spoofed
 			// webhook events or dismissed approvals can never emit a false notification.
-			return e.applyConfirmedPRSnapshot(ctx, caller, rule, &rec, ev.EventID, snap, capCalls, now)
+			return e.applyConfirmedPRSnapshot(ctx, rule, &rec, ev.EventID, snap, capCalls, now)
 		}
 	}
 
-	return e.dispatchAndSyncPRTracking(ctx, caller, rule, &rec, reflexEv, capCalls, readbackPerformed, now)
+	return e.dispatchAndSyncPRTracking(ctx, rule, &rec, reflexEv, capCalls, readbackPerformed, now)
 }
 
 // PollPRTrackingRule executes a bounded scheduled/manual readback poll for ruleID.
@@ -1480,6 +1485,10 @@ func (e *Engine) PollPRTrackingRule(
 	if authErr := e.requireReflexOwner(caller, "pr_tracking.poll"); authErr != nil {
 		return model.PRTrackingEventOutcome{}, authErr
 	}
+	return e.pollPRWatch(ctx, ruleID, false)
+}
+
+func (e *Engine) pollPRWatch(ctx context.Context, ruleID string, scheduled bool) (model.PRTrackingEventOutcome, *ActionExecError) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -1525,6 +1534,18 @@ func (e *Engine) PollPRTrackingRule(
 
 	now := e.now().UTC()
 
+	if scheduled {
+		if due := nextPRPoll(rec); due.IsZero() || due.After(now) {
+			return model.PRTrackingEventOutcome{RuleID: ruleID, Outcome: "not_due"}, nil
+		}
+	}
+	if _, err := e.livePRRule(rule); err != nil {
+		return model.PRTrackingEventOutcome{}, err
+	}
+	if ctx.Err() != nil {
+		return model.PRTrackingEventOutcome{}, mapContextOrActionError(ctx.Err())
+	}
+
 	// Respect bounded backoff cooldown window: ZERO calls before NextRetryAt!
 	if prTrackingInBackoffCooldown(rec, now) {
 		return backoffCooldownOutcome(rule, rec, ""), nil
@@ -1548,13 +1569,12 @@ func (e *Engine) PollPRTrackingRule(
 		}
 	}
 
-	eventID := fmt.Sprintf("pr-poll-%06d", e.reflexRunSeq.Add(1))
-	return e.performReadbackAndEvaluate(ctx, caller, rule, &rec, eventID, []string{"poll_refresh"}, now)
+	eventID := fmt.Sprintf("pr-poll-%s-%06d", e.instanceID, e.reflexRunSeq.Add(1))
+	return e.performReadbackAndEvaluate(ctx, rule, &rec, eventID, []string{"poll_refresh"}, now)
 }
 
 func (e *Engine) performReadbackAndEvaluate(
 	ctx context.Context,
-	caller model.CallerIdentity,
 	rule model.ReflexRule,
 	rec *model.PRTrackingRecord,
 	eventID string,
@@ -1566,7 +1586,7 @@ func (e *Engine) performReadbackAndEvaluate(
 		if rbExecErr.Code == "storage_error" {
 			return model.PRTrackingEventOutcome{}, rbExecErr
 		}
-		return e.handlePRReadbackFailure(ctx, caller, rule, rec, eventID, rbExecErr.Code, rbExecErr.Message, false, 1, now)
+		return e.handlePRReadbackFailure(ctx, rule, rec, eventID, rbExecErr.Code, rbExecErr.Message, false, 1, now)
 	}
 
 	// Re-verify rule was not paused/revoked concurrently while readback ran.
@@ -1585,7 +1605,7 @@ func (e *Engine) performReadbackAndEvaluate(
 	}
 
 	if capRes.State != model.CapabilityStateOK {
-		return e.handleNonOKReadbackResult(ctx, caller, rule, rec, eventID, capRes, 1, now)
+		return e.handleNonOKReadbackResult(ctx, rule, rec, eventID, capRes, 1, now)
 	}
 
 	snap := ParsePRSnapshotFromCapability(rec.Repo, rec.PRNumber, rec.DirectEvidenceURL, capRes)
@@ -1594,7 +1614,7 @@ func (e *Engine) performReadbackAndEvaluate(
 		return e.markPRNeedsVerification(rec, eventID, "missing_critical_fields_after_readback", reason, 1, true, now)
 	}
 
-	return e.applyConfirmedPRSnapshot(ctx, caller, rule, rec, eventID, snap, 1, now)
+	return e.applyConfirmedPRSnapshot(ctx, rule, rec, eventID, snap, 1, now)
 }
 
 func (e *Engine) executePRReadbackViaReflex(
@@ -1604,13 +1624,13 @@ func (e *Engine) executePRReadbackViaReflex(
 	now time.Time,
 ) (model.CapabilityInvokeResult, *ActionExecError) {
 	// Live re-check rule status & durable owner grant right before execution.
-	liveRule, found, err := e.store.GetReflexRule(rule.ID)
-	if err != nil || !found || liveRule.Status != model.ReflexRuleEnabled {
-		return model.CapabilityInvokeResult{}, &ActionExecError{
-			Status:  http.StatusConflict,
-			Code:    "rule_inactive",
-			Message: "PR tracking rule is not enabled",
-		}
+	liveRule, liveErr := e.livePRRule(rule)
+	if liveErr != nil {
+		return model.CapabilityInvokeResult{}, liveErr
+	}
+	if liveRule.GrantID != rec.GrantID || (rec.WatchVersion != 0 && liveRule.Version != rec.WatchVersion) ||
+		liveRule.Condition.Repo != rec.Repo || liveRule.Condition.PRNumber != rec.PRNumber {
+		return model.CapabilityInvokeResult{}, &ActionExecError{Status: http.StatusConflict, Code: "watch_revised", Message: "watch configuration changed, create a new PR watch"}
 	}
 	grant, effectiveActions, authErr := e.verifyRuleGrant(liveRule, liveRule.GrantID, now)
 	if authErr != nil {
@@ -1705,7 +1725,6 @@ func (e *Engine) executePRReadbackViaReflex(
 
 func (e *Engine) handleNonOKReadbackResult(
 	ctx context.Context,
-	caller model.CallerIdentity,
 	rule model.ReflexRule,
 	rec *model.PRTrackingRecord,
 	eventID string,
@@ -1717,14 +1736,14 @@ func (e *Engine) handleNonOKReadbackResult(
 	switch {
 	case isTransientDisconnectCode(code):
 		isUnknown := capRes.State == model.CapabilityStateUnknown
-		return e.handlePRReadbackFailure(ctx, caller, rule, rec, eventID, firstNonEmpty(capRes.ErrorCode, "remote_disconnected"), firstNonEmpty(capRes.Error, capRes.Summary), isUnknown, capCalls, now)
+		return e.handlePRReadbackFailure(ctx, rule, rec, eventID, firstNonEmpty(capRes.ErrorCode, "remote_disconnected"), firstNonEmpty(capRes.Error, capRes.Summary), isUnknown, capCalls, now)
 	case capRes.State == model.CapabilityStateUnknown || capRes.State == model.CapabilityStateAccepted || capRes.State == model.CapabilityStateEmpty:
 		reason := firstNonEmpty(capRes.ErrorCode, "unconfirmed_"+string(capRes.State))
 		detail := firstNonEmpty(capRes.Error, capRes.Summary, "readback returned unconfirmed state; never treated as pass")
 		return e.markPRNeedsVerification(rec, eventID, reason, detail, capCalls, true, now)
 	default:
 		// Explicit failed readback (e.g. non-zero exit / network failure) -> bounded backoff then explicit failed.
-		return e.handlePRReadbackFailure(ctx, caller, rule, rec, eventID, firstNonEmpty(capRes.ErrorCode, "readback_failed"), firstNonEmpty(capRes.Error, capRes.Summary), false, capCalls, now)
+		return e.handlePRReadbackFailure(ctx, rule, rec, eventID, firstNonEmpty(capRes.ErrorCode, "readback_failed"), firstNonEmpty(capRes.Error, capRes.Summary), false, capCalls, now)
 	}
 }
 
@@ -1739,7 +1758,6 @@ func isTransientDisconnectCode(code string) bool {
 
 func (e *Engine) handlePRDisconnectEvent(
 	ctx context.Context,
-	caller model.CallerIdentity,
 	rule model.ReflexRule,
 	rec *model.PRTrackingRecord,
 	ev model.PRTrackingEvent,
@@ -1752,7 +1770,7 @@ func (e *Engine) handlePRDisconnectEvent(
 	}
 
 	// Record blocked_dependency on the persistent reflex rule as well (0 model calls).
-	dispRes, dErr := e.DispatchReflexEvent(ctx, caller, model.ReflexEvent{
+	dispRes, dErr := e.dispatchPRObservation(ctx, rule, model.ReflexEvent{
 		EventID:            ev.EventID,
 		Kind:               "pr.disconnected",
 		Workspace:          rec.Workspace,
@@ -1773,7 +1791,6 @@ func (e *Engine) handlePRDisconnectEvent(
 
 func (e *Engine) handlePRReadbackFailure(
 	ctx context.Context,
-	caller model.CallerIdentity,
 	rule model.ReflexRule,
 	rec *model.PRTrackingRecord,
 	eventID string,
@@ -1787,7 +1804,7 @@ func (e *Engine) handlePRReadbackFailure(
 	if bErr != nil {
 		return model.PRTrackingEventOutcome{}, bErr
 	}
-	dispRes, dErr := e.DispatchReflexEvent(ctx, caller, model.ReflexEvent{
+	dispRes, dErr := e.dispatchPRObservation(ctx, rule, model.ReflexEvent{
 		EventID:            eventID + ":dep",
 		Kind:               "pr.disconnected",
 		Workspace:          rec.Workspace,
@@ -1930,16 +1947,15 @@ func (e *Engine) markPRNeedsVerification(
 
 func (e *Engine) handlePRAmbiguousCommentEvent(
 	ctx context.Context,
-	caller model.CallerIdentity,
 	rule model.ReflexRule,
 	rec *model.PRTrackingRecord,
 	ev model.PRTrackingEvent,
 	now time.Time,
+	analysis *model.PRReviewAnalysis,
 ) (model.PRTrackingEventOutcome, *ActionExecError) {
 	rawComment := firstNonEmpty(ev.Comment, ev.AmbiguousReason, "ambiguous PR review comment")
 	source := fmt.Sprintf("github-pr:%s#%d", rec.Repo, rec.PRNumber)
-	fenced := persona.WrapExternalContent(source, rawComment)
-	headSHA := firstNonEmpty(ev.HeadSHA, currentTrackedSHA(rule, *rec))
+	headSHA := strings.TrimSpace(ev.HeadSHA)
 	evidenceURL := firstNonEmpty(ev.EvidenceURL, bestPREvidenceURL(*rec, headSHA))
 
 	rawReviewState := strings.ToLower(strings.TrimSpace(ev.ReviewState))
@@ -1952,13 +1968,16 @@ func (e *Engine) handlePRAmbiguousCommentEvent(
 	}
 
 	reflexEv := model.ReflexEvent{
-		EventID:         ev.EventID,
-		Kind:            "pr.comment",
-		Workspace:       rec.Workspace,
-		TargetID:        model.CanonicalPRTarget(rec.Repo, rec.PRNumber),
-		Timestamp:       now,
-		Ambiguous:       true,
-		AmbiguousReason: fenced,
+		EventID:          ev.EventID,
+		Source:           source,
+		Revision:         ev.Revision,
+		Kind:             "pr.comment",
+		Workspace:        rec.Workspace,
+		TargetID:         model.CanonicalPRTarget(rec.Repo, rec.PRNumber),
+		Timestamp:        now,
+		Ambiguous:        true,
+		AmbiguousReason:  rawComment,
+		VerifiedAnalysis: analysis,
 		Data: map[string]any{
 			"repo":             rec.Repo,
 			"pr_number":        rec.PRNumber,
@@ -1966,44 +1985,62 @@ func (e *Engine) handlePRAmbiguousCommentEvent(
 			"reviewer":         strings.TrimSpace(ev.Reviewer),
 			"review_state":     safeReviewState,
 			"raw_review_state": rawReviewState,
-			"comment":          fenced,
+			"comment":          rawComment,
 			"evidence_url":     evidenceURL,
 		},
 	}
 
-	dispRes, dErr := e.DispatchReflexEvent(ctx, caller, reflexEv)
+	dispRes, dErr := e.dispatchPRObservation(ctx, rule, reflexEv)
 	if dErr != nil {
 		return model.PRTrackingEventOutcome{}, dErr
 	}
 
-	judgmentID := ""
-	if judgments, jErr := e.store.ListReflexPendingJudgments(rule.ID); jErr == nil {
-		for i := len(judgments) - 1; i >= 0; i-- {
-			if judgments[i].EventID == ev.EventID {
-				judgmentID = judgments[i].ID
-				break
-			}
+	var run model.ReflexRuleRun
+	for _, r := range dispRes.Runs {
+		if r.RuleID == rule.ID {
+			run = r
+			break
 		}
 	}
+	if run.Status != model.ReflexRuleRunBlockedNeedsModel || run.JudgmentID == "" {
+		label := "watching"
+		switch run.Reason {
+		case "stale_commit_sha", "stale_commit_sequence":
+			label = "stale_ignored"
+		case "unrelated_reviewer", "unrelated_target":
+			label = "unrelated_target"
+		case "judgment_resolved", "judgment_cancelled":
+			label = "duplicate_ignored"
+		case "missing_head_sha":
+			label = "needs_verification"
+		}
+		return model.PRTrackingEventOutcome{RuleID: rule.ID, EventID: ev.EventID, Outcome: label,
+			CurrentHeadSHA: currentTrackedSHA(rule, *rec), VerificationState: rec.VerificationState,
+			BlockedReason: run.Reason, RuleRuns: dispRes.Runs, Deduplicated: run.Duplicate}, nil
+	}
+	judgmentID := run.JudgmentID
 
 	rec.VerificationState = model.PRVerifyNeedsModel
 	rec.BlockedReason = "ambiguous_comment_needs_model"
-	rec.BlockedNextStep = fmt.Sprintf("defer ambiguous comment to Dot when model reconnects or verify directly at %s", evidenceURL)
+	rec.BlockedNextStep = run.NextStep
 	rec.UpdatedAt = now
 	if sErr := e.savePRTrackingRecord(*rec); sErr != nil {
 		return model.PRTrackingEventOutcome{}, &ActionExecError{Status: http.StatusInternalServerError, Code: "storage_error", Message: sErr.Error()}
 	}
 
+	if analysis != nil {
+		e.reviewPending.Store(true)
+	}
 	// If a P3-03 WaitTicket is attached, record ambiguous evidence without falsely fulfilling it.
-	if strings.TrimSpace(rec.AttachedWaitTicketID) != "" {
+	if strings.TrimSpace(rec.AttachedWaitTicketID) != "" && !run.Duplicate {
 		_, _ = e.DeliverWaitResult(ctx, model.WaitResultDelivery{
-			ReceiptID:     "pr_ambig:" + rule.ID + ":" + ev.EventID,
+			ReceiptID:     "pr_ambig:" + rule.ID + ":" + judgmentID,
 			TicketID:      rec.AttachedWaitTicketID,
 			TargetKind:    model.WaitTargetExternalCheck,
 			TargetRef:     model.CanonicalPRTarget(rec.Repo, rec.PRNumber),
 			TargetVersion: headSHA,
 			Status:        "ambiguous_comment",
-			Summary:       fenced,
+			Summary:       persona.WrapExternalContent(source, rawComment),
 			ArtifactRefs:  []string{evidenceURL},
 			Ambiguous:     true,
 			Source:        "pr_tracking:" + rule.ID,
@@ -2012,27 +2049,28 @@ func (e *Engine) handlePRAmbiguousCommentEvent(
 	}
 
 	return model.PRTrackingEventOutcome{
-		RuleID:            rule.ID,
-		EventID:           ev.EventID,
-		Outcome:           "needs_model",
-		CurrentHeadSHA:    headSHA,
-		Matched:           false,
-		NotificationSent:  false,
-		CapabilityCalls:   0,
-		ModelCalls:        0,
-		VerificationState: model.PRVerifyNeedsModel,
-		DirectEvidenceURL: evidenceURL,
-		BlockedReason:     rec.BlockedReason,
-		NextStep:          rec.BlockedNextStep,
-		PendingJudgmentID: judgmentID,
-		WaitTicketID:      rec.AttachedWaitTicketID,
-		RuleRuns:          dispRes.Runs,
+		RuleID:             rule.ID,
+		EventID:            ev.EventID,
+		Outcome:            "needs_model",
+		CurrentHeadSHA:     headSHA,
+		Matched:            false,
+		NotificationSent:   false,
+		CapabilityCalls:    0,
+		ModelCalls:         0,
+		VerificationState:  model.PRVerifyNeedsModel,
+		DirectEvidenceURL:  evidenceURL,
+		BlockedReason:      rec.BlockedReason,
+		NextStep:           rec.BlockedNextStep,
+		PendingJudgmentID:  judgmentID,
+		PendingJudgmentIDs: []string{judgmentID},
+		Deduplicated:       run.Duplicate,
+		WaitTicketID:       rec.AttachedWaitTicketID,
+		RuleRuns:           dispRes.Runs,
 	}, nil
 }
 
 func (e *Engine) applyConfirmedPRSnapshot(
 	ctx context.Context,
-	caller model.CallerIdentity,
 	rule model.ReflexRule,
 	rec *model.PRTrackingRecord,
 	eventID string,
@@ -2040,6 +2078,14 @@ func (e *Engine) applyConfirmedPRSnapshot(
 	capCalls int,
 	now time.Time,
 ) (model.PRTrackingEventOutcome, *ActionExecError) {
+	if !strings.EqualFold(snap.Repo, rec.Repo) || snap.PRNumber != rec.PRNumber || snap.HeadSHA == "" || len(snap.MissingFields) > 0 {
+		return e.markPRNeedsVerification(rec, eventID, "unverified_pr_snapshot", "readback does not establish the tracked PR and commit", capCalls, true, now)
+	}
+	rule, shaAdvanced, applyErr := e.acceptPRFacts(rule, rec, snap, now)
+	if applyErr != nil {
+		return model.PRTrackingEventOutcome{}, applyErr
+	}
+
 	// Reset backoff on confirmed readback!
 	rec.BackoffAttempts = 0
 	rec.CurrentBackoffMS = rec.BackoffPolicy.Normalize().BaseDelayMS
@@ -2061,68 +2107,18 @@ func (e *Engine) applyConfirmedPRSnapshot(
 		rec.LastConfirmedAt = &ts
 	}
 
-	// If head_sha advanced, first dispatch pr.synchronize so P2-12 invalidates
-	// all prior commit approvals and check statuses cleanly.
-	curSHA := currentTrackedSHA(rule, *rec)
-	shaAdvanced := snap.HeadSHA != "" && curSHA != "" && snap.HeadSHA != curSHA
-	if shaAdvanced {
-		syncEv := model.ReflexEvent{
-			EventID:   eventID + ":sync",
-			Kind:      "pr.synchronize",
-			Workspace: rec.Workspace,
-			TargetID:  model.CanonicalPRTarget(rec.Repo, rec.PRNumber),
-			Timestamp: now,
-			Data: map[string]any{
-				"repo":         rec.Repo,
-				"pr_number":    rec.PRNumber,
-				"head_sha":     snap.HeadSHA,
-				"commit_seq":   snap.CommitSeq,
-				"evidence_url": bestPREvidenceURL(*rec, snap.HeadSHA),
-			},
+	if closedPR(snap) {
+		rec.VerificationState = model.PRVerifyFinished
+		rec.BlockedReason = rule.BlockedReason
+		rec.UpdatedAt = now
+		if err := e.savePRTrackingRecord(*rec); err != nil {
+			return model.PRTrackingEventOutcome{}, judgmentError(err)
 		}
-		if _, sErr := e.DispatchReflexEvent(ctx, caller, syncEv); sErr != nil {
-			return model.PRTrackingEventOutcome{}, sErr
+		if rec.AttachedWaitTicketID != "" {
+			_, _ = e.CancelWaitTicket(rec.AttachedWaitTicketID, rule.BlockedReason)
 		}
-		if refreshed, ok, _ := e.store.GetReflexRule(rule.ID); ok {
-			rule = refreshed
-		}
-		rec.CurrentHeadSHA = snap.HeadSHA
-		if snap.CommitSeq > 0 {
-			rec.CommitSeq = snap.CommitSeq
-		}
-		if sErr := e.savePRTrackingRecord(*rec); sErr != nil {
-			return model.PRTrackingEventOutcome{}, &ActionExecError{Status: http.StatusInternalServerError, Code: "storage_error", Message: sErr.Error()}
-		}
-	}
-
-	// Authoritatively replace WaitState Approvals & Checks for the current head_sha
-	// from the confirmed readback snapshot so stale, dismissed, or forged entries from
-	// prior unverified webhook events can never linger and trigger false readiness!
-	if rule.WaitState == nil {
-		rule.WaitState = &model.ReflexWaitState{
-			Repo:     rec.Repo,
-			PRNumber: rec.PRNumber,
-		}
-	}
-	if snap.HeadSHA != "" {
-		rule.WaitState.CurrentHeadSHA = snap.HeadSHA
-	}
-	if snap.CommitSeq > 0 {
-		rule.WaitState.CommitSeq = snap.CommitSeq
-	}
-	authApprovals := make(map[string]string, len(snap.Approvals))
-	for k, v := range snap.Approvals {
-		authApprovals[k] = v
-	}
-	authChecks := make(map[string]string, len(snap.Checks))
-	for k, v := range snap.Checks {
-		authChecks[k] = v
-	}
-	rule.WaitState.Approvals = authApprovals
-	rule.WaitState.Checks = authChecks
-	rule.WaitState.LastEventAt = now
-	if err := e.store.SaveReflexRule(rule); err != nil {
-		return model.PRTrackingEventOutcome{}, &ActionExecError{Status: http.StatusInternalServerError, Code: "storage_error", Message: err.Error()}
+		return model.PRTrackingEventOutcome{RuleID: rule.ID, EventID: eventID, CurrentHeadSHA: snap.HeadSHA, Outcome: rule.BlockedReason,
+			VerificationState: rec.VerificationState, ReadbackPerformed: true, CapabilityCalls: capCalls, DirectEvidenceURL: rec.DirectEvidenceURL}, nil
 	}
 
 	// Build structured snapshot payload for current head_sha.
@@ -2151,44 +2147,19 @@ func (e *Engine) applyConfirmedPRSnapshot(
 		},
 	}
 
-	// Collect any unapproved ambiguous comments from required reviewers.
-	// WaitState already holds the authoritative Approvals/Checks saved above, so we
-	// defer directly to handlePRAmbiguousCommentEvent without dispatching snapEv
-	// (preventing accidental notification when RequiredReviewers is empty).
-	var pendingAmbig *model.PRReviewRecord
-	for i := range snap.AmbiguousComments {
-		amb := snap.AmbiguousComments[i]
-		if len(rec.RequiredReviewers) == 0 || slices.Contains(rec.RequiredReviewers, amb.Reviewer) {
-			if snap.Approvals[amb.Reviewer] != "approved" {
-				cp := amb
-				pendingAmbig = &cp
-				break
-			}
+	if rule.Condition.EscalateAmbiguous {
+		pending, err := e.observePRComments(ctx, rule, rec, snap, now)
+		if err != nil {
+			return pending, err
 		}
-	}
-	if pendingAmbig != nil {
-		out, aErr := e.handlePRAmbiguousCommentEvent(ctx, caller, rule, rec, model.PRTrackingEvent{
-			EventID:     eventID + ":ambig",
-			Kind:        "pr.comment",
-			Repo:        rec.Repo,
-			PRNumber:    rec.PRNumber,
-			HeadSHA:     snap.HeadSHA,
-			Reviewer:    pendingAmbig.Reviewer,
-			ReviewState: pendingAmbig.State,
-			Comment:     firstNonEmpty(pendingAmbig.Body, "ambiguous comment"),
-			EvidenceURL: firstNonEmpty(pendingAmbig.EvidenceURL, bestPREvidenceURL(*rec, snap.HeadSHA)),
-			Ambiguous:   true,
-			Timestamp:   now,
-		}, now)
-		if aErr != nil {
-			return model.PRTrackingEventOutcome{}, aErr
+		if pending.PendingJudgmentID != "" {
+			pending.ReadbackPerformed = true
+			pending.CapabilityCalls = capCalls
+			return pending, nil
 		}
-		out.ReadbackPerformed = true
-		out.CapabilityCalls = capCalls
-		return out, nil
 	}
 
-	out, dErr := e.dispatchAndSyncPRTracking(ctx, caller, rule, rec, snapEv, capCalls, true, now)
+	out, dErr := e.dispatchAndSyncPRTracking(ctx, rule, rec, snapEv, capCalls, true, now)
 	if dErr == nil && shaAdvanced && !out.NotificationSent && out.Outcome == "watching" {
 		out.Outcome = "head_sha_advanced"
 	}
@@ -2197,7 +2168,6 @@ func (e *Engine) applyConfirmedPRSnapshot(
 
 func (e *Engine) dispatchAndSyncPRTracking(
 	ctx context.Context,
-	caller model.CallerIdentity,
 	rule model.ReflexRule,
 	rec *model.PRTrackingRecord,
 	reflexEv model.ReflexEvent,
@@ -2205,7 +2175,7 @@ func (e *Engine) dispatchAndSyncPRTracking(
 	readbackPerformed bool,
 	now time.Time,
 ) (model.PRTrackingEventOutcome, *ActionExecError) {
-	dispRes, dErr := e.DispatchReflexEvent(ctx, caller, reflexEv)
+	dispRes, dErr := e.dispatchPRObservation(ctx, rule, reflexEv)
 	if dErr != nil {
 		return model.PRTrackingEventOutcome{}, dErr
 	}
@@ -2330,6 +2300,7 @@ func (e *Engine) dispatchAndSyncPRTracking(
 			rec.VerificationState == model.PRVerifyFailed
 		if rec.VerificationState != model.PRVerifyNotified && (readbackPerformed || !isBlockedState) {
 			rec.VerificationState = model.PRVerifyWatching
+			rec.BlockedReason, rec.BlockedNextStep = "", ""
 		}
 	}
 	rec.UpdatedAt = now
@@ -2461,7 +2432,7 @@ func ParsePRSnapshotFromCapability(
 					continue
 				}
 				// Commit-SHA binding: approvals on older commits NEVER satisfy the current head_sha!
-				if rec.CommitSHA != "" && snap.HeadSHA != "" && rec.CommitSHA != snap.HeadSHA {
+				if rec.CommitSHA == "" || rec.CommitSHA != snap.HeadSHA {
 					snap.StaleReviews = append(snap.StaleReviews, rec)
 					continue
 				}
@@ -2550,6 +2521,8 @@ func parsePRReviewMap(repo string, prNum int, defaultSHA string, m map[string]an
 	}
 	evURL := firstNonEmpty(stringField(m, "url"), stringField(m, "html_url"), model.DefaultPREvidenceURL(repo, prNum, firstNonEmpty(commitSHA, defaultSHA)))
 	return model.PRReviewRecord{
+		ID:          firstNonEmpty(stringField(m, "id"), stringField(m, "node_id"), stringField(m, "databaseId"), stringField(m, "url"), stringField(m, "html_url")),
+		Revision:    firstNonEmpty(stringField(m, "updatedAt"), stringField(m, "updated_at")),
 		Reviewer:    reviewer,
 		State:       state,
 		CommitSHA:   commitSHA,
@@ -2591,6 +2564,9 @@ func normalizePRCheckStatus(raw string) string {
 }
 
 func evaluatePRSnapshotReadiness(spec model.PRTrackingSpec, snap model.PRSnapshot) (ready bool, skipReason string, missingReviewers []string, missingChecks []string) {
+	if !strings.EqualFold(snap.Repo, strings.TrimSpace(spec.Repo)) || snap.PRNumber != spec.PRNumber || closedPR(snap) || len(snap.MissingFields) > 0 {
+		return false, "inactive_or_unverified_pr", slices.Clone(spec.RequiredReviewers), slices.Clone(spec.RequiredChecks)
+	}
 	if snap.CapabilityState != "" && snap.CapabilityState != model.CapabilityStateOK {
 		return false, "capability_state_" + string(snap.CapabilityState), slices.Clone(spec.RequiredReviewers), slices.Clone(spec.RequiredChecks)
 	}
@@ -2742,6 +2718,7 @@ func prTrackingEventToReflexEvent(rec model.PRTrackingRecord, ev model.PRTrackin
 
 	return model.ReflexEvent{
 		EventID:            ev.EventID,
+		Revision:           ev.Revision,
 		Kind:               strings.TrimSpace(ev.Kind),
 		Workspace:          rec.Workspace,
 		TargetID:           model.CanonicalPRTarget(repo, prNum),

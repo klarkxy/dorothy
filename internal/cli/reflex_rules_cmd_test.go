@@ -72,6 +72,12 @@ func TestPersistentReflexCLICommands(t *testing.T) {
 		case r.Method == http.MethodPost && r.URL.Path == "/v1/reflex/events":
 			_ = json.NewEncoder(w).Encode(model.ReflexEventDispatchResult{EventID: "ev-1", EventKind: "task.failed", ModelCalls: 0})
 
+		case r.Method == http.MethodPost && r.URL.Path == "/v1/reflex/judgments/rjudg-0001/resolve":
+			var req map[string]string
+			if err := json.Unmarshal(rec.Body, &req); err != nil || req["answer"] != "核对过了" {
+				t.Errorf("wrong judgment answer: %s", rec.Body)
+			}
+			_ = json.NewEncoder(w).Encode(model.ReflexPendingJudgment{ID: "rjudg-0001", Status: model.ReflexJudgmentResolved})
 		case r.Method == http.MethodGet && r.URL.Path == "/v1/reflex/judgments":
 			_ = json.NewEncoder(w).Encode([]model.ReflexPendingJudgment{{ID: "rjudg-0001", RuleID: "rule-0001", Status: model.ReflexJudgmentPendingModel}})
 
@@ -105,6 +111,7 @@ func TestPersistentReflexCLICommands(t *testing.T) {
 		{"", []string{"reflex", "list", "--all"}, `"rule-0001"`},
 		{"", []string{"reflex", "runs", "--rule", "rule-0001"}, `"rrun-0001"`},
 		{`{"kind":"task.failed","workspace":"proj-alpha"}`, []string{"reflex", "emit", "--json-stdin"}, `"model_calls": 0`},
+		{"", []string{"reflex", "resolve", "--id", "rjudg-0001", "--answer", "核对过了"}, `"resolved"`},
 		{"", []string{"reflex", "judgments", "--rule", "rule-0001"}, `"rjudg-0001"`},
 		{"", []string{"reflex", "grant", "revoke", "--id", "rgrant-0001", "--reason", "done"}, `"revoked"`},
 	}

@@ -38,10 +38,12 @@ func (e *Engine) runSchedulerTick(ctx context.Context) {
 	e.checkDueReminders(ctx, now)
 	e.checkDueReflexRules(ctx, now)
 	e.checkDueWaitTickets(ctx, now)
+	e.checkPRWatches(ctx, now)
 	if e.caps != nil {
 		e.caps.ProcessDueWaitPolls(ctx, now)
 	}
 	if !e.standalone {
+		e.checkReviewAnalyses(ctx)
 		e.reapIdleAgent(now)
 		e.checkPeriodicDream(now)
 	}

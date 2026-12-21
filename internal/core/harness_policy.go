@@ -455,7 +455,7 @@ func (e *Engine) EvaluateModelInvocation(
 
 	// 3. Purpose-specific authorization (V2-58, V2-59).
 	switch purpose {
-	case model.CallPurposeAutonomousFork, model.CallPurposeAutonomousTakeover, model.CallPurposeDream:
+	case model.CallPurposeAutonomousFork, model.CallPurposeAutonomousTakeover, model.CallPurposeDream, model.CallPurposeReviewAnalysis:
 		if !eff.AllowAutonomous {
 			dec.Allowed = false
 			dec.Code = "model_autonomous_forbidden"
@@ -950,7 +950,6 @@ func (e *Engine) EnforcePolicyRevocation(harnessID string) {
 	}
 	e.emitStatusChanged()
 }
-
 
 func effectiveSegmentModelGrant(node model.SegmentNode) *model.SegmentModelGrant {
 	if node.ModelAuthGrant == nil || node.ModelAuthGrant.Revoked {

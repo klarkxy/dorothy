@@ -120,7 +120,10 @@ Commands:
   doro reflex candidate (list | add | test-run | promote) ...
   doro reflex grant (list | add | narrow | revoke) ...
   doro reflex emit (--file <path> | --json-stdin | --stdin)
+  doro reflex watch-pr (--json-stdin | --file <path>)   create a draft read-only watch
+  doro reflex show-pr|poll-pr --id <rule-id>
   doro reflex judgments [--rule <rule-id>]
+  doro reflex resolve --id <judgment-id> --answer <text>
   doro task list [--workspace <ws>] [--status <s>] [--page <n>] [--page-size <n>]
 
   doro app list [--all]
