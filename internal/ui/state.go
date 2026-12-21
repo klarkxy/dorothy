@@ -349,7 +349,7 @@ func (s *State) SystemApps() *SystemAppHost {
 func (s *State) OpenSystemApp(appID string) (*SideAppSnapshot, error) {
 	s.mu.Lock()
 	proj := s.sanitizedViewProjectionLocked()
-	dark := strings.EqualFold(strings.TrimSpace(s.config.Theme), "dark")
+	dark := resolveDarkModePref(s.config.Theme, s.lastSystemDark)
 	if s.sidebar == nil {
 		s.sidebar = NewSidebarManager(UnavailableWebViewBackend{})
 	}
@@ -555,7 +555,7 @@ func (s *State) currentAppearanceLocked(systemDark bool) MCPAppHostAppearance {
 func (s *State) OpenSideApp(appID string) (*SideAppSnapshot, error) {
 	s.mu.Lock()
 	proj := s.sanitizedViewProjectionLocked()
-	dark := strings.EqualFold(strings.TrimSpace(s.config.Theme), "dark")
+	dark := resolveDarkModePref(s.config.Theme, s.lastSystemDark)
 	sb := s.sidebar
 	if sb == nil {
 		sb = NewSidebarManager(UnavailableWebViewBackend{})
@@ -585,7 +585,7 @@ func (s *State) OpenSideApp(appID string) (*SideAppSnapshot, error) {
 func (s *State) RefreshSideApp(appID string) (*SideAppSnapshot, error) {
 	s.mu.Lock()
 	proj := s.sanitizedViewProjectionLocked()
-	dark := strings.EqualFold(strings.TrimSpace(s.config.Theme), "dark")
+	dark := resolveDarkModePref(s.config.Theme, s.lastSystemDark)
 	sb := s.sidebar
 	kb := s.kanban
 	s.mu.Unlock()
@@ -1317,7 +1317,7 @@ func (s *State) ApplyEvent(ev model.Event) bool {
 	needsHydrate, sysApps := s.applyEventLocked(ev, &syncHost, &syncApp, &syncKanban)
 	sb := s.sidebar
 	proj := s.sanitizedViewProjectionLocked()
-	dark := strings.EqualFold(strings.TrimSpace(s.config.Theme), "dark")
+	dark := resolveDarkModePref(s.config.Theme, s.lastSystemDark)
 	s.mu.Unlock()
 	if syncHost != nil {
 		syncHost.SyncAppearance(syncApp)

@@ -100,6 +100,10 @@ func (s *State) renderWorkbenchShell(
 	switch mode {
 	case LayoutModeExpandedThreePane:
 		chatW, catW := ComputeWorkbenchColumnWidths(winW, mode)
+		sidePaneW := winW - chatW - catW - 1
+		if sidePaneW < 260 {
+			sidePaneW = 260
+		}
 		ui.Row(c.Key("workbench-three-pane")).Fill().Background(colors.Canvas).Children(func() {
 			ui.Column(c.Key("chat-column")).
 				Width(chatW).
@@ -119,12 +123,16 @@ func (s *State) renderWorkbenchShell(
 				Background(colors.Canvas).
 				Clip().
 				Children(func() {
-					s.renderWorkbenchActiveAppPane(c, colors, sb, proj, dark, mode, deferAction)
+					s.renderWorkbenchActiveAppPane(c, colors, sb, proj, dark, sidePaneW, mode, deferAction)
 				})
 		})
 
 	case LayoutModeFocusCollapsed:
 		chatW, _ := ComputeWorkbenchColumnWidths(winW, mode)
+		sidePaneW := winW - chatW - 1
+		if sidePaneW < 300 {
+			sidePaneW = 300
+		}
 		ui.Row(c.Key("workbench-focus-two-pane")).Fill().Background(colors.Canvas).Children(func() {
 			ui.Column(c.Key("chat-column")).
 				Width(chatW).
@@ -143,12 +151,12 @@ func (s *State) renderWorkbenchShell(
 				Background(colors.Canvas).
 				Clip().
 				Children(func() {
-					s.renderWorkbenchActiveAppPane(c, colors, sb, proj, dark, mode, deferAction)
+					s.renderWorkbenchActiveAppPane(c, colors, sb, proj, dark, sidePaneW, mode, deferAction)
 				})
 		})
 
 	case LayoutModeNarrowOverlay:
-		s.renderWorkbenchActiveAppPane(c, colors, sb, proj, dark, mode, deferAction)
+		s.renderWorkbenchActiveAppPane(c, colors, sb, proj, dark, winW, mode, deferAction)
 
 	default:
 		ui.Column(c.Key("compact-single-column")).Fill().Background(colors.Canvas).Children(func() {
@@ -206,29 +214,12 @@ func (s *State) renderWorkbenchChatHeader(
 		statusTooltip = "待连接 · " + s.activeAgentDisplayNameLocked()
 	}
 
-	openOrFallback := func(systemAppID string, fallbackOverlay OverlayKind) {
-		if sb.BackendAvailable && s.sidebar != nil {
-			controls := s.windowControls
-			sidebar := s.sidebar
-			deferAction(func() {
-				if controls != nil && controls.Size != nil && controls.Resize != nil {
-					curW, curH := controls.Size()
-					if newW, newH, ok := sidebar.PlanWindowExpand(curW, curH); ok {
-						controls.Resize(newW, newH)
-					}
-				}
-				if _, openErr := s.OpenSystemApp(systemAppID); openErr != nil {
-					s.mu.Lock()
-					s.errorBanner = fmt.Sprintf("打开系统 App (%s) 失败：%v", systemAppID, openErr)
-					s.mu.Unlock()
-				}
-			})
-			return
-		}
-		s.activeOverlay = fallbackOverlay
-		if fallbackOverlay == OverlaySettings {
-			s.settingsSaved = ""
-		}
+	defaultWorkbenchAppID := SystemAppSettingsID
+	switch {
+	case remCount > 0:
+		defaultWorkbenchAppID = SystemAppScheduleID
+	case len(s.tasks) > 0:
+		defaultWorkbenchAppID = SystemAppBoardID
 	}
 
 	ui.Row(c.Key("chat-topbar")).
@@ -260,19 +251,54 @@ func (s *State) renderWorkbenchChatHeader(
 				})
 			})
 
-			// Right controls
-			if !inWorkbench {
-				// Compact single-column mode: preserve direct Memory / Reminders / Settings / Side App triggers.
-				if uiIconButton(c, "hdr-memory", "记忆", iconBookOpen, iconBtnWindow, colors, sb.ActiveAppID == SystemAppMemoryID).Clicked() {
-					openOrFallback(SystemAppMemoryID, OverlayMemory)
-				}
-			}
-
-			// Urgent notification bell with numeric badge (present in all modes).
-			schedActive := sb.ActiveAppID == SystemAppScheduleID
+			// Single unified workbench toggle button with overlaid reminder badge.
 			ui.Box(c).Size(30, 30).Center().Shrink(0).Children(func() {
-				if uiIconButton(c, "hdr-reminders", "提醒", iconBell, iconBtnWindow, colors, schedActive).Clicked() {
-					openOrFallback(SystemAppScheduleID, OverlayReminders)
+				if !inWorkbench {
+					appsActive := sb.DrawerOpen || sb.ActivePanel != nil
+					tooltip := "展开工作台与侧边应用"
+					if remCount > 0 {
+						tooltip = fmt.Sprintf("展开工作台与侧边应用（%d 条待处理提醒）", remCount)
+					}
+					if uiIconButton(c, "hdr-apps", "工作台", iconPanelRight, iconBtnWindow, colors, appsActive).Tooltip(tooltip).Clicked() && s.sidebar != nil {
+						if !sb.BackendAvailable {
+							s.sidebar.SetDrawerOpen(!sb.DrawerOpen)
+						} else if sb.ActivePanel != nil && !sb.NarrowShowingSide {
+							s.sidebar.ShowSidePane()
+						} else {
+							controls := s.windowControls
+							sidebar := s.sidebar
+							targetApp := defaultWorkbenchAppID
+							deferAction(func() {
+								if controls != nil && controls.Size != nil && controls.Resize != nil {
+									curW, curH := controls.Size()
+									if newW, newH, ok := sidebar.PlanWindowExpand(curW, curH); ok {
+										controls.Resize(newW, newH)
+									}
+								}
+								sidebar.SetCatalogCollapsed(false)
+								if _, openErr := s.OpenSystemApp(targetApp); openErr != nil {
+									s.mu.Lock()
+									s.errorBanner = fmt.Sprintf("打开系统 App (%s) 失败：%v", targetApp, openErr)
+									s.mu.Unlock()
+								}
+							})
+						}
+					}
+				} else {
+					tooltip := "收起工作台"
+					if remCount > 0 {
+						tooltip = fmt.Sprintf("收起工作台（%d 条待处理提醒）", remCount)
+					}
+					if uiIconButton(c, "hdr-collapse-workbench", "收起工作台", iconPanelRight, iconBtnWindow, colors, true).Tooltip(tooltip).Clicked() && s.sidebar != nil {
+						controls := s.windowControls
+						deferAction(func() {
+							if collapsed, _ := s.sidebar.CollapseWorkbench(); collapsed && controls != nil && controls.Resize != nil {
+								if w, h, ok := s.sidebar.PlanWindowRestore(); ok {
+									controls.Resize(w, h)
+								}
+							}
+						})
+					}
 				}
 				if remCount > 0 {
 					badgeText := fmt.Sprintf("%d", remCount)
@@ -302,28 +328,6 @@ func (s *State) renderWorkbenchChatHeader(
 				}
 			})
 
-			if !inWorkbench {
-				if uiIconButton(c, "hdr-settings", "设置", iconSettings, iconBtnWindow, colors, sb.ActiveAppID == SystemAppSettingsID).Clicked() {
-					openOrFallback(SystemAppSettingsID, OverlaySettings)
-				}
-				appsActive := sb.DrawerOpen || sb.ActivePanel != nil
-				if uiIconButton(c, "hdr-apps", "侧边 App", iconPanelRight, iconBtnWindow, colors, appsActive).Tooltip("展开应用目录").Clicked() && s.sidebar != nil {
-					s.sidebar.SetDrawerOpen(!sb.DrawerOpen)
-				}
-			} else {
-				// Expanded/focus workbench mode: compact "收起工作台" toggle (no OS window controls here!).
-				if uiIconButton(c, "hdr-collapse-workbench", "收起工作台", iconPanelRight, iconBtnWindow, colors, false).Clicked() && s.sidebar != nil {
-					controls := s.windowControls
-					deferAction(func() {
-						if collapsed, _ := s.sidebar.CollapseWorkbench(); collapsed && controls != nil && controls.Resize != nil {
-							if w, h, ok := s.sidebar.PlanWindowRestore(); ok {
-								controls.Resize(w, h)
-							}
-						}
-					})
-				}
-			}
-
 			if showWindowControls {
 				uiVSep(c, colors)
 				uiWorkbenchWindowControls(c, "chat", s.windowControls, colors, false)
@@ -345,6 +349,7 @@ func (s *State) renderWorkbenchActiveAppPane(
 	sb SidebarSnapshot,
 	proj ViewSnapshotProjection,
 	dark bool,
+	sidePaneW float32,
 	mode WorkbenchLayoutMode,
 	deferAction func(func()),
 ) {
@@ -361,6 +366,41 @@ func (s *State) renderWorkbenchActiveAppPane(
 		trustDetail = humanizeDeepViewTrust(panel.DataTrust)
 	case domain == TrustDomainMCP:
 		trustDetail = panel.ServerLabel
+	}
+
+	showRefresh := !IsDeepViewSideAppID(panel.AppID) || panel.DataTrust == model.ViewTrustHostVerified
+	// Compute responsive topbar budgets so the title and trust badge never crush
+	// or overflow onto the right-hand toolbar / OS window controls at 760-1440px.
+	compactReopenPill := focusCollapsed && sidePaneW < 660
+	rightFixed := float32(24 + 9 + 24) // horizontal padding + vsep + gaps
+	if showRefresh {
+		rightFixed += 88
+	} else {
+		rightFixed += 58
+	}
+	if narrow {
+		rightFixed += 58
+	} else {
+		rightFixed += 88
+	}
+	leftFixed := float32(0)
+	if narrow {
+		leftFixed += 96
+	}
+	if focusCollapsed {
+		if compactReopenPill {
+			leftFixed += 116
+		} else {
+			leftFixed += 224
+		}
+	}
+	middleBudget := sidePaneW - rightFixed - leftFixed
+	badgeMode := trustBadgeFull
+	switch {
+	case middleBudget < 120:
+		badgeMode = trustBadgeDot
+	case middleBudget < 240:
+		badgeMode = trustBadgeShort
 	}
 
 	container := ui.Column(c.Key("side-app-container")).
@@ -398,12 +438,14 @@ func (s *State) renderWorkbenchActiveAppPane(
 					}
 				}
 
-				// Collapsed focus mode reopen pill: "应用目录 (N) ▸ ⌘K" + "M 已打开"
+				// Collapsed focus mode reopen pill: full "应用目录 (N) ▸ ⌘K" + "M 已打开" on wide panes,
+				// compact "目录 (N)" pill when sidePaneW < 660px so title & badges stay clear.
 				if focusCollapsed {
 					totalApps := sb.CatalogCount
 					if totalApps < len(sb.OpenTabs) {
 						totalApps = len(sb.OpenTabs)
 					}
+					reopenTooltip := fmt.Sprintf("展开分类应用目录 (⌘K) · %d 已打开", len(sb.OpenTabs))
 					reopenPill := ui.ButtonBase(c.Key("focus-reopen-catalog")).
 						Height(28).
 						PaddingX(8).
@@ -413,7 +455,7 @@ func (s *State) renderWorkbenchActiveAppPane(
 						Background(colors.Surface2).
 						Border(1, colors.Line).
 						Label("展开应用目录").
-						Tooltip("展开分类应用目录 (⌘K)").
+						Tooltip(reopenTooltip).
 						Cursor(ui.CursorPointer).
 						Transition(uiColorTransition).
 						Shrink(0)
@@ -422,24 +464,32 @@ func (s *State) renderWorkbenchActiveAppPane(
 					}
 					reopenPill.Children(func() {
 						ui.Icon(c, iconFolder).FontSize(13).TextColor(colors.Accent).Shrink(0)
-						ui.Text(c, fmt.Sprintf("应用目录 (%d)", totalApps)).
+						pillLabel := fmt.Sprintf("应用目录 (%d)", totalApps)
+						if compactReopenPill {
+							pillLabel = fmt.Sprintf("目录 (%d)", totalApps)
+						}
+						ui.Text(c, pillLabel).
 							FontSize(11.5).FontWeight(500).TextColor(colors.Text).FontFeatures("tnum").NoWrap()
-						ui.Icon(c, iconChevronRight).FontSize(12).TextColor(colors.Text3).Shrink(0)
-						ui.Box(c).Padding(1, 4).Radius(4).Background(colors.Surface).Border(1, colors.Line).Shrink(0).Children(func() {
-							ui.Text(c, "⌘K").FontSize(10).TextColor(colors.Text3).NoWrap()
-						})
+						if !compactReopenPill {
+							ui.Icon(c, iconChevronRight).FontSize(12).TextColor(colors.Text3).Shrink(0)
+							ui.Box(c).Padding(1, 4).Radius(4).Background(colors.Surface).Border(1, colors.Line).Shrink(0).Children(func() {
+								ui.Text(c, "⌘K").FontSize(10).TextColor(colors.Text3).NoWrap()
+							})
+						}
 					})
 					if reopenPill.Clicked() && s.sidebar != nil {
 						s.sidebar.SetCatalogCollapsed(false)
 					}
 
-					ui.Text(c, fmt.Sprintf("%d 已打开", len(sb.OpenTabs))).
-						FontSize(11).TextColor(colors.Text2).FontFeatures("tnum").NoWrap().Shrink(0)
+					if !compactReopenPill {
+						ui.Text(c, fmt.Sprintf("%d 已打开", len(sb.OpenTabs))).
+							FontSize(11).TextColor(colors.Text2).FontFeatures("tnum").NoWrap().Shrink(0)
+					}
 					uiVSep(c, colors)
 				}
 
-				// App title + 3-tier trust badge + optional draft indicator
-				ui.Row(c).Grow(1).MinWidth(0).Gap(WorkbenchSpaceSM).AlignItems(ui.Center).Children(func() {
+				// App title + adaptive 3-tier trust badge + optional draft indicator (clipped to prevent overflow)
+				ui.Row(c).Grow(1).MinWidth(0).Gap(WorkbenchSpaceSM).AlignItems(ui.Center).Clip().Children(func() {
 					ui.Text(c, panel.Title).
 						Font(fontDisplay).
 						FontSize(14).
@@ -449,17 +499,20 @@ func (s *State) renderWorkbenchActiveAppPane(
 						Ellipsis("…").
 						Shrink(1).
 						MinWidth(0)
-					uiTrustDomainBadge(c, domain, trustDetail, colors)
+					uiTrustDomainBadgeAdaptive(c, domain, trustDetail, badgeMode, colors)
 					if strings.TrimSpace(panel.LocalDraft) != "" {
+						draftLabel := "草稿未存"
+						if middleBudget < 150 {
+							draftLabel = "草稿"
+						}
 						ui.Box(c).Padding(2, 6).Radius(WorkbenchRadiusSM).Background(colors.Surface2).Shrink(0).Children(func() {
-							ui.Text(c, "草稿未存").FontSize(10.5).FontWeight(500).TextColor(colors.Text2).NoWrap()
+							ui.Text(c, draftLabel).FontSize(10.5).FontWeight(500).TextColor(colors.Text2).NoWrap()
 						})
 					}
 				})
 
 				// App-level toolbar: Refresh / Pin / Close Current View (tab_close)
 				ui.Row(c.Key("side-app-toolbar")).AlignItems(ui.Center).Gap(2).Shrink(0).Children(func() {
-					showRefresh := !IsDeepViewSideAppID(panel.AppID) || panel.DataTrust == model.ViewTrustHostVerified
 					if showRefresh && uiIconButton(c, "side-refresh", "刷新", iconRefresh, iconBtnWindow, colors, false).Tooltip("刷新当前视图").Clicked() {
 						if s.sidebar != nil {
 							appID := panel.AppID
@@ -531,6 +584,24 @@ func (s *State) renderWorkbenchActiveAppPane(
 					ui.Icon(c, iconTriangleAlert).FontSize(14).TextColor(tok.Foreground).Shrink(0)
 					ui.Text(c, "外部沙箱页面 · 桃乐丝仅按需读取已锁定选区，写入前核对文档版本，绝不静默覆盖你的本地草稿。").
 						FontSize(11.5).TextColor(tok.Foreground).MaxLines(2).Grow(1).MinWidth(0)
+				})
+		}
+
+		// Surface WebView load failures visibly instead of a silent blank pane.
+		if panel.Status != ViewStatusDegraded && strings.TrimSpace(panel.LastError) != "" {
+			ui.Row(c.Key("side-load-error-strip")).
+				FillWidth().
+				Padding(6, WorkbenchSpaceLG).
+				Gap(WorkbenchSpaceSM).
+				Background(colors.DangerSoft).
+				BorderWidth(0, 0, 1, 0).
+				BorderColor(colors.Danger.Alpha(0.32)).
+				AlignItems(ui.Center).
+				Shrink(0).
+				Children(func() {
+					ui.Icon(c, iconTriangleAlert).FontSize(14).TextColor(colors.Danger).Shrink(0)
+					ui.Text(c, "页面加载失败："+panel.LastError).
+						FontSize(11.5).TextColor(colors.Danger).MaxLines(2).Grow(1).MinWidth(0)
 				})
 		}
 

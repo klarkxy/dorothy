@@ -554,6 +554,29 @@ func executeSmokeTray(bridge ui.CoreBridge, dataDir, outDir string, win *mygo.Wi
 	st.Hydrate(snap)
 	win.Invalidate()
 
+	if mygo.WebViewAvailable() {
+		setSnap, openErr := st.OpenSystemApp(ui.SystemAppSettingsID)
+		if openErr != nil {
+			return recordSmokeFailure(outDir, summary, fmt.Errorf("open settings webview: %w", openErr))
+		}
+		win.Invalidate()
+		waitUntil(5*time.Second, func() bool {
+			cur, ok := st.Sidebar().PanelForViewID(setSnap.ViewID)
+			return ok && (cur.Status == ui.ViewStatusReady || cur.Status == ui.ViewStatusDegraded || cur.LastError != "")
+		})
+		cur, ok := st.Sidebar().PanelForViewID(setSnap.ViewID)
+		if !ok || cur.Status != ui.ViewStatusReady || cur.LastError != "" {
+			return recordSmokeFailure(outDir, summary, fmt.Errorf("settings webview not ready: ok=%t status=%q err=%q degraded=%q", ok, cur.Status, cur.LastError, cur.DegradedReason))
+		}
+		res, evalErr := st.Sidebar().EvalView(cur.ViewID, cur.NavEpoch, cur.Origin, `document.body && document.body.getAttribute("data-system-app") + ":" + (typeof window.mygo === "object")`)
+		if evalErr != nil {
+			return recordSmokeFailure(outDir, summary, fmt.Errorf("eval settings webview: %w", evalErr))
+		}
+		fmt.Fprintf(stdout, "settings_webview status=%s url=%s eval=%v\n", cur.Status, cur.CurrentURL, res)
+		st.Sidebar().CloseAll()
+		win.Invalidate()
+	}
+
 	if err := renderAllTabs(snap, outDir, renderWidth, renderHeight); err != nil {
 		return recordSmokeFailure(outDir, summary, fmt.Errorf("render tabs: %w", err))
 	}

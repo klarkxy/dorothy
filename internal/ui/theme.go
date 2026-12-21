@@ -173,18 +173,23 @@ func paletteFor(dark bool) palette {
 	return lightPalette
 }
 
-func resolveDarkMode(themePref string, c *ui.Context) bool {
+func resolveDarkModePref(themePref string, systemDark bool) bool {
 	switch strings.ToLower(strings.TrimSpace(themePref)) {
 	case "dark":
 		return true
 	case "light":
 		return false
 	default:
-		if c != nil && c.Theme() != nil {
-			return c.Theme().Dark
-		}
-		return false
+		return systemDark
 	}
+}
+
+func resolveDarkMode(themePref string, c *ui.Context) bool {
+	systemDark := false
+	if c != nil && c.Theme() != nil {
+		systemDark = c.Theme().Dark
+	}
+	return resolveDarkModePref(themePref, systemDark)
 }
 
 func buildDorothyTheme(dark bool, fontSize float32, fontStack string) *ui.Theme {

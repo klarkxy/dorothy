@@ -2907,7 +2907,7 @@ func (s *State) renderAppsDrawerPopover(c *ui.Context, colors palette, sb Sideba
 
 	ui.Box(c.Key("apps-drawer-scrim")).
 		Absolute().
-		Top(52).
+		Top(TopBarHeight).
 		Right(0).
 		Bottom(0).
 		Left(0).
@@ -2918,7 +2918,7 @@ func (s *State) renderAppsDrawerPopover(c *ui.Context, colors palette, sb Sideba
 
 	ui.Column(c.Key("apps-drawer-card")).
 		Absolute().
-		Top(58).
+		Top(TopBarHeight + 6).
 		Right(12).
 		Width(272).
 		Padding(12).
@@ -3001,6 +3001,21 @@ func (s *State) renderAppsDrawerPopover(c *ui.Context, colors palette, sb Sideba
 				})
 				if row.Clicked() {
 					appID := desc.AppID
+					if !sb.BackendAvailable {
+						s.sidebar.SetDrawerOpen(false)
+						switch appID {
+						case SystemAppMemoryID:
+							s.activeOverlay = OverlayMemory
+							continue
+						case SystemAppScheduleID:
+							s.activeOverlay = OverlayReminders
+							continue
+						case SystemAppSettingsID:
+							s.activeOverlay = OverlaySettings
+							s.settingsSaved = ""
+							continue
+						}
+					}
 					controls := s.windowControls
 					deferAction(func() {
 						if controls != nil && controls.Size != nil && controls.Resize != nil {
@@ -3008,6 +3023,10 @@ func (s *State) renderAppsDrawerPopover(c *ui.Context, colors palette, sb Sideba
 							if newW, newH, ok := s.sidebar.PlanWindowExpand(curW, curH); ok {
 								controls.Resize(newW, newH)
 							}
+						}
+						if _, isSys := LookupSystemAppSpec(appID); isSys {
+							_, _ = s.OpenSystemApp(appID)
+							return
 						}
 						_, _ = s.sidebar.OpenApp(appID, proj, dark)
 					})
