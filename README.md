@@ -14,10 +14,6 @@ Dorothy（命令行 `doro`）是一个运行在桌面端的 personal agent：一
 
 [Life Loop 如何选择 Agent Loop](docs/life-loop.md)
 
-## 状态
-
-阶段 1（单个 bot 形态）可运行原型已完成并通过实机验收（AC-1 ～ AC-8 全通过）。设计与验收记录见 [plan/](plan/README.md) 与 [plan/p1-single-bot/progress.md](plan/p1-single-bot/progress.md)。
-
 ## 本地 Core
 
 先构建 CLI：`go build -o doro ./cmd/doro`（Windows 上使用 `doro.exe`）。
@@ -32,6 +28,12 @@ Dorothy（命令行 `doro`）是一个运行在桌面端的 personal agent：一
 同一目录只有一个 Core 能持有数据。第二次启动会报目录被占用，不会替换运行实例。固定提醒可以在没有模型时执行。桌面自动接入独立 Core 仍是后续工作。
 
 独立入口可通过 `python scripts/check-headless.py <doro路径>` 在临时目录中验证。
+
+## 查找工具与执行临时反射
+
+用 `doro app list --search "github pr"` 查找当前身份可见的操作。结果只包含匹配的操作及其调用方式。收到 `next_offset` 时，将它传给同一查询的 `--offset`。不带搜索词的 `doro app list` 仍显示完整的受管目录。
+
+`doro reflex run --file steps.json --max-output-bytes 32768` 可限制返回的数据量。执行前可加 `--dry-run` 检查计划与权限。详见[临时反射的执行和回执](docs/life-loop.md#临时反射的执行和回执)。
 
 ## 名字
 

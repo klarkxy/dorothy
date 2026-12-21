@@ -1,7 +1,7 @@
 /**
  * Dorothy Optional Thin TS Bridge Type Contract (Protocol v1.0)
  *
- * Design reference: plan/p2-app-runtime/ts-bridge.md & Issue #19 (P2-17).
+ * Design reference: Issue #19 (P2-17).
  *
  * External pages do NOT require this contract or any SDK to display inside
  * Dorothy's side container. Only pages explicitly granted specific capabilities

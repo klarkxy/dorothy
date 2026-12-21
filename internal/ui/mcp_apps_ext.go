@@ -56,7 +56,7 @@ const (
 
 // MCPExtDisplayMode represents standard @modelcontextprotocol/ext-apps display modes.
 // Dorothy exclusively grants "inline" mapped to its single active right-side panel
-// (wide) or narrow-screen overlay (narrow) per plan/p2-app-runtime/apps.md §3.
+// (wide) or narrow-screen overlay (narrow).
 type MCPExtDisplayMode string
 
 const (

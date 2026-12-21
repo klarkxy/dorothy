@@ -1132,7 +1132,7 @@ type TimelineClip struct {
 }
 
 // TimelineNeighborSummary carries a selected clip plus strictly limited adjacent
-// clip references (plan/p4-workbench/README.md: "查询片段 ID、时间码和有限的相邻信息").
+// clip references (clip ID, timecode and bounded neighboring context).
 type TimelineNeighborSummary struct {
 	ProjectID    string        `json:"project_id"`
 	Revision     string        `json:"revision"`
