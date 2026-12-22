@@ -10,7 +10,7 @@ Dorothy（命令行 `doro`）是一个运行在桌面端的 personal agent：一
 - 她用你本机已登录的 ACP agent（Claude Code、Codex、Gemini CLI 等）作为大脑，能力不做阉割。
 - 她记得过去（历史）、掌握现在（正在运行的定时与任务）、维护未来（约定与认知），会主动提醒和自己醒来。
 
-[Personal Agent 的哲学](philosophy/README.md) · [第一篇　生命与 Loop](philosophy/01-life-and-loop.md) · [第二篇　会话与 Segments](philosophy/02-sessions-and-segments.md) · [第三篇　事件与 Reflex](philosophy/03-events-and-reflex.md)
+[Personal Agent 的哲学](philosophy/README.md) · [第一篇　生命与 Loop](philosophy/01-life-and-loop.md) · [第二篇　会话与 Segments](philosophy/02-sessions-and-segments.md) · [第三篇　事件与 Reflex](philosophy/03-events-and-reflex.md) · [第四篇　工具与code](philosophy/04-tools-and-code.md)
 
 [Life Loop 如何选择 Agent Loop](docs/life-loop.md)
 
