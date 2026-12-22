@@ -12,7 +12,7 @@ Dorothy（命令行 `doro`）是一个运行在桌面端的 personal agent：一
 
 [Personal Agent 的哲学](philosophy/README.md) · [第一篇　生命与 Loop](philosophy/01-life-and-loop.md) · [第二篇　会话与 Segments](philosophy/02-sessions-and-segments.md) · [第三篇　事件与 Reflex](philosophy/03-events-and-reflex.md)
 
-[Life Loop 如何选择 Agent Loop](docs/life-loop.md)
+[Life Loop 如何选择 Agent Loop](docs/life-loop.md) · [讨论原文](history/README.md)
 
 ## 状态
 
