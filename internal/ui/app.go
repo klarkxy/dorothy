@@ -6,14 +6,11 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"image"
-	"image/color"
-	"image/draw"
 	"image/png"
 	"log"
-	"math"
 	"os"
 	"path/filepath"
+	"runtime"
 	"sync"
 	"sync/atomic"
 
@@ -80,8 +77,6 @@ func Run(bridge CoreBridge, opts RunOptions) error {
 	})
 
 	app.WhenReady(func() {
-		iconPNG := generateTrayIconPNG()
-
 		win := mygo.NewWindow(mygo.WindowOptions{
 			Title:             opts.Title,
 			Width:             opts.Width,
@@ -93,7 +88,11 @@ func Run(bridge CoreBridge, opts RunOptions) error {
 			BackgroundColor:   "light-dark(#FAF7F4, #161317)",
 			Content:           ui.View(st.Render),
 		})
-		_ = win.SetIcon(iconPNG)
+		if runtime.GOOS == "darwin" {
+			_ = app.Dock.SetIcon(desktopIcon)
+		} else {
+			_ = win.SetIcon(desktopIcon)
+		}
 
 		pickAsync := func(openOpts mygo.OpenDialogOptions, onPick func([]string)) {
 			if onPick == nil {
@@ -169,12 +168,15 @@ func Run(bridge CoreBridge, opts RunOptions) error {
 			},
 		})
 
+		initialIcon := st.trayIcon()
 		tray, err := mygo.NewTray(mygo.TrayOptions{
-			ID:      "dorothy-tray",
-			Icon:    iconPNG,
-			ToolTip: opts.Title,
-			Menu:    trayMenu,
+			ID:             "dorothy-tray",
+			Icon:           initialIcon.png(),
+			IconIsTemplate: true,
+			ToolTip:        opts.Title,
+			Menu:           trayMenu,
 		})
+		var refreshTray func()
 		if err != nil {
 			if errors.Is(err, errors.ErrUnsupported) {
 				log.Printf("ui: system tray unsupported on this platform; keeping standard window behavior")
@@ -183,6 +185,21 @@ func Run(bridge CoreBridge, opts RunOptions) error {
 			}
 		} else {
 			trayActive.Store(true)
+			// Visibility and native tray updates are confined to the UI thread.
+			current := initialIcon
+			refreshTray = func() {
+				next := st.trayIcon()
+				if next == trayIdle && !win.IsVisible() {
+					next = traySleep
+				}
+				if next != current {
+					if err := tray.SetIcon(next.png(), true); err == nil {
+						current = next
+					}
+				}
+			}
+			win.OnHide(refreshTray)
+			win.OnShow(refreshTray)
 			tray.OnClick(func() {
 				win.Show()
 				win.Focus()
@@ -201,6 +218,7 @@ func Run(bridge CoreBridge, opts RunOptions) error {
 
 		if bridge != nil {
 			go func() {
+				lastIcon := initialIcon
 				for {
 					select {
 					case <-done:
@@ -223,6 +241,14 @@ func Run(bridge CoreBridge, opts RunOptions) error {
 							}
 							if st.SystemNotificationsEnabled() {
 								showReminderNotification(opts.Title, ev.Reminder, win)
+							}
+						}
+						// Keep token deltas on the coalesced invalidation path.
+						if refreshTray != nil {
+							if next := st.trayIcon(); next != lastIcon {
+								lastIcon = next
+								win.Update(refreshTray)
+								continue
 							}
 						}
 						win.Invalidate()
@@ -347,40 +373,6 @@ func RenderViewPNG(snap model.StateSnapshot, view OverlayKind, width, height int
 		return fmt.Errorf("write PNG %q: %w", outPath, err)
 	}
 	return nil
-}
-
-// generateTrayIconPNG creates a crisp 64x64 PNG tray & window icon featuring
-// Dorothy's (桃乐丝) pink whale avatar over a warm ivory badge so it stays
-// legible on both dark and light taskbars.
-func generateTrayIconPNG() []byte {
-	const size = 64
-	img := image.NewNRGBA(image.Rect(0, 0, size, size))
-
-	bgFill := color.NRGBA{R: 250, G: 247, B: 244, A: 255} // #FAF7F4
-	cx, cy := float64(size-1)/2.0, float64(size-1)/2.0
-	outerR := float64(size)/2.0 - 0.5
-
-	for y := 0; y < size; y++ {
-		for x := 0; x < size; x++ {
-			dist := math.Hypot(float64(x)-cx, float64(y)-cy)
-			if dist <= outerR+0.5 {
-				c := bgFill
-				if dist > outerR-0.5 {
-					alpha := math.Max(0, math.Min(1, outerR+0.5-dist))
-					c.A = uint8(math.Round(alpha * 255))
-				}
-				img.SetNRGBA(x, y, c)
-			}
-		}
-	}
-
-	if whale := iconDotAvatar.Image(size, size, nil); whale != nil {
-		draw.Draw(img, img.Bounds(), whale, image.Point{}, draw.Over)
-	}
-
-	var buf bytes.Buffer
-	_ = png.Encode(&buf, img)
-	return buf.Bytes()
 }
 
 var (

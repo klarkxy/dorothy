@@ -723,13 +723,9 @@ func TestRenderViewPNGAndTrayIcon(t *testing.T) {
 		t.Fatalf("dot-avatar.svg has unsupported SVG features in mygo: %v", unsupported)
 	}
 
-	iconBytes := generateTrayIconPNG()
-	iconImg, err := png.Decode(bytes.NewReader(iconBytes))
-	if err != nil {
-		t.Fatalf("decode tray icon PNG: %v", err)
-	}
-	if iconImg.Bounds().Dx() != 64 || iconImg.Bounds().Dy() != 64 {
-		t.Fatalf("expected 64x64 tray icon, got %dx%d", iconImg.Bounds().Dx(), iconImg.Bounds().Dy())
+	iconImg := iconDotAvatar.Image(64, 64, nil)
+	if iconImg == nil || iconImg.Bounds().Dx() != 64 || iconImg.Bounds().Dy() != 64 {
+		t.Fatalf("expected a 64x64 rendered avatar")
 	}
 	pinkPixels := 0
 	for y := 0; y < 64; y++ {
@@ -741,7 +737,7 @@ func TestRenderViewPNGAndTrayIcon(t *testing.T) {
 		}
 	}
 	if pinkPixels < 120 {
-		t.Fatalf("expected pink whale pixels in tray icon PNG, got only %d", pinkPixels)
+		t.Fatalf("expected pink whale pixels in avatar, got only %d", pinkPixels)
 	}
 }
 
