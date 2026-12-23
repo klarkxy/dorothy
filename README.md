@@ -1,13 +1,13 @@
 <h1 align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="docs/mascot/Dorothy-Lockup-Dark.svg">
-    <img src="docs/mascot/Dorothy-Lockup.svg" width="304" alt="Dorothy">
+    <img src="docs/mascot/Dorothy-Lockup.svg" width="342" alt="Dorothy 双色粉鲸鱼标志">
   </picture>
 </h1>
 
 ![Dorothy 的吉祥物粉肥鱼，拎着行李箱来到门口](docs/mascot/dot-arrival.jpg)
 
-<p align="center"><a href="docs/mascot/README.md">粉肥鱼 · 吉祥物与应用图标</a></p>
+<p align="center"><a href="docs/mascot/README.md">粉肥鱼 · 吉祥物、标志与应用图标</a></p>
 
 Dorothy（命令行 `doro`）是一个运行在桌面端的 personal agent：一个有主见的管家，只服务一位主人。
 
