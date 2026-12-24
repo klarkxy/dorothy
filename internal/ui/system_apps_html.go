@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"html"
 	"strings"
+	"time"
 
 	"dorothy/internal/model"
 )
@@ -95,6 +96,38 @@ func RenderSystemAppHTML(appID string, proj SystemAppProjection, dark bool) stri
     feedback.textContent = text;
     feedback.className = isErr ? "status-banner visible warn" : "status-banner visible";
   }
+  function pad2(n) { return n < 10 ? "0" + n : String(n); }
+  function formatLocalTimes(scope) {
+    var container = scope || document;
+    var nodes = container.querySelectorAll("time[data-doro-local-time]");
+    for (var i = 0; i < nodes.length; i++) {
+      var raw = nodes[i].getAttribute("data-doro-local-time") || "";
+      if (!raw) continue;
+      var dt = new Date(raw);
+      if (isNaN(dt.getTime())) continue;
+      nodes[i].textContent = dt.getFullYear() + "-" + pad2(dt.getMonth() + 1) + "-" + pad2(dt.getDate()) + " " + pad2(dt.getHours()) + ":" + pad2(dt.getMinutes());
+    }
+  }
+  function syncTabListPanels(list) {
+    if (!list) return;
+    var tabs = list.querySelectorAll('[role="tab"]');
+    for (var i = 0; i < tabs.length; i++) {
+      var isActive = tabs[i].getAttribute("aria-selected") === "true";
+      tabs[i].setAttribute("tabindex", isActive ? "0" : "-1");
+      var ctrlID = tabs[i].getAttribute("aria-controls") || "";
+      var panel = ctrlID ? document.getElementById(ctrlID) : null;
+      if (panel) {
+        panel.hidden = !isActive;
+      }
+    }
+  }
+  function syncAllTabLists(scope) {
+    var container = scope || document;
+    var lists = container.querySelectorAll('[role="tablist"]');
+    for (var i = 0; i < lists.length; i++) {
+      syncTabListPanels(lists[i]);
+    }
+  }
   function restoreDraftAndScroll(b) {
     if (!b) return;
     if (b.local_draft) {
@@ -115,6 +148,8 @@ func RenderSystemAppHTML(appID string, proj SystemAppProjection, dark bool) stri
     }
   }
   restoreDraftAndScroll(boot);
+  formatLocalTimes(document);
+  syncAllTabLists(document);
 
   // In-place live refresh hook called by SidebarManager.RefreshOpenSystemViews
   // so Core state updates never wipe active typing, focus, caret, or scroll.
@@ -122,23 +157,33 @@ func RenderSystemAppHTML(appID string, proj SystemAppProjection, dark bool) stri
     var root = document.getElementById("doro-app-root");
     if (!root) return false;
     var savedScrollY = window.scrollY || 0;
+    var hostClearedDraft = Boolean(boot && boot.local_draft && nextBoot && !nextBoot.local_draft);
     var activeEl = document.activeElement;
+    var activeIsDraft = Boolean(activeEl && activeEl.hasAttribute && activeEl.hasAttribute("data-doro-draft"));
     var activeName = activeEl && activeEl.getAttribute ? activeEl.getAttribute("name") : "";
     var activeID = activeEl && activeEl.getAttribute ? activeEl.getAttribute("id") : "";
     var activeVal = activeEl && ("value" in activeEl) ? activeEl.value : null;
     var selStart = activeEl && typeof activeEl.selectionStart === "number" ? activeEl.selectionStart : null;
     var selEnd = activeEl && typeof activeEl.selectionEnd === "number" ? activeEl.selectionEnd : null;
     var draftValues = {};
-    var draftNodes = root.querySelectorAll("[data-doro-draft]");
-    for (var i = 0; i < draftNodes.length; i++) {
-      var dn = draftNodes[i];
-      var key = dn.getAttribute("name") || ("idx:" + i);
-      if ("value" in dn) draftValues[key] = dn.value;
+    if (!hostClearedDraft) {
+      var draftNodes = root.querySelectorAll("[data-doro-draft]");
+      for (var i = 0; i < draftNodes.length; i++) {
+        var dn = draftNodes[i];
+        var key = dn.getAttribute("name") || ("idx:" + i);
+        if ("value" in dn) draftValues[key] = dn.value;
+      }
     }
     var activeTabIDs = [];
     var selTabs = root.querySelectorAll('[role="tab"][aria-selected="true"]');
     for (var t = 0; t < selTabs.length; t++) {
       if (selTabs[t].id) activeTabIDs.push(selTabs[t].id);
+    }
+    var openDetailsKeys = [];
+    var openDetails = root.querySelectorAll("details[open][data-doro-details]");
+    for (var d = 0; d < openDetails.length; d++) {
+      var dk = openDetails[d].getAttribute("data-doro-details");
+      if (dk) openDetailsKeys.push(dk);
     }
     if (nextBoot) {
       boot = nextBoot;
@@ -168,15 +213,24 @@ func RenderSystemAppHTML(appID string, proj SystemAppProjection, dark bool) stri
             siblings[si].setAttribute("aria-selected", isCur ? "true" : "false");
             siblings[si].setAttribute("tabindex", isCur ? "0" : "-1");
           }
+          syncTabListPanels(tabList);
         }
       }
     }
-    var newDraftNodes = root.querySelectorAll("[data-doro-draft]");
-    for (var j = 0; j < newDraftNodes.length; j++) {
-      var ndn = newDraftNodes[j];
-      var nkey = ndn.getAttribute("name") || ("idx:" + j);
-      if (Object.prototype.hasOwnProperty.call(draftValues, nkey) && "value" in ndn) {
-        ndn.value = draftValues[nkey];
+    syncAllTabLists(root);
+    for (var od = 0; od < openDetailsKeys.length; od++) {
+      var dEl = root.querySelector('details[data-doro-details="' + openDetailsKeys[od].replace(/"/g, '\\"') + '"]');
+      if (dEl) dEl.open = true;
+    }
+    formatLocalTimes(root);
+    if (!hostClearedDraft) {
+      var newDraftNodes = root.querySelectorAll("[data-doro-draft]");
+      for (var j = 0; j < newDraftNodes.length; j++) {
+        var ndn = newDraftNodes[j];
+        var nkey = ndn.getAttribute("name") || ("idx:" + j);
+        if (Object.prototype.hasOwnProperty.call(draftValues, nkey) && "value" in ndn) {
+          ndn.value = draftValues[nkey];
+        }
       }
     }
     var restored = null;
@@ -186,9 +240,9 @@ func RenderSystemAppHTML(appID string, proj SystemAppProjection, dark bool) stri
       restored = document.getElementById(activeID);
     }
     if (restored) {
-      if (activeVal !== null && "value" in restored) restored.value = activeVal;
+      if (!(hostClearedDraft && activeIsDraft) && activeVal !== null && "value" in restored) restored.value = activeVal;
       if (typeof restored.focus === "function") restored.focus();
-      if (selStart !== null && selEnd !== null && typeof restored.setSelectionRange === "function") {
+      if (!(hostClearedDraft && activeIsDraft) && selStart !== null && selEnd !== null && typeof restored.setSelectionRange === "function") {
         try { restored.setSelectionRange(selStart, selEnd); } catch (e) {}
       }
     }
@@ -291,6 +345,11 @@ func RenderSystemAppHTML(appID string, proj SystemAppProjection, dark bool) stri
       invokeHost(env).then(function(res) {
         if (res && res.ok === true) {
           sw.setAttribute("aria-checked", next ? "true" : "false");
+          var pair = sw.closest(".switch-pair");
+          if (pair) {
+            var lbl = pair.querySelector("[data-doro-switch-state-label]");
+            if (lbl) lbl.textContent = next ? "已启用" : "已暂停";
+          }
         }
       });
       return;
@@ -359,7 +418,23 @@ func RenderSystemAppHTML(appID string, proj SystemAppProjection, dark bool) stri
     if (expVal) env.expected_version = parseInt(String(expVal), 10);
     var draftVal = fd.get("_user_draft");
     if (draftVal) env.user_draft = String(draftVal);
-    invokeHost(env);
+    var isReminderAdd = action === "reminder.add";
+    invokeHost(env).then(function(res) {
+      if (res && res.ok === true && isReminderAdd) {
+        var clearDraftInputs = function(f) {
+          if (!f) return;
+          var nodes = f.querySelectorAll("[data-doro-draft]");
+          for (var di = 0; di < nodes.length; di++) {
+            if ("value" in nodes[di]) nodes[di].value = "";
+          }
+        };
+        clearDraftInputs(form);
+        var liveForm = document.querySelector('form[data-doro-form="reminder.add"]');
+        if (liveForm && liveForm !== form) clearDraftInputs(liveForm);
+        if (boot) boot.local_draft = "";
+        invokeHost({ kind: "local_draft", user_draft: "", scroll_y: window.scrollY || 0 });
+      }
+    });
   });
 
   function activateTab(tab) {
@@ -371,13 +446,15 @@ func RenderSystemAppHTML(appID string, proj SystemAppProjection, dark bool) stri
         tabs[i].setAttribute("aria-selected", active ? "true" : "false");
         tabs[i].setAttribute("tabindex", active ? "0" : "-1");
       }
+      syncTabListPanels(list);
     }
     var ctrlID = tab.getAttribute("aria-controls") || "";
     var secName = tab.getAttribute("data-doro-tab-target") || "";
     var targetEl = (ctrlID && document.getElementById(ctrlID)) || (secName ? document.querySelector('[data-section="' + secName + '"]') : null);
-    if (targetEl && typeof targetEl.scrollIntoView === "function") {
-      try { targetEl.scrollIntoView({ behavior: "smooth", block: "start" }); } catch (e) {}
+    if (targetEl) {
+      targetEl.hidden = false;
     }
+    try { window.scrollTo(0, 0); } catch (e) {}
   }
 
   document.addEventListener("keydown", function(ev) {
@@ -409,6 +486,7 @@ func RenderSystemAppHTML(appID string, proj SystemAppProjection, dark bool) stri
       var reply = el.form.elements.namedItem("unless_reply").value;
       draft = text || reply ? "reminder-v1:" + JSON.stringify({text: text, unless_reply: reply}) : "";
     }
+    if (boot) boot.local_draft = draft;
     invokeHost({ kind: "local_draft", user_draft: draft, scroll_y: window.scrollY || 0 });
   });
 })();
@@ -489,9 +567,9 @@ func renderSystemSettingsBody(b *strings.Builder, proj SystemAppProjection) {
 
 	fmt.Fprintf(b, `<div class="page-header">
   <div>
-    <div class="page-kicker"><span class="badge-trust-system">系统 App · 本地可信</span><span>doro 配置服务</span></div>
+    <div class="page-kicker"><span class="badge-trust-system">系统 App · 本地可信</span><span>本地配置</span></div>
     <h1 class="page-title">设置</h1>
-    <p class="page-sub">共用自描述配置服务与业务事件 · 无需 App Context、外部 Bridge 或模型推理</p>
+    <p class="page-sub">管理模型底座、外观字体、凭据与历史配置，改动实时同步，无需调用模型</p>
   </div>
   <div class="inline-group">%s</div>
 </div>`, syncBadge)
@@ -532,19 +610,23 @@ func renderSystemSettingsBody(b *strings.Builder, proj SystemAppProjection) {
 		diffBanner = `<span class="badge-muted">待运行态验证</span>`
 	}
 
-	fmt.Fprintf(b, `<section id="panel-settings-models" role="tabpanel" aria-labelledby="tab-settings-models" class="card" data-section="effective-state">
+	savedModelDisplay := formatFriendlyModelID(savedModel)
+	actualModelDisplay := formatFriendlyModelID(actualModel)
+
+	b.WriteString(`<div id="panel-settings-models" role="tabpanel" aria-labelledby="tab-settings-models" data-tab-panel="true">`)
+	fmt.Fprintf(b, `<section class="card" data-section="effective-state">
   <div class="row">
     <div class="inline-group"><strong>主线默认执行（请求值 vs 实际生效值）</strong><span class="badge-primary">v%d</span></div>
     %s
   </div>
   <div class="row"><span>外观</span><span>%s · %dpx · %s</span></div>
-  <div class="row"><span>已保存底座 / 模型（请求值）</span><code>%s / %s</code></div>
-  <div class="row"><span>实际生效底座 / 模型</span><code>%s / %s (%s)</code></div>`,
+  <div class="row"><span>已保存底座 / 模型（请求值）</span><code title="%s">%s / %s</code></div>
+  <div class="row"><span>实际生效底座 / 模型</span><code title="%s">%s / %s (%s)</code></div>`,
 		ver,
 		diffBanner,
 		html.EscapeString(theme), fontSize, html.EscapeString(chatFontLabel(fontFamily)),
-		html.EscapeString(savedHarness), html.EscapeString(savedModel),
-		html.EscapeString(actualHarness), html.EscapeString(actualModel), html.EscapeString(actualStatus),
+		html.EscapeString(savedModel), html.EscapeString(savedHarness), html.EscapeString(savedModelDisplay),
+		html.EscapeString(actualModel), html.EscapeString(actualHarness), html.EscapeString(actualModelDisplay), html.EscapeString(actualStatus),
 	)
 	if pendingTiming != "" {
 		fmt.Fprintf(b, `<div class="row"><span>生效时机</span><span class="badge-muted">%s</span></div>`, html.EscapeString(pendingTiming))
@@ -557,8 +639,9 @@ func renderSystemSettingsBody(b *strings.Builder, proj SystemAppProjection) {
 
 	// Screen 07: Per-harness dual-toggle model policy matrix (accessible role="switch").
 	renderHarnessModelPolicySection(b, proj.Harnesses, ver, savedHarness, savedModel)
+	b.WriteString(`</div>`)
 
-	// Screen 07: Quick appearance preview bar + Interactive settings form -> ActionConfigSet.
+	// Tab 2: Appearance, font, and interactive settings form -> ActionConfigSet.
 	lightBtnClass := ""
 	darkBtnClass := ""
 	sysBtnClass := ""
@@ -570,6 +653,7 @@ func renderSystemSettingsBody(b *strings.Builder, proj SystemAppProjection) {
 	default:
 		sysBtnClass = "primary"
 	}
+	b.WriteString(`<div id="panel-settings-appearance" role="tabpanel" aria-labelledby="tab-settings-appearance" data-tab-panel="true" hidden>`)
 	fmt.Fprintf(b, `<section class="card" data-section="appearance-preview">
   <div class="row">
     <div class="inline-group">
@@ -588,7 +672,7 @@ func renderSystemSettingsBody(b *strings.Builder, proj SystemAppProjection) {
 	)
 
 	fmt.Fprintf(b, `<h2>交互设置与模型切换</h2>
-<form id="panel-settings-appearance" role="tabpanel" aria-labelledby="tab-settings-appearance" class="card" data-doro-form="config.set" data-section="settings-form">
+<form class="card" data-doro-form="config.set" data-section="settings-form">
   <input type="hidden" name="_expected_version" value="%d">
   <div class="row"><label for="doro-set-theme">主题</label><select id="doro-set-theme" name="theme">
     <option value="system"%s>跟随系统</option>
@@ -598,39 +682,22 @@ func renderSystemSettingsBody(b *strings.Builder, proj SystemAppProjection) {
   <div class="row"><label for="doro-set-fontsize">字号（%d-%d）</label><input id="doro-set-fontsize" type="number" name="font_size" min="%d" max="%d" value="%d"></div>
   <div class="row"><label for="doro-set-address">称呼</label><input id="doro-set-address" type="text" name="address" value="%s" data-doro-draft="true" data-doro-allow-empty="1"></div>
   <div class="row"><label for="doro-set-harness">主线底座</label><input id="doro-set-harness" type="text" name="harness" value="%s"></div>
-  <div class="row"><label for="doro-set-model">主线模型</label><input id="doro-set-model" type="text" name="model" value="%s"></div>
+  <div class="row"><label for="doro-set-model">主线模型</label><input id="doro-set-model" type="text" name="model" value="%s" title="%s"></div>
   <div class="row"><label for="doro-set-effort">思考强度</label><input id="doro-set-effort" type="text" name="effort" value="%s" data-doro-allow-empty="1"></div>
   <div class="actions"><button type="submit" class="primary">保存设置</button></div>
-</form>`,
+</form></div>`,
 		ver,
 		selectedAttr(theme == "system"), selectedAttr(theme == "light"), selectedAttr(theme == "dark"),
 		model.MinFontSize, model.MaxFontSize, model.MinFontSize, model.MaxFontSize, fontSize,
 		html.EscapeString(address),
 		html.EscapeString(savedHarness),
 		html.EscapeString(savedModel),
+		html.EscapeString(savedModelDisplay),
 		html.EscapeString(savedEffort),
 	)
 
-	fields := proj.ConfigFields
-	if len(fields) == 0 {
-		fields = model.BuiltinConfigFieldSpecs()
-	}
-	b.WriteString(`<h2>自描述配置项</h2><div class="card" data-section="schema">`)
-	for _, f := range fields {
-		timing := f.EffectiveTiming
-		if timing == "" {
-			timing = "immediate"
-		}
-		sensTag := ""
-		if f.Sensitive {
-			sensTag = ` <span class="badge-muted">受保护输入 · 不可回读</span>`
-		}
-		fmt.Fprintf(b, `<div class="row"><span><code>%s</code> · %s%s</span><span class="badge-muted">%s</span></div>`,
-			html.EscapeString(f.Key), html.EscapeString(f.Label), sensTag, html.EscapeString(timing))
-	}
-	b.WriteString(`</div>`)
-
-	b.WriteString(`<h2>受保护凭据输入</h2><div id="panel-settings-secrets" role="tabpanel" aria-labelledby="tab-settings-secrets" class="card" data-section="secrets">`)
+	// Tab 3: Protected secrets.
+	b.WriteString(`<div id="panel-settings-secrets" role="tabpanel" aria-labelledby="tab-settings-secrets" data-tab-panel="true" hidden><h2>受保护凭据输入</h2><div class="card" data-section="secrets">`)
 	if len(secrets) == 0 {
 		b.WriteString(`<div class="muted">尚未配置凭据环境变量（仅通过受保护输入写入，永不进入事件、对话或历史）。</div>`)
 	} else {
@@ -645,9 +712,10 @@ func renderSystemSettingsBody(b *strings.Builder, proj SystemAppProjection) {
 	}
 	b.WriteString(`<form data-doro-form="protected_secret" data-doro-kind="protected_secret" style="margin-top:8px">
   <div class="row"><input type="text" name="secret_key" placeholder="环境变量名（如 OPENAI_API_KEY）"><input type="password" name="secret_value" autocomplete="off" placeholder="受保护凭据值"><button type="submit">写入凭据</button></div>
-</form></div>`)
+</form></div></div>`)
 
-	b.WriteString(`<h2>配置历史与回退</h2><div id="panel-settings-history" role="tabpanel" aria-labelledby="tab-settings-history" class="card" data-section="history">`)
+	// Tab 4: Core history, rollback, and configuration schema diagnostics.
+	b.WriteString(`<div id="panel-settings-history" role="tabpanel" aria-labelledby="tab-settings-history" data-tab-panel="true" hidden><h2>配置历史与回退</h2><div class="card" data-section="history">`)
 	if len(proj.ConfigHistory) == 0 {
 		b.WriteString(`<div class="muted">暂无配置历史记录。</div>`)
 	} else {
@@ -663,6 +731,25 @@ func renderSystemSettingsBody(b *strings.Builder, proj SystemAppProjection) {
 		}
 	}
 	b.WriteString(`</div>`)
+
+	fields := proj.ConfigFields
+	if len(fields) == 0 {
+		fields = model.BuiltinConfigFieldSpecs()
+	}
+	b.WriteString(`<h2>配置项说明</h2><div class="card" data-section="schema">`)
+	for _, f := range fields {
+		timing := f.EffectiveTiming
+		if timing == "" {
+			timing = "immediate"
+		}
+		sensTag := ""
+		if f.Sensitive {
+			sensTag = ` <span class="badge-muted">受保护输入 · 不可回读</span>`
+		}
+		fmt.Fprintf(b, `<div class="row"><span><code>%s</code> · %s%s</span><span class="badge-muted">%s</span></div>`,
+			html.EscapeString(f.Key), html.EscapeString(f.Label), sensTag, html.EscapeString(timing))
+	}
+	b.WriteString(`</div></div>`)
 }
 
 func selectedAttr(cond bool) string {
@@ -688,9 +775,9 @@ func renderSystemMemoryBody(b *strings.Builder, proj SystemAppProjection) {
 
 	b.WriteString(`<div class="page-header">
   <div>
-    <div class="page-kicker"><span class="badge-trust-system">系统 App · 本地可信</span><span>本地可信记忆库</span></div>
+    <div class="page-kicker"><span class="badge-trust-system">系统 App · 本地可信</span><span>本地记忆库</span></div>
     <h1 class="page-title">记忆与约定</h1>
-    <p class="page-sub">按段封存 · 核对主人原话出处、认知版本与近期摘要主干 · 修订约定在下一轮生效</p>
+    <p class="page-sub">管理长期约定、当前认知与对话归档；所有约定均可核对原话，修订在下一轮生效</p>
   </div>
   <div class="inline-group">
     <button type="button" data-doro-action="dream.trigger">触发做梦整理</button>
@@ -700,7 +787,7 @@ func renderSystemMemoryBody(b *strings.Builder, proj SystemAppProjection) {
 	fmt.Fprintf(b, `<div class="seg-tabs" role="tablist" aria-label="记忆与约定视图切换">
   <button id="tab-memory-agreements" type="button" role="tab" class="seg-tab" aria-selected="true" tabindex="0" aria-controls="panel-memory-agreements" data-doro-tab-target="agreements">长期约定 (%d)</button>
   <button id="tab-memory-cognitions" type="button" role="tab" class="seg-tab" aria-selected="false" tabindex="-1" aria-controls="panel-memory-cognitions" data-doro-tab-target="cognitions">当前认知 (%d)</button>
-  <button id="tab-memory-spine" type="button" role="tab" class="seg-tab" aria-selected="false" tabindex="-1" aria-controls="panel-memory-spine" data-doro-tab-target="summary-spine">按段历史 · DAG (%d)</button>
+  <button id="tab-memory-spine" type="button" role="tab" class="seg-tab" aria-selected="false" tabindex="-1" aria-controls="panel-memory-spine" data-doro-tab-target="summary-spine">按段历史 (%d)</button>
 </div>`, len(activeAgreements), len(activeCognitions), len(proj.Segments))
 
 	for _, c := range proj.Conflicts {
@@ -710,7 +797,7 @@ func renderSystemMemoryBody(b *strings.Builder, proj SystemAppProjection) {
 		}
 	}
 
-	fmt.Fprintf(b, `<div id="panel-memory-agreements" role="tabpanel" aria-labelledby="tab-memory-agreements" data-section="agreements"><h2>长期约定（%d）</h2>`, len(activeAgreements))
+	fmt.Fprintf(b, `<div id="panel-memory-agreements" role="tabpanel" aria-labelledby="tab-memory-agreements" data-section="agreements" data-tab-panel="true"><h2>长期约定（%d）</h2>`, len(activeAgreements))
 	if len(activeAgreements) == 0 {
 		b.WriteString(`<div class="card"><div class="muted">暂无长期约定。</div></div>`)
 	} else {
@@ -744,7 +831,7 @@ func renderSystemMemoryBody(b *strings.Builder, proj SystemAppProjection) {
 	}
 	b.WriteString(`</div>`)
 
-	fmt.Fprintf(b, `<div id="panel-memory-cognitions" role="tabpanel" aria-labelledby="tab-memory-cognitions" data-section="cognitions"><h2>长期认知（%d · 存储版本 v%d）</h2>`, len(activeCognitions), proj.Dream.CognitionStoreVersion)
+	fmt.Fprintf(b, `<div id="panel-memory-cognitions" role="tabpanel" aria-labelledby="tab-memory-cognitions" data-section="cognitions" data-tab-panel="true" hidden><h2>长期认知（%d · 存储版本 v%d）</h2>`, len(activeCognitions), proj.Dream.CognitionStoreVersion)
 	if len(activeCognitions) == 0 {
 		b.WriteString(`<div class="card"><div class="muted">暂无长期认知。</div></div>`)
 	} else {
@@ -771,6 +858,7 @@ func renderSystemMemoryBody(b *strings.Builder, proj SystemAppProjection) {
 	b.WriteString(`</div>`)
 
 	// Screen 05: Summary Spine (zero-inference sliding window) + read-only sealed segment handoffs.
+	b.WriteString(`<div id="panel-memory-spine" role="tabpanel" aria-labelledby="tab-memory-spine" data-tab-panel="true" hidden>`)
 	renderMemorySummarySpine(b, proj.Segments, proj.Dream)
 
 	if len(proj.Segments) > 0 {
@@ -787,52 +875,95 @@ func renderSystemMemoryBody(b *strings.Builder, proj SystemAppProjection) {
 		}
 		b.WriteString(`</div>`)
 	}
+	b.WriteString(`</div>`)
+}
+
+func formatReminderLocalTime(t time.Time) string {
+	if t.IsZero() {
+		return ""
+	}
+	return t.In(time.Local).Format("2006-01-02 15:04")
+}
+
+func reminderStatusLabel(status model.ReminderStatus) string {
+	switch status {
+	case model.ReminderActive:
+		return "运行中"
+	case model.ReminderPaused:
+		return "已暂停"
+	case model.ReminderFired:
+		return "已触发"
+	case model.ReminderSatisfied:
+		return "已收到回复"
+	case model.ReminderCancelled:
+		return "已取消"
+	default:
+		return string(status)
+	}
 }
 
 func renderSystemScheduleBody(b *strings.Builder, proj SystemAppProjection) {
 	b.WriteString(`<div class="page-header">
   <div>
-    <div class="page-kicker"><span class="badge-trust-system">系统 App · 本地可信</span><span>Core 确定性生命循环</span></div>
+    <div class="page-kicker"><span class="badge-trust-system">系统 App · 本地可信</span><span>定时提醒与自动化</span></div>
     <h1 class="page-title">反射规则与提醒</h1>
-    <p class="page-sub">确定性规则与提醒由 Core 生命循环独立执行，断网或无模型时照常准时运行 · 支持暂停、试跑、命中原因核查与撤销</p>
+    <p class="page-sub">定时提醒与自动规则由本地后台独立执行，断网或无模型时也能准时运行</p>
   </div>
 </div>`)
 
 	fmt.Fprintf(b, `<div class="seg-tabs" role="tablist" aria-label="反射规则分类切换">
-  <button id="tab-schedule-reflex" type="button" role="tab" class="seg-tab" aria-selected="true" tabindex="0" aria-controls="panel-schedule-reflex" data-doro-tab-target="reflex-rules">持久反射 (%d)</button>
-  <button id="tab-schedule-reminders" type="button" role="tab" class="seg-tab" aria-selected="false" tabindex="-1" aria-controls="panel-schedule-reminders" data-doro-tab-target="reminders">定时提醒 (%d)</button>
+  <button id="tab-schedule-reminders" type="button" role="tab" class="seg-tab" aria-selected="true" tabindex="0" aria-controls="panel-schedule-reminders" data-doro-tab-target="reminders">定时提醒 (%d)</button>
+  <button id="tab-schedule-reflex" type="button" role="tab" class="seg-tab" aria-selected="false" tabindex="-1" aria-controls="panel-schedule-reflex" data-doro-tab-target="reflex-rules">持久反射 (%d)</button>
   <button id="tab-schedule-candidates" type="button" role="tab" class="seg-tab" aria-selected="false" tabindex="-1" aria-controls="panel-schedule-candidates" data-doro-tab-target="dream-candidates">做梦候选 · 待审批 (%d)</button>
-</div>`, len(proj.ReflexRules), len(proj.Reminders), len(proj.Candidates))
+</div>`, len(proj.Reminders), len(proj.ReflexRules), len(proj.Candidates))
 
-	b.WriteString(`<form class="card" data-doro-form="reminder.add" data-section="reminder-add">
+	fmt.Fprintf(b, `<div id="panel-schedule-reminders" role="tabpanel" aria-labelledby="tab-schedule-reminders" data-section="reminders" data-tab-panel="true">
+<form class="card" data-doro-form="reminder.add" data-section="reminder-add">
   <div class="row"><input type="text" name="text" placeholder="新提醒内容" data-doro-draft="true" style="flex:1"><input type="text" name="when" value="+30m" style="width:110px"><button type="submit" class="primary">添加提醒</button></div>
   <label>此前收到这句回复就不提醒<input type="text" name="unless_reply" data-doro-draft="true" placeholder="可选，整句匹配"></label>
-</form>`)
-
-	fmt.Fprintf(b, `<div id="panel-schedule-reminders" role="tabpanel" aria-labelledby="tab-schedule-reminders" data-section="reminders"><h2>提醒（%d）</h2>`, len(proj.Reminders))
+</form>
+<h2>提醒（%d）</h2>`, len(proj.Reminders))
 	if len(proj.Reminders) == 0 {
 		b.WriteString(`<div class="card"><div class="muted">暂无提醒。</div></div>`)
 	} else {
 		for _, rem := range proj.Reminders {
-			sched := rem.FireAt.Format("2006-01-02 15:04")
+			fireAtLocal := formatReminderLocalTime(rem.FireAt)
+			var schedHTML strings.Builder
 			if strings.TrimSpace(rem.CronExpr) != "" {
-				sched = rem.CronExpr + " · 下次 " + sched
+				schedHTML.WriteString(html.EscapeString(rem.CronExpr))
+				if fireAtLocal != "" {
+					isoUTC := rem.FireAt.UTC().Format(time.RFC3339)
+					fmt.Fprintf(&schedHTML, ` · 下次 <time datetime="%s" data-doro-local-time="%s">%s</time>`,
+						html.EscapeString(isoUTC), html.EscapeString(isoUTC), html.EscapeString(fireAtLocal))
+				}
+			} else if fireAtLocal != "" {
+				isoUTC := rem.FireAt.UTC().Format(time.RFC3339)
+				fmt.Fprintf(&schedHTML, `<time datetime="%s" data-doro-local-time="%s">%s</time>`,
+					html.EscapeString(isoUTC), html.EscapeString(isoUTC), html.EscapeString(fireAtLocal))
 			}
 			if rem.UnlessReply != "" {
-				sched += " · 约定回复「" + rem.UnlessReply + "」"
+				if schedHTML.Len() > 0 {
+					schedHTML.WriteString(" · ")
+				}
+				schedHTML.WriteString(html.EscapeString("约定回复「" + rem.UnlessReply + "」"))
 			}
-			statusBadge := `<span class="badge-muted">` + html.EscapeString(string(rem.Status)) + `</span>`
-			if rem.Status == model.ReminderSatisfied {
-				statusBadge = `<span class="badge-muted">已收到回复</span>`
-			}
+
+			statusText := reminderStatusLabel(rem.Status)
+			statusBadge := `<span class="badge-muted">` + html.EscapeString(statusText) + `</span>`
 			if rem.Status == model.ReminderActive {
-				statusBadge = `<span class="badge-trust-system">免模型执行 · ` + html.EscapeString(string(rem.Status)) + `</span>`
+				statusBadge = `<span class="badge-trust-system">免模型执行 · ` + html.EscapeString(statusText) + `</span>`
 			}
 			fmt.Fprintf(b, `<article class="card" data-reminder-id="%s">
   <div class="row">
-    <div class="inline-group"><strong>%s</strong>%s</div>`,
+    <div class="inline-group"><strong>%s</strong>%s</div>
+    <div class="inline-group">`,
 				html.EscapeString(rem.ID), html.EscapeString(rem.Text), statusBadge)
 			if rem.Status == model.ReminderActive || rem.Status == model.ReminderPaused {
+				stateLbl := "已暂停"
+				if rem.Status == model.ReminderActive {
+					stateLbl = "已启用"
+				}
+				fmt.Fprintf(b, `<div class="switch-pair"><span class="switch-label" data-doro-switch-state-label="1">%s</span>`, stateLbl)
 				renderAccessibleSwitchHTML(b, switchHTMLOptions{
 					ID:              "sw-rem-" + sanitizeDOMID(rem.ID),
 					Checked:         rem.Status == model.ReminderActive,
@@ -842,23 +973,16 @@ func renderSystemScheduleBody(b *strings.Builder, proj SystemAppProjection) {
 					SwitchOffAction: string(model.ActionReminderPause),
 					TargetID:        rem.ID,
 				})
-			}
-			fmt.Fprintf(b, `</div>
-  <div class="subtle">%s</div>
-  <div class="actions">`, html.EscapeString(sched))
-			switch rem.Status {
-			case model.ReminderActive:
-				fmt.Fprintf(b, `<button type="button" data-doro-action="reminder.pause" data-doro-target="%s">暂停</button>`, html.EscapeString(rem.ID))
-			case model.ReminderPaused:
-				fmt.Fprintf(b, `<button type="button" data-doro-action="reminder.resume" data-doro-target="%s">恢复</button>`, html.EscapeString(rem.ID))
+				b.WriteString(`</div>`)
 			}
 			if rem.Status != model.ReminderCancelled {
 				fmt.Fprintf(b, `<button type="button" data-doro-action="reminder.delete" data-doro-target="%s">取消</button>`, html.EscapeString(rem.ID))
 			}
-			b.WriteString(`</div></article>`)
+			fmt.Fprintf(b, `</div></div>
+  <div class="subtle">%s</div>
+</article>`, schedHTML.String())
 		}
 	}
-	b.WriteString(`</div>`)
 
 	if len(proj.Triggers) > 0 {
 		fmt.Fprintf(b, `<h2>最近提醒触发记录（%d）</h2><div class="card" data-section="triggers">`, len(proj.Triggers))
@@ -868,8 +992,9 @@ func renderSystemScheduleBody(b *strings.Builder, proj SystemAppProjection) {
 		}
 		b.WriteString(`</div>`)
 	}
+	b.WriteString(`</div>`)
 
-	fmt.Fprintf(b, `<div id="panel-schedule-reflex" role="tabpanel" aria-labelledby="tab-schedule-reflex" data-section="reflex-rules"><h2>持久反射规则（%d）</h2>`, len(proj.ReflexRules))
+	fmt.Fprintf(b, `<div id="panel-schedule-reflex" role="tabpanel" aria-labelledby="tab-schedule-reflex" data-section="reflex-rules" data-tab-panel="true" hidden><h2>持久反射规则（%d）</h2>`, len(proj.ReflexRules))
 	if len(proj.ReflexRules) == 0 {
 		b.WriteString(`<div class="card"><div class="muted">暂无持久反射规则。</div></div>`)
 	} else {
@@ -961,7 +1086,6 @@ func renderSystemScheduleBody(b *strings.Builder, proj SystemAppProjection) {
 			b.WriteString(`</div></article>`)
 		}
 	}
-	b.WriteString(`</div>`)
 
 	if len(proj.ReflexRuns) > 0 {
 		fmt.Fprintf(b, `<h2>反射执行记录（%d）</h2><div class="card" data-section="reflex-runs">`, len(proj.ReflexRuns))
@@ -971,6 +1095,7 @@ func renderSystemScheduleBody(b *strings.Builder, proj SystemAppProjection) {
 		}
 		b.WriteString(`</div>`)
 	}
+	b.WriteString(`</div>`)
 
 	// Screen 06: Dream pending-approval ZERO-permission candidate cards.
 	renderDreamCandidatesSection(b, proj.Candidates)

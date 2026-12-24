@@ -733,6 +733,7 @@ func (h *SystemAppHost) RecordLocalEdit(appID, draft string, scrollY float64) er
 	if scrollY >= 0 {
 		_ = h.sidebar.SetPanelScroll(appID, scrollY)
 	}
+	h.sidebar.notifyInvalidate()
 	h.mu.Lock()
 	h.metrics.LocalUIEditCount++
 	h.mu.Unlock()
@@ -1065,6 +1066,14 @@ func (h *SystemAppHost) InvokeSystemAction(ctx context.Context, req SystemAppAct
 	}
 	h.recordAuditLocked(spec.AppID, req.ViewID, req.NavEpoch, normOrigin, req.Action, req.TargetID, resp.Source, true, "ok")
 	h.mu.Unlock()
+
+	// Clear the Schedule reminder form draft once a new reminder is saved so the
+	// sidebar does not retain a stale red "草稿" badge.
+	if req.Action == model.ActionReminderAdd && resp.Changed {
+		if err := h.sidebar.SetPanelDraft(spec.AppID, ""); err == nil {
+			h.sidebar.notifyInvalidate()
+		}
+	}
 
 	return SystemAppActionResult{
 		Allowed:            true,
