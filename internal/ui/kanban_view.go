@@ -74,23 +74,23 @@ func RenderKanbanDocument(cards []KanbanCard, selectedTaskID string, filterDraft
 
 	var body strings.Builder
 	body.WriteString(`<header class="kb-head">`)
-	body.WriteString(`<div class="kb-kicker"><span>任务看板 · 产物与差异审阅</span><span class="badge-trust-system">系统 App · 本地可信</span></div>`)
-	body.WriteString(`<h1>任务看板（系统 App）</h1>`)
-	fmt.Fprintf(&body, `<p class="muted">单一任务真相源投影 · 共 %d 项任务 · 卡片按稳定 TaskID 锚定</p>`, len(cards))
+	body.WriteString(`<div class="kb-kicker"><span>任务与交付物审阅</span><span class="badge-trust-system">系统 App · 本地可信</span></div>`)
+	body.WriteString(`<h1>任务看板</h1>`)
+	fmt.Fprintf(&body, `<p class="muted">共 %d 项任务 · 实时同步任务进度与交付物状态</p>`, len(cards))
 	fmt.Fprintf(&body, `<div class="kb-summary-pills"><span class="pill pill-accent">进行中 %d</span><span class="pill pill-muted">待核对 %d</span><span class="pill pill-success">已完成 %d</span></div>`,
 		len(activeCards)+len(controlCards), len(verifyCards), len(doneCards))
 	if strings.TrimSpace(filterDraft) != "" {
-		fmt.Fprintf(&body, `<div class="draft-note" data-local-draft="true">本地筛选草稿：%s</div>`, html.EscapeString(filterDraft))
+		fmt.Fprintf(&body, `<div class="draft-note" data-local-draft="true">当前筛选：%s</div>`, html.EscapeString(filterDraft))
 	}
 	body.WriteString(`</header>`)
 
 	if len(cards) == 0 {
-		body.WriteString(`<div class="card empty">当前暂无受管任务。所有任务事实由 Core 持久化维护，关闭或重开看板不丢失任务。</div>`)
+		body.WriteString(`<div class="card empty">当前暂无任务。任务记录会持久保存，关闭或重新打开看板都不会丢失。</div>`)
 	} else {
 		renderKanbanSection(&body, "进行中与排队", "active", activeCards, selectedTaskID)
-		renderKanbanSection(&body, "控制流转中（取消请求 / 打断转向）", "control", controlCards, selectedTaskID)
-		renderKanbanSection(&body, "待核对 / 待判断 / 阻塞与失败", "verify", verifyCards, selectedTaskID)
-		renderKanbanSection(&body, "已结案（已完成 / 已取消）", "terminal", doneCards, selectedTaskID)
+		renderKanbanSection(&body, "状态切换中（取消请求 / 转向中）", "control", controlCards, selectedTaskID)
+		renderKanbanSection(&body, "待确认与异常", "verify", verifyCards, selectedTaskID)
+		renderKanbanSection(&body, "已完成与已取消", "terminal", doneCards, selectedTaskID)
 	}
 
 	return fmt.Sprintf(`<!DOCTYPE html>
@@ -125,7 +125,8 @@ func RenderKanbanDocument(cards []KanbanCard, selectedTaskID string, filterDraft
   .workcopy-bar { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; margin-top: 8px; padding: 6px 10px; border-radius: 8px; background: %s; border: 1px solid %s; font: 11.5px/1.4 ui-monospace, SFMono-Regular, Consolas, monospace; color: %s; }
   .workcopy-tag { font-family: system-ui, -apple-system, sans-serif; font-size: 11px; font-weight: 500; padding: 1px 7px; border-radius: 9999px; background: %s; color: %s; }
   .reason { font-size: 12px; margin-top: 6px; padding: 6px 8px; border-radius: 8px; background: %s; color: %s; border: 1px solid %s; }
-  .actions { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 8px; }
+  .actions-wrap { margin-top: 8px; display: flex; flex-direction: column; gap: 6px; }
+  .actions { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
   .kb-input { width: 100%%; box-sizing: border-box; margin-top: 7px; padding: 6px 9px; font: inherit; font-size: 12px; border-radius: 8px; border: 1px solid %s; background: %s; color: inherit; }
   .kb-feedback { display: none; margin: 0 0 10px 0; padding: 7px 10px; border-radius: 8px; font-size: 12px; border: 1px solid %s; background: %s; color: %s; }
   .kb-feedback.visible { display: block; }
@@ -133,9 +134,20 @@ func RenderKanbanDocument(cards []KanbanCard, selectedTaskID string, filterDraft
   .kb-detail { margin: 0 0 10px 0; padding: 8px 10px; border-radius: 8px; font: 11.5px/1.45 ui-monospace, SFMono-Regular, Consolas, monospace; border: 1px solid %s; background: %s; color: %s; white-space: pre-wrap; word-break: break-word; max-height: 220px; overflow: auto; }
   button.act { font: inherit; font-size: 11.5px; padding: 4px 10px; border-radius: 8px; border: 1px solid %s; background: %s; color: inherit; cursor: pointer; }
   button.act:hover { border-color: %s; background: %s; color: %s; }
+  button.act.act-primary { border-color: %s; background: %s; color: %s; font-weight: 500; }
+  button.act.act-primary:hover { border-color: %s; background: %s; color: %s; }
+  button.act.act-success { border-color: %s; background: %s; color: %s; }
+  button.act.act-danger { border-color: %s; background: %s; color: %s; }
+  details.more-actions { margin-top: 2px; }
+  details.more-actions summary { display: inline-flex; align-items: center; gap: 4px; font-size: 11.5px; color: %s; cursor: pointer; user-select: none; padding: 2px 6px; border-radius: 6px; list-style: none; }
+  details.more-actions summary::-webkit-details-marker { display: none; }
+  details.more-actions summary::before { content: '▸'; font-size: 10px; display: inline-block; transition: transform 0.12s; }
+  details.more-actions[open] summary::before { transform: rotate(90deg); }
+  details.more-actions summary:hover { background: %s; color: %s; }
+  .more-actions-list { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 6px; padding: 8px; border-radius: 8px; background: %s; border: 1px solid %s; }
 </style>
 </head>
-<body data-offline="true" data-theme="%s" data-trust-domain="system" data-view-id="%s" data-nav-epoch="%d" data-origin="%s">
+<body data-system-app="system-board" data-offline="true" data-theme="%s" data-trust-domain="system" data-view-id="%s" data-nav-epoch="%d" data-origin="%s">
 <div id="kb-feedback" class="kb-feedback" role="status" aria-live="polite"></div>
 <pre id="kb-detail" class="kb-detail" hidden></pre>
 <div id="doro-app-root">%s</div>
@@ -229,12 +241,25 @@ func RenderKanbanDocument(cards []KanbanCard, selectedTaskID string, filterDraft
       var key = inputs[i].getAttribute('data-kanban-input') || ('idx:' + i);
       inputValues[key] = inputs[i].value || '';
     }
+    var openMore = {};
+    var moreNodes = root.querySelectorAll('details.more-actions[open]');
+    for (var m = 0; m < moreNodes.length; m++) {
+      var mkey = moreNodes[m].getAttribute('data-more-actions');
+      if (mkey) openMore[mkey] = true;
+    }
     if (nextBoot && document.body) {
       if (nextBoot.view_id) document.body.dataset.viewId = String(nextBoot.view_id);
       if (typeof nextBoot.nav_epoch === 'number') document.body.dataset.navEpoch = String(nextBoot.nav_epoch);
       if (nextBoot.origin) document.body.dataset.origin = String(nextBoot.origin);
     }
     root.innerHTML = nextBodyHTML;
+    var newMore = root.querySelectorAll('details.more-actions[data-more-actions]');
+    for (var n = 0; n < newMore.length; n++) {
+      var nmkey = newMore[n].getAttribute('data-more-actions');
+      if (nmkey && openMore[nmkey]) {
+        newMore[n].setAttribute('open', '');
+      }
+    }
     var newInputs = root.querySelectorAll('input[data-kanban-input]');
     for (var j = 0; j < newInputs.length; j++) {
       var nkey = newInputs[j].getAttribute('data-kanban-input') || ('idx:' + j);
@@ -372,6 +397,13 @@ func RenderKanbanDocument(cards []KanbanCard, selectedTaskID string, filterDraft
 		border, cardBg, fg,
 		borderStrong, cardBg,
 		accent, softAccent, onSoftAccent,
+		accent, softAccent, onSoftAccent,
+		accent, accent, onAccent,
+		successFg, successBg, successFg,
+		dangerFg, dangerBg, dangerFg,
+		muted,
+		surfaceAlt, fg,
+		surfaceAlt, border,
 		themeAttr,
 		html.EscapeString(viewID),
 		navEpoch,
@@ -425,18 +457,18 @@ func renderKanbanSection(b *strings.Builder, heading, sectionKey string, cards [
 		if c.Kind == model.TaskKindExternalWorkflow && c.ExternalDisplayRef != "" {
 			extInfo := "外部 " + c.ExternalDisplayRef
 			if c.ExternalRef != nil && c.ExternalRef.Offline {
-				extInfo += "（离线 · 保留最后核对事实）"
+				extInfo += "（离线 · 保留最后核对状态）"
 			}
 			metaParts = append(metaParts, extInfo)
 		} else {
 			if c.Controller != "" {
-				ctrlInfo := "控制者: " + c.Controller
 				if c.TakenOver {
-					ctrlInfo += " [已接管]"
+					metaParts = append(metaParts, "已接管: "+c.Controller)
+				} else {
+					metaParts = append(metaParts, "负责: "+c.Controller)
 				}
-				metaParts = append(metaParts, fmt.Sprintf("%s (ctrl v%d)", ctrlInfo, c.ControlVersion))
 			}
-			if c.ActiveSegmentID != "" {
+			if c.ActiveSegmentID != "" && c.WorktreePath == "" {
 				metaParts = append(metaParts, "段: "+c.ActiveSegmentID)
 			}
 		}
@@ -444,10 +476,12 @@ func renderKanbanSection(b *strings.Builder, heading, sectionKey string, cards [
 			metaParts = append(metaParts, fmt.Sprintf("底座: %s/%s", c.Harness, c.Model))
 		}
 		if c.AttemptCount > 0 || c.ActiveAttemptID != "" {
-			metaParts = append(metaParts, fmt.Sprintf("尝试 #%d (%s, 重试 %d 次)", maxIntKanban(c.AttemptCount, len(c.Attempts)), c.ActiveAttemptID, c.CumulativeRetries))
-		}
-		if c.WorktreePath != "" {
-			metaParts = append(metaParts, "副本: "+c.WorktreePath)
+			attemptCount := maxIntKanban(c.AttemptCount, len(c.Attempts))
+			if c.CumulativeRetries > 0 {
+				metaParts = append(metaParts, fmt.Sprintf("第 %d 次尝试（重试 %d 次）", attemptCount, c.CumulativeRetries))
+			} else {
+				metaParts = append(metaParts, fmt.Sprintf("第 %d 次尝试", attemptCount))
+			}
 		}
 		fmt.Fprintf(b, `<div class="meta">%s</div>`, html.EscapeString(strings.Join(metaParts, " · ")))
 
@@ -477,9 +511,9 @@ func renderKanbanSection(b *strings.Builder, heading, sectionKey string, cards [
 		}
 
 		if c.ConfirmPending {
-			b.WriteString(`<div class="reason">正在等待取消确认，未收到明确结果前不显示已取消。</div>`)
+			b.WriteString(`<div class="reason">正在等待取消确认，收到明确结果后会更新状态。</div>`)
 		} else if c.SteeringInterrupt {
-			b.WriteString(`<div class="reason">打断转向中（仅中止当前在途轮次，原任务段保持活跃未封存）。</div>`)
+			b.WriteString(`<div class="reason">正在切换方向，当前步骤中止后会继续执行新要求。</div>`)
 		} else if c.NeedsVerification || c.VerificationReason != "" || c.WaitingReason != "" || c.FailureReason != "" {
 			reason := firstNonEmptyKanban(c.VerificationReason, c.WaitingReason, c.FailureReason)
 			fmt.Fprintf(b, `<div class="reason">原因：%s</div>`, html.EscapeString(reason))
@@ -487,23 +521,29 @@ func renderKanbanSection(b *strings.Builder, heading, sectionKey string, cards [
 
 		staleTotal := len(c.StaleReceipts) + len(c.LocalStaleReceipts)
 		if staleTotal > 0 {
-			fmt.Fprintf(b, `<div class="meta">已拒绝过期回执：%d 条（只读审计）</div>`, staleTotal)
+			fmt.Fprintf(b, `<div class="meta">已拒绝过期回执：%d 条</div>`, staleTotal)
 		}
 
 		allActions := append(append([]string{"select", "open_deliverables"}, c.AvailableActions...), c.SegmentActions...)
 		if cardNeedsTextInput(allActions) {
-			fmt.Fprintf(b, `<input type="text" class="kb-input" data-kanban-input="%s" placeholder="输入引导内容、直接留言或进展说明…">`, html.EscapeString(c.TaskID))
+			fmt.Fprintf(b, `<input type="text" class="kb-input" data-kanban-input="%s" placeholder="输入进展说明、直接留言或引导内容…">`, html.EscapeString(c.TaskID))
 		}
-		if len(allActions) > 0 {
-			b.WriteString(`<div class="actions">`)
-			for _, act := range allActions {
-				fmt.Fprintf(b, `<button type="button" class="act" data-kanban-action="%s" data-task-id="%s" data-task-version="%d" data-control-version="%d">%s</button>`,
-					html.EscapeString(act),
-					html.EscapeString(c.TaskID),
-					c.Version,
-					c.ControlVersion,
-					html.EscapeString(kanbanActionLabelZH(act)),
-				)
+		primaryActions, secondaryActions := partitionKanbanActions(allActions)
+		if len(primaryActions) > 0 || len(secondaryActions) > 0 {
+			b.WriteString(`<div class="actions-wrap">`)
+			if len(primaryActions) > 0 {
+				b.WriteString(`<div class="actions">`)
+				for _, act := range primaryActions {
+					renderKanbanActionButton(b, c, act)
+				}
+				b.WriteString(`</div>`)
+			}
+			if len(secondaryActions) > 0 {
+				fmt.Fprintf(b, `<details class="more-actions" data-more-actions="%s"><summary>更多控制</summary><div class="more-actions-list">`, html.EscapeString(c.TaskID))
+				for _, act := range secondaryActions {
+					renderKanbanActionButton(b, c, act)
+				}
+				b.WriteString(`</div></details>`)
 			}
 			b.WriteString(`</div>`)
 		}
@@ -573,6 +613,72 @@ func kanbanActionLabelZH(action string) string {
 	default:
 		return action
 	}
+}
+
+func renderKanbanActionButton(b *strings.Builder, c KanbanCard, act string) {
+	cls := "act"
+	switch act {
+	case "open_deliverables":
+		cls = "act act-primary"
+	case "complete":
+		cls = "act act-success"
+	case "cancel":
+		cls = "act act-danger"
+	}
+	fmt.Fprintf(b, `<button type="button" class="%s" data-kanban-action="%s" data-task-id="%s" data-task-version="%d" data-control-version="%d">%s</button>`,
+		cls,
+		html.EscapeString(act),
+		html.EscapeString(c.TaskID),
+		c.Version,
+		c.ControlVersion,
+		html.EscapeString(kanbanActionLabelZH(act)),
+	)
+}
+
+func partitionKanbanActions(actions []string) (primary, secondary []string) {
+	seen := make(map[string]bool, len(actions))
+	unique := make([]string, 0, len(actions))
+	for _, act := range actions {
+		if act == "" || seen[act] {
+			continue
+		}
+		seen[act] = true
+		unique = append(unique, act)
+	}
+
+	primaryOrder := []string{
+		"open_deliverables",
+		"verify",
+		"report",
+		"complete",
+		"retry",
+		"refresh",
+		"inspect",
+		"cancel",
+	}
+	isPrimary := make(map[string]bool, len(primaryOrder))
+	for _, p := range primaryOrder {
+		isPrimary[p] = true
+		if seen[p] {
+			primary = append(primary, p)
+		}
+	}
+
+	hasSelect := false
+	for _, act := range unique {
+		if isPrimary[act] {
+			continue
+		}
+		if act == "select" {
+			hasSelect = true
+			continue
+		}
+		secondary = append(secondary, act)
+	}
+	if hasSelect {
+		secondary = append(secondary, "select")
+	}
+	return primary, secondary
 }
 
 func cardNeedsTextInput(actions []string) bool {

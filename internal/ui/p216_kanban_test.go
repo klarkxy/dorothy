@@ -3671,3 +3671,104 @@ func (g *p216BlockingSteerGateway) InvokeAction(ctx context.Context, caller mode
 	}
 	return resp, err
 }
+
+// TestP216_P25AndP27_SystemBoardAttrActionGroupingSingleWorkcopyAndCopyPolish verifies:
+//   - body carries data-system-app="system-board" (matching system-settings/memory/schedule)
+//   - workspace path and segment ID appear once per card (no duplicate path across meta + workcopy-bar)
+//   - primary everyday actions stay directly visible while advanced fork controls collapse into <details class="more-actions"><summary>更多控制</summary>
+//   - all 11 DOM data-kanban-action hooks remain present and clickable
+//   - Kanban header/subtitle uses natural Chinese copy without internal engineering jargon
+func TestP216_P25AndP27_SystemBoardAttrActionGroupingSingleWorkcopyAndCopyPolish(t *testing.T) {
+	worktree := `H:\Worktrees\task-live-e2e`
+	segID := "seg-live-01"
+	cards := []KanbanCard{
+		{
+			TaskID:           "task-live-1",
+			Title:            "修复登录表单校验",
+			DisplayPhase:     KanbanPhaseInProgress,
+			StatusLabelZH:    "进行中",
+			Version:          2,
+			Controller:       "dot",
+			ControlVersion:   1,
+			ActiveSegmentID:  segID,
+			Harness:          model.HarnessClaude,
+			Model:            "claude-sonnet",
+			WorktreePath:     worktree,
+			AttemptCount:     1,
+			AvailableActions: []string{"cancel", "report", "takeover", "complete"},
+			SegmentActions:   []string{"view_segment", "takeover_segment", "steer_soft", "steer_interrupt", "pause_segment"},
+		},
+	}
+
+	doc := RenderKanbanDocument(cards, "", "", "view-kb-p25", 3, KanbanAppOrigin, false)
+
+	// 1. data-system-app="system-board" on <body>.
+	if !strings.Contains(doc, `<body data-system-app="system-board"`) {
+		t.Fatalf("Kanban HTML <body> missing data-system-app=\"system-board\"")
+	}
+
+	// 2. Single workspace path & single segment ID per card (no duplicate path line).
+	if got := strings.Count(doc, worktree); got != 1 {
+		t.Fatalf("expected workspace path %q to appear exactly once in card HTML, got %d", worktree, got)
+	}
+	if got := strings.Count(doc, segID); got != 1 {
+		t.Fatalf("expected segment ID %q to appear exactly once in card HTML, got %d", segID, got)
+	}
+	if strings.Contains(doc, "副本: "+worktree) {
+		t.Fatalf("card .meta must not duplicate workspace path already rendered in workcopy-bar")
+	}
+
+	// 3. Primary actions directly visible; secondary/fork controls inside <details class="more-actions"><summary>更多控制</summary>.
+	actionsIdx := strings.Index(doc, `<div class="actions">`)
+	detailsStart := strings.Index(doc, `<details class="more-actions" data-more-actions="task-live-1"><summary>更多控制</summary>`)
+	detailsEnd := strings.Index(doc, `</details>`)
+	if actionsIdx < 0 || detailsStart < 0 || detailsEnd < detailsStart {
+		t.Fatalf("expected both primary .actions block and <details class=\"more-actions\"><summary>更多控制</summary> block")
+	}
+	primarySection := doc[actionsIdx:detailsStart]
+	secondarySection := doc[detailsStart:detailsEnd]
+
+	for _, primaryAct := range []string{"open_deliverables", "report", "complete", "cancel"} {
+		marker := fmt.Sprintf(`data-kanban-action="%s"`, primaryAct)
+		if !strings.Contains(primarySection, marker) {
+			t.Fatalf("expected primary action %q directly visible in .actions section", primaryAct)
+		}
+		if strings.Contains(secondarySection, marker) {
+			t.Fatalf("primary action %q must not be duplicated inside .more-actions", primaryAct)
+		}
+	}
+	for _, secondaryAct := range []string{"takeover", "view_segment", "takeover_segment", "steer_soft", "steer_interrupt", "pause_segment", "select"} {
+		marker := fmt.Sprintf(`data-kanban-action="%s"`, secondaryAct)
+		if !strings.Contains(secondarySection, marker) {
+			t.Fatalf("expected secondary action %q inside <details class=\"more-actions\">", secondaryAct)
+		}
+		if strings.Contains(primarySection, marker) {
+			t.Fatalf("secondary action %q must not clutter primary .actions row", secondaryAct)
+		}
+	}
+
+	// 4. P2-7 copy polish: natural Chinese without internal engineering jargon.
+	for _, jargon := range []string{"单一任务真相源投影", "按稳定 TaskID 锚定", "控制流转中", "已结案"} {
+		if strings.Contains(doc, jargon) {
+			t.Fatalf("Kanban HTML should not expose internal engineering jargon %q", jargon)
+		}
+	}
+	for _, natural := range []string{"<h1>任务看板</h1>", "共 1 项任务"} {
+		if !strings.Contains(doc, natural) {
+			t.Fatalf("Kanban HTML missing natural header copy %q", natural)
+		}
+	}
+
+	// 5. Card without WorktreePath still displays its ActiveSegmentID once in .meta.
+	noWorkcopyDoc := RenderKanbanDocument([]KanbanCard{{
+		TaskID:          "task-no-wt",
+		Title:           "纯对话分叉任务",
+		DisplayPhase:    KanbanPhaseInProgress,
+		StatusLabelZH:   "进行中",
+		Version:         1,
+		ActiveSegmentID: "seg-only-meta",
+	}}, "", "", "view-kb-p25", 3, KanbanAppOrigin, true)
+	if got := strings.Count(noWorkcopyDoc, "seg-only-meta"); got != 1 {
+		t.Fatalf("expected segment ID without worktree to appear once in .meta, got %d", got)
+	}
+}

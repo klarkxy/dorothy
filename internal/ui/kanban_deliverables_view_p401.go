@@ -47,7 +47,9 @@ func RenderKanbanDeliverablesDocument(
 	dangerBg, dangerFg := "#FDECEC", "#B42318"
 	okBg, okFg := "#ECFDF3", "#067647"
 	codeBg := "#F6F1EE"
+	themeAttr := "light"
 	if dark {
+		themeAttr = "dark"
 		bg, fg, cardBg, muted, accent, border = "#161317", "#F1E9ED", "#1F1A20", "#C2B3BC", "#E58AAA", "rgba(241,233,237,0.16)"
 		warnBg, warnFg = "#332613", "#F5B84B"
 		dangerBg, dangerFg = "#351A1D", "#F97066"
@@ -379,7 +381,7 @@ func RenderKanbanDeliverablesDocument(
   }
 </style>
 </head>
-<body data-offline="true" data-view-id="%s" data-nav-epoch="%d" data-origin="%s">
+<body data-system-app="system-board" data-offline="true" data-theme="%s" data-trust-domain="system" data-view-id="%s" data-nav-epoch="%d" data-origin="%s">
 <div id="doro-app-root">%s</div>
 <script>
 (function(){
@@ -495,6 +497,7 @@ func RenderKanbanDeliverablesDocument(
 		border,
 		border,
 		accent,
+		themeAttr,
 		html.EscapeString(viewID),
 		navEpoch,
 		html.EscapeString(origin),
