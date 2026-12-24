@@ -1737,6 +1737,20 @@ func TestModelFormattingSearchAndEffortSlider(t *testing.T) {
 	if m7.Title != "deepseek-v4.1-flash" || len(m7.Badges) != 1 || m7.Badges[0] != "深度思考" {
 		t.Fatalf("unexpected cold-start picker model formatting: %+v", m7)
 	}
+	// Regression: "/thinking" suffix must be stripped BEFORE lastModelSegment so
+	// "M4/thinking" and "provider/M4/thinking" keep title "M4" + 深度思考 badge.
+	for _, tc := range []model.ModelOption{
+		{ID: "M4/thinking"},
+		{ID: "provider/M4/thinking"},
+		{ID: "m:minimax:M4:v:", Name: "M4/thinking"},
+		{ID: "m:minimax:M4:v:", Name: "provider/M4/thinking"},
+		{ID: "m:custom_provider%3Amagpie:remote-magpie~group~M4/thinking"},
+	} {
+		got := formatModelOption(tc, "MiniMax Code")
+		if got.Title != "M4" || len(got.Badges) != 1 || got.Badges[0] != "深度思考" {
+			t.Fatalf("formatModelOption(%+v) = %+v, want Title=\"M4\" and badge 深度思考", tc, got)
+		}
+	}
 
 	// Verify cold-start composer chip and Agent Picker (before probe populates Models) never leak "remote-magpie~group~".
 	coldSnap := sampleSnapshot()

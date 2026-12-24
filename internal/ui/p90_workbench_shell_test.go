@@ -1047,11 +1047,22 @@ func TestWorkbenchShellLiveE2EFixes_ExpandWidthCatalogShortcutHighlightAndBadges
 	if activeSysEntry == nil || !activeSysEntry.IsOpen {
 		t.Fatalf("expected active open System App in SystemItems, got %+v", cat.SystemItems)
 	}
-	if catalogCategoryRowHighlighted(*activeSysEntry, true) {
-		t.Fatal("active System App must not receive duplicate strong highlight in 系统 App while 已打开 is expanded")
+	if !catalogActiveShownInOpenGroup(cat.OpenItems, true, activeSysEntry.AppID) {
+		t.Fatal("expected active open System App to be present in filtered OpenItems")
 	}
-	if !catalogCategoryRowHighlighted(*activeSysEntry, false) {
+	if catalogCategoryRowHighlighted(*activeSysEntry, catalogActiveShownInOpenGroup(cat.OpenItems, true, activeSysEntry.AppID)) {
+		t.Fatal("active System App must not receive duplicate strong highlight in 系统 App while 已打开 is expanded and shows it")
+	}
+	if !catalogCategoryRowHighlighted(*activeSysEntry, catalogActiveShownInOpenGroup(cat.OpenItems, false, activeSysEntry.AppID)) {
 		t.Fatal("active System App should receive fallback highlight in 系统 App when 已打开 is collapsed")
+	}
+	// If filtered OpenItems does not contain the active app (e.g. cross-origin search mismatch),
+	// the visible category row must retain its active highlight instead of suppressing it.
+	if catalogActiveShownInOpenGroup(nil, true, activeSysEntry.AppID) {
+		t.Fatal("expected activeShownInOpenGroup=false when OpenItems does not include the active app")
+	}
+	if !catalogCategoryRowHighlighted(*activeSysEntry, catalogActiveShownInOpenGroup(nil, true, activeSysEntry.AppID)) {
+		t.Fatal("active app must retain highlight in category group when filtered out of OpenItems")
 	}
 
 	// Collapsing workbench restores original compact 460x780 dimensions.
