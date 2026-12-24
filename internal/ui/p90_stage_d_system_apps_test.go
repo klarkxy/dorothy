@@ -1011,6 +1011,7 @@ func TestLiveE2EPollFixes_SystemAppsUXAndLocalTime(t *testing.T) {
 					ID:       "rem-tz-2",
 					Text:     "每周例会",
 					CronExpr: "0 9 * * 1",
+					Timezone: "Asia/Shanghai",
 					FireAt:   utcFire,
 					Status:   model.ReminderPaused,
 				},
@@ -1019,6 +1020,7 @@ func TestLiveE2EPollFixes_SystemAppsUXAndLocalTime(t *testing.T) {
 
 		for _, want := range []string{
 			`<time datetime="2026-12-25T01:00:00Z" data-doro-local-time="2026-12-25T01:00:00Z">2026-12-25 09:00</time>`,
+			`0 9 * * 1 <span class="badge-muted">Asia/Shanghai</span> · 下次 <time datetime="2026-12-25T01:00:00Z"`,
 			`function formatLocalTimes(scope)`,
 			`formatLocalTimes(document);`,
 			`formatLocalTimes(root);`,
@@ -1074,8 +1076,11 @@ func TestLiveE2EPollFixes_SystemAppsUXAndLocalTime(t *testing.T) {
 					ID:           "codex",
 					Name:         "Codex CLI",
 					Installed:    false,
-					Availability: model.AvailabilityNotInstalled,
+					Availability: model.AvailabilityUnreachable, // stale availability must not override Installed=false
 					Policy:       model.DefaultHarnessPolicy("codex"),
+					Models: []model.EffectiveModelPermission{
+						{HarnessID: "codex", ModelID: "o4-mini", AllowUse: true},
+					},
 				},
 				{
 					ID:           "gemini",
@@ -1093,10 +1098,12 @@ func TestLiveE2EPollFixes_SystemAppsUXAndLocalTime(t *testing.T) {
 			`<div id="panel-settings-secrets" role="tabpanel" aria-labelledby="tab-settings-secrets" data-tab-panel="true" hidden>`,
 			`<div id="panel-settings-history" role="tabpanel" aria-labelledby="tab-settings-history" data-tab-panel="true" hidden>`,
 			`function syncTabListPanels(list)`,
+			`function revealTabPanelForElement(el)`,
 			`panel.hidden = !isActive;`,
 			`<details class="uninstalled-harnesses" data-doro-details="uninstalled-harnesses" data-section="uninstalled-harnesses"><summary class="uninstalled-summary">未安装的底座 (2)</summary>`,
 			`data-doro-model="m:custom_provider%3Amagpie:remote-magpie~group~deepseek-v4.1-flash:v:thinking"`,
 			`title="m:custom_provider%3Amagpie:remote-magpie~group~deepseek-v4.1-flash:v:thinking">deepseek-v4.1-flash · thinking</code>`,
+			`<input id="doro-set-model" type="text" name="model" value="m:custom_provider%3Amagpie:remote-magpie~group~deepseek-v4.1-flash:v:thinking" title="m:custom_provider%3Amagpie:remote-magpie~group~deepseek-v4.1-flash:v:thinking">`,
 		} {
 			if !strings.Contains(doc, want) {
 				t.Fatalf("Settings HTML missing %q", want)
@@ -1113,10 +1120,17 @@ func TestLiveE2EPollFixes_SystemAppsUXAndLocalTime(t *testing.T) {
 		if strings.Contains(doc, `<details open`) {
 			t.Fatal("uninstalled CLIs <details> must be collapsed by default")
 		}
+		// Also verify an active effective (actual) harness stays visible even if Installed=false.
+		if isUninstalledHarness(model.HarnessSummaryView{ID: "opencode", Installed: false}, "claude", "opencode") {
+			t.Fatal("active effective actualHarness must not be classified as uninstalled")
+		}
+		if !isUninstalledHarness(model.HarnessSummaryView{ID: "codex", Installed: false, Availability: model.AvailabilityAvailable, Models: []model.EffectiveModelPermission{{ModelID: "o4-mini"}}}, "claude", "opencode") {
+			t.Fatal("uninstalled non-active harness must be classified by !Installed regardless of stale availability/models")
+		}
 	})
 
-	// P2-3: Adding a reminder clears the Schedule local draft & invalidates sidebar so
-	// no stale red "草稿" badge remains.
+	// P2-3: Adding a reminder clears the Schedule local draft & invalidates sidebar when
+	// the draft matches what was submitted, while preserving newer in-flight typing.
 	t.Run("P2_3_ScheduleReminderAddClearsDraftBadge", func(t *testing.T) {
 		eng := newP215Engine(t, true, nil)
 		st := NewState(eng)
@@ -1151,7 +1165,7 @@ func TestLiveE2EPollFixes_SystemAppsUXAndLocalTime(t *testing.T) {
 			t.Fatalf("expected non-empty LocalDraft while typing, got %+v", snap.ActivePanel)
 		}
 
-		// Submit reminder.add -> must succeed AND clear LocalDraft immediately!
+		// Submit reminder.add with matching submitted draft -> must succeed AND clear LocalDraft immediately!
 		invBefore := invalidations
 		params, _ := json.Marshal(map[string]string{"text": "九点站会", "when": "+30m"})
 		addMsg, _ := json.Marshal(SystemWebViewMessage{
@@ -1162,6 +1176,7 @@ func TestLiveE2EPollFixes_SystemAppsUXAndLocalTime(t *testing.T) {
 			ChannelToken: bSched.ChannelToken,
 			Action:       model.ActionReminderAdd,
 			Params:       params,
+			UserDraft:    `reminder-v1:{"text":"九点站会","unless_reply":""}`,
 		})
 		replyRaw, err := st.SystemApps().HandleWebViewMessage(context.Background(), string(addMsg))
 		if err != nil {
@@ -1178,12 +1193,46 @@ func TestLiveE2EPollFixes_SystemAppsUXAndLocalTime(t *testing.T) {
 			t.Fatal("expected sidebar invalidate hook to be called when clearing reminder draft")
 		}
 
-		// Also verify client JS clears form inputs and syncs empty draft on reminder.add success.
+		// In-flight typing guard: if the user already typed newer draft content before
+		// reminder.add finishes, the host must NOT wipe the newer LocalDraft.
+		newerDraft := `reminder-v1:{"text":"十点复盘（新草稿）","unless_reply":""}`
+		newerDraftMsg, _ := json.Marshal(SystemWebViewMessage{
+			Kind:         "local_draft",
+			ViewID:       bSched.ViewID,
+			NavEpoch:     bSched.NavEpoch,
+			Origin:       bSched.Origin,
+			ChannelToken: bSched.ChannelToken,
+			UserDraft:    newerDraft,
+		})
+		if _, err := st.SystemApps().HandleWebViewMessage(context.Background(), string(newerDraftMsg)); err != nil {
+			t.Fatalf("newer local_draft failed: %v", err)
+		}
+		staleParams, _ := json.Marshal(map[string]string{"text": "旧提醒", "when": "+30m"})
+		staleAddMsg, _ := json.Marshal(SystemWebViewMessage{
+			Kind:         "action",
+			ViewID:       bSched.ViewID,
+			NavEpoch:     bSched.NavEpoch,
+			Origin:       bSched.Origin,
+			ChannelToken: bSched.ChannelToken,
+			Action:       model.ActionReminderAdd,
+			Params:       staleParams,
+			UserDraft:    `reminder-v1:{"text":"旧提醒","unless_reply":""}`,
+		})
+		if _, err := st.SystemApps().HandleWebViewMessage(context.Background(), string(staleAddMsg)); err != nil {
+			t.Fatalf("stale reminder.add failed: %v", err)
+		}
+		if snap := st.Sidebar().Snapshot(); snap.ActivePanel == nil || snap.ActivePanel.LocalDraft != newerDraft {
+			t.Fatalf("newer in-flight LocalDraft must be preserved across reminder.add, got %+v", snap.ActivePanel)
+		}
+
+		// Also verify client JS snapshots submitted values, clears only matching inputs, and recomputes remaining draft.
 		schedDoc := RenderSystemAppHTML(SystemAppScheduleID, SystemAppProjection{}, false)
 		for _, want := range []string{
 			`var isReminderAdd = action === "reminder.add";`,
-			`invokeHost({ kind: "local_draft", user_draft: "", scroll_y: window.scrollY || 0 });`,
-			`var hostClearedDraft = Boolean(boot && boot.local_draft && nextBoot && !nextBoot.local_draft);`,
+			`var submittedDraftSnap = null;`,
+			`var remainingDraft = serializeReminderDraft(targetForm);`,
+			`invokeHost({ kind: "local_draft", user_draft: remainingDraft, scroll_y: window.scrollY || 0 });`,
+			`var hostClearedDraft = Boolean(pendingReminderDraft && boot && boot.local_draft === pendingReminderDraft && nextBoot && !nextBoot.local_draft);`,
 		} {
 			if !strings.Contains(schedDoc, want) {
 				t.Fatalf("Schedule HTML missing draft-clear JS hook %q", want)

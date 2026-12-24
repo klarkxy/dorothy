@@ -128,8 +128,33 @@ func RenderSystemAppHTML(appID string, proj SystemAppProjection, dark bool) stri
       syncTabListPanels(lists[i]);
     }
   }
+  var pendingReminderDraft = null;
+  function serializeReminderDraft(form) {
+    if (!form) return "";
+    var textEl = form.elements && form.elements.namedItem ? form.elements.namedItem("text") : null;
+    var replyEl = form.elements && form.elements.namedItem ? form.elements.namedItem("unless_reply") : null;
+    var text = textEl ? String(textEl.value || "") : "";
+    var reply = replyEl ? String(replyEl.value || "") : "";
+    return text || reply ? "reminder-v1:" + JSON.stringify({text: text, unless_reply: reply}) : "";
+  }
+  function revealTabPanelForElement(el) {
+    if (!el || typeof el.closest !== "function") return;
+    var panel = el.closest('[role="tabpanel"]');
+    if (!panel || !panel.id) return;
+    var tab = document.querySelector('[role="tab"][aria-controls="' + panel.id.replace(/"/g, '\\"') + '"]');
+    if (!tab) return;
+    var list = tab.closest('[role="tablist"]');
+    if (!list) return;
+    var tabs = list.querySelectorAll('[role="tab"]');
+    for (var i = 0; i < tabs.length; i++) {
+      var active = tabs[i] === tab;
+      tabs[i].setAttribute("aria-selected", active ? "true" : "false");
+      tabs[i].setAttribute("tabindex", active ? "0" : "-1");
+    }
+  }
   function restoreDraftAndScroll(b) {
     if (!b) return;
+    var hydratedEl = null;
     if (b.local_draft) {
       var reminder = document.querySelector('form[data-doro-form="reminder.add"]');
       var draftEl = document.querySelector("[data-doro-draft]");
@@ -137,11 +162,19 @@ func RenderSystemAppHTML(appID string, proj SystemAppProjection, dark bool) stri
         try {
           var pair = JSON.parse(b.local_draft.slice("reminder-v1:".length));
           if (typeof pair.text === "string" && typeof pair.unless_reply === "string") {
-            reminder.elements.namedItem("text").value = pair.text;
-            reminder.elements.namedItem("unless_reply").value = pair.unless_reply;
-          } else if (draftEl) draftEl.value = b.local_draft;
-        } catch (_) { if (draftEl) draftEl.value = b.local_draft; }
-      } else if (draftEl && "value" in draftEl) draftEl.value = b.local_draft;
+            var remText = reminder.elements.namedItem("text");
+            var remReply = reminder.elements.namedItem("unless_reply");
+            if (remText) { remText.value = pair.text; hydratedEl = remText; }
+            if (remReply) { remReply.value = pair.unless_reply; if (!hydratedEl) hydratedEl = remReply; }
+          } else if (draftEl) { draftEl.value = b.local_draft; hydratedEl = draftEl; }
+        } catch (_) { if (draftEl) { draftEl.value = b.local_draft; hydratedEl = draftEl; } }
+      } else if (draftEl && "value" in draftEl) {
+        draftEl.value = b.local_draft;
+        hydratedEl = draftEl;
+      }
+    }
+    if (hydratedEl) {
+      revealTabPanelForElement(hydratedEl);
     }
     if (typeof b.scroll_y === "number" && b.scroll_y > 0) {
       try { window.scrollTo(0, b.scroll_y); } catch (e) {}
@@ -157,7 +190,7 @@ func RenderSystemAppHTML(appID string, proj SystemAppProjection, dark bool) stri
     var root = document.getElementById("doro-app-root");
     if (!root) return false;
     var savedScrollY = window.scrollY || 0;
-    var hostClearedDraft = Boolean(boot && boot.local_draft && nextBoot && !nextBoot.local_draft);
+    var hostClearedDraft = Boolean(pendingReminderDraft && boot && boot.local_draft === pendingReminderDraft && nextBoot && !nextBoot.local_draft);
     var activeEl = document.activeElement;
     var activeIsDraft = Boolean(activeEl && activeEl.hasAttribute && activeEl.hasAttribute("data-doro-draft"));
     var activeName = activeEl && activeEl.getAttribute ? activeEl.getAttribute("name") : "";
@@ -419,20 +452,42 @@ func RenderSystemAppHTML(appID string, proj SystemAppProjection, dark bool) stri
     var draftVal = fd.get("_user_draft");
     if (draftVal) env.user_draft = String(draftVal);
     var isReminderAdd = action === "reminder.add";
+    var submittedDraftSnap = null;
+    var submittedDraftSerialized = "";
+    if (isReminderAdd) {
+      submittedDraftSnap = {};
+      var snapNodes = form.querySelectorAll("[data-doro-draft]");
+      for (var si = 0; si < snapNodes.length; si++) {
+        var sKey = snapNodes[si].getAttribute("name") || ("idx:" + si);
+        if ("value" in snapNodes[si]) submittedDraftSnap[sKey] = String(snapNodes[si].value || "");
+      }
+      submittedDraftSerialized = serializeReminderDraft(form);
+      if (submittedDraftSerialized && !env.user_draft) {
+        env.user_draft = submittedDraftSerialized;
+      }
+      pendingReminderDraft = submittedDraftSerialized || null;
+    }
     invokeHost(env).then(function(res) {
+      if (isReminderAdd && pendingReminderDraft === submittedDraftSerialized) {
+        pendingReminderDraft = null;
+      }
       if (res && res.ok === true && isReminderAdd) {
-        var clearDraftInputs = function(f) {
-          if (!f) return;
+        var targetForm = document.querySelector('form[data-doro-form="reminder.add"]') || form;
+        var clearMatchingDraftInputs = function(f) {
+          if (!f || !submittedDraftSnap) return;
           var nodes = f.querySelectorAll("[data-doro-draft]");
           for (var di = 0; di < nodes.length; di++) {
-            if ("value" in nodes[di]) nodes[di].value = "";
+            var dKey = nodes[di].getAttribute("name") || ("idx:" + di);
+            if ("value" in nodes[di] && Object.prototype.hasOwnProperty.call(submittedDraftSnap, dKey) && String(nodes[di].value || "") === submittedDraftSnap[dKey]) {
+              nodes[di].value = "";
+            }
           }
         };
-        clearDraftInputs(form);
-        var liveForm = document.querySelector('form[data-doro-form="reminder.add"]');
-        if (liveForm && liveForm !== form) clearDraftInputs(liveForm);
-        if (boot) boot.local_draft = "";
-        invokeHost({ kind: "local_draft", user_draft: "", scroll_y: window.scrollY || 0 });
+        clearMatchingDraftInputs(targetForm);
+        if (form !== targetForm) clearMatchingDraftInputs(form);
+        var remainingDraft = serializeReminderDraft(targetForm);
+        if (boot) boot.local_draft = remainingDraft;
+        invokeHost({ kind: "local_draft", user_draft: remainingDraft, scroll_y: window.scrollY || 0 });
       }
     });
   });
@@ -482,9 +537,7 @@ func RenderSystemAppHTML(appID string, proj SystemAppProjection, dark bool) stri
     if (!el || !el.hasAttribute || !el.hasAttribute("data-doro-draft")) return;
     var draft = String(el.value || "");
     if (el.form && el.form.getAttribute("data-doro-form") === "reminder.add") {
-      var text = el.form.elements.namedItem("text").value;
-      var reply = el.form.elements.namedItem("unless_reply").value;
-      draft = text || reply ? "reminder-v1:" + JSON.stringify({text: text, unless_reply: reply}) : "";
+      draft = serializeReminderDraft(el.form);
     }
     if (boot) boot.local_draft = draft;
     invokeHost({ kind: "local_draft", user_draft: draft, scroll_y: window.scrollY || 0 });
@@ -638,7 +691,7 @@ func renderSystemSettingsBody(b *strings.Builder, proj SystemAppProjection) {
 	b.WriteString(`<p class="subtle" style="margin:6px 0 0 0">提示：主线不自动路由，由主人手动指定；更换底座将趁热生成交接块并开启新主线段，不丢失历史。</p></section>`)
 
 	// Screen 07: Per-harness dual-toggle model policy matrix (accessible role="switch").
-	renderHarnessModelPolicySection(b, proj.Harnesses, ver, savedHarness, savedModel)
+	renderHarnessModelPolicySection(b, proj.Harnesses, ver, savedHarness, actualHarness, savedModel)
 	b.WriteString(`</div>`)
 
 	// Tab 2: Appearance, font, and interactive settings form -> ActionConfigSet.
@@ -692,7 +745,7 @@ func renderSystemSettingsBody(b *strings.Builder, proj SystemAppProjection) {
 		html.EscapeString(address),
 		html.EscapeString(savedHarness),
 		html.EscapeString(savedModel),
-		html.EscapeString(savedModelDisplay),
+		html.EscapeString(savedModel),
 		html.EscapeString(savedEffort),
 	)
 
@@ -931,6 +984,9 @@ func renderSystemScheduleBody(b *strings.Builder, proj SystemAppProjection) {
 			var schedHTML strings.Builder
 			if strings.TrimSpace(rem.CronExpr) != "" {
 				schedHTML.WriteString(html.EscapeString(rem.CronExpr))
+				if tz := strings.TrimSpace(rem.Timezone); tz != "" {
+					fmt.Fprintf(&schedHTML, ` <span class="badge-muted">%s</span>`, html.EscapeString(tz))
+				}
 				if fireAtLocal != "" {
 					isoUTC := rem.FireAt.UTC().Format(time.RFC3339)
 					fmt.Fprintf(&schedHTML, ` · 下次 <time datetime="%s" data-doro-local-time="%s">%s</time>`,

@@ -764,17 +764,12 @@ func formatFriendlyModelID(rawID string) string {
 	return name
 }
 
-func isUninstalledHarness(h model.HarnessSummaryView, savedHarness string) bool {
-	if strings.EqualFold(strings.TrimSpace(h.ID), strings.TrimSpace(savedHarness)) {
+func isUninstalledHarness(h model.HarnessSummaryView, savedHarness, actualHarness string) bool {
+	id := strings.TrimSpace(h.ID)
+	if id != "" && (strings.EqualFold(id, strings.TrimSpace(savedHarness)) || strings.EqualFold(id, strings.TrimSpace(actualHarness))) {
 		return false
 	}
-	if h.Availability == model.AvailabilityNotInstalled {
-		return true
-	}
-	if !h.Installed && (h.Availability == "" || h.Availability == model.AvailabilityUnknown) && len(h.Models) == 0 {
-		return true
-	}
-	return false
+	return !h.Installed
 }
 
 type indexedHarnessView struct {
@@ -894,7 +889,7 @@ func renderSingleHarnessGroup(b *strings.Builder, hi int, h model.HarnessSummary
 // with accessible white-dot dual switches ("允许使用" / "允许自主调用") bound to
 // ActionModelPolicySet and harness re-probe controls. Uninstalled CLIs are
 // collapsed by default inside a <details> section so active harnesses stay clear.
-func renderHarnessModelPolicySection(b *strings.Builder, harnesses []model.HarnessSummaryView, ver int64, savedHarness, savedModel string) {
+func renderHarnessModelPolicySection(b *strings.Builder, harnesses []model.HarnessSummaryView, ver int64, savedHarness, actualHarness, savedModel string) {
 	if len(harnesses) == 0 {
 		return
 	}
@@ -902,7 +897,7 @@ func renderHarnessModelPolicySection(b *strings.Builder, harnesses []model.Harne
 	var uninstalled []indexedHarnessView
 	for hi, h := range harnesses {
 		item := indexedHarnessView{idx: hi, h: h}
-		if isUninstalledHarness(h, savedHarness) {
+		if isUninstalledHarness(h, savedHarness, actualHarness) {
 			uninstalled = append(uninstalled, item)
 		} else {
 			active = append(active, item)
