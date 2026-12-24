@@ -654,6 +654,7 @@ func TestP216_V214_SettingsAndKanbanSharedSidebarPinSwitchNarrowReturnCloseReope
 	}
 
 	// 1. Open Settings and Kanban in the shared side container, pin both.
+	sb.RegisterBuiltinSampleApps()
 	settingsSnap, err := st.OpenSideApp(SampleAppSettingsID)
 	if err != nil {
 		t.Fatalf("OpenSideApp settings: %v", err)
@@ -2170,6 +2171,7 @@ func TestP216_ReviewRegressions(t *testing.T) {
 	}
 
 	// Fix #6: Open() on an already-open panel preserves SelectedTaskID() so FreezeSelectedTaskRef keeps working!
+	st.Sidebar().RegisterBuiltinSampleApps()
 	if _, err := kb.SelectCard(intTask.ID); err != nil {
 		t.Fatalf("SelectCard intTask: %v", err)
 	}

@@ -110,7 +110,7 @@ func (s *State) renderWorkbenchCatalogShelf(c *ui.Context, colors palette, sb Si
 							Border(1, colors.Line).
 							Shrink(0).
 							Children(func() {
-								ui.Text(c, "⌘K").FontSize(10.5).TextColor(colors.Text3).NoWrap()
+								ui.Text(c, catalogSearchShortcutLabel()).FontSize(10.5).TextColor(colors.Text3).NoWrap()
 							})
 					})
 					searchBox.Border(1, searchBorder)
@@ -460,8 +460,16 @@ func (s *State) renderCatalogPinnedGroup(c *ui.Context, colors palette, items []
 	})
 }
 
+func catalogCategoryRowHighlighted(entry WorkbenchCatalogEntry, openGroupExpanded bool) bool {
+	if !entry.IsActive {
+		return false
+	}
+	return !(entry.IsOpen && openGroupExpanded)
+}
+
 func (s *State) renderCatalogCategoryGroup(c *ui.Context, colors palette, groupKey, heading string, items []WorkbenchCatalogEntry, searching bool, openEntry func(string)) {
 	expanded := s.sidebar.IsCatalogGroupExpanded(groupKey)
+	openGroupExpanded := s.sidebar.IsCatalogGroupExpanded(catalogGroupOpen)
 	showAll := searching || groupKey == catalogGroupSystem || s.sidebar.isCatalogGroupShowAll(groupKey)
 
 	ui.Column(c.Key("catalog-group-" + groupKey)).FillWidth().Gap(3).Children(func() {
@@ -505,11 +513,16 @@ func (s *State) renderCatalogCategoryGroup(c *ui.Context, colors palette, groupK
 				Cursor(ui.CursorPointer).
 				Transition(uiColorTransition)
 			fg := colors.Text
-			if entry.IsActive {
+			if catalogCategoryRowHighlighted(entry, openGroupExpanded) {
 				row.Background(colors.AccentSoft)
 				fg = colors.OnAccentSoft
-			} else if row.Hovered() {
-				row.Background(colors.Surface2)
+			} else {
+				if entry.IsActive && entry.IsOpen {
+					fg = colors.Text2
+				}
+				if row.Hovered() {
+					row.Background(colors.Surface2)
+				}
 			}
 			row.Children(func() {
 				tok := trustDomainTokensForPalette(entry.TrustDomain, colors)

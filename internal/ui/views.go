@@ -881,7 +881,7 @@ func (s *State) renderComposer(c *ui.Context, colors palette, sb SidebarSnapshot
 					}
 				}
 				area := ui.TextAreaBase(c.Key("chat-composer"), &s.chatInput).
-					Label("给 Dorothy 的消息").
+					Label("给桃乐丝的消息").
 					Placeholder(placeholder).
 					FillWidth().
 					Padding(0, 6, 0, 2).

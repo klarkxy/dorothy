@@ -396,6 +396,7 @@ func TestGV03_1_BidirectionalSyncAndImmutableSnapshot(t *testing.T) {
 	}
 
 	// Switching sidebar to another App must immediately turn inline card status to Expanded=false.
+	st.Sidebar().RegisterBuiltinSampleApps()
 	if _, err := st.OpenSideApp(SampleAppSettingsID); err != nil {
 		t.Fatalf("OpenSideApp settings: %v", err)
 	}

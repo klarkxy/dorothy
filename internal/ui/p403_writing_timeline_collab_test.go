@@ -767,6 +767,7 @@ func TestP403_V403_InteractionMatrixSelectionCaretFocusZoomUndoClose(t *testing.
 	if _, err := session.Sidebar().SwitchApp(timeline.AppID(), proj, false); err != nil {
 		t.Fatalf("SwitchApp timeline: %v", err)
 	}
+	session.Sidebar().RegisterBuiltinSampleApps()
 	if _, err := session.Sidebar().OpenApp(SampleAppBoardID, proj, false); err != nil {
 		t.Fatalf("OpenBuiltinSample board: %v", err)
 	}

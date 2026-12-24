@@ -43,8 +43,10 @@ func formatModelOption(m model.ModelOption, agentName string) modelDisplayInfo {
 		if slugModel != "" {
 			title = slugModel
 		} else {
-			title = lastSlashSegment(decodedID)
+			title = lastModelSegment(decodedID)
 		}
+	} else if !strings.ContainsAny(title, " \t") && strings.ContainsAny(title, "~/") {
+		title = lastModelSegment(title)
 	}
 
 	// Detect thinking / reasoning variant either from structured ID or from
@@ -139,7 +141,7 @@ func unescapeModelSlug(raw string) string {
 // parseStructuredModelID parses common ACP model ID encodings:
 //   - "m:<provider>:<model>:v:<variant>"
 //   - "m:custom_provider:<channel>:<model>:v:<variant>"
-//   - "provider/group/model" or "provider/model"
+//   - "provider/group/model", "provider~group~model", or "provider/model"
 func parseStructuredModelID(decoded string) (provider, modelName, variant string) {
 	if strings.HasPrefix(decoded, "m:") {
 		rest := decoded[2:]
@@ -152,22 +154,25 @@ func parseStructuredModelID(decoded string) (provider, modelName, variant string
 			afterCustom := rest[len("custom_provider:"):]
 			if idx := strings.LastIndex(afterCustom, ":"); idx >= 0 {
 				provider = "custom_provider:" + strings.TrimSpace(afterCustom[:idx])
-				modelName = strings.TrimSpace(afterCustom[idx+1:])
+				modelName = lastModelSegment(strings.TrimSpace(afterCustom[idx+1:]))
 			} else {
 				provider = "custom_provider"
-				modelName = strings.TrimSpace(afterCustom)
+				modelName = lastModelSegment(strings.TrimSpace(afterCustom))
 			}
 			return provider, modelName, variant
 		}
 		if idx := strings.Index(rest, ":"); idx >= 0 {
 			provider = strings.TrimSpace(rest[:idx])
-			modelName = strings.TrimSpace(rest[idx+1:])
+			modelName = lastModelSegment(strings.TrimSpace(rest[idx+1:]))
 			return provider, modelName, variant
+		}
+		if idx := strings.LastIndexAny(rest, "~/"); idx >= 0 && idx+1 < len(rest) {
+			return strings.TrimSpace(rest[:idx]), strings.TrimSpace(rest[idx+1:]), variant
 		}
 		return "", strings.TrimSpace(rest), variant
 	}
 
-	if idx := strings.LastIndex(decoded, "/"); idx >= 0 && idx+1 < len(decoded) {
+	if idx := strings.LastIndexAny(decoded, "~/"); idx >= 0 && idx+1 < len(decoded) {
 		provider = strings.TrimSpace(decoded[:idx])
 		modelName = strings.TrimSpace(decoded[idx+1:])
 		return provider, modelName, ""
@@ -178,7 +183,7 @@ func parseStructuredModelID(decoded string) (provider, modelName, variant string
 func stripThinkingSuffix(name string) (string, bool) {
 	trimmed := strings.TrimSpace(name)
 	lower := strings.ToLower(trimmed)
-	for _, sep := range []string{" · thinking", " - thinking", " (thinking)", "·thinking", "/thinking"} {
+	for _, sep := range []string{" · thinking", " - thinking", " (thinking)", "·thinking", "/thinking", " · 思考", "·思考"} {
 		if strings.HasSuffix(lower, sep) {
 			return strings.TrimSpace(trimmed[:len(trimmed)-len(sep)]), true
 		}
@@ -201,8 +206,9 @@ func humanizeProviderLabel(raw string) string {
 	if strings.EqualFold(p, "custom_provider") {
 		return "自定义渠道"
 	}
-	// Collapse "remote-magpie/group" -> "remote-magpie" when the trailing segment is generic.
-	if parts := strings.Split(p, "/"); len(parts) > 1 {
+	// Collapse "remote-magpie/group" or "remote-magpie~group" -> "remote-magpie"
+	// when the trailing routing segment is generic.
+	if parts := strings.FieldsFunc(p, func(r rune) bool { return r == '/' || r == '~' }); len(parts) > 1 {
 		last := strings.ToLower(strings.TrimSpace(parts[len(parts)-1]))
 		if last == "group" || last == "models" || last == "default" {
 			p = strings.Join(parts[:len(parts)-1], "/")
@@ -228,9 +234,10 @@ func humanizeProviderLabel(raw string) string {
 	}
 }
 
-func lastSlashSegment(s string) string {
-	if idx := strings.LastIndex(s, "/"); idx >= 0 && idx+1 < len(s) {
-		return s[idx+1:]
+func lastModelSegment(s string) string {
+	trimmed := strings.TrimRight(strings.TrimSpace(s), "~/")
+	if idx := strings.LastIndexAny(trimmed, "~/"); idx >= 0 && idx+1 < len(trimmed) {
+		return strings.TrimSpace(trimmed[idx+1:])
 	}
-	return s
+	return trimmed
 }

@@ -321,8 +321,9 @@ type SidebarManager struct {
 }
 
 // NewSidebarManager creates a SidebarManager initialized with the built-in
-// P2-14 sample App catalog and an explicit fallback backend until a live window
-// or test adapter is attached.
+// System App catalog and an explicit fallback backend until a live window
+// or test adapter is attached. Sample/dev fixture apps are hidden by default
+// in production; opt in via RegisterBuiltinSampleApps or DOROTHY_ENABLE_SAMPLE_APPS=1.
 func NewSidebarManager(backend WebViewBackend) *SidebarManager {
 	if backend == nil {
 		backend = UnavailableWebViewBackend{}
@@ -339,11 +340,28 @@ func NewSidebarManager(backend WebViewBackend) *SidebarManager {
 		m.catalog[desc.AppID] = desc.clone()
 		m.catalogOrder = append(m.catalogOrder, desc.AppID)
 	}
-	for _, desc := range BuiltinSampleApps() {
-		m.catalog[desc.AppID] = desc.clone()
-		m.catalogOrder = append(m.catalogOrder, desc.AppID)
+	if sampleAppsEnabledByEnv() {
+		m.RegisterBuiltinSampleApps()
 	}
 	return m
+}
+
+func sampleAppsEnabledByEnv() bool {
+	v := strings.TrimSpace(os.Getenv("DOROTHY_ENABLE_SAMPLE_APPS"))
+	return v == "1" || strings.EqualFold(v, "true")
+}
+
+// RegisterBuiltinSampleApps explicitly opts in to the P2-14 sample/dev fixture
+// Apps (sample-settings, sample-board, sample-external) in the catalog.
+func (m *SidebarManager) RegisterBuiltinSampleApps() {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for _, desc := range BuiltinSampleApps() {
+		if _, exists := m.catalog[desc.AppID]; !exists {
+			m.catalogOrder = append(m.catalogOrder, desc.AppID)
+		}
+		m.catalog[desc.AppID] = desc.clone()
+	}
 }
 
 func (m *SidebarManager) nowLocked() time.Time {
@@ -2492,7 +2510,15 @@ func (m *SidebarManager) PlanWindowExpand(curW, curH int) (int, int, bool) {
 	m.expandedWindow = true
 	m.preExpandWidth = curW
 	m.preExpandHeight = curH
-	return curW + sidePaneDefaultWidth, curH, true
+	newW := curW + sidePaneDefaultWidth
+	if newW < WorkbenchExpandedWidth {
+		newW = WorkbenchExpandedWidth
+	}
+	newH := curH
+	if newH < WorkbenchExpandedHeight {
+		newH = WorkbenchExpandedHeight
+	}
+	return newW, newH, true
 }
 
 func (m *SidebarManager) PlanWindowRestore() (int, int, bool) {
@@ -3094,10 +3120,10 @@ func (s *State) renderSideSelectionBar(c *ui.Context, colors palette, sb Sidebar
 // fallback verification via mygo's pure-Go ui.Render).
 func RenderSideAppPNG(snap model.StateSnapshot, appID string, backend WebViewBackend, width, height int, outPath string) error {
 	if width <= 0 {
-		width = defaultWidth + sidePaneDefaultWidth
+		width = WorkbenchExpandedWidth
 	}
 	if height <= 0 {
-		height = defaultHeight
+		height = WorkbenchExpandedHeight
 	}
 	if outPath == "" {
 		return errors.New("outPath is required")
