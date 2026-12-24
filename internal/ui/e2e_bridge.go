@@ -56,10 +56,21 @@ func startE2EBridge(app *mygo.Application, win *mygo.Window, st *State, quitting
 		return func() {}
 	}
 
-	var closeOnce sync.Once
+	var (
+		closeOnce sync.Once
+		stopped   atomic.Bool
+		connMu    sync.Mutex
+		conns     = make(map[net.Conn]struct{})
+	)
 	stop := func() {
 		closeOnce.Do(func() {
+			stopped.Store(true)
 			_ = ln.Close()
+			connMu.Lock()
+			for c := range conns {
+				_ = c.Close()
+			}
+			connMu.Unlock()
 			_ = os.Remove(sockPath)
 		})
 	}
@@ -70,14 +81,33 @@ func startE2EBridge(app *mygo.Application, win *mygo.Window, st *State, quitting
 			if err != nil {
 				return
 			}
-			go handleE2EBridgeConn(conn, app, win, st, quitting, trayActive)
+			if stopped.Load() {
+				_ = conn.Close()
+				return
+			}
+			connMu.Lock()
+			if stopped.Load() {
+				connMu.Unlock()
+				_ = conn.Close()
+				return
+			}
+			conns[conn] = struct{}{}
+			connMu.Unlock()
+			go func(c net.Conn) {
+				defer func() {
+					connMu.Lock()
+					delete(conns, c)
+					connMu.Unlock()
+				}()
+				handleE2EBridgeConn(c, app, win, st, quitting, trayActive, &stopped)
+			}(conn)
 		}
 	}()
 
 	return stop
 }
 
-func handleE2EBridgeConn(conn net.Conn, app *mygo.Application, win *mygo.Window, st *State, quitting, trayActive *atomic.Bool) {
+func handleE2EBridgeConn(conn net.Conn, app *mygo.Application, win *mygo.Window, st *State, quitting, trayActive, stopped *atomic.Bool) {
 	defer conn.Close()
 	sc := bufio.NewScanner(conn)
 	sc.Buffer(make([]byte, 0, 64<<10), 8<<20)
@@ -85,6 +115,10 @@ func handleE2EBridgeConn(conn net.Conn, app *mygo.Application, win *mygo.Window,
 	enc.SetEscapeHTML(false)
 
 	for sc.Scan() {
+		if stopped.Load() || (quitting != nil && quitting.Load()) {
+			_ = enc.Encode(e2eBridgeResponse{Error: "e2e bridge shutting down"})
+			return
+		}
 		line := bytes.TrimSpace(sc.Bytes())
 		if len(line) == 0 {
 			continue
@@ -94,7 +128,17 @@ func handleE2EBridgeConn(conn net.Conn, app *mygo.Application, win *mygo.Window,
 			_ = enc.Encode(e2eBridgeResponse{Error: fmt.Sprintf("invalid json: %v", err)})
 			continue
 		}
-		res, err := dispatchE2EBridge(req, app, win, st, quitting, trayActive)
+		if req.Method == "quit" {
+			if quitting != nil {
+				quitting.Store(true)
+			}
+			_ = enc.Encode(e2eBridgeResponse{ID: req.ID, Result: map[string]any{"ok": true}})
+			go mygo.RunOnMain(func() {
+				app.Quit()
+			})
+			return
+		}
+		res, err := dispatchE2EBridge(req, app, win, st, quitting, trayActive, stopped)
 		resp := e2eBridgeResponse{ID: req.ID, Result: res}
 		if err != nil {
 			resp.Error = err.Error()
@@ -105,7 +149,10 @@ func handleE2EBridgeConn(conn net.Conn, app *mygo.Application, win *mygo.Window,
 	}
 }
 
-func dispatchE2EBridge(req e2eBridgeRequest, app *mygo.Application, win *mygo.Window, st *State, quitting, trayActive *atomic.Bool) (any, error) {
+func dispatchE2EBridge(req e2eBridgeRequest, app *mygo.Application, win *mygo.Window, st *State, quitting, trayActive, stopped *atomic.Bool) (any, error) {
+	if stopped.Load() || (quitting != nil && quitting.Load()) {
+		return nil, errors.New("e2e bridge shutting down")
+	}
 	switch req.Method {
 	case "state":
 		var bounds mygo.Rectangle
@@ -237,13 +284,15 @@ func dispatchE2EBridge(req e2eBridgeRequest, app *mygo.Application, win *mygo.Wi
 		if req.Width <= 0 || req.Height <= 0 {
 			return nil, errors.New("width and height must be positive")
 		}
+		var actualW, actualH int
 		mygo.RunOnMain(func() {
 			if !win.IsDestroyed() {
 				win.SetSize(req.Width, req.Height)
 				win.Invalidate()
+				actualW, actualH = win.Size()
 			}
 		})
-		return map[string]any{"width": req.Width, "height": req.Height}, nil
+		return map[string]any{"width": actualW, "height": actualH}, nil
 
 	case "close_window":
 		mygo.RunOnMain(func() {
