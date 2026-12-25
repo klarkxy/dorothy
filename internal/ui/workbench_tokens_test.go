@@ -463,32 +463,136 @@ func htmlHasAncestor(n *html.Node, match func(*html.Node) bool) bool {
 	return false
 }
 
-func assertCSSRuleContains(t *testing.T, cssLower, selector string, wantProps ...string) {
-	t.Helper()
-	re := regexp.MustCompile(`(?:^|[};,\s])` + regexp.QuoteMeta(selector) + `\s*\{([^}]*)\}`)
-	matches := re.FindAllStringSubmatch(cssLower, -1)
+var (
+	cssCommentRe          = regexp.MustCompile(`/\*[\s\S]*?\*/`)
+	cssColonSpaceRe       = regexp.MustCompile(`\s*:\s*`)
+	cssCommaSpaceRe       = regexp.MustCompile(`\s*,\s*`)
+	cssOpenParenSpaceRe   = regexp.MustCompile(`\(\s+`)
+	cssCloseParenSpaceRe  = regexp.MustCompile(`\s+\)`)
+	cssImportantSpaceRe   = regexp.MustCompile(`\s*!\s*important\b`)
+	cssLeadingZeroFloatRe = regexp.MustCompile(`(^|[^0-9])0\.([0-9]+)`)
+)
+
+func normalizeCSSDeclaration(decl string) string {
+	s := strings.Join(strings.Fields(strings.TrimSpace(decl)), " ")
+	s = cssColonSpaceRe.ReplaceAllString(s, ":")
+	s = cssCommaSpaceRe.ReplaceAllString(s, ",")
+	s = cssOpenParenSpaceRe.ReplaceAllString(s, "(")
+	s = cssCloseParenSpaceRe.ReplaceAllString(s, ")")
+	s = cssImportantSpaceRe.ReplaceAllString(s, "!important")
+	s = cssLeadingZeroFloatRe.ReplaceAllString(s, "${1}.${2}")
+	return s
+}
+
+func extractCSSRuleDeclarations(cssLower, selector string) [][]string {
+	cleaned := cssCommentRe.ReplaceAllString(cssLower, "")
+	// Require a CSS block/list boundary (^, }, ;, ,, or {) before the selector so
+	// descendant selectors like ".scope .wb-pulse-limited" do not match, while
+	// minified rules immediately following "@media(...){" still match.
+	re := regexp.MustCompile(`(?:^|[};,{])\s*` + regexp.QuoteMeta(selector) + `\s*(?:,[^{]*)?\{([^}]*)\}`)
+	matches := re.FindAllStringSubmatch(cleaned, -1)
 	if len(matches) == 0 {
-		t.Errorf("workbench.css missing selector rule %q", selector)
-		return
+		return nil
 	}
-	var seen []string
+	blocks := make([][]string, 0, len(matches))
 	for _, m := range matches {
-		block := strings.Join(strings.Fields(m[1]), " ")
-		// Normalize optional whitespace after ':' so both minified and expanded CSS match.
-		block = strings.ReplaceAll(block, ": ", ":")
-		seen = append(seen, block)
+		parts := strings.Split(m[1], ";")
+		decls := make([]string, 0, len(parts))
+		for _, p := range parts {
+			norm := normalizeCSSDeclaration(p)
+			if norm != "" {
+				decls = append(decls, norm)
+			}
+		}
+		blocks = append(blocks, decls)
+	}
+	return blocks
+}
+
+func cssRuleMatchesDeclarations(cssLower, selector string, exact bool, wantProps ...string) (bool, [][]string) {
+	blocks := extractCSSRuleDeclarations(cssLower, selector)
+	if len(blocks) == 0 {
+		return false, nil
+	}
+	normWants := make([]string, len(wantProps))
+	for i, prop := range wantProps {
+		normWants[i] = normalizeCSSDeclaration(prop)
+	}
+	for _, decls := range blocks {
 		allMatch := true
-		for _, prop := range wantProps {
-			if !strings.Contains(block, prop) {
+		for _, want := range normWants {
+			found := false
+			for _, decl := range decls {
+				if exact {
+					if decl == want {
+						found = true
+						break
+					}
+				} else if strings.HasPrefix(decl, want) {
+					found = true
+					break
+				}
+			}
+			if !found {
 				allMatch = false
 				break
 			}
 		}
 		if allMatch {
-			return
+			return true, blocks
 		}
 	}
-	t.Errorf("workbench.css selector %q has no rule block containing %v (seen=%q)", selector, wantProps, seen)
+	return false, blocks
+}
+
+func assertCSSRuleContains(t *testing.T, cssLower, selector string, wantProps ...string) {
+	t.Helper()
+	ok, seen := cssRuleMatchesDeclarations(cssLower, selector, false, wantProps...)
+	if len(seen) == 0 {
+		t.Errorf("workbench.css missing selector rule %q", selector)
+		return
+	}
+	if !ok {
+		t.Errorf("workbench.css selector %q has no rule block with declarations matching prefix %v (seen=%q)", selector, wantProps, seen)
+	}
+}
+
+func assertCSSRuleHasDeclarations(t *testing.T, cssLower, selector string, wantDecls ...string) {
+	t.Helper()
+	ok, seen := cssRuleMatchesDeclarations(cssLower, selector, true, wantDecls...)
+	if len(seen) == 0 {
+		t.Errorf("workbench.css missing selector rule %q", selector)
+		return
+	}
+	if !ok {
+		t.Errorf("workbench.css selector %q has no rule block with exact declarations %v (seen=%q)", selector, wantDecls, seen)
+	}
+}
+
+func TestCSSRuleAssertionHelpers(t *testing.T) {
+	// Rejects descendant selectors while matching rules immediately after '@media(...){'.
+	if ok, _ := cssRuleMatchesDeclarations(`.scope .wb-pulse-limited{animation:wb-pulse 2s cubic-bezier(.4,0,.6,1) 2}`, ".wb-pulse-limited", true, "animation:wb-pulse 2s cubic-bezier(.4,0,.6,1) 2"); ok {
+		t.Fatalf("descendant selector .scope .wb-pulse-limited should not match")
+	}
+	if ok, _ := cssRuleMatchesDeclarations(`@media (prefers-reduced-motion:reduce){.wb-pulse-limited{animation:none!important}}`, ".wb-pulse-limited", true, "animation: none !important"); !ok {
+		t.Fatalf("minified rule immediately after @media(...){ should match")
+	}
+	// Normalizes comma whitespace and leading zeros (0.4 vs .4) without corrupting 10.4.
+	if ok, _ := cssRuleMatchesDeclarations(`.wb-pulse-limited { animation: wb-pulse 2s cubic-bezier(0.4, 0, 0.6, 1) 2; }`, ".wb-pulse-limited", true, "animation:wb-pulse 2s cubic-bezier(.4,0,.6,1) 2"); !ok {
+		t.Fatalf("expanded cubic-bezier(0.4, 0, 0.6, 1) should match normalized expectation")
+	}
+	if got := normalizeCSSDeclaration("width: 10.4px"); got != "width:10.4px" {
+		t.Fatalf("expected 10.4px to remain intact, got %q", got)
+	}
+	// Enforces end-of-declaration boundary so iteration count 20/200 does not satisfy 2.
+	for _, bad := range []string{
+		`.wb-pulse-limited{animation:wb-pulse 2s cubic-bezier(.4,0,.6,1) 20}`,
+		`.wb-pulse-limited{animation:wb-pulse 2s cubic-bezier(.4,0,.6,1) 200;}`,
+	} {
+		if ok, _ := cssRuleMatchesDeclarations(bad, ".wb-pulse-limited", true, "animation:wb-pulse 2s cubic-bezier(.4,0,.6,1) 2"); ok {
+			t.Fatalf("rule %q should not satisfy exact iteration count 2", bad)
+		}
+	}
 }
 
 func hasClass(n *html.Node, want string) bool {
@@ -542,8 +646,9 @@ func TestDesktopWorkbenchReferenceScreensStaticA11y(t *testing.T) {
 		t.Fatalf("read workbench.css: %v", err)
 	}
 	cssLower := strings.ToLower(string(cssBytes))
-	assertCSSRuleContains(t, cssLower, ".wb-target-min", "min-width:24px", "min-height:24px")
-	assertCSSRuleContains(t, cssLower, ".wb-pulse-limited", "animation:wb-pulse 2s cubic-bezier(.4,0,.6,1) 2")
+	assertCSSRuleHasDeclarations(t, cssLower, ".wb-target-min", "min-width:24px", "min-height:24px")
+	assertCSSRuleHasDeclarations(t, cssLower, ".wb-pulse-limited", "animation:wb-pulse 2s cubic-bezier(0.4, 0, 0.6, 1) 2")
+	assertCSSRuleHasDeclarations(t, cssLower, ".wb-pulse-limited", "animation:none!important")
 	assertCSSRuleContains(t, cssLower, ".bg-light-switch-off", "background-color:rgb(143 125 135")
 	assertCSSRuleContains(t, cssLower, ".bg-dark-switch-off", "background-color:rgb(130 115 133")
 	assertCSSRuleContains(t, cssLower, ".bg-dark-primary", "background-color:rgb(229 138 170")
