@@ -1,7 +1,6 @@
 package storage
 
 import (
-	"bufio"
 	"bytes"
 	"encoding/json"
 	"errors"
@@ -39,11 +38,15 @@ var (
 	summaryCommentPrefix = []byte("<!-- summary:")
 	metaCommentPrefix    = []byte("<!-- meta:")
 	commentSuffix        = []byte(" -->")
-	triggerIDKeyBytes    = []byte(`"trigger_id"`)
 )
 
 type triggerMetaOnly struct {
 	TriggerID string `json:"trigger_id"`
+}
+
+type triggerIndexEntry struct {
+	date  string
+	msgID string
 }
 
 type historyMeta struct {
@@ -71,11 +74,16 @@ func (m historyMeta) isEmpty() bool {
 
 // HistoryLog manages daily append-only Markdown conversation files under historyDir
 // as well as D162 per-segment Markdown archives under historyDir/segments/.
+//
+// HistoryLog assumes single-writer ownership of historyDir (enforced in production
+// by storage.Open's bbolt file lock). Concurrent writes from other HistoryLog
+// instances or external processes are not observed by cached in-memory state
+// (seqByDate and the lazily hydrated triggerIndex).
 type HistoryLog struct {
 	dir                string
 	mu                 sync.RWMutex
 	seqByDate          map[string]int
-	triggerIndex       map[string]string
+	triggerIndex       map[string]triggerIndexEntry
 	triggerIndexLoaded bool
 	nowFunc            func() time.Time
 	segDocs            *SegmentDocStore
@@ -248,7 +256,7 @@ func (h *HistoryLog) AppendMessage(msg model.HistoryMessage) (model.HistoryMessa
 
 	h.seqByDate[dateStr] = nextSeq
 	if h.triggerIndexLoaded && meta.TriggerID != "" {
-		h.triggerIndex[meta.TriggerID] = msgID
+		setTriggerIndexEntry(h.triggerIndex, meta.TriggerID, dateStr, msgID)
 	}
 
 	return model.HistoryMessage{
@@ -273,6 +281,11 @@ func (h *HistoryLog) AppendMessage(msg model.HistoryMessage) (model.HistoryMessa
 // FindByTriggerID searches daily history files newest-first for a message
 // tagged with triggerID so crash recovery never duplicates an already-written
 // reminder record (P2-05, V2-35).
+//
+// Once hydrated, FindByTriggerID serves misses from the in-memory triggerIndex
+// under the HistoryLog single-writer contract. If cold-start hydration fails
+// (for example because an older daily file is unreadable), FindByTriggerID
+// falls back to a newest-first scan so readable newer files still resolve.
 func (h *HistoryLog) FindByTriggerID(triggerID string) (model.HistoryMessage, bool, error) {
 	want := strings.TrimSpace(triggerID)
 	if want == "" {
@@ -283,27 +296,25 @@ func (h *HistoryLog) FindByTriggerID(triggerID string) (model.HistoryMessage, bo
 	if !h.triggerIndexLoaded {
 		h.mu.RUnlock()
 		if err := h.ensureTriggerIndexLoaded(); err != nil {
-			return model.HistoryMessage{}, false, err
+			h.mu.RLock()
+			defer h.mu.RUnlock()
+			return h.findByTriggerIDScanLocked(want)
 		}
 		h.mu.RLock()
 	}
 	defer h.mu.RUnlock()
 
-	msgID, ok := h.triggerIndex[want]
-	if !ok {
-		return model.HistoryMessage{}, false, nil
-	}
-	dateStr, _, ok := parseMsgID(msgID)
+	entry, ok := h.triggerIndex[want]
 	if !ok {
 		return model.HistoryMessage{}, false, nil
 	}
 
-	msgs, err := h.readDayFile(filepath.Join(h.dir, dateStr+".md"))
+	msgs, err := h.readDayFile(filepath.Join(h.dir, entry.date+".md"))
 	if err != nil {
 		return model.HistoryMessage{}, false, err
 	}
 	for i := len(msgs) - 1; i >= 0; i-- {
-		if msgs[i].ID == msgID && strings.TrimSpace(msgs[i].TriggerID) == want {
+		if msgs[i].ID == entry.msgID && strings.TrimSpace(msgs[i].TriggerID) == want {
 			return msgs[i], true, nil
 		}
 	}
@@ -313,6 +324,31 @@ func (h *HistoryLog) FindByTriggerID(triggerID string) (model.HistoryMessage, bo
 		}
 	}
 	return model.HistoryMessage{}, false, nil
+}
+
+func (h *HistoryLog) findByTriggerIDScanLocked(want string) (model.HistoryMessage, bool, error) {
+	files, err := h.listDayFiles(false) // newest first
+	if err != nil {
+		return model.HistoryMessage{}, false, err
+	}
+	for _, df := range files {
+		msgs, err := h.readDayFile(df.path)
+		if err != nil {
+			return model.HistoryMessage{}, false, err
+		}
+		for i := len(msgs) - 1; i >= 0; i-- {
+			if strings.TrimSpace(msgs[i].TriggerID) == want {
+				return msgs[i], true, nil
+			}
+		}
+	}
+	return model.HistoryMessage{}, false, nil
+}
+
+func setTriggerIndexEntry(idx map[string]triggerIndexEntry, triggerID, dateStr, msgID string) {
+	if prev, exists := idx[triggerID]; !exists || dateStr >= prev.date {
+		idx[triggerID] = triggerIndexEntry{date: dateStr, msgID: msgID}
+	}
 }
 
 func (h *HistoryLog) ensureTriggerIndexLoaded() error {
@@ -330,21 +366,21 @@ func (h *HistoryLog) ensureTriggerIndexLoaded() error {
 	return nil
 }
 
-func (h *HistoryLog) buildTriggerIndexLocked() (map[string]string, error) {
-	files, err := h.listDayFiles(true) // oldest first so newer messages overwrite older duplicates
+func (h *HistoryLog) buildTriggerIndexLocked() (map[string]triggerIndexEntry, error) {
+	files, err := h.listDayFiles(false) // newest first; setTriggerIndexEntry preserves newest file date and latest within-file entry
 	if err != nil {
 		return nil, err
 	}
-	idx := make(map[string]string)
+	idx := make(map[string]triggerIndexEntry)
 	for _, df := range files {
-		if err := scanDayFileTriggers(df.path, idx); err != nil {
+		if err := scanDayFileTriggers(df.date, df.path, idx); err != nil {
 			return nil, err
 		}
 	}
 	return idx, nil
 }
 
-func scanDayFileTriggers(path string, idx map[string]string) error {
+func scanDayFileTriggers(dateStr, path string, idx map[string]triggerIndexEntry) error {
 	f, err := os.Open(path)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
@@ -354,81 +390,192 @@ func scanDayFileTriggers(path string, idx map[string]string) error {
 	}
 	defer f.Close()
 
-	r := bufio.NewReaderSize(f, 32*1024)
 	var currentMsgID string
 	inHeaderMeta := false
-	seenSegment, seenSummary, seenMeta := false, false, false
+	hasSegment, hasSummary, hasMeta := false, false, false
+
+	processLine := func(line []byte) {
+		if bytes.HasPrefix(line, msgHeaderPrefix) {
+			if m := msgHeaderRegex.FindSubmatch(line); m != nil {
+				currentMsgID = string(m[1])
+				inHeaderMeta = true
+				hasSegment, hasSummary, hasMeta = false, false, false
+				return
+			}
+		}
+		if !inHeaderMeta {
+			return
+		}
+		switch {
+		case !hasSegment && len(line) >= len(segmentCommentPrefix)+len(commentSuffix) &&
+			bytes.HasPrefix(line, segmentCommentPrefix) && bytes.HasSuffix(line, commentSuffix):
+			if len(line) > len(segmentCommentPrefix)+len(commentSuffix) {
+				hasSegment = true
+			}
+		case !hasSummary && len(line) >= len(summaryCommentPrefix)+len(commentSuffix) &&
+			bytes.HasPrefix(line, summaryCommentPrefix) && bytes.HasSuffix(line, commentSuffix):
+			if len(line) > len(summaryCommentPrefix)+len(commentSuffix) {
+				hasSummary = true
+			}
+		case !hasMeta && len(line) >= len(metaCommentPrefix)+len(commentSuffix) &&
+			bytes.HasPrefix(line, metaCommentPrefix) && bytes.HasSuffix(line, commentSuffix):
+			hasMeta = true
+			rawJSON := line[len(metaCommentPrefix) : len(line)-len(commentSuffix)]
+			var parsed triggerMetaOnly
+			if err := json.Unmarshal(rawJSON, &parsed); err == nil {
+				if tid := strings.TrimSpace(parsed.TriggerID); tid != "" {
+					setTriggerIndexEntry(idx, tid, dateStr, currentMsgID)
+				}
+			}
+		default:
+			inHeaderMeta = false
+		}
+	}
+
+	buf := make([]byte, 32*1024)
+	start, end := 0, 0
+	eof := false
+	skipNextLF := false
+
+	refill := func() error {
+		if start > 0 {
+			copy(buf, buf[start:end])
+			end -= start
+			start = 0
+		}
+		if end == len(buf) || eof {
+			return nil
+		}
+		for end < len(buf) {
+			n, rerr := f.Read(buf[end:])
+			end += n
+			if rerr != nil {
+				if errors.Is(rerr, io.EOF) {
+					eof = true
+					return nil
+				}
+				return fmt.Errorf("storage: read history file %q: %w", path, rerr)
+			}
+			if n > 0 {
+				return nil
+			}
+		}
+		return nil
+	}
+
+	findLineEnd := func(b []byte) int {
+		nl := bytes.IndexByte(b, '\n')
+		cr := bytes.IndexByte(b, '\r')
+		if nl < 0 {
+			return cr
+		}
+		if cr < 0 || nl < cr {
+			return nl
+		}
+		return cr
+	}
 
 	for {
-		var line []byte
-		chunk, readErr := r.ReadSlice('\n')
-		if errors.Is(readErr, bufio.ErrBufferFull) {
-			if !inHeaderMeta {
-				for errors.Is(readErr, bufio.ErrBufferFull) {
-					_, readErr = r.ReadSlice('\n')
+		if skipNextLF {
+			if start == end {
+				if err := refill(); err != nil {
+					return err
 				}
-				if readErr != nil && !errors.Is(readErr, io.EOF) {
-					return fmt.Errorf("storage: read history file %q: %w", path, readErr)
-				}
-				if errors.Is(readErr, io.EOF) {
-					break
-				}
-				continue
 			}
-			full := make([]byte, len(chunk))
-			copy(full, chunk)
-			for errors.Is(readErr, bufio.ErrBufferFull) {
-				chunk, readErr = r.ReadSlice('\n')
-				full = append(full, chunk...)
+			if start < end && buf[start] == '\n' {
+				start++
 			}
-			if readErr != nil && !errors.Is(readErr, io.EOF) {
-				return fmt.Errorf("storage: read history file %q: %w", path, readErr)
-			}
-			line = full
-		} else if readErr != nil && !errors.Is(readErr, io.EOF) {
-			return fmt.Errorf("storage: read history file %q: %w", path, readErr)
-		} else {
-			line = chunk
+			skipNextLF = false
 		}
 
-		if len(line) > 0 {
-			trimmed := bytes.TrimRight(line, "\r\n")
-			if bytes.HasPrefix(trimmed, msgHeaderPrefix) {
-				if m := msgHeaderRegex.FindSubmatch(trimmed); m != nil {
-					currentMsgID = string(m[1])
-					inHeaderMeta = true
-					seenSegment, seenSummary, seenMeta = false, false, false
-					if errors.Is(readErr, io.EOF) {
-						break
+		if start == end {
+			if eof {
+				break
+			}
+			if err := refill(); err != nil {
+				return err
+			}
+			if start == end {
+				break
+			}
+		}
+
+		if idxEnd := findLineEnd(buf[start:end]); idxEnd >= 0 {
+			line := buf[start : start+idxEnd]
+			sep := buf[start+idxEnd]
+			start += idxEnd + 1
+			if sep == '\r' {
+				if start < end {
+					if buf[start] == '\n' {
+						start++
 					}
-					continue
+				} else {
+					skipNextLF = true
 				}
 			}
-			if inHeaderMeta {
-				switch {
-				case !seenSegment && bytes.HasPrefix(trimmed, segmentCommentPrefix) && bytes.HasSuffix(trimmed, commentSuffix):
-					seenSegment = true
-				case !seenSummary && bytes.HasPrefix(trimmed, summaryCommentPrefix) && bytes.HasSuffix(trimmed, commentSuffix):
-					seenSummary = true
-				case !seenMeta && bytes.HasPrefix(trimmed, metaCommentPrefix) && bytes.HasSuffix(trimmed, commentSuffix):
-					seenMeta = true
-					if bytes.Contains(trimmed, triggerIDKeyBytes) {
-						rawJSON := trimmed[len(metaCommentPrefix) : len(trimmed)-len(commentSuffix)]
-						var parsed triggerMetaOnly
-						if err := json.Unmarshal(rawJSON, &parsed); err == nil {
-							if tid := strings.TrimSpace(parsed.TriggerID); tid != "" {
-								idx[tid] = currentMsgID
-							}
-						}
-					}
-				default:
+			processLine(line)
+			continue
+		}
+
+		if !eof && (start > 0 || end < len(buf)) {
+			if err := refill(); err != nil {
+				return err
+			}
+			continue
+		}
+		if eof {
+			processLine(buf[start:end])
+			break
+		}
+
+		// Single line exceeds len(buf) (32 KiB). Assemble full line only when
+		// it can be a message header or header metadata comment.
+		needFull := inHeaderMeta || bytes.HasPrefix(buf[start:end], msgHeaderPrefix)
+		var full []byte
+		if needFull {
+			full = make([]byte, end-start)
+			copy(full, buf[start:end])
+		}
+		start, end = 0, 0
+
+		for {
+			if err := refill(); err != nil {
+				return err
+			}
+			if start == end {
+				if needFull {
+					processLine(full)
+				} else {
 					inHeaderMeta = false
 				}
+				return nil
 			}
-		}
-
-		if errors.Is(readErr, io.EOF) {
-			break
+			if idxEnd := findLineEnd(buf[start:end]); idxEnd >= 0 {
+				if needFull {
+					full = append(full, buf[start:start+idxEnd]...)
+				}
+				sep := buf[start+idxEnd]
+				start += idxEnd + 1
+				if sep == '\r' {
+					if start < end {
+						if buf[start] == '\n' {
+							start++
+						}
+					} else {
+						skipNextLF = true
+					}
+				}
+				if needFull {
+					processLine(full)
+				} else {
+					inHeaderMeta = false
+				}
+				break
+			}
+			if needFull {
+				full = append(full, buf[start:end]...)
+			}
+			start, end = 0, 0
 		}
 	}
 	return nil

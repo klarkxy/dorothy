@@ -417,6 +417,245 @@ func TestHistoryLogTriggerIndexConcurrentAppendAndFind(t *testing.T) {
 	}
 }
 
+func TestHistoryLogTriggerIndexUnreadableOldFileDoesNotBlockNewerLookup(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root bypasses 0000 file permissions")
+	}
+
+	dir := t.TempDir()
+	cur := time.Date(2026, 12, 15, 9, 0, 0, 0, time.UTC)
+	h, err := NewHistoryLogWithNow(dir, func() time.Time { return cur })
+	if err != nil {
+		t.Fatalf("NewHistoryLogWithNow: %v", err)
+	}
+
+	if _, err := h.AppendMessage(model.HistoryMessage{
+		Speaker:   model.SpeakerSystem,
+		Text:      "old day message",
+		TriggerID: "trig-old",
+	}); err != nil {
+		t.Fatalf("AppendMessage old: %v", err)
+	}
+
+	cur = time.Date(2026, 12, 20, 9, 0, 0, 0, time.UTC)
+	newMsg, err := h.AppendMessage(model.HistoryMessage{
+		Speaker:   model.SpeakerSystem,
+		Text:      "new day reminder",
+		TriggerID: "trig-new",
+	})
+	if err != nil {
+		t.Fatalf("AppendMessage new: %v", err)
+	}
+
+	oldPath := filepath.Join(dir, "2026-12-15.md")
+	if err := os.Chmod(oldPath, 0o000); err != nil {
+		t.Fatalf("Chmod 0000: %v", err)
+	}
+	t.Cleanup(func() {
+		_ = os.Chmod(oldPath, 0o644)
+	})
+
+	reopened, err := NewHistoryLogWithNow(dir, func() time.Time { return cur })
+	if err != nil {
+		t.Fatalf("reopen: %v", err)
+	}
+
+	// Querying a trigger in the newer readable file must succeed via newest-first fallback.
+	gotNew, found, err := reopened.FindByTriggerID("trig-new")
+	if err != nil || !found || gotNew.ID != newMsg.ID {
+		t.Fatalf("FindByTriggerID(trig-new) = (%+v, %v, %v), want %s", gotNew, found, err, newMsg.ID)
+	}
+	if reopened.triggerIndexLoaded {
+		t.Fatal("expected triggerIndexLoaded=false while old file is unreadable")
+	}
+
+	// Querying a trigger that requires reading past the unreadable file must still return an error.
+	if _, _, err := reopened.FindByTriggerID("trig-missing"); err == nil {
+		t.Fatal("expected error when lookup reaches unreadable old file")
+	}
+
+	// Restoring permissions allows subsequent lookups to hydrate cleanly.
+	if err := os.Chmod(oldPath, 0o644); err != nil {
+		t.Fatalf("Chmod 0644: %v", err)
+	}
+	gotOld, found, err := reopened.FindByTriggerID("trig-old")
+	if err != nil || !found || gotOld.Text != "old day message" {
+		t.Fatalf("FindByTriggerID(trig-old) after chmod restore = (%+v, %v, %v)", gotOld, found, err)
+	}
+	if !reopened.triggerIndexLoaded {
+		t.Fatal("expected triggerIndexLoaded=true after old file becomes readable")
+	}
+}
+
+func TestHistoryLogTriggerIndexClockRollbackWarmAppend(t *testing.T) {
+	dir := t.TempDir()
+	cur := time.Date(2026, 12, 19, 10, 0, 0, 0, time.UTC)
+
+	h, err := NewHistoryLogWithNow(dir, func() time.Time { return cur })
+	if err != nil {
+		t.Fatalf("NewHistoryLogWithNow: %v", err)
+	}
+
+	newerMsg, err := h.AppendMessage(model.HistoryMessage{
+		Speaker:   model.SpeakerSystem,
+		Text:      "day 19 entry",
+		TriggerID: "dup-rollback",
+	})
+	if err != nil {
+		t.Fatalf("AppendMessage day 19: %v", err)
+	}
+
+	// Warm the index.
+	if _, found, err := h.FindByTriggerID("warmup"); err != nil || found {
+		t.Fatalf("warmup FindByTriggerID: found=%v err=%v", found, err)
+	}
+
+	// Roll back the clock to an earlier date and append the same trigger ID.
+	h.SetNowFunc(func() time.Time {
+		return time.Date(2026, 12, 18, 10, 0, 0, 0, time.UTC)
+	})
+	if _, err := h.AppendMessage(model.HistoryMessage{
+		Speaker:   model.SpeakerSystem,
+		Text:      "day 18 rollback entry",
+		TriggerID: "dup-rollback",
+	}); err != nil {
+		t.Fatalf("AppendMessage day 18: %v", err)
+	}
+
+	// Warm instance must preserve newer-date precedence, matching cold reopen.
+	gotWarm, found, err := h.FindByTriggerID("dup-rollback")
+	if err != nil || !found || gotWarm.ID != newerMsg.ID {
+		t.Fatalf("warm FindByTriggerID(dup-rollback) = (%+v, %v, %v), want %s", gotWarm, found, err, newerMsg.ID)
+	}
+
+	reopened, err := NewHistoryLogWithNow(dir, func() time.Time { return cur })
+	if err != nil {
+		t.Fatalf("reopen: %v", err)
+	}
+	gotCold, found, err := reopened.FindByTriggerID("dup-rollback")
+	if err != nil || !found || gotCold.ID != newerMsg.ID {
+		t.Fatalf("cold FindByTriggerID(dup-rollback) = (%+v, %v, %v), want %s", gotCold, found, err, newerMsg.ID)
+	}
+}
+
+func TestHistoryLogTriggerIndexMismatchedMsgIDDateAndOwningFile(t *testing.T) {
+	dir := t.TempDir()
+	day18 := "## [msg:2026-12-18#001] 2026-12-18T09:00:00Z system\n" +
+		"<!-- meta:{\"trigger_id\":\"dup-mismatch\"} -->\n" +
+		"old file message\n\n"
+	day19 := "## [msg:2026-12-18#999] 2026-12-19T09:00:00Z system\n" +
+		"<!-- meta:{\"trigger_id\":\"dup-mismatch\"} -->\n" +
+		"newer file mismatched id\n\n" +
+		"## [msg:2026-12-17#777] 2026-12-19T09:05:00Z system\n" +
+		"<!-- meta:{\"trigger_id\":\"only-in-day19\"} -->\n" +
+		"missing date file id\n\n"
+
+	if err := os.WriteFile(filepath.Join(dir, "2026-12-18.md"), []byte(day18), 0o644); err != nil {
+		t.Fatalf("write day18: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "2026-12-19.md"), []byte(day19), 0o644); err != nil {
+		t.Fatalf("write day19: %v", err)
+	}
+
+	h, err := NewHistoryLogWithNow(dir, func() time.Time {
+		return time.Date(2026, 12, 19, 10, 0, 0, 0, time.UTC)
+	})
+	if err != nil {
+		t.Fatalf("NewHistoryLogWithNow: %v", err)
+	}
+
+	gotDup, found, err := h.FindByTriggerID("dup-mismatch")
+	if err != nil || !found || gotDup.ID != "2026-12-18#999" || gotDup.Text != "newer file mismatched id" {
+		t.Fatalf("FindByTriggerID(dup-mismatch) = (%+v, %v, %v), want 2026-12-18#999", gotDup, found, err)
+	}
+
+	gotOnly, found, err := h.FindByTriggerID("only-in-day19")
+	if err != nil || !found || gotOnly.ID != "2026-12-17#777" || gotOnly.Text != "missing date file id" {
+		t.Fatalf("FindByTriggerID(only-in-day19) = (%+v, %v, %v), want 2026-12-17#777", gotOnly, found, err)
+	}
+}
+
+func TestHistoryLogTriggerIndexScannerParsingEdgeCases(t *testing.T) {
+	dir := t.TempDir()
+
+	// 1. Standalone \r line endings (including >32 KiB file with only \r delimiters).
+	crContent := "## [msg:2026-12-11#001] 2026-12-11T09:00:00Z system\r" +
+		"<!-- meta:{\"trigger_id\":\"trig-cr\"} -->\r" +
+		strings.Repeat("a", 40*1024) + "\r\r" +
+		"## [msg:2026-12-11#002] 2026-12-11T09:01:00Z system\r" +
+		"<!-- meta:{\"trigger_id\":\"trig-cr-after-long\"} -->\r" +
+		"tail\r"
+	if err := os.WriteFile(filepath.Join(dir, "2026-12-11.md"), []byte(crContent), 0o644); err != nil {
+		t.Fatalf("write cr file: %v", err)
+	}
+
+	// 2. >32 KiB header line (valid msgHeaderRegex with zero-padded sequence > 32 KiB).
+	longSeq := strings.Repeat("0", 35*1024) + "1"
+	longHeaderID := "2026-12-12#" + longSeq
+	longHeaderContent := fmt.Sprintf(
+		"## [msg:%s] 2026-12-12T09:00:00Z system\n<!-- meta:{\"trigger_id\":\"trig-long-header\"} -->\nbody\n\n",
+		longHeaderID,
+	)
+	if err := os.WriteFile(filepath.Join(dir, "2026-12-12.md"), []byte(longHeaderContent), 0o644); err != nil {
+		t.Fatalf("write long header file: %v", err)
+	}
+
+	// 3. Empty segment & summary comments before real comments and meta,
+	//    plus JSON key variants ("Trigger_ID" and Unicode-escaped "trigger\u005fid"),
+	//    plus blank line terminating header metadata before a fake body meta comment.
+	edgeContent := "" +
+		"## [msg:2026-12-13#001] 2026-12-13T09:00:00Z system\n" +
+		"<!-- segment: -->\n" +
+		"<!-- segment:seg-real -->\n" +
+		"<!-- summary: -->\n" +
+		"<!-- summary:sum-real -->\n" +
+		"<!-- meta:{\"trigger_id\":\"trig-empty-comments\"} -->\n" +
+		"empty comments body\n\n" +
+		"## [msg:2026-12-13#002] 2026-12-13T09:01:00Z system\n" +
+		"<!-- meta:{\"Trigger_ID\":\"trig-case-variant\"} -->\n" +
+		"case variant body\n\n" +
+		"## [msg:2026-12-13#003] 2026-12-13T09:02:00Z system\n" +
+		"<!-- meta:{\"trigger\\u005fid\":\"trig-unicode-variant\"} -->\n" +
+		"unicode variant body\n\n" +
+		"## [msg:2026-12-13#004] 2026-12-13T09:03:00Z master\n" +
+		"\n" +
+		"<!-- meta:{\"trigger_id\":\"trig-after-blank-line\"} -->\n" +
+		"fake body after blank line\n\n"
+	if err := os.WriteFile(filepath.Join(dir, "2026-12-13.md"), []byte(edgeContent), 0o644); err != nil {
+		t.Fatalf("write edge file: %v", err)
+	}
+
+	h, err := NewHistoryLogWithNow(dir, func() time.Time {
+		return time.Date(2026, 12, 13, 12, 0, 0, 0, time.UTC)
+	})
+	if err != nil {
+		t.Fatalf("NewHistoryLogWithNow: %v", err)
+	}
+
+	cases := []struct {
+		triggerID string
+		wantID    string
+	}{
+		{triggerID: "trig-cr", wantID: "2026-12-11#001"},
+		{triggerID: "trig-cr-after-long", wantID: "2026-12-11#002"},
+		{triggerID: "trig-long-header", wantID: longHeaderID},
+		{triggerID: "trig-empty-comments", wantID: "2026-12-13#001"},
+		{triggerID: "trig-case-variant", wantID: "2026-12-13#002"},
+		{triggerID: "trig-unicode-variant", wantID: "2026-12-13#003"},
+	}
+
+	for _, tc := range cases {
+		got, found, err := h.FindByTriggerID(tc.triggerID)
+		if err != nil || !found || got.ID != tc.wantID {
+			t.Fatalf("FindByTriggerID(%q) = (id=%q, found=%v, err=%v), want id=%q", tc.triggerID, got.ID, found, err, tc.wantID)
+		}
+	}
+
+	if msg, found, err := h.FindByTriggerID("trig-after-blank-line"); err != nil || found {
+		t.Fatalf("expected meta comment after blank line to be ignored, got (%+v, %v, %v)", msg, found, err)
+	}
+}
+
 func BenchmarkHistoryFindByTriggerIDMiss(b *testing.B) {
 	for _, days := range []int{7, 30, 180} {
 		b.Run(fmt.Sprintf("%dd", days), func(b *testing.B) {
