@@ -2500,9 +2500,14 @@ func (e *Engine) finalizeReflexRuleRunLocked(
 		historyMsgID := strings.TrimSpace(run.HistoryMsgID)
 		var newlyAppended *model.HistoryMessage
 		if e.history != nil && historyMsgID == "" {
-			if existing, exists, findErr := e.history.FindByTriggerID(run.ID); findErr == nil && exists {
+			existing, exists, findErr := e.history.FindByTriggerID(run.ID)
+			if findErr != nil {
+				e.emitError(fmt.Sprintf("verify reflex history %s: %v", run.ID, findErr))
+				return run, nil
+			}
+			if exists {
 				historyMsgID = existing.ID
-			} else if findErr == nil {
+			} else {
 				seg, _ := e.store.GetSegmentState()
 				msg, aErr := e.history.AppendMessage(model.HistoryMessage{
 					Speaker:   model.SpeakerSystem,
@@ -2511,10 +2516,12 @@ func (e *Engine) finalizeReflexRuleRunLocked(
 					SegmentID: seg.SegmentID,
 					TriggerID: run.ID,
 				})
-				if aErr == nil {
-					historyMsgID = msg.ID
-					newlyAppended = &msg
+				if aErr != nil {
+					e.emitError(fmt.Sprintf("append reflex history %s: %v", run.ID, aErr))
+					return run, nil
 				}
+				historyMsgID = msg.ID
+				newlyAppended = &msg
 			}
 		}
 		if newlyAppended != nil {

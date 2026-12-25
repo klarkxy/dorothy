@@ -6,6 +6,8 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"os"
+	"path/filepath"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -1564,3 +1566,76 @@ func TestP212_VerifierRegressions(t *testing.T) {
 		t.Fatalf("equivalent JSON params with different key order/whitespace must NOT trigger false conflict: %+v", canonRes)
 	}
 }
+
+func TestReflexRuleHistoryLookupErrorDoesNotPersistSucceeded(t *testing.T) {
+	dataDir := t.TempDir()
+	clk := newFakeClock(time.Date(2026, 12, 20, 9, 0, 0, 0, time.UTC))
+	eng := newP212Engine(t, dataDir, clk, &p212CountingACPFactory{}, false)
+	t.Cleanup(func() { _ = eng.Close() })
+
+	owner := p212OwnerCaller()
+	grant, gErr := eng.CreateReflexGrant(owner, model.ReflexGrantCreateRequest{
+		Basis:       "notify grant",
+		Workspace:   "proj-alpha",
+		AllowNotify: true,
+	})
+	if gErr != nil {
+		t.Fatalf("CreateReflexGrant: %v", gErr)
+	}
+	rule, rErr := eng.CreateReflexRule(owner, model.ReflexRuleCreateRequest{
+		Name: "notify history error retry",
+		Trigger: model.ReflexTriggerSpec{
+			Kind:     model.ReflexTriggerSchedule,
+			Interval: "1m",
+		},
+		Scope: model.ReflexScopeSpec{Workspace: "proj-alpha", Recipient: "master"},
+		Notification: &model.ReflexNotificationSpec{
+			Recipient: "master",
+			Title:     "retry on history error",
+		},
+	})
+	if rErr != nil {
+		t.Fatalf("CreateReflexRule: %v", rErr)
+	}
+	if _, eErr := eng.EnableReflexRule(owner, rule.ID, model.ReflexRuleEnableRequest{GrantID: grant.ID}); eErr != nil {
+		t.Fatalf("EnableReflexRule: %v", eErr)
+	}
+
+	// Remove history dir so FindByTriggerID fails during notification delivery.
+	historyDir := filepath.Join(dataDir, "history")
+	if err := os.RemoveAll(historyDir); err != nil {
+		t.Fatalf("RemoveAll historyDir: %v", err)
+	}
+
+	clk.Advance(2 * time.Minute)
+	eng.runSchedulerTick(context.Background())
+
+	runs, lErr := eng.ListReflexRuleRuns(owner, rule.ID)
+	if lErr != nil {
+		t.Fatalf("ListReflexRuleRuns: %v", lErr)
+	}
+	if len(runs) != 1 {
+		t.Fatalf("expected 1 reflex rule run, got %d (%+v)", len(runs), runs)
+	}
+	if runs[0].Status != model.ReflexRuleRunRecorded || runs[0].NotificationSent || runs[0].HistoryMsgID != "" {
+		t.Fatalf("expected run to remain Recorded without NotificationSent when history lookup fails, got %+v", runs[0])
+	}
+
+	// Restore history dir and verify recovery completes the run with a linked HistoryMsgID.
+	if err := os.MkdirAll(historyDir, 0o755); err != nil {
+		t.Fatalf("MkdirAll historyDir: %v", err)
+	}
+	eng.runSchedulerTick(context.Background())
+
+	runsAfter, lErr := eng.ListReflexRuleRuns(owner, rule.ID)
+	if lErr != nil {
+		t.Fatalf("ListReflexRuleRuns after restore: %v", lErr)
+	}
+	if len(runsAfter) != 1 {
+		t.Fatalf("expected 1 reflex rule run after recovery, got %d (%+v)", len(runsAfter), runsAfter)
+	}
+	if runsAfter[0].Status != model.ReflexRuleRunSucceeded || !runsAfter[0].NotificationSent || runsAfter[0].HistoryMsgID == "" {
+		t.Fatalf("expected recovered run to succeed with HistoryMsgID linked, got %+v", runsAfter[0])
+	}
+}
+

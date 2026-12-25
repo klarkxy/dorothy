@@ -295,10 +295,14 @@ func (h *HistoryLog) FindByTriggerID(triggerID string) (model.HistoryMessage, bo
 	h.mu.RLock()
 	if !h.triggerIndexLoaded {
 		h.mu.RUnlock()
-		if err := h.ensureTriggerIndexLoaded(); err != nil {
-			h.mu.RLock()
-			defer h.mu.RUnlock()
-			return h.findByTriggerIDScanLocked(want)
+		partialIdx, err := h.ensureTriggerIndexLoaded()
+		if err != nil {
+			if entry, ok := partialIdx[want]; ok {
+				h.mu.RLock()
+				defer h.mu.RUnlock()
+				return h.findTriggerInDayFileLocked(entry, want)
+			}
+			return model.HistoryMessage{}, false, err
 		}
 		h.mu.RLock()
 	}
@@ -309,6 +313,10 @@ func (h *HistoryLog) FindByTriggerID(triggerID string) (model.HistoryMessage, bo
 		return model.HistoryMessage{}, false, nil
 	}
 
+	return h.findTriggerInDayFileLocked(entry, want)
+}
+
+func (h *HistoryLog) findTriggerInDayFileLocked(entry triggerIndexEntry, want string) (model.HistoryMessage, bool, error) {
 	msgs, err := h.readDayFile(filepath.Join(h.dir, entry.date+".md"))
 	if err != nil {
 		return model.HistoryMessage{}, false, err
@@ -326,44 +334,25 @@ func (h *HistoryLog) FindByTriggerID(triggerID string) (model.HistoryMessage, bo
 	return model.HistoryMessage{}, false, nil
 }
 
-func (h *HistoryLog) findByTriggerIDScanLocked(want string) (model.HistoryMessage, bool, error) {
-	files, err := h.listDayFiles(false) // newest first
-	if err != nil {
-		return model.HistoryMessage{}, false, err
-	}
-	for _, df := range files {
-		msgs, err := h.readDayFile(df.path)
-		if err != nil {
-			return model.HistoryMessage{}, false, err
-		}
-		for i := len(msgs) - 1; i >= 0; i-- {
-			if strings.TrimSpace(msgs[i].TriggerID) == want {
-				return msgs[i], true, nil
-			}
-		}
-	}
-	return model.HistoryMessage{}, false, nil
-}
-
 func setTriggerIndexEntry(idx map[string]triggerIndexEntry, triggerID, dateStr, msgID string) {
 	if prev, exists := idx[triggerID]; !exists || dateStr >= prev.date {
 		idx[triggerID] = triggerIndexEntry{date: dateStr, msgID: msgID}
 	}
 }
 
-func (h *HistoryLog) ensureTriggerIndexLoaded() error {
+func (h *HistoryLog) ensureTriggerIndexLoaded() (map[string]triggerIndexEntry, error) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	if h.triggerIndexLoaded {
-		return nil
+		return nil, nil
 	}
 	idx, err := h.buildTriggerIndexLocked()
 	if err != nil {
-		return err
+		return idx, err
 	}
 	h.triggerIndex = idx
 	h.triggerIndexLoaded = true
-	return nil
+	return nil, nil
 }
 
 func (h *HistoryLog) buildTriggerIndexLocked() (map[string]triggerIndexEntry, error) {
@@ -374,7 +363,7 @@ func (h *HistoryLog) buildTriggerIndexLocked() (map[string]triggerIndexEntry, er
 	idx := make(map[string]triggerIndexEntry)
 	for _, df := range files {
 		if err := scanDayFileTriggers(df.date, df.path, idx); err != nil {
-			return nil, err
+			return idx, err
 		}
 	}
 	return idx, nil

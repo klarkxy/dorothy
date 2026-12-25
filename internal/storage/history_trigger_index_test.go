@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"testing"
@@ -418,6 +419,9 @@ func TestHistoryLogTriggerIndexConcurrentAppendAndFind(t *testing.T) {
 }
 
 func TestHistoryLogTriggerIndexUnreadableOldFileDoesNotBlockNewerLookup(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX chmod 0000 does not make files unreadable on Windows")
+	}
 	if os.Geteuid() == 0 {
 		t.Skip("root bypasses 0000 file permissions")
 	}
@@ -454,6 +458,10 @@ func TestHistoryLogTriggerIndexUnreadableOldFileDoesNotBlockNewerLookup(t *testi
 	t.Cleanup(func() {
 		_ = os.Chmod(oldPath, 0o644)
 	})
+	if probe, openErr := os.Open(oldPath); openErr == nil {
+		_ = probe.Close()
+		t.Skip("filesystem/environment allows reading mode 0000 files")
+	}
 
 	reopened, err := NewHistoryLogWithNow(dir, func() time.Time { return cur })
 	if err != nil {
