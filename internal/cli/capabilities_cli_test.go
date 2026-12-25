@@ -180,3 +180,21 @@ func TestAppCLICommandsEndToEnd(t *testing.T) {
 		t.Fatalf("expected reserved verb webview_unavailable without IPC call: code=%d err=%s reqs=%d/%d", code, errOut, len(*reqs), beforeCount)
 	}
 }
+
+func TestAppListSearch(t *testing.T) {
+	srv, _ := startTestIPCServer(t, "search", func(w http.ResponseWriter, r *http.Request, rec recordedReq) {
+		q := r.URL.Query()
+		if r.URL.Path != "/v1/apps" || q.Get("search") != "build & CI" || q.Get("offset") != "20" || q.Get("all") != "true" {
+			t.Errorf("request: %s", r.URL)
+		}
+		_, _ = w.Write([]byte(`{"operations":[]}`))
+	})
+	t.Setenv("DORO_ADDR", srv.URL)
+	t.Setenv("DORO_TOKEN", "search")
+	if code, _, errOut := runCLI(t, "", "app", "list", "--search", "build & CI", "--offset", "20", "--all"); code != 0 {
+		t.Fatal(errOut)
+	}
+	if code, _, _ := runCLI(t, "", "app", "list", "--offset", "20"); code == 0 {
+		t.Fatal("allowed offset without search")
+	}
+}

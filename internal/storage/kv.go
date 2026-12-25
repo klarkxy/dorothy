@@ -182,6 +182,8 @@ var allBuckets = [][]byte{
 // Store wraps a single-file bbolt database for Dorothy's structured state,
 // versioned cognitions, reminders, and persistent main queue.
 type Store struct {
+	reminderIdle, triggerIdle, ruleIdle, runIdle, waitIdle idleScan
+
 	db      *bbolt.DB
 	nowMu   sync.RWMutex
 	nowFunc func() time.Time
@@ -1079,17 +1081,29 @@ func (s *Store) DueReminders(now time.Time) ([]model.Reminder, error) {
 	var out []model.Reminder
 	err := s.db.View(func(tx *bbolt.Tx) error {
 		b := tx.Bucket(bucketReminders)
-		return b.ForEach(func(_, v []byte) error {
+		if s.reminderIdle.idle(tx, now) {
+			return nil
+		}
+		var next time.Time
+		err := b.ForEach(func(_, v []byte) error {
 			var r model.Reminder
 			if err := json.Unmarshal(v, &r); err != nil {
 				return fmt.Errorf("storage: unmarshal reminder: %w", err)
 			}
-			if r.Status != model.ReminderActive || r.FireAt.IsZero() || r.FireAt.After(now) {
+			if r.Status != model.ReminderActive || r.FireAt.IsZero() {
+				return nil
+			}
+			if r.FireAt.After(now) {
+				next = earlierDeadline(next, r.FireAt)
 				return nil
 			}
 			out = append(out, r)
 			return nil
 		})
+		if err == nil && len(out) == 0 {
+			s.reminderIdle.remember(tx, next)
+		}
+		return err
 	})
 	if err != nil {
 		return nil, err

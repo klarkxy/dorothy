@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"iter"
 	"net"
 	"os"
 	"os/exec"
@@ -40,7 +41,7 @@ type ManagerOptions struct {
 
 type mcpSession interface {
 	CallTool(ctx context.Context, params *mcp.CallToolParams) (*mcp.CallToolResult, error)
-	ListTools(ctx context.Context, params *mcp.ListToolsParams) (*mcp.ListToolsResult, error)
+	Tools(ctx context.Context, params *mcp.ListToolsParams) iter.Seq2[*mcp.Tool, error]
 	Close() error
 }
 
@@ -582,11 +583,10 @@ func discoverToolSchemas(ctx context.Context, sess mcpSession) map[string]toolSc
 	listCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
 
-	res, err := sess.ListTools(listCtx, nil)
-	if err != nil || res == nil {
-		return schemas
-	}
-	for _, t := range res.Tools {
+	for t, err := range sess.Tools(listCtx, nil) {
+		if err != nil {
+			return map[string]toolSchemaInfo{}
+		}
 		if t == nil {
 			continue
 		}

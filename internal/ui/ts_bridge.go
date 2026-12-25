@@ -30,7 +30,7 @@ const (
 )
 
 // BridgeMethod identifies one of the 5 minimal optional TS Bridge capabilities
-// from plan/p2-app-runtime/ts-bridge.md §1, plus explicit version handshake.
+// or the explicit version handshake.
 type BridgeMethod string
 
 const (

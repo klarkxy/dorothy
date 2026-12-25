@@ -39,7 +39,7 @@ func TestRemoteStreamSameInstanceReconnect(t *testing.T) {
 			return
 		case <-emit:
 		}
-		fmt.Fprint(w, "data: "+`{"seq":1,"instance_id":"same","kind":"reminder_notification","reminder":{"id":"r","text":"记得休息"}}`+"\n\n")
+		fmt.Fprint(w, "data: "+`{"seq":1,"instance_id":"same",`+"\ndata: "+`"kind":"reminder_notification","reminder":{"id":"r","text":"记得休息"}}`+"\n\n")
 		w.(http.Flusher).Flush()
 		<-r.Context().Done()
 	})

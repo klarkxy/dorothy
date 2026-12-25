@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"io"
+	"iter"
 	"net"
 	"os"
 	"path/filepath"
@@ -37,8 +38,8 @@ func (s *stubMCPSession) CallTool(_ context.Context, params *mcp.CallToolParams)
 	}, nil
 }
 
-func (s *stubMCPSession) ListTools(_ context.Context, _ *mcp.ListToolsParams) (*mcp.ListToolsResult, error) {
-	return &mcp.ListToolsResult{}, nil
+func (s *stubMCPSession) Tools(_ context.Context, _ *mcp.ListToolsParams) iter.Seq2[*mcp.Tool, error] {
+	return func(func(*mcp.Tool, error) bool) {}
 }
 
 func (s *stubMCPSession) Close() error {

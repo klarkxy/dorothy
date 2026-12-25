@@ -406,6 +406,19 @@ func (e *Engine) CheckDueWaitTickets(ctx context.Context, now time.Time) ([]mode
 	if now.IsZero() {
 		now = e.now()
 	}
+	due, pending, err := e.store.WaitTicketWork(now)
+	if err != nil {
+		return nil, err
+	}
+	if ctx != nil && ctx.Err() != nil {
+		return nil, ctx.Err()
+	}
+	if !due {
+		if len(pending) != 0 {
+			e.dispatchEligiblePendingWaitResumes(now, pending)
+		}
+		return nil, nil
+	}
 	expired, err := e.store.ExpireDueWaitTicketsAtomic(now)
 	if err != nil {
 		return expired, err
@@ -417,18 +430,20 @@ func (e *Engine) CheckDueWaitTickets(ctx context.Context, now time.Time) ([]mode
 	if len(expired) > 0 {
 		e.emitStatusChanged()
 	}
-	e.dispatchEligiblePendingWaitResumes(now)
+	if e.waitTicketMgr().isAutoResume() && !e.isShuttingDown() {
+		tickets, err := e.store.ListWaitTickets(model.WaitTicketFilter{
+			Statuses: []model.WaitTicketStatus{model.WaitTicketStatusFulfilled, model.WaitTicketStatusTimedOut},
+		})
+		if err != nil {
+			return expired, err
+		}
+		e.dispatchEligiblePendingWaitResumes(now, tickets)
+	}
 	return expired, nil
 }
 
-func (e *Engine) dispatchEligiblePendingWaitResumes(now time.Time) {
+func (e *Engine) dispatchEligiblePendingWaitResumes(now time.Time, tickets []model.WaitTicket) {
 	if e == nil || e.store == nil || !e.waitTicketMgr().isAutoResume() || e.isShuttingDown() {
-		return
-	}
-	tickets, err := e.store.ListWaitTickets(model.WaitTicketFilter{
-		Statuses: []model.WaitTicketStatus{model.WaitTicketStatusFulfilled, model.WaitTicketStatusTimedOut},
-	})
-	if err != nil || len(tickets) == 0 {
 		return
 	}
 	mgr := e.waitTicketMgr()
@@ -474,7 +489,9 @@ func (e *Engine) resumePendingWaitTicketsForSegment(segmentID string) {
 }
 
 func (e *Engine) checkDueWaitTickets(ctx context.Context, now time.Time) {
-	_, _ = e.CheckDueWaitTickets(ctx, now)
+	if _, err := e.CheckDueWaitTickets(ctx, now); err != nil && (ctx == nil || ctx.Err() == nil) {
+		e.emitError("check wait tickets: " + err.Error())
+	}
 }
 
 // ReconcileWaitTicketsOnStartup reconciles all persisted wait tickets across

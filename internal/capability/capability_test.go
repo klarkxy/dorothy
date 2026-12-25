@@ -587,7 +587,7 @@ func TestV205_ToolUpdateSingleOpRevokeAndExternalProcessUntouched(t *testing.T) 
 	}
 
 	// 4. Live MCP tool update (tool removed -> catalog refreshes -> old op cannot continue -> dependent wait blocked).
-	dynSrv := mcp.NewServer(&mcp.Implementation{Name: "dynamic-mcp", Version: "1.0.0"}, nil)
+	dynSrv := mcp.NewServer(&mcp.Implementation{Name: "dynamic-mcp", Version: "1.0.0"}, &mcp.ServerOptions{PageSize: 1})
 	dynSrv.AddTool(&mcp.Tool{
 		Name:        "check_build",
 		Description: "Check build status",
@@ -629,6 +629,9 @@ func TestV205_ToolUpdateSingleOpRevokeAndExternalProcessUntouched(t *testing.T) 
 		t.Fatalf("register dyn-mcp: %v", regErr)
 	}
 	h1, _ := mgr.ProbeConnection(context.Background(), "dyn-mcp")
+	if len(h1.DiscoveredTools) != 2 {
+		t.Fatalf("expected both pages of tools: %+v", h1)
+	}
 	v1 := h1.ToolCatalogVersion
 
 	buildWait, wErr := mgr.RegisterWait(model.CapabilityWaitSpec{
