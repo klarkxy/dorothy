@@ -7,3 +7,4 @@
 - [（一）生命与 Loop](01-life-and-loop.md)　当一个 Agent 完成了它所有的任务以后，它还存在吗？
 - [（二）会话与 Segments](02-sessions-and-segments.md)　今天就先聊到这里吧，明天我们要继续的是什么？
 - [（三）事件与 Reflex](03-events-and-reflex.md)　当 Dorothy 已经结束了所有的思考以后，下一次思考又是怎么开始的？
+- [（四）工具与code](04-tools-and-code.md)　如果只给 Agent 留一个工具，让她用它写程序，会怎么样？
