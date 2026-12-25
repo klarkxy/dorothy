@@ -847,7 +847,7 @@ func (s *Store) ListIncompleteReflexRuleRuns() ([]model.ReflexRuleRun, error) {
 			if err := json.Unmarshal(v, &r); err != nil {
 				return fmt.Errorf("storage: unmarshal reflex rule run %q: %w", string(k), err)
 			}
-			if r.Status == model.ReflexRuleRunRecorded {
+			if r.Status == model.ReflexRuleRunRecorded || (r.Status == model.ReflexRuleRunSucceeded && r.PendingFollowUp != nil) {
 				out = append(out, r)
 			}
 			return nil
@@ -912,16 +912,26 @@ func (s *Store) CancelReflexRuleFollowUps(ruleID, reason string) (int, error) {
 				if err := json.Unmarshal(v, &run); err != nil {
 					continue
 				}
-				if run.RuleID != ruleID || run.Status != model.ReflexRuleRunRecorded {
+				if run.RuleID != ruleID {
 					continue
 				}
-				run.Status = model.ReflexRuleRunCancelled
-				run.Reason = reason
-				run.UpdatedAt = now
-				if err := putJSON(bl, k, run); err != nil {
-					return err
+				if run.Status == model.ReflexRuleRunRecorded {
+					run.Status = model.ReflexRuleRunCancelled
+					run.Reason = reason
+					run.PendingFollowUp = nil
+					run.UpdatedAt = now
+					if err := putJSON(bl, k, run); err != nil {
+						return err
+					}
+					cancelled++
+				} else if run.Status == model.ReflexRuleRunSucceeded && run.PendingFollowUp != nil {
+					run.PendingFollowUp = nil
+					run.UpdatedAt = now
+					if err := putJSON(bl, k, run); err != nil {
+						return err
+					}
+					cancelled++
 				}
-				cancelled++
 			}
 		}
 

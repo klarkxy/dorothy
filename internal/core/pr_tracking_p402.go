@@ -1231,11 +1231,17 @@ func (e *Engine) retryFailedPRNotificationRun(
 	existing.StepResults = nil
 	existing.PlanCompleted = false
 	existing.PlanAttempt++
+	existing.PendingFollowUp = nil
 	updatedRun, uErr := e.store.UpdateReflexRuleRun(*existing)
 	if uErr != nil {
 		return model.ReflexRuleRun{}, false
 	}
-	finalRun, _ := e.finalizeReflexRuleRunLocked(ctx, rule, updatedRun, ev, now)
+	finalRun, emitted := e.finalizeReflexRuleRunLocked(ctx, rule, updatedRun, ev, now)
+	if emitted != nil {
+		if _, dErr := e.dispatchPendingReflexFollowUpLocked(ctx, finalRun, emitted); dErr == nil {
+			finalRun.PendingFollowUp = nil
+		}
+	}
 	return finalRun, true
 }
 

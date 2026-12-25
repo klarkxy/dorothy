@@ -1927,3 +1927,421 @@ func TestReflexRuleHistoryErrorRecoveryPreservesEventContextInNotification(t *te
 	}
 }
 
+func TestReflexRuleExplicitIdempotencyKeyIsolatedAcrossIndependentRuns(t *testing.T) {
+	dataDir := t.TempDir()
+	clk := newFakeClock(time.Date(2026, 12, 20, 10, 0, 0, 0, time.UTC))
+	eng := newP212Engine(t, dataDir, clk, &p212CountingACPFactory{}, false)
+	t.Cleanup(func() { _ = eng.Close() })
+
+	owner := p212OwnerCaller()
+	grant, gErr := eng.CreateReflexGrant(owner, model.ReflexGrantCreateRequest{
+		Basis:          "deploy note write grant",
+		Workspace:      "proj-alpha",
+		AllowedActions: []model.ActionName{model.ActionCognitionAdd},
+		AllowWrite:     true,
+		AllowNotify:    true,
+	})
+	if gErr != nil {
+		t.Fatalf("CreateReflexGrant: %v", gErr)
+	}
+
+	rule, rErr := eng.CreateReflexRule(owner, model.ReflexRuleCreateRequest{
+		Name: "deploy note rule with explicit idempotency key",
+		Trigger: model.ReflexTriggerSpec{
+			Kind:        model.ReflexTriggerEvent,
+			EventType:   "deploy.completed",
+			DedupFields: []string{"version"},
+		},
+		Scope: model.ReflexScopeSpec{
+			Workspace:      "proj-alpha",
+			Recipient:      "master",
+			AllowedActions: []model.ActionName{model.ActionCognitionAdd},
+		},
+		Plan: model.TemporaryReflexRequest{
+			Steps: []model.ReflexStep{
+				{
+					ID:             "record_deploy",
+					Op:             model.ActionCognitionAdd,
+					IdempotencyKey: "deploy-note",
+					Params:         json.RawMessage(`{"text":"deploy note recorded","reason":"deploy_idempotency_test"}`),
+				},
+			},
+		},
+		Notification: &model.ReflexNotificationSpec{
+			Recipient: "master",
+			Title:     "deploy recorded",
+		},
+	})
+	if rErr != nil {
+		t.Fatalf("CreateReflexRule: %v", rErr)
+	}
+	if _, eErr := eng.EnableReflexRule(owner, rule.ID, model.ReflexRuleEnableRequest{GrantID: grant.ID}); eErr != nil {
+		t.Fatalf("EnableReflexRule: %v", eErr)
+	}
+
+	beforeCogs, err := eng.store.ListCognitions(true)
+	if err != nil {
+		t.Fatalf("ListCognitions before: %v", err)
+	}
+
+	for _, ver := range []string{"v1.0.0", "v2.0.0"} {
+		clk.Advance(time.Second)
+		if _, dErr := eng.DispatchReflexEvent(context.Background(), owner, model.ReflexEvent{
+			EventID:   "ev-deploy-" + ver,
+			Kind:      "deploy.completed",
+			Workspace: "proj-alpha",
+			Data:      map[string]any{"version": ver},
+		}); dErr != nil {
+			t.Fatalf("DispatchReflexEvent(%s): %v", ver, dErr)
+		}
+	}
+
+	afterCogs, err := eng.store.ListCognitions(true)
+	if err != nil {
+		t.Fatalf("ListCognitions after: %v", err)
+	}
+	if got := len(afterCogs) - len(beforeCogs); got != 2 {
+		t.Fatalf("expected 2 independent cognitions across 2 distinct runs with literal IdempotencyKey, got %d", got)
+	}
+
+	runs, lErr := eng.ListReflexRuleRuns(owner, rule.ID)
+	if lErr != nil || len(runs) != 2 {
+		t.Fatalf("ListReflexRuleRuns = (%+v, %v), want 2 runs", runs, lErr)
+	}
+	for i, run := range runs {
+		if run.Status != model.ReflexRuleRunSucceeded {
+			t.Fatalf("run[%d] expected Succeeded, got %+v", i, run)
+		}
+	}
+}
+
+func TestReflexRuleRelativeWindowCheckpointLossRecoveryNoConflict(t *testing.T) {
+	dataDir := t.TempDir()
+	clk := newFakeClock(time.Date(2026, 12, 20, 10, 0, 0, 0, time.UTC))
+	eng := newP212Engine(t, dataDir, clk, &p212CountingACPFactory{}, false)
+	t.Cleanup(func() { _ = eng.Close() })
+
+	owner := p212OwnerCaller()
+	grant, gErr := eng.CreateReflexGrant(owner, model.ReflexGrantCreateRequest{
+		Basis:          "relative window digest grant",
+		Workspace:      "proj-alpha",
+		AllowedActions: []model.ActionName{model.ActionCognitionList},
+		AllowNotify:    true,
+	})
+	if gErr != nil {
+		t.Fatalf("CreateReflexGrant: %v", gErr)
+	}
+
+	rule, rErr := eng.CreateReflexRule(owner, model.ReflexRuleCreateRequest{
+		Name: "7d relative window digest",
+		Trigger: model.ReflexTriggerSpec{
+			Kind:      model.ReflexTriggerEvent,
+			EventType: "digest.requested",
+		},
+		Scope: model.ReflexScopeSpec{
+			Workspace:      "proj-alpha",
+			RelativeWindow: "7d",
+			Recipient:      "master",
+			AllowedActions: []model.ActionName{model.ActionCognitionList},
+		},
+		Plan: model.TemporaryReflexRequest{
+			Steps: []model.ReflexStep{
+				{
+					ID:     "list_cogs",
+					Op:     model.ActionCognitionList,
+					Params: json.RawMessage(`{}`),
+				},
+				{
+					ID:        "filter_window",
+					Kind:      model.ReflexStepKindTransform,
+					DependsOn: []string{"list_cogs"},
+					Transform: &model.ReflexTransformSpec{
+						From: "list_cogs",
+						Filter: &model.ReflexFilter{
+							Field: "updated_at",
+							Op:    "gte",
+							Value: "{{window_start}}",
+						},
+					},
+				},
+			},
+		},
+		Notification: &model.ReflexNotificationSpec{
+			Recipient: "master",
+			Title:     "7d digest",
+		},
+	})
+	if rErr != nil {
+		t.Fatalf("CreateReflexRule: %v", rErr)
+	}
+	if _, eErr := eng.EnableReflexRule(owner, rule.ID, model.ReflexRuleEnableRequest{GrantID: grant.ID}); eErr != nil {
+		t.Fatalf("EnableReflexRule: %v", eErr)
+	}
+
+	// Break history dir so notification fails after ExecuteTemporaryReflex succeeds.
+	historyDir := filepath.Join(dataDir, "history")
+	if err := os.RemoveAll(historyDir); err != nil {
+		t.Fatalf("RemoveAll historyDir: %v", err)
+	}
+
+	if _, dErr := eng.DispatchReflexEvent(context.Background(), owner, model.ReflexEvent{
+		EventID:   "ev-digest-1",
+		Kind:      "digest.requested",
+		Workspace: "proj-alpha",
+	}); dErr != nil {
+		t.Fatalf("DispatchReflexEvent: %v", dErr)
+	}
+
+	runs, lErr := eng.ListReflexRuleRuns(owner, rule.ID)
+	if lErr != nil || len(runs) != 1 || runs[0].Status != model.ReflexRuleRunRecorded {
+		t.Fatalf("expected 1 Recorded run, got (%+v, %v)", runs, lErr)
+	}
+
+	// Simulate crash right after ExecuteTemporaryReflex before PlanCompleted checkpoint persisted.
+	resetRun := runs[0]
+	resetRun.PlanCompleted = false
+	if _, uErr := eng.store.UpdateReflexRuleRun(resetRun); uErr != nil {
+		t.Fatalf("UpdateReflexRuleRun reset PlanCompleted: %v", uErr)
+	}
+
+	// Advance wall clock by 10s before recovery; window anchor must remain stable so
+	// ExecuteTemporaryReflex replays cleanly instead of failing with 409 idempotency_conflict.
+	clk.Advance(10 * time.Second)
+	if err := os.MkdirAll(historyDir, 0o755); err != nil {
+		t.Fatalf("MkdirAll historyDir: %v", err)
+	}
+	eng.runSchedulerTick(context.Background())
+
+	runsAfter, lErr := eng.ListReflexRuleRuns(owner, rule.ID)
+	if lErr != nil || len(runsAfter) != 1 {
+		t.Fatalf("ListReflexRuleRuns after recovery = (%+v, %v)", runsAfter, lErr)
+	}
+	if runsAfter[0].Status != model.ReflexRuleRunSucceeded || !runsAfter[0].NotificationSent || runsAfter[0].HistoryMsgID == "" {
+		t.Fatalf("expected RelativeWindow run to recover to Succeeded without idempotency_conflict, got %+v", runsAfter[0])
+	}
+}
+
+func TestReflexRuleFollowUpOutboxRecoveryAndStableEventID(t *testing.T) {
+	dataDir := t.TempDir()
+	clk := newFakeClock(time.Date(2026, 12, 20, 10, 0, 0, 0, time.UTC))
+	eng := newP212Engine(t, dataDir, clk, &p212CountingACPFactory{}, false)
+	t.Cleanup(func() { _ = eng.Close() })
+
+	owner := p212OwnerCaller()
+	grant, gErr := eng.CreateReflexGrant(owner, model.ReflexGrantCreateRequest{
+		Basis:       "outbox recovery grant",
+		Workspace:   "proj-alpha",
+		AllowNotify: true,
+	})
+	if gErr != nil {
+		t.Fatalf("CreateReflexGrant: %v", gErr)
+	}
+
+	upstreamRule, rErr := eng.CreateReflexRule(owner, model.ReflexRuleCreateRequest{
+		Name: "upstream outbox rule",
+		Trigger: model.ReflexTriggerSpec{
+			Kind:      model.ReflexTriggerEvent,
+			EventType: "deploy.completed",
+		},
+		Scope: model.ReflexScopeSpec{Workspace: "proj-alpha", Recipient: "master"},
+		Notification: &model.ReflexNotificationSpec{
+			Recipient:     "master",
+			Title:         "deploy done",
+			EmitEventType: "deploy.notified",
+		},
+	})
+	if rErr != nil {
+		t.Fatalf("CreateReflexRule upstream: %v", rErr)
+	}
+	if _, eErr := eng.EnableReflexRule(owner, upstreamRule.ID, model.ReflexRuleEnableRequest{GrantID: grant.ID}); eErr != nil {
+		t.Fatalf("EnableReflexRule upstream: %v", eErr)
+	}
+
+	downstreamRule, rErr := eng.CreateReflexRule(owner, model.ReflexRuleCreateRequest{
+		Name: "downstream outbox listener",
+		Trigger: model.ReflexTriggerSpec{
+			Kind:      model.ReflexTriggerEvent,
+			EventType: "deploy.notified",
+		},
+		Scope: model.ReflexScopeSpec{Workspace: "proj-alpha", Recipient: "master"},
+		Notification: &model.ReflexNotificationSpec{
+			Recipient: "master",
+			Title:     "downstream received",
+		},
+	})
+	if rErr != nil {
+		t.Fatalf("CreateReflexRule downstream: %v", rErr)
+	}
+	if _, eErr := eng.EnableReflexRule(owner, downstreamRule.ID, model.ReflexRuleEnableRequest{GrantID: grant.ID}); eErr != nil {
+		t.Fatalf("EnableReflexRule downstream: %v", eErr)
+	}
+
+	// Simulate an upstream run that persisted Status=Succeeded with PendingFollowUp still
+	// pending in the outbox (crash or transient dispatch failure before clearing outbox).
+	runID := storage.ReflexRuleEventRunID(upstreamRule.ID, "bkey-outbox-1")
+	claimed, created, cErr := eng.store.ClaimEventReflexRunIdempotent(upstreamRule.ID, upstreamRule.Version, model.ReflexRuleRun{
+		ID:          runID,
+		RuleID:      upstreamRule.ID,
+		RuleVersion: upstreamRule.Version,
+		TriggerKind: model.ReflexTriggerEvent,
+		EventID:     "ev-upstream-1",
+		BusinessKey: "bkey-outbox-1",
+		Status:      model.ReflexRuleRunRecorded,
+	})
+	if cErr != nil || !created {
+		t.Fatalf("ClaimEventReflexRunIdempotent = (%+v, %v, %v)", claimed, created, cErr)
+	}
+	pendingEv := &model.ReflexEvent{
+		EventID:      "rfx-follow:" + claimed.ID,
+		Kind:         "deploy.notified",
+		Source:       "reflex:" + upstreamRule.ID,
+		Workspace:    "proj-alpha",
+		Timestamp:    clk.Now().UTC(),
+		OriginRuleID: upstreamRule.ID,
+		OriginRunID:  claimed.RunID,
+		CausalChain:  []string{upstreamRule.ID},
+		CausalDepth:  1,
+	}
+	claimed.Status = model.ReflexRuleRunSucceeded
+	claimed.NotificationSent = true
+	claimed.PendingFollowUp = pendingEv
+	if _, uErr := eng.store.UpdateReflexRuleRun(claimed); uErr != nil {
+		t.Fatalf("UpdateReflexRuleRun outbox seed: %v", uErr)
+	}
+
+	// Reconcile tick must dispatch the pending follow-up and clear PendingFollowUp.
+	clk.Advance(time.Second)
+	eng.runSchedulerTick(context.Background())
+
+	downRuns, lErr := eng.ListReflexRuleRuns(owner, downstreamRule.ID)
+	if lErr != nil || len(downRuns) != 1 || downRuns[0].Status != model.ReflexRuleRunSucceeded {
+		t.Fatalf("expected 1 succeeded downstream run after outbox reconcile, got (%+v, %v)", downRuns, lErr)
+	}
+	reloaded, ok, gErr2 := eng.store.GetReflexRuleRun(claimed.ID)
+	if gErr2 != nil || !ok || reloaded.PendingFollowUp != nil {
+		t.Fatalf("expected PendingFollowUp cleared after dispatch, got (%+v, %v, %v)", reloaded, ok, gErr2)
+	}
+
+	// Simulate crash right after downstream ran before PendingFollowUp was cleared:
+	// re-arming the same PendingFollowUp must deduplicate via stable EventID.
+	reloaded.PendingFollowUp = pendingEv
+	if _, uErr := eng.store.UpdateReflexRuleRun(reloaded); uErr != nil {
+		t.Fatalf("UpdateReflexRuleRun re-arm outbox: %v", uErr)
+	}
+	clk.Advance(time.Second)
+	eng.runSchedulerTick(context.Background())
+
+	downRunsAfter, lErr := eng.ListReflexRuleRuns(owner, downstreamRule.ID)
+	if lErr != nil || len(downRunsAfter) != 1 {
+		t.Fatalf("expected stable EventID to deduplicate duplicate outbox dispatch, got %d runs", len(downRunsAfter))
+	}
+	reloaded2, ok, gErr3 := eng.store.GetReflexRuleRun(claimed.ID)
+	if gErr3 != nil || !ok || reloaded2.PendingFollowUp != nil {
+		t.Fatalf("expected PendingFollowUp cleared after idempotent retry, got (%+v, %v, %v)", reloaded2, ok, gErr3)
+	}
+}
+
+func TestPRTrackingRetryFailedRunEmitsFollowUpEvent(t *testing.T) {
+	dataDir := t.TempDir()
+	clk := newFakeClock(time.Date(2026, 12, 20, 10, 0, 0, 0, time.UTC))
+	eng := newP212Engine(t, dataDir, clk, &p212CountingACPFactory{}, false)
+	t.Cleanup(func() { _ = eng.Close() })
+
+	owner := p212OwnerCaller()
+	grant, gErr := eng.CreateReflexGrant(owner, model.ReflexGrantCreateRequest{
+		Basis:       "pr retry follow-up grant",
+		Workspace:   "proj-alpha",
+		AllowNotify: true,
+	})
+	if gErr != nil {
+		t.Fatalf("CreateReflexGrant: %v", gErr)
+	}
+
+	prRule, rErr := eng.CreateReflexRule(owner, model.ReflexRuleCreateRequest{
+		Name: "pr tracking rule with follow-up",
+		Trigger: model.ReflexTriggerSpec{
+			Kind:      model.ReflexTriggerEvent,
+			EventType: "pr.snapshot",
+		},
+		Scope: model.ReflexScopeSpec{Workspace: "proj-alpha", Recipient: "master"},
+		Notification: &model.ReflexNotificationSpec{
+			Recipient:     "master",
+			Title:         "PR ready",
+			EmitEventType: "pr.ready.followup",
+		},
+	})
+	if rErr != nil {
+		t.Fatalf("CreateReflexRule prRule: %v", rErr)
+	}
+	if _, eErr := eng.EnableReflexRule(owner, prRule.ID, model.ReflexRuleEnableRequest{GrantID: grant.ID}); eErr != nil {
+		t.Fatalf("EnableReflexRule prRule: %v", eErr)
+	}
+
+	downstreamRule, rErr := eng.CreateReflexRule(owner, model.ReflexRuleCreateRequest{
+		Name: "pr follow-up listener",
+		Trigger: model.ReflexTriggerSpec{
+			Kind:      model.ReflexTriggerEvent,
+			EventType: "pr.ready.followup",
+		},
+		Scope: model.ReflexScopeSpec{Workspace: "proj-alpha", Recipient: "master"},
+		Notification: &model.ReflexNotificationSpec{
+			Recipient: "master",
+			Title:     "PR follow-up received",
+		},
+	})
+	if rErr != nil {
+		t.Fatalf("CreateReflexRule downstream: %v", rErr)
+	}
+	if _, eErr := eng.EnableReflexRule(owner, downstreamRule.ID, model.ReflexRuleEnableRequest{GrantID: grant.ID}); eErr != nil {
+		t.Fatalf("EnableReflexRule downstream: %v", eErr)
+	}
+
+	rec := model.PRTrackingRecord{
+		RuleID:   prRule.ID,
+		Repo:     "klarkxy/dorothy",
+		PRNumber: 152,
+	}
+	headSHA := "abc1234"
+	bKey := fmt.Sprintf("pr_ready:%s#%d@%s", rec.Repo, rec.PRNumber, headSHA)
+	runID := storage.ReflexRuleEventRunID(prRule.ID, bKey)
+	claimed, created, cErr := eng.store.ClaimEventReflexRunIdempotent(prRule.ID, prRule.Version, model.ReflexRuleRun{
+		ID:          runID,
+		RuleID:      prRule.ID,
+		RuleVersion: prRule.Version,
+		TriggerKind: model.ReflexTriggerEvent,
+		EventID:     "ev-pr-fail-1",
+		BusinessKey: bKey,
+		Status:      model.ReflexRuleRunRecorded,
+	})
+	if cErr != nil || !created {
+		t.Fatalf("ClaimEventReflexRunIdempotent = (%+v, %v, %v)", claimed, created, cErr)
+	}
+	claimed.Status = model.ReflexRuleRunFailed
+	claimed.NotificationSent = false
+	claimed.Reason = "transient_app_refresh_error"
+	if _, uErr := eng.store.UpdateReflexRuleRun(claimed); uErr != nil {
+		t.Fatalf("UpdateReflexRuleRun failed seed: %v", uErr)
+	}
+
+	ev := &model.ReflexEvent{
+		EventID:   "ev-pr-retry-2",
+		Kind:      "pr.snapshot",
+		Workspace: "proj-alpha",
+		TargetID:  "klarkxy/dorothy#152",
+	}
+	prRuleLive, ok, gErr2 := eng.store.GetReflexRule(prRule.ID)
+	if gErr2 != nil || !ok {
+		t.Fatalf("GetReflexRule: ok=%v err=%v", ok, gErr2)
+	}
+	finalRun, retried := eng.retryFailedPRNotificationRun(context.Background(), prRuleLive, rec, headSHA, ev, clk.Now().UTC())
+	if !retried || finalRun.Status != model.ReflexRuleRunSucceeded || !finalRun.NotificationSent {
+		t.Fatalf("retryFailedPRNotificationRun = (%+v, %v), want retried Succeeded with NotificationSent=true", finalRun, retried)
+	}
+
+	downRuns, lErr := eng.ListReflexRuleRuns(owner, downstreamRule.ID)
+	if lErr != nil || len(downRuns) != 1 || downRuns[0].Status != model.ReflexRuleRunSucceeded {
+		t.Fatalf("expected 1 succeeded downstream follow-up run after PR retry, got (%+v, %v)", downRuns, lErr)
+	}
+}
+
+

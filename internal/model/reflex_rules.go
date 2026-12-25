@@ -373,6 +373,7 @@ type ReflexRuleRun struct {
 	Summary          any                   `json:"summary,omitempty"`
 	WriteIntentKeys  []string              `json:"write_intent_keys,omitempty"`
 	FollowUpQueueID  string                `json:"follow_up_queue_id,omitempty"`
+	PendingFollowUp  *ReflexEvent          `json:"pending_follow_up,omitempty"`
 	CreatedAt        time.Time             `json:"created_at"`
 	UpdatedAt        time.Time             `json:"updated_at"`
 }

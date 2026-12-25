@@ -414,11 +414,13 @@ type compiledReflexPlan struct {
 
 func callerScopeKey(caller model.CallerIdentity) string {
 	grantScope := strings.TrimSpace(caller.GrantID)
-	if caller.Kind == model.CallerReflexRule {
+	if caller.Kind == model.CallerReflexRule && strings.TrimSpace(caller.AttemptID) != "" {
 		// CallerReflexRule capabilities are minted per execution by IssueReflexGrant
-		// with an ephemeral auto-incremented GrantID; caller.ID already identifies
-		// the durable rule, so omitting the ephemeral GrantID keeps runKey and
-		// write-intent deduplication stable across retries and restarts.
+		// with an ephemeral auto-incremented GrantID. When AttemptID carries the
+		// durable per-run scope (e.g. "rrun:<run.ID>" or "rrun:<run.ID>:attempt:<N>"),
+		// omitting the ephemeral GrantID keeps runKey and explicit write-intent
+		// deduplication stable across retries/restarts of the same run while
+		// isolating distinct runs of the same rule.
 		grantScope = ""
 	}
 	return strings.Join([]string{

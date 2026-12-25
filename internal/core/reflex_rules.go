@@ -1757,8 +1757,8 @@ func (e *Engine) checkDueReflexRules(ctx context.Context, now time.Time) {
 			if run.Status == model.ReflexRuleRunSkipped {
 				continue
 			}
-			if _, emitted := e.finalizeReflexRuleRunLocked(ctx, updatedRule, run, nil, now); emitted != nil {
-				_, _ = e.dispatchReflexEventLocked(ctx, *emitted)
+			if finalRun, emitted := e.finalizeReflexRuleRunLocked(ctx, updatedRule, run, nil, now); emitted != nil {
+				_, _ = e.dispatchPendingReflexFollowUpLocked(ctx, finalRun, emitted)
 			}
 		}
 	}
@@ -1852,14 +1852,25 @@ func (e *Engine) reconcilePendingReflexRuleRunsLocked(ctx context.Context, now t
 		if rErr != nil {
 			continue
 		}
+		if run.Status == model.ReflexRuleRunSucceeded && run.PendingFollowUp != nil {
+			if !found || rule.Status == model.ReflexRulePaused || rule.Status == model.ReflexRuleRevoked || rule.Status == model.ReflexRuleDraft || rule.Status == model.ReflexRuleSuperseded {
+				run.PendingFollowUp = nil
+				_, _ = e.store.UpdateReflexRuleRun(run)
+				continue
+			}
+			pendingEv := *run.PendingFollowUp
+			_, _ = e.dispatchPendingReflexFollowUpLocked(ctx, run, &pendingEv)
+			continue
+		}
 		if !found || rule.Status == model.ReflexRulePaused || rule.Status == model.ReflexRuleRevoked || rule.Status == model.ReflexRuleDraft || rule.Status == model.ReflexRuleSuperseded {
 			run.Status = model.ReflexRuleRunCancelled
 			run.Reason = "rule_paused_or_revoked_on_recovery"
+			run.PendingFollowUp = nil
 			_, _ = e.store.UpdateReflexRuleRun(run)
 			continue
 		}
-		if _, emitted := e.finalizeReflexRuleRunLocked(ctx, rule, run, nil, now); emitted != nil {
-			_, _ = e.dispatchReflexEventLocked(ctx, *emitted)
+		if finalRun, emitted := e.finalizeReflexRuleRunLocked(ctx, rule, run, nil, now); emitted != nil {
+			_, _ = e.dispatchPendingReflexFollowUpLocked(ctx, finalRun, emitted)
 		}
 	}
 }
@@ -2072,7 +2083,11 @@ func (e *Engine) dispatchReflexRulesLocked(ctx context.Context, event model.Refl
 		out.ConflictDetected = true
 	}
 
-	var followUpEvents []model.ReflexEvent
+	type pendingFollowUpDispatch struct {
+		run   model.ReflexRuleRun
+		event model.ReflexEvent
+	}
+	var followUpEvents []pendingFollowUpDispatch
 
 	// Phase 3: Execute non-conflicting matched rules idempotently (and pause conflicting ones).
 	for i, m := range ready {
@@ -2138,13 +2153,13 @@ func (e *Engine) dispatchReflexRulesLocked(ctx context.Context, event model.Refl
 		finalRun, emitted := e.finalizeReflexRuleRunLocked(ctx, m.rule, claimed, &event, now)
 		out.Runs = append(out.Runs, finalRun)
 		if emitted != nil {
-			followUpEvents = append(followUpEvents, *emitted)
+			followUpEvents = append(followUpEvents, pendingFollowUpDispatch{run: finalRun, event: *emitted})
 		}
 	}
 
 	// Dispatch any rule-emitted follow-up events so self-trigger & cross-rule loops are caught!
-	for _, nextEv := range followUpEvents {
-		subRes, subErr := e.dispatchReflexEventLocked(ctx, nextEv)
+	for _, nextItem := range followUpEvents {
+		subRes, subErr := e.dispatchPendingReflexFollowUpLocked(ctx, nextItem.run, &nextItem.event)
 		if subErr == nil {
 			out.Runs = append(out.Runs, subRes.Runs...)
 			if subRes.LoopDetected {
@@ -2420,11 +2435,17 @@ func (e *Engine) finalizeReflexRuleRunLocked(
 		defer e.auth.RevokeScopedToken(scopedGrant.Token)
 
 		planCopy := sanitizePlanForPersistence(rule.Plan, rule.Scope.Workspace)
-		planCopy = resolvePlanRelativeWindow(planCopy, rule.Scope.RelativeWindow, now)
-		planCopy.RequestID = "rrun:" + run.ID
-		if run.PlanAttempt > 0 {
-			planCopy.RequestID = fmt.Sprintf("rrun:%s:attempt:%d", run.ID, run.PlanAttempt)
+		windowAnchor := now
+		if !run.CreatedAt.IsZero() {
+			windowAnchor = run.CreatedAt
 		}
+		planCopy = resolvePlanRelativeWindow(planCopy, rule.Scope.RelativeWindow, windowAnchor)
+		runScope := "rrun:" + run.ID
+		if run.PlanAttempt > 0 {
+			runScope = fmt.Sprintf("rrun:%s:attempt:%d", run.ID, run.PlanAttempt)
+		}
+		planCopy.RequestID = runScope
+		scopedGrant.Identity.AttemptID = runScope
 		planCopy.DryRun = false
 
 		// Bind event data into plan if needed? Event payloads are strictly data, never actions.
@@ -2520,6 +2541,8 @@ func (e *Engine) finalizeReflexRuleRunLocked(
 			run = updated
 		} else if errors.Is(uErr, storage.ErrReflexRuleRunCancelled) {
 			return run, nil
+		} else {
+			e.emitError(fmt.Sprintf("checkpoint reflex rule run %s: %v", run.ID, uErr))
 		}
 	}
 
@@ -2574,6 +2597,7 @@ func (e *Engine) finalizeReflexRuleRunLocked(
 		if strings.TrimSpace(rule.Notification.EmitEventType) != "" {
 			nextChain := append(slices.Clone(run.CausalChain), rule.ID)
 			emittedFollowUp = &model.ReflexEvent{
+				EventID:      "rfx-follow:" + run.ID,
 				Kind:         strings.TrimSpace(rule.Notification.EmitEventType),
 				Source:       "reflex:" + rule.ID,
 				Workspace:    rule.Scope.Workspace,
@@ -2589,11 +2613,15 @@ func (e *Engine) finalizeReflexRuleRunLocked(
 
 	run.Status = model.ReflexRuleRunSucceeded
 	run.ModelCalls = 0
-	if updated, uErr := e.store.UpdateReflexRuleRun(run); uErr == nil {
-		run = updated
-	} else if errors.Is(uErr, storage.ErrReflexRuleRunCancelled) {
+	run.PendingFollowUp = emittedFollowUp
+	updated, uErr := e.store.UpdateReflexRuleRun(run)
+	if uErr != nil {
+		if !errors.Is(uErr, storage.ErrReflexRuleRunCancelled) {
+			e.emitError(fmt.Sprintf("finalize reflex rule run %s: %v", run.ID, uErr))
+		}
 		return run, nil
 	}
+	run = updated
 
 	// Update rule fire count, wait state completion, and exit conditions.
 	rule.FireCount++
@@ -2631,6 +2659,28 @@ func (e *Engine) finalizeReflexRuleRunLocked(
 
 	e.emitReflexRuleChanged(&rule, &run)
 	return run, emittedFollowUp
+}
+
+func (e *Engine) dispatchPendingReflexFollowUpLocked(
+	ctx context.Context,
+	run model.ReflexRuleRun,
+	ev *model.ReflexEvent,
+) (model.ReflexEventDispatchResult, *ActionExecError) {
+	if ev == nil {
+		return model.ReflexEventDispatchResult{}, nil
+	}
+	res, err := e.dispatchReflexEventLocked(ctx, *ev)
+	if err != nil {
+		e.emitError(fmt.Sprintf("dispatch reflex follow-up %s (%s): %v", run.ID, ev.Kind, err))
+		return res, err
+	}
+	if e.store != nil && run.PendingFollowUp != nil {
+		run.PendingFollowUp = nil
+		if _, uErr := e.store.UpdateReflexRuleRun(run); uErr != nil && !errors.Is(uErr, storage.ErrReflexRuleRunCancelled) {
+			e.emitError(fmt.Sprintf("clear reflex follow-up %s: %v", run.ID, uErr))
+		}
+	}
+	return res, nil
 }
 
 func formatReflexNotificationText(rule model.ReflexRule, run model.ReflexRuleRun, event *model.ReflexEvent) string {
