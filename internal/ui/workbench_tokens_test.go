@@ -4,11 +4,11 @@ import (
 	"math"
 	"os"
 	"path/filepath"
-	"regexp"
 	"strings"
 	"testing"
 
 	"github.com/egoist/mygo/ui"
+	"golang.org/x/net/html"
 )
 
 func srgbChannelLinear(v uint8) float64 {
@@ -422,8 +422,49 @@ func TestWorkbenchSharedPrimitivesRender(t *testing.T) {
 	}
 }
 
+func htmlAttr(n *html.Node, key string) (string, bool) {
+	for _, a := range n.Attr {
+		if a.Key == key {
+			return a.Val, true
+		}
+	}
+	return "", false
+}
+
+func htmlTextContent(n *html.Node) string {
+	var b strings.Builder
+	var walk func(*html.Node)
+	walk = func(cur *html.Node) {
+		if cur.Type == html.TextNode {
+			b.WriteString(cur.Data)
+		}
+		for c := cur.FirstChild; c != nil; c = c.NextSibling {
+			walk(c)
+		}
+	}
+	walk(n)
+	return strings.TrimSpace(b.String())
+}
+
+func htmlWalk(n *html.Node, fn func(*html.Node)) {
+	fn(n)
+	for c := n.FirstChild; c != nil; c = c.NextSibling {
+		htmlWalk(c, fn)
+	}
+}
+
+func htmlHasAncestor(n *html.Node, match func(*html.Node) bool) bool {
+	for p := n.Parent; p != nil; p = p.Parent {
+		if match(p) {
+			return true
+		}
+	}
+	return false
+}
+
 // TestDesktopWorkbenchReferenceScreensStaticA11y statically guards the WCAG 2.2 AA
-// invariants and token parity across docs/design/desktop-workbench/.
+// invariants, precompiled CSS parity, and DOM landmark/tablist structure across
+// docs/design/desktop-workbench/.
 func TestDesktopWorkbenchReferenceScreensStaticA11y(t *testing.T) {
 	workbenchDir := filepath.Join("..", "..", "docs", "design", "desktop-workbench")
 	if _, err := os.Stat(workbenchDir); err != nil {
@@ -450,28 +491,65 @@ func TestDesktopWorkbenchReferenceScreensStaticA11y(t *testing.T) {
 		}
 	}
 
-	// 2. Verify workbench-a11y.js exists for offline keyboard walkthroughs.
-	if _, err := os.Stat(filepath.Join(workbenchDir, "workbench-a11y.js")); err != nil {
-		t.Fatalf("workbench-a11y.js missing: %v", err)
+	// 2. Verify precompiled workbench.css includes compiled target-size, motion, and >=3:1 contrast utilities.
+	cssBytes, err := os.ReadFile(filepath.Join(workbenchDir, "workbench.css"))
+	if err != nil {
+		t.Fatalf("read workbench.css: %v", err)
+	}
+	cssLower := strings.ToLower(string(cssBytes))
+	for _, want := range []string{
+		".wb-target-min{min-width:24px;min-height:24px}",
+		".wb-pulse-limited",
+		"prefers-reduced-motion:reduce",
+		".bg-light-switch-off",
+		"rgb(143 125 135",
+		".border-light-control-border",
+		".border-dark-control-border",
+		"rgb(130 115 133",
+	} {
+		if !strings.Contains(cssLower, want) {
+			t.Errorf("workbench.css missing expected compiled rule/value %q", want)
+		}
+	}
+	for _, forbidden := range []string{"#d4c4cb", "rgb(212 196 203"} {
+		if strings.Contains(cssLower, forbidden) {
+			t.Errorf("workbench.css still contains legacy low-contrast switch color %q", forbidden)
+		}
 	}
 
-	// 3. Static accessibility checks across all 8 committed reference screens.
+	// 3. Verify workbench-a11y.js exists and handles tab visual sync, chevrons, and theme-aware switches.
+	jsBytes, err := os.ReadFile(filepath.Join(workbenchDir, "workbench-a11y.js"))
+	if err != nil {
+		t.Fatalf("read workbench-a11y.js: %v", err)
+	}
+	js := string(jsBytes)
+	for _, want := range []string{
+		"computeTabStyleClasses",
+		"expand_more",
+		"chevron_right",
+		"bg-dark-switch-off",
+		"bg-light-switch-off",
+	} {
+		if !strings.Contains(js, want) {
+			t.Errorf("workbench-a11y.js missing expected interactive sync %q", want)
+		}
+	}
+
+	// 4. DOM-parsed accessibility checks across all 8 committed reference screens.
 	screens := []struct {
-		name      string
-		isDesktop bool
+		name            string
+		isDesktop       bool
+		hasDirectoryNav bool
 	}{
-		{"01-workbench-light-pr-review.html", true},
-		{"02-workbench-dark-task-board.html", true},
-		{"03-focus-mode-external-sandbox.html", true},
-		{"04-mini-butler-460x780.html", false},
-		{"05-system-memory-agreements.html", true},
-		{"06-system-reflex-reminders.html", true},
-		{"07-system-settings-models.html", true},
-		{"08-offline-lifeloop-recovery.html", true},
+		{"01-workbench-light-pr-review.html", true, true},
+		{"02-workbench-dark-task-board.html", true, true},
+		{"03-focus-mode-external-sandbox.html", true, false},
+		{"04-mini-butler-460x780.html", false, false},
+		{"05-system-memory-agreements.html", true, true},
+		{"06-system-reflex-reminders.html", true, true},
+		{"07-system-settings-models.html", true, true},
+		{"08-offline-lifeloop-recovery.html", true, true},
 	}
-
-	reEmptyHiddenPanel := regexp.MustCompile(`role="tabpanel"[^>]*hidden[^>]*>\s*</div>`)
-	reEmptyDirSystem := regexp.MustCompile(`id="dir-group-system"[^>]*>\s*</div>`)
 
 	for _, sc := range screens {
 		t.Run(sc.name, func(t *testing.T) {
@@ -479,55 +557,164 @@ func TestDesktopWorkbenchReferenceScreensStaticA11y(t *testing.T) {
 			if err != nil {
 				t.Fatalf("read screen %s: %v", sc.name, err)
 			}
-			html := string(raw)
+			doc, err := html.Parse(strings.NewReader(string(raw)))
+			if err != nil {
+				t.Fatalf("parse HTML %s: %v", sc.name, err)
+			}
 
-			if !strings.Contains(html, `href="../workbench.css"`) {
-				t.Errorf("%s missing precompiled ../workbench.css link", sc.name)
+			var (
+				hasCSSLink      bool
+				hasA11yScript   bool
+				hasKeyShortcut  bool
+				mainCount       int
+				asideMainCount  int
+				logStreamCount  int
+				dirNavCount     int
+				idMap           = map[string]*html.Node{}
+				tabs            []*html.Node
+				tabpanels       []*html.Node
+				dirGroupSystem  *html.Node
+				settingsPreview *html.Node
+			)
+
+			htmlWalk(doc, func(n *html.Node) {
+				if n.Type != html.ElementNode {
+					return
+				}
+				if id, ok := htmlAttr(n, "id"); ok && id != "" {
+					idMap[id] = n
+					if id == "dir-group-system" {
+						dirGroupSystem = n
+					}
+				}
+				if cls, ok := htmlAttr(n, "class"); ok {
+					for _, tok := range strings.Fields(cls) {
+						if tok == "bg-[#D4C4CB]" {
+							t.Errorf("%s contains low-contrast bg-[#D4C4CB] class", sc.name)
+						}
+						if tok == "animate-pulse" {
+							t.Errorf("%s contains infinite animate-pulse class", sc.name)
+						}
+					}
+				}
+				if ks, ok := htmlAttr(n, "aria-keyshortcuts"); ok && ks == "Meta+K Control+K" {
+					hasKeyShortcut = true
+				}
+				switch n.Data {
+				case "link":
+					if href, ok := htmlAttr(n, "href"); ok && href == "../workbench.css" {
+						hasCSSLink = true
+					}
+				case "script":
+					if src, ok := htmlAttr(n, "src"); ok && src == "../workbench-a11y.js" {
+						hasA11yScript = true
+					}
+				case "main":
+					mainCount++
+					if sc.isDesktop {
+						if label, _ := htmlAttr(n, "aria-label"); label != "活动应用工作区" {
+							t.Errorf("%s <main> aria-label = %q, want %q", sc.name, label, "活动应用工作区")
+						}
+						if htmlHasAncestor(n, func(p *html.Node) bool { return p.Type == html.ElementNode && p.Data == "aside" }) {
+							t.Errorf("%s nests <main> inside <aside>", sc.name)
+						}
+					}
+				case "aside":
+					if label, _ := htmlAttr(n, "aria-label"); label == "主对话流" {
+						asideMainCount++
+					}
+				case "nav":
+					if label, _ := htmlAttr(n, "aria-label"); label == "分类应用目录树" {
+						dirNavCount++
+						if htmlHasAncestor(n, func(p *html.Node) bool { return p.Type == html.ElementNode && p.Data == "main" }) {
+							t.Errorf("%s nests <nav aria-label=\"分类应用目录树\"> inside <main>; must be top-level sibling", sc.name)
+						}
+					}
+				case "section":
+					if label, _ := htmlAttr(n, "aria-label"); label == "外观快速预览" {
+						settingsPreview = n
+					}
+				}
+
+				role, _ := htmlAttr(n, "role")
+				switch role {
+				case "log":
+					if label, _ := htmlAttr(n, "aria-label"); label == "对话消息" {
+						logStreamCount++
+					}
+				case "tab":
+					tabs = append(tabs, n)
+				case "tabpanel":
+					tabpanels = append(tabpanels, n)
+				}
+			})
+
+			if !hasCSSLink {
+				t.Errorf("%s missing precompiled ../workbench.css <link>", sc.name)
 			}
-			if !strings.Contains(html, `src="../workbench-a11y.js"`) {
-				t.Errorf("%s missing offline ../workbench-a11y.js script", sc.name)
+			if !hasA11yScript {
+				t.Errorf("%s missing offline ../workbench-a11y.js <script>", sc.name)
 			}
-			if strings.Contains(html, `bg-[#D4C4CB]`) {
-				t.Errorf("%s still contains low-contrast bg-[#D4C4CB] switch track", sc.name)
+			if mainCount != 1 {
+				t.Errorf("%s <main> count = %d, want 1", sc.name, mainCount)
 			}
-			if strings.Contains(html, `animate-pulse`) {
-				t.Errorf("%s still contains infinite animate-pulse class", sc.name)
+
+			for _, panel := range tabpanels {
+				if htmlTextContent(panel) == "" {
+					id, _ := htmlAttr(panel, "id")
+					t.Errorf("%s role=tabpanel id=%q has empty content", sc.name, id)
+				}
 			}
-			if reEmptyHiddenPanel.MatchString(html) {
-				t.Errorf("%s contains empty hidden role=tabpanel placeholder", sc.name)
+			for _, tab := range tabs {
+				tabID, _ := htmlAttr(tab, "id")
+				ctrlID, _ := htmlAttr(tab, "aria-controls")
+				target := idMap[ctrlID]
+				if target == nil {
+					t.Errorf("%s tab %q aria-controls=%q target not found", sc.name, tabID, ctrlID)
+					continue
+				}
+				if r, _ := htmlAttr(target, "role"); r != "tabpanel" {
+					t.Errorf("%s tab %q target %q has role=%q, want tabpanel", sc.name, tabID, ctrlID, r)
+				}
+				if lbl, _ := htmlAttr(target, "aria-labelledby"); lbl != tabID {
+					t.Errorf("%s tabpanel %q aria-labelledby=%q, want %q", sc.name, ctrlID, lbl, tabID)
+				}
 			}
-			if reEmptyDirSystem.MatchString(html) {
-				t.Errorf("%s contains empty dir-group-system container", sc.name)
+			if dirGroupSystem != nil && htmlTextContent(dirGroupSystem) == "" {
+				t.Errorf("%s dir-group-system container is empty", sc.name)
 			}
 
 			if sc.isDesktop {
-				if !strings.Contains(html, `<aside aria-label="主对话流"`) {
-					t.Errorf("%s missing <aside aria-label=\"主对话流\">", sc.name)
+				if asideMainCount != 1 {
+					t.Errorf("%s <aside aria-label=\"主对话流\"> count = %d, want 1", sc.name, asideMainCount)
 				}
-				if !strings.Contains(html, `role="log" aria-label="对话消息"`) {
-					t.Errorf("%s missing role=\"log\" conversation stream", sc.name)
+				if logStreamCount != 1 {
+					t.Errorf("%s role=\"log\" aria-label=\"对话消息\" count = %d, want 1", sc.name, logStreamCount)
 				}
-				if !strings.Contains(html, `<main aria-label="活动应用工作区"`) {
-					t.Errorf("%s missing <main aria-label=\"活动应用工作区\">", sc.name)
-				}
-				if !strings.Contains(html, `aria-keyshortcuts="Meta+K Control+K"`) {
+				if !hasKeyShortcut {
 					t.Errorf("%s missing aria-keyshortcuts=\"Meta+K Control+K\"", sc.name)
 				}
-			} else {
-				if !strings.Contains(html, `<main `) {
-					t.Errorf("%s missing top-level <main> landmark", sc.name)
+				if sc.hasDirectoryNav && dirNavCount != 1 {
+					t.Errorf("%s <nav aria-label=\"分类应用目录树\"> count = %d, want 1", sc.name, dirNavCount)
 				}
 			}
 
 			if sc.name == "07-system-settings-models.html" {
-				panelIdx := strings.Index(html, `id="tabpanel-settings-models"`)
-				nextPanelIdx := strings.Index(html, `id="tabpanel-settings-appearance"`)
-				previewIdx := strings.Index(html, `外观快速预览`)
-				if panelIdx < 0 || nextPanelIdx < 0 || previewIdx < 0 {
-					t.Fatalf("07 missing expected settings panel or quick preview markers")
+				modelsPanel := idMap["tabpanel-settings-models"]
+				if modelsPanel == nil {
+					t.Fatalf("07 missing tabpanel-settings-models")
 				}
-				if previewIdx < nextPanelIdx {
-					t.Errorf("07 外观快速预览 must appear outside tabpanel-settings-models (after tabpanel-settings-appearance)")
+				if strings.Contains(htmlTextContent(modelsPanel), "外观快速预览") {
+					t.Errorf("07 外观快速预览 must not be nested inside tabpanel-settings-models")
+				}
+				if settingsPreview == nil {
+					t.Fatalf("07 missing <section aria-label=\"外观快速预览\">")
+				}
+				if htmlHasAncestor(settingsPreview, func(p *html.Node) bool {
+					r, _ := htmlAttr(p, "role")
+					return p.Type == html.ElementNode && r == "tabpanel"
+				}) {
+					t.Errorf("07 <section aria-label=\"外观快速预览\"> must not be nested inside any role=tabpanel")
 				}
 			}
 		})

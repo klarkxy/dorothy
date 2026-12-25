@@ -169,7 +169,7 @@
     </aside>
 
     <!-- Right Zone: Collapsible Categorized App Shelf (236px) + Active System App Panel (1fr) -->
-    <main aria-label="活动应用工作区" class="grid bg-light-canvas min-h-0 overflow-hidden" style="grid-template-columns: 236px 1fr;">
+    <div class="grid bg-light-canvas min-h-0 overflow-hidden" style="grid-template-columns: 236px 1fr;">
       <!-- Inner Collapsible Categorized App Directory Shelf -->
       <nav aria-label="分类应用目录树" class="flex flex-col border-r border-light-line bg-light-surface min-h-0 overflow-hidden">
         <div class="h-12 flex items-center justify-between px-md border-b border-light-line shrink-0">
@@ -393,7 +393,7 @@
       </nav>
 
       <!-- Active App Panel: 反射规则 (System App) -->
-      <div class="flex flex-col bg-light-canvas min-h-0 overflow-hidden">
+      <main aria-label="活动应用工作区" class="flex flex-col bg-light-canvas min-h-0 overflow-hidden">
         <!-- 48px Aligned Top Bar: App Title + Trust Badge | App Controls | OS Window Chrome -->
         <header class="h-12 flex items-center justify-between px-xl border-b border-light-line bg-light-surface shrink-0">
           <div class="flex items-center gap-sm min-w-0">
@@ -527,15 +527,40 @@
                 </div>
               </article>
             </div>
-            <!-- Static preview structural placeholder (production rendered by internal/ui/system_apps_html.go) -->
-            <div id="tabpanel-reflex-reminders" role="tabpanel" aria-labelledby="tab-reflex-reminders" class="bg-light-surface border border-light-line rounded-md p-md flex flex-col gap-xs" hidden>
-              <h3 data-design-text-token="title-sm" class="font-title text-title-sm text-light-on-surface">定时提醒 (2) — 静态预览占位</h3>
-              <p data-design-text-token="body-sm" class="font-body text-body-sm text-light-on-surface-muted">运行时由系统 App 宿主（system_apps_html.go）渲染 2 条免模型确定性定时提醒及其下次触发时间。</p>
+            <!-- Secondary tabpanel (offline reference preview; production rendered by internal/ui/system_apps_html.go) -->
+            <div id="tabpanel-reflex-reminders" role="tabpanel" aria-labelledby="tab-reflex-reminders" class="flex flex-col gap-sm" hidden>
+              <article class="bg-light-surface border border-light-line rounded-md p-md flex flex-col gap-xs">
+                <div class="flex items-center justify-between gap-sm">
+                  <div class="flex items-center gap-sm min-w-0">
+                    <span data-design-text-token="mono-sm" class="font-mono text-mono-sm px-xs py-0.5 rounded bg-light-surface-alt text-light-on-surface-muted">t1</span>
+                    <h3 data-design-text-token="title-sm" class="font-title text-title-sm text-light-on-surface truncate">每日 18:30 工作日报提醒</h3>
+                    <span data-design-text-token="label-sm" class="font-label text-label-sm px-xs py-0.5 rounded bg-light-success-soft text-light-success shrink-0">免模型执行</span>
+                  </div>
+                  <span data-design-text-token="label-sm" class="font-label text-label-sm text-light-on-surface-subtle tabular-nums shrink-0">下次：今日 18:30</span>
+                </div>
+                <p data-design-text-token="body-sm" class="font-body text-body-sm text-light-on-surface-muted">本地通知提醒整理当日 PR 与单测进展。</p>
+              </article>
+              <article class="bg-light-surface border border-light-line rounded-md p-md flex flex-col gap-xs">
+                <div class="flex items-center justify-between gap-sm">
+                  <div class="flex items-center gap-sm min-w-0">
+                    <span data-design-text-token="mono-sm" class="font-mono text-mono-sm px-xs py-0.5 rounded bg-light-surface-alt text-light-on-surface-muted">t2</span>
+                    <h3 data-design-text-token="title-sm" class="font-title text-title-sm text-light-on-surface truncate">周五 16:00 周会材料检查</h3>
+                    <span data-design-text-token="label-sm" class="font-label text-label-sm px-xs py-0.5 rounded bg-light-success-soft text-light-success shrink-0">免模型执行</span>
+                  </div>
+                  <span data-design-text-token="label-sm" class="font-label text-label-sm text-light-on-surface-subtle tabular-nums shrink-0">下次：周五 16:00</span>
+                </div>
+                <p data-design-text-token="body-sm" class="font-body text-body-sm text-light-on-surface-muted">检查已固定的 Notion 方案文档是否仍有未保存草稿。</p>
+              </article>
             </div>
-            <!-- Static preview structural placeholder (production rendered by internal/ui/system_apps_html.go) -->
-            <div id="tabpanel-reflex-dream" role="tabpanel" aria-labelledby="tab-reflex-dream" class="bg-light-surface border border-light-line rounded-md p-md flex flex-col gap-xs" hidden>
-              <h3 data-design-text-token="title-sm" class="font-title text-title-sm text-light-on-surface">做梦候选 · 待审批 (1) — 静态预览占位</h3>
-              <p data-design-text-token="body-sm" class="font-body text-body-sm text-light-on-surface-muted">运行时由系统 App 宿主（system_apps_html.go）聚焦展示待主人审批的零权限反射候选列表。</p>
+            <!-- Secondary tabpanel (offline reference preview; production rendered by internal/ui/system_apps_html.go) -->
+            <div id="tabpanel-reflex-dream" role="tabpanel" aria-labelledby="tab-reflex-dream" class="flex flex-col gap-sm" hidden>
+              <article class="bg-light-soft-accent/30 border border-light-primary rounded-md p-md flex flex-col gap-xs">
+                <div class="flex items-center justify-between gap-sm">
+                  <h3 data-design-text-token="title-sm" class="font-title text-title-sm text-light-on-surface">候选 #1 · core 单测失败时自动归档日志并附差异摘要</h3>
+                  <span data-design-text-token="label-sm" class="font-label text-label-sm px-sm py-0.5 rounded-full bg-light-soft-accent text-light-on-soft-accent shrink-0">待审批 · 零权限</span>
+                </div>
+                <p data-design-text-token="body-sm" class="font-body text-body-sm text-light-on-surface-muted">依据：近 5 次重复操作经验提炼 · 拟授权：只读日志读取 + 本地通知（可在下方待审批候选区试跑或批准启用）。</p>
+              </article>
             </div>
           </div>
 
@@ -572,8 +597,8 @@
           </article>
           </div>
         </div>
-      </div>
-    </main>
+      </main>
+    </div>
   </div>
 </body>
 </html>

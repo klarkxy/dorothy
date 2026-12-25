@@ -205,7 +205,7 @@ motion:
 
 - **Dual-Mode `<main>` Landmark Ownership**:
   - Dorothy always maintains a single continuous conversation thread (`main` session), while HTML/ARIA landmark roles adapt to the active window mode:
-  - **Expanded 3-Zone & Focus 2-Zone Desktop Modes (`01`–`03`, `05`–`08`)**: The right Active App Workspace is the page's sole top-level `<main aria-label="活动应用工作区">`; the left conversation shell is a top-level `<aside aria-label="主对话流">` containing `<div role="log" aria-label="对话消息">` for the message stream (never nesting `<main>` inside `<aside>`).
+  - **Expanded 3-Zone & Focus 2-Zone Desktop Modes (`01`–`03`, `05`–`08`)**: The right Active App Panel is the page's sole top-level `<main aria-label="活动应用工作区">`. In expanded 3-zone screens (`01`, `02`, `05`–`08`), `<nav aria-label="分类应用目录树">` is a sibling top-level landmark outside `<main>` (matching `03` focus mode where `<main>` strictly wraps the right Active App viewport). The left conversation shell is a top-level `<aside aria-label="主对话流">` containing `<div role="log" aria-label="对话消息">` for the message stream (never nesting `<main>` inside `<aside>` or `<nav>` inside `<main>`).
   - **Single-Column Mini Butler Mode (`04-mini-butler-460x780.html`)**: With no right App workspace mounted, the conversation stream itself is the page's sole top-level `<main>`.
 - **Non-Text Contrast & Minimum Target Size (WCAG 2.2 AA)**:
   - Interactive control borders (`light.control-border` `#8F7D87`, `dark.control-border` `#827385`) and inactive switch tracks (`light.switch-off` `#8F7D87`, `dark.switch-off` `#827385`) achieve `>= 3:1` contrast against adjacent surfaces and knobs while preserving `light.line` / `dark.line` for decorative dividers.

@@ -141,7 +141,7 @@
     </aside>
 
     <!-- Right Zone: Collapsible Categorized App Shelf (236px) + Active Recovery Panel (1fr) -->
-    <main aria-label="活动应用工作区" class="grid bg-light-canvas min-h-0 overflow-hidden" style="grid-template-columns: 236px 1fr;">
+    <div class="grid bg-light-canvas min-h-0 overflow-hidden" style="grid-template-columns: 236px 1fr;">
       <!-- Inner Collapsible Categorized App Directory Shelf (100% responsive offline) -->
       <nav aria-label="分类应用目录树" class="flex flex-col border-r border-light-line bg-light-surface min-h-0 overflow-hidden">
         <!-- Shelf Header (48px aligned) + Collapse Toggle -->
@@ -364,7 +364,7 @@
       </nav>
 
       <!-- Active System App Panel: 设置 · 底座连接恢复 -->
-      <div class="flex flex-col bg-light-canvas min-h-0 overflow-hidden">
+      <main aria-label="活动应用工作区" class="flex flex-col bg-light-canvas min-h-0 overflow-hidden">
         <!-- 48px Aligned Top Bar -->
         <header class="h-12 flex items-center justify-between px-xl border-b border-light-line bg-light-surface shrink-0">
           <div class="flex items-center gap-sm min-w-0">
@@ -512,8 +512,8 @@
             </p>
           </section>
         </div>
-      </div>
-    </main>
+      </main>
+    </div>
   </div>
 </body>
 </html>

@@ -169,7 +169,7 @@
     </aside>
 
     <!-- Right Zone: Collapsible Categorized App Shelf (236px) + Active System App Panel (1fr) -->
-    <main aria-label="活动应用工作区" class="grid bg-light-canvas min-h-0 overflow-hidden" style="grid-template-columns: 236px 1fr;">
+    <div class="grid bg-light-canvas min-h-0 overflow-hidden" style="grid-template-columns: 236px 1fr;">
       <!-- Inner Collapsible Categorized App Directory Shelf -->
       <nav aria-label="分类应用目录树" class="flex flex-col border-r border-light-line bg-light-surface min-h-0 overflow-hidden">
         <!-- Shelf Header (48px aligned) + Collapse Toggle -->
@@ -395,7 +395,7 @@
       </nav>
 
       <!-- Active App Panel: 记忆与约定 (System App) -->
-      <div class="flex flex-col bg-light-canvas min-h-0 overflow-hidden">
+      <main aria-label="活动应用工作区" class="flex flex-col bg-light-canvas min-h-0 overflow-hidden">
         <!-- 48px Aligned Top Bar: App Title + Trust Badge | App Controls | OS Window Chrome -->
         <header class="h-12 flex items-center justify-between px-xl border-b border-light-line bg-light-surface shrink-0">
           <div class="flex items-center gap-sm min-w-0">
@@ -523,15 +523,41 @@
                 </div>
               </article>
             </div>
-            <!-- Static preview structural placeholder (production rendered by internal/ui/system_apps_html.go) -->
-            <div id="tabpanel-memory-cognition" role="tabpanel" aria-labelledby="tab-memory-cognition" class="bg-light-surface border border-light-line rounded-md p-md flex flex-col gap-xs" hidden>
-              <h3 data-design-text-token="title-sm" class="font-title text-title-sm text-light-on-surface">当前认知 (12) — 静态预览占位</h3>
-              <p data-design-text-token="body-sm" class="font-body text-body-sm text-light-on-surface-muted">运行时由系统 App 宿主（system_apps_html.go）渲染当前生效的 12 条上下文认知与置信度来源。</p>
+            <!-- Secondary tabpanel (offline reference preview; production rendered by internal/ui/system_apps_html.go) -->
+            <div id="tabpanel-memory-cognition" role="tabpanel" aria-labelledby="tab-memory-cognition" class="flex flex-col gap-sm" hidden>
+              <article class="bg-light-surface border border-light-line rounded-md p-md flex flex-col gap-xs">
+                <div class="flex items-center justify-between gap-sm">
+                  <div class="flex items-center gap-sm">
+                    <span data-design-text-token="mono-sm" class="font-mono text-mono-sm px-xs py-0.5 rounded bg-light-surface-alt text-light-on-surface-muted">c1</span>
+                    <h3 data-design-text-token="title-sm" class="font-title text-title-sm text-light-on-surface">主仓库技术栈与构建约定</h3>
+                  </div>
+                  <span data-design-text-token="label-sm" class="font-label text-label-sm px-sm py-0.5 rounded-full bg-light-success-soft text-light-success shrink-0">高置信度</span>
+                </div>
+                <p data-design-text-token="body-sm" class="font-body text-body-sm text-light-on-surface-muted">Go 1.24 桌面端（mygo + WebView）配合独立 Core 进程，优先运行 go test ./internal/ui/... 验证。</p>
+              </article>
+              <article class="bg-light-surface border border-light-line rounded-md p-md flex flex-col gap-xs">
+                <div class="flex items-center justify-between gap-sm">
+                  <div class="flex items-center gap-sm">
+                    <span data-design-text-token="mono-sm" class="font-mono text-mono-sm px-xs py-0.5 rounded bg-light-surface-alt text-light-on-surface-muted">c2</span>
+                    <h3 data-design-text-token="title-sm" class="font-title text-title-sm text-light-on-surface">PR 审查协作习惯</h3>
+                  </div>
+                  <span data-design-text-token="label-sm" class="font-label text-label-sm px-sm py-0.5 rounded-full bg-light-surface-alt text-light-on-surface-muted shrink-0">来自近期 12 条认知</span>
+                </div>
+                <p data-design-text-token="body-sm" class="font-body text-body-sm text-light-on-surface-muted">先确认测试与单测结果，再聚焦核心变更行号，不自动执行合并或外发评论。</p>
+              </article>
             </div>
-            <!-- Static preview structural placeholder (production rendered by internal/ui/system_apps_html.go) -->
-            <div id="tabpanel-memory-dag" role="tabpanel" aria-labelledby="tab-memory-dag" class="bg-light-surface border border-light-line rounded-md p-md flex flex-col gap-xs" hidden>
-              <h3 data-design-text-token="title-sm" class="font-title text-title-sm text-light-on-surface">按段历史 · DAG (18) — 静态预览占位</h3>
-              <p data-design-text-token="body-sm" class="font-body text-body-sm text-light-on-surface-muted">运行时由系统 App 宿主（system_apps_html.go）渲染 18 个主线与分叉历史段的 DAG 拓扑与交接块。</p>
+            <!-- Secondary tabpanel (offline reference preview; production rendered by internal/ui/system_apps_html.go) -->
+            <div id="tabpanel-memory-dag" role="tabpanel" aria-labelledby="tab-memory-dag" class="flex flex-col gap-sm" hidden>
+              <article class="bg-light-surface border border-light-line rounded-md p-md flex flex-col gap-xs">
+                <div class="flex items-center justify-between gap-sm">
+                  <div class="flex items-center gap-sm">
+                    <span data-design-text-token="mono-sm" class="font-mono text-mono-sm px-xs py-0.5 rounded bg-light-soft-accent text-light-on-soft-accent">seg-1220-02</span>
+                    <h3 data-design-text-token="title-sm" class="font-title text-title-sm text-light-on-surface">主线 main · PR #61 审阅与工作台收口</h3>
+                  </div>
+                  <span data-design-text-token="label-sm" class="font-label text-label-sm px-sm py-0.5 rounded-full bg-light-soft-accent text-light-on-soft-accent shrink-0">当前热缓存</span>
+                </div>
+                <p data-design-text-token="body-sm" class="font-body text-body-sm text-light-on-surface-muted">父节点：seg-1220-01 · 关联分叉：fork-01（segments.go 边界单测）</p>
+              </article>
             </div>
           </div>
 
@@ -564,8 +590,8 @@
             </div>
           </div>
         </div>
-      </div>
-    </main>
+      </main>
+    </div>
   </div>
 </body>
 </html>
