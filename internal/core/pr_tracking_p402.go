@@ -1229,6 +1229,8 @@ func (e *Engine) retryFailedPRNotificationRun(
 	existing.Status = model.ReflexRuleRunRecorded
 	existing.Reason = "retry_after_transient_failure"
 	existing.StepResults = nil
+	existing.PlanCompleted = false
+	existing.PlanAttempt++
 	updatedRun, uErr := e.store.UpdateReflexRuleRun(*existing)
 	if uErr != nil {
 		return model.ReflexRuleRun{}, false

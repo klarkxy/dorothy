@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -1636,6 +1637,293 @@ func TestReflexRuleHistoryLookupErrorDoesNotPersistSucceeded(t *testing.T) {
 	}
 	if runsAfter[0].Status != model.ReflexRuleRunSucceeded || !runsAfter[0].NotificationSent || runsAfter[0].HistoryMsgID == "" {
 		t.Fatalf("expected recovered run to succeed with HistoryMsgID linked, got %+v", runsAfter[0])
+	}
+}
+
+func TestReflexRuleHistoryErrorRecoveryDoesNotRepeatWritePlanAndEmitsFollowUp(t *testing.T) {
+	dataDir := t.TempDir()
+	clk := newFakeClock(time.Date(2026, 12, 20, 9, 0, 0, 0, time.UTC))
+	eng := newP212Engine(t, dataDir, clk, &p212CountingACPFactory{}, false)
+	t.Cleanup(func() { _ = eng.Close() })
+
+	owner := p212OwnerCaller()
+	grant, gErr := eng.CreateReflexGrant(owner, model.ReflexGrantCreateRequest{
+		Basis:          "write plan + notify grant",
+		Workspace:      "proj-alpha",
+		AllowedActions: []model.ActionName{model.ActionCognitionAdd},
+		AllowWrite:     true,
+		AllowNotify:    true,
+	})
+	if gErr != nil {
+		t.Fatalf("CreateReflexGrant: %v", gErr)
+	}
+
+	cogParams, err := json.Marshal(model.CognitionAddRequest{
+		Text:   "deploy completed write once",
+		Reason: "deploy_recovery_test",
+	})
+	if err != nil {
+		t.Fatalf("marshal cognition params: %v", err)
+	}
+
+	upstreamRule, rErr := eng.CreateReflexRule(owner, model.ReflexRuleCreateRequest{
+		Name: "deploy write and emit followup",
+		Trigger: model.ReflexTriggerSpec{
+			Kind:      model.ReflexTriggerEvent,
+			EventType: "deploy.completed",
+		},
+		Scope: model.ReflexScopeSpec{Workspace: "proj-alpha", Recipient: "master"},
+		Plan: model.TemporaryReflexRequest{
+			Mode: model.ReflexModeBatch,
+			Steps: []model.ReflexStep{
+				{
+					ID:             "record_cognition",
+					Op:             model.ActionCognitionAdd,
+					IdempotencyKey: "deploy-cognition-once",
+					Params:         cogParams,
+				},
+			},
+		},
+		Notification: &model.ReflexNotificationSpec{
+			Recipient:     "master",
+			Title:         "deploy finished",
+			EmitEventType: "deploy.notified",
+			EmitEventData: map[string]any{"stage": "prod"},
+		},
+	})
+	if rErr != nil {
+		t.Fatalf("CreateReflexRule upstream: %v", rErr)
+	}
+	if _, eErr := eng.EnableReflexRule(owner, upstreamRule.ID, model.ReflexRuleEnableRequest{GrantID: grant.ID}); eErr != nil {
+		t.Fatalf("EnableReflexRule upstream: %v", eErr)
+	}
+
+	downstreamRule, rErr := eng.CreateReflexRule(owner, model.ReflexRuleCreateRequest{
+		Name: "downstream deploy listener",
+		Trigger: model.ReflexTriggerSpec{
+			Kind:      model.ReflexTriggerEvent,
+			EventType: "deploy.notified",
+		},
+		Scope: model.ReflexScopeSpec{Workspace: "proj-alpha", Recipient: "master"},
+		Notification: &model.ReflexNotificationSpec{
+			Recipient: "master",
+			Title:     "downstream received",
+		},
+	})
+	if rErr != nil {
+		t.Fatalf("CreateReflexRule downstream: %v", rErr)
+	}
+	if _, eErr := eng.EnableReflexRule(owner, downstreamRule.ID, model.ReflexRuleEnableRequest{GrantID: grant.ID}); eErr != nil {
+		t.Fatalf("EnableReflexRule downstream: %v", eErr)
+	}
+
+	beforeCogs, err := eng.store.ListCognitions(true)
+	if err != nil {
+		t.Fatalf("ListCognitions before: %v", err)
+	}
+
+	// Break history dir so notification lookup fails after Plan.Steps executes.
+	historyDir := filepath.Join(dataDir, "history")
+	if err := os.RemoveAll(historyDir); err != nil {
+		t.Fatalf("RemoveAll historyDir: %v", err)
+	}
+
+	if _, dErr := eng.DispatchReflexEvent(context.Background(), owner, model.ReflexEvent{
+		EventID:   "ev-deploy-1",
+		Kind:      "deploy.completed",
+		Workspace: "proj-alpha",
+		TargetID:  "rel-42",
+		Data:      map[string]any{"version": "v1.2.3"},
+	}); dErr != nil {
+		t.Fatalf("DispatchReflexEvent: %v", dErr)
+	}
+
+	afterFirstCogs, err := eng.store.ListCognitions(true)
+	if err != nil {
+		t.Fatalf("ListCognitions after first dispatch: %v", err)
+	}
+	if len(afterFirstCogs)-len(beforeCogs) != 1 {
+		t.Fatalf("expected exactly 1 cognition created on initial firing, got %d", len(afterFirstCogs)-len(beforeCogs))
+	}
+
+	runs, lErr := eng.ListReflexRuleRuns(owner, upstreamRule.ID)
+	if lErr != nil || len(runs) != 1 {
+		t.Fatalf("ListReflexRuleRuns upstream = (%+v, %v), want 1 run", runs, lErr)
+	}
+	if runs[0].Status != model.ReflexRuleRunRecorded || !runs[0].PlanCompleted || runs[0].NotificationSent || runs[0].HistoryMsgID != "" {
+		t.Fatalf("expected checkpointed Recorded run with PlanCompleted=true, got %+v", runs[0])
+	}
+
+	downRuns, lErr := eng.ListReflexRuleRuns(owner, downstreamRule.ID)
+	if lErr != nil || len(downRuns) != 0 {
+		t.Fatalf("expected 0 downstream runs before recovery, got (%+v, %v)", downRuns, lErr)
+	}
+
+	// Multiple scheduler ticks while history is still broken must NOT re-execute Plan.Steps.
+	for i := 0; i < 3; i++ {
+		clk.Advance(time.Second)
+		eng.runSchedulerTick(context.Background())
+	}
+	afterRetryCogs, err := eng.store.ListCognitions(true)
+	if err != nil {
+		t.Fatalf("ListCognitions after retries: %v", err)
+	}
+	if len(afterRetryCogs)-len(beforeCogs) != 1 {
+		t.Fatalf("expected cognition count to remain 1 across history-error retries, got %d", len(afterRetryCogs)-len(beforeCogs))
+	}
+
+	// Defense-in-depth check: even if PlanCompleted were lost (simulating crash right after
+	// ExecuteTemporaryReflex before checkpoint write), stable GrantID scope must replay
+	// ExecuteTemporaryReflex without duplicating cognition.add.
+	resetRun := runs[0]
+	resetRun.PlanCompleted = false
+	if _, uErr := eng.store.UpdateReflexRuleRun(resetRun); uErr != nil {
+		t.Fatalf("UpdateReflexRuleRun reset PlanCompleted: %v", uErr)
+	}
+	clk.Advance(time.Second)
+	eng.runSchedulerTick(context.Background())
+	afterCrashSimCogs, err := eng.store.ListCognitions(true)
+	if err != nil {
+		t.Fatalf("ListCognitions after crash-sim retry: %v", err)
+	}
+	if len(afterCrashSimCogs)-len(beforeCogs) != 1 {
+		t.Fatalf("expected stable GrantID scope to prevent duplicate cognition.add, got %d", len(afterCrashSimCogs)-len(beforeCogs))
+	}
+
+	// Restore history dir and verify recovery finishes notification and dispatches EmitEventType.
+	if err := os.MkdirAll(historyDir, 0o755); err != nil {
+		t.Fatalf("MkdirAll historyDir: %v", err)
+	}
+	clk.Advance(time.Second)
+	eng.runSchedulerTick(context.Background())
+
+	finalCogs, err := eng.store.ListCognitions(true)
+	if err != nil {
+		t.Fatalf("ListCognitions after recovery: %v", err)
+	}
+	if len(finalCogs)-len(beforeCogs) != 1 {
+		t.Fatalf("expected exactly 1 cognition after full recovery, got %d", len(finalCogs)-len(beforeCogs))
+	}
+
+	runsAfter, lErr := eng.ListReflexRuleRuns(owner, upstreamRule.ID)
+	if lErr != nil || len(runsAfter) != 1 {
+		t.Fatalf("ListReflexRuleRuns upstream after recovery = (%+v, %v), want 1 run", runsAfter, lErr)
+	}
+	if runsAfter[0].Status != model.ReflexRuleRunSucceeded || !runsAfter[0].NotificationSent || runsAfter[0].HistoryMsgID == "" {
+		t.Fatalf("expected upstream run to succeed with HistoryMsgID linked, got %+v", runsAfter[0])
+	}
+
+	downRunsAfter, lErr := eng.ListReflexRuleRuns(owner, downstreamRule.ID)
+	if lErr != nil || len(downRunsAfter) != 1 {
+		t.Fatalf("expected 1 downstream run emitted on recovery, got (%+v, %v)", downRunsAfter, lErr)
+	}
+	if downRunsAfter[0].Status != model.ReflexRuleRunSucceeded || !downRunsAfter[0].NotificationSent || downRunsAfter[0].HistoryMsgID == "" {
+		t.Fatalf("expected downstream follow-up run to succeed with HistoryMsgID linked, got %+v", downRunsAfter[0])
+	}
+}
+
+func TestReflexRuleHistoryErrorRecoveryPreservesEventContextInNotification(t *testing.T) {
+	cases := []struct {
+		name        string
+		event       model.ReflexEvent
+		wantSubstrs []string
+	}{
+		{
+			name: "event_data_summary",
+			event: model.ReflexEvent{
+				EventID:   "ev-ctx-data",
+				Kind:      "pr.checked",
+				Workspace: "proj-alpha",
+				TargetID:  "pr#152",
+				Data:      map[string]any{"repo": "klarkxy/dorothy", "pr": 152},
+			},
+			wantSubstrs: []string{`"repo":"klarkxy/dorothy"`, `"pr":152`},
+		},
+		{
+			name: "event_kind_target_fallback",
+			event: model.ReflexEvent{
+				EventID:   "ev-ctx-fallback",
+				Kind:      "build.alert",
+				Workspace: "proj-alpha",
+				TargetID:  "job-99",
+			},
+			wantSubstrs: []string{"event=build.alert target=job-99"},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			dataDir := t.TempDir()
+			clk := newFakeClock(time.Date(2026, 12, 20, 10, 0, 0, 0, time.UTC))
+			eng := newP212Engine(t, dataDir, clk, &p212CountingACPFactory{}, false)
+			t.Cleanup(func() { _ = eng.Close() })
+
+			owner := p212OwnerCaller()
+			grant, gErr := eng.CreateReflexGrant(owner, model.ReflexGrantCreateRequest{
+				Basis:       "event notify grant",
+				Workspace:   "proj-alpha",
+				AllowNotify: true,
+			})
+			if gErr != nil {
+				t.Fatalf("CreateReflexGrant: %v", gErr)
+			}
+			rule, rErr := eng.CreateReflexRule(owner, model.ReflexRuleCreateRequest{
+				Name: "event context rule",
+				Trigger: model.ReflexTriggerSpec{
+					Kind:      model.ReflexTriggerEvent,
+					EventType: tc.event.Kind,
+				},
+				Scope: model.ReflexScopeSpec{Workspace: "proj-alpha", Recipient: "master"},
+				Notification: &model.ReflexNotificationSpec{
+					Recipient: "master",
+					Title:     "event alert",
+				},
+			})
+			if rErr != nil {
+				t.Fatalf("CreateReflexRule: %v", rErr)
+			}
+			if _, eErr := eng.EnableReflexRule(owner, rule.ID, model.ReflexRuleEnableRequest{GrantID: grant.ID}); eErr != nil {
+				t.Fatalf("EnableReflexRule: %v", eErr)
+			}
+
+			historyDir := filepath.Join(dataDir, "history")
+			if err := os.RemoveAll(historyDir); err != nil {
+				t.Fatalf("RemoveAll historyDir: %v", err)
+			}
+
+			if _, dErr := eng.DispatchReflexEvent(context.Background(), owner, tc.event); dErr != nil {
+				t.Fatalf("DispatchReflexEvent: %v", dErr)
+			}
+
+			runs, lErr := eng.ListReflexRuleRuns(owner, rule.ID)
+			if lErr != nil || len(runs) != 1 || runs[0].Status != model.ReflexRuleRunRecorded {
+				t.Fatalf("expected 1 Recorded run after history error, got (%+v, %v)", runs, lErr)
+			}
+
+			if err := os.MkdirAll(historyDir, 0o755); err != nil {
+				t.Fatalf("MkdirAll historyDir: %v", err)
+			}
+			clk.Advance(time.Second)
+			eng.runSchedulerTick(context.Background())
+
+			runsAfter, lErr := eng.ListReflexRuleRuns(owner, rule.ID)
+			if lErr != nil || len(runsAfter) != 1 {
+				t.Fatalf("ListReflexRuleRuns after restore = (%+v, %v)", runsAfter, lErr)
+			}
+			if runsAfter[0].Status != model.ReflexRuleRunSucceeded || !runsAfter[0].NotificationSent || runsAfter[0].HistoryMsgID == "" {
+				t.Fatalf("expected recovered run to succeed with HistoryMsgID, got %+v", runsAfter[0])
+			}
+
+			msg, found, getErr := eng.history.GetByID(runsAfter[0].HistoryMsgID)
+			if getErr != nil || !found {
+				t.Fatalf("history.GetByID(%q) = (%+v, %v, %v)", runsAfter[0].HistoryMsgID, msg, found, getErr)
+			}
+			for _, sub := range tc.wantSubstrs {
+				if !strings.Contains(msg.Text, sub) {
+					t.Fatalf("recovered notification text %q missing expected substring %q", msg.Text, sub)
+				}
+			}
+		})
 	}
 }
 

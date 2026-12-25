@@ -365,6 +365,10 @@ type ReflexRuleRun struct {
 	ReachableClients int                   `json:"reachable_clients,omitempty"`
 	CausalChain      []string              `json:"causal_chain,omitempty"`
 	CausalDepth      int                   `json:"causal_depth,omitempty"`
+	PlanCompleted    bool                  `json:"plan_completed,omitempty"`
+	PlanAttempt      int                   `json:"plan_attempt,omitempty"`
+	EventKind        string                `json:"event_kind,omitempty"`
+	EventTargetID    string                `json:"event_target_id,omitempty"`
 	StepResults      []ReflexStepReceipt   `json:"step_results,omitempty"`
 	Summary          any                   `json:"summary,omitempty"`
 	WriteIntentKeys  []string              `json:"write_intent_keys,omitempty"`

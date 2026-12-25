@@ -413,12 +413,20 @@ type compiledReflexPlan struct {
 }
 
 func callerScopeKey(caller model.CallerIdentity) string {
+	grantScope := strings.TrimSpace(caller.GrantID)
+	if caller.Kind == model.CallerReflexRule {
+		// CallerReflexRule capabilities are minted per execution by IssueReflexGrant
+		// with an ephemeral auto-incremented GrantID; caller.ID already identifies
+		// the durable rule, so omitting the ephemeral GrantID keeps runKey and
+		// write-intent deduplication stable across retries and restarts.
+		grantScope = ""
+	}
 	return strings.Join([]string{
 		string(caller.Kind),
 		strings.TrimSpace(caller.ID),
 		strings.TrimSpace(caller.SegmentID),
 		strings.TrimSpace(caller.AttemptID),
-		strings.TrimSpace(caller.GrantID),
+		grantScope,
 	}, "|")
 }
 

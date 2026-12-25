@@ -1757,7 +1757,9 @@ func (e *Engine) checkDueReflexRules(ctx context.Context, now time.Time) {
 			if run.Status == model.ReflexRuleRunSkipped {
 				continue
 			}
-			e.finalizeReflexRuleRunLocked(ctx, updatedRule, run, nil, now)
+			if _, emitted := e.finalizeReflexRuleRunLocked(ctx, updatedRule, run, nil, now); emitted != nil {
+				_, _ = e.dispatchReflexEventLocked(ctx, *emitted)
+			}
 		}
 	}
 }
@@ -1856,7 +1858,9 @@ func (e *Engine) reconcilePendingReflexRuleRunsLocked(ctx context.Context, now t
 			_, _ = e.store.UpdateReflexRuleRun(run)
 			continue
 		}
-		e.finalizeReflexRuleRunLocked(ctx, rule, run, nil, now)
+		if _, emitted := e.finalizeReflexRuleRunLocked(ctx, rule, run, nil, now); emitted != nil {
+			_, _ = e.dispatchReflexEventLocked(ctx, *emitted)
+		}
 	}
 }
 
@@ -2387,7 +2391,10 @@ func (e *Engine) finalizeReflexRuleRunLocked(
 	// 3. Execute rule.Plan deterministically via P2-11's ExecuteTemporaryReflex using
 	// a freshly minted scoped CallerReflexRule capability derived from the live grant.
 	// Sealing the originating segment NEVER invalidates this durable owner grant (V2-77).
-	if len(rule.Plan.Steps) > 0 {
+	// Skip plan execution if it already succeeded in an earlier attempt that only
+	// deferred notification delivery (e.g., transient history read/write error).
+	planJustCompleted := false
+	if len(rule.Plan.Steps) > 0 && !run.PlanCompleted {
 		effectiveWorkspace := strings.TrimSpace(rule.Scope.Workspace)
 		if effectiveWorkspace == "" {
 			if gws := strings.TrimSpace(grant.Workspace); gws != "" {
@@ -2415,6 +2422,9 @@ func (e *Engine) finalizeReflexRuleRunLocked(
 		planCopy := sanitizePlanForPersistence(rule.Plan, rule.Scope.Workspace)
 		planCopy = resolvePlanRelativeWindow(planCopy, rule.Scope.RelativeWindow, now)
 		planCopy.RequestID = "rrun:" + run.ID
+		if run.PlanAttempt > 0 {
+			planCopy.RequestID = fmt.Sprintf("rrun:%s:attempt:%d", run.ID, run.PlanAttempt)
+		}
 		planCopy.DryRun = false
 
 		// Bind event data into plan if needed? Event payloads are strictly data, never actions.
@@ -2437,6 +2447,7 @@ func (e *Engine) finalizeReflexRuleRunLocked(
 		}
 
 		run.StepResults = res.Steps
+		run.WriteIntentKeys = nil
 		for _, st := range res.Steps {
 			if st.WriteIntentKey != "" {
 				run.WriteIntentKeys = append(run.WriteIntentKeys, st.WriteIntentKey)
@@ -2480,11 +2491,36 @@ func (e *Engine) finalizeReflexRuleRunLocked(
 			updated, _ := e.store.UpdateReflexRuleRun(run)
 			return updated, nil
 		}
+		run.PlanCompleted = true
+		planJustCompleted = true
 	}
 
 	// Attach relative time window / event summary metadata when no step produced one.
-	if run.Summary == nil && event != nil && len(event.Data) > 0 {
-		run.Summary = event.Data
+	eventContextAttached := false
+	if event != nil {
+		if run.EventKind == "" && strings.TrimSpace(event.Kind) != "" {
+			run.EventKind = strings.TrimSpace(event.Kind)
+			eventContextAttached = true
+		}
+		if run.EventTargetID == "" && strings.TrimSpace(event.TargetID) != "" {
+			run.EventTargetID = strings.TrimSpace(event.TargetID)
+			eventContextAttached = true
+		}
+		if run.Summary == nil && len(event.Data) > 0 {
+			run.Summary = event.Data
+			eventContextAttached = true
+		}
+	}
+
+	// Checkpoint completed plan results and event context before notification history I/O
+	// so transient history failures or crashes retry only notification delivery without
+	// re-executing Plan.Steps or losing event details when reconcile runs with event=nil.
+	if rule.Notification != nil && (planJustCompleted || eventContextAttached) {
+		if updated, uErr := e.store.UpdateReflexRuleRun(run); uErr == nil {
+			run = updated
+		} else if errors.Is(uErr, storage.ErrReflexRuleRunCancelled) {
+			return run, nil
+		}
 	}
 
 	// 4. Deterministic notification delivery (idempotent history write + EventReflexNotification, ZERO model calls).
@@ -2613,6 +2649,8 @@ func formatReflexNotificationText(rule model.ReflexRule, run model.ReflexRuleRun
 		}
 	} else if event != nil {
 		detail = fmt.Sprintf("event=%s target=%s", event.Kind, event.TargetID)
+	} else if run.EventKind != "" || run.EventTargetID != "" {
+		detail = fmt.Sprintf("event=%s target=%s", run.EventKind, run.EventTargetID)
 	}
 	if rule.Notification != nil && strings.TrimSpace(rule.Notification.Template) != "" {
 		msg := strings.ReplaceAll(rule.Notification.Template, "{{summary}}", detail)
