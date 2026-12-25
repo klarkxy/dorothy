@@ -2,6 +2,10 @@ package ui
 
 import (
 	"math"
+	"os"
+	"path/filepath"
+	"regexp"
+	"strings"
 	"testing"
 
 	"github.com/egoist/mygo/ui"
@@ -412,6 +416,118 @@ func TestWorkbenchSharedPrimitivesRender(t *testing.T) {
 			} {
 				if !tt.HasText(want) {
 					t.Errorf("%s render missing expected text %q; got texts=%v", mode, want, tt.Texts())
+				}
+			}
+		})
+	}
+}
+
+// TestDesktopWorkbenchReferenceScreensStaticA11y statically guards the WCAG 2.2 AA
+// invariants and token parity across docs/design/desktop-workbench/.
+func TestDesktopWorkbenchReferenceScreensStaticA11y(t *testing.T) {
+	workbenchDir := filepath.Join("..", "..", "docs", "design", "desktop-workbench")
+	if _, err := os.Stat(workbenchDir); err != nil {
+		t.Fatalf("desktop-workbench dir not found: %v", err)
+	}
+
+	// 1. Verify tailwind.config.js mirrors both light and dark non-text contrast tokens.
+	twBytes, err := os.ReadFile(filepath.Join(workbenchDir, "tailwind.config.js"))
+	if err != nil {
+		t.Fatalf("read tailwind.config.js: %v", err)
+	}
+	tw := string(twBytes)
+	for _, want := range []string{
+		`"control-border": "#8F7D87"`,
+		`"switch-off": "#8F7D87"`,
+		`"control-border": "#827385"`,
+		`"switch-off": "#827385"`,
+		`".wb-target-min"`,
+		`".wb-pulse-limited"`,
+		`prefers-reduced-motion: reduce`,
+	} {
+		if !strings.Contains(tw, want) {
+			t.Errorf("tailwind.config.js missing expected token/rule %q", want)
+		}
+	}
+
+	// 2. Verify workbench-a11y.js exists for offline keyboard walkthroughs.
+	if _, err := os.Stat(filepath.Join(workbenchDir, "workbench-a11y.js")); err != nil {
+		t.Fatalf("workbench-a11y.js missing: %v", err)
+	}
+
+	// 3. Static accessibility checks across all 8 committed reference screens.
+	screens := []struct {
+		name      string
+		isDesktop bool
+	}{
+		{"01-workbench-light-pr-review.html", true},
+		{"02-workbench-dark-task-board.html", true},
+		{"03-focus-mode-external-sandbox.html", true},
+		{"04-mini-butler-460x780.html", false},
+		{"05-system-memory-agreements.html", true},
+		{"06-system-reflex-reminders.html", true},
+		{"07-system-settings-models.html", true},
+		{"08-offline-lifeloop-recovery.html", true},
+	}
+
+	reEmptyHiddenPanel := regexp.MustCompile(`role="tabpanel"[^>]*hidden[^>]*>\s*</div>`)
+	reEmptyDirSystem := regexp.MustCompile(`id="dir-group-system"[^>]*>\s*</div>`)
+
+	for _, sc := range screens {
+		t.Run(sc.name, func(t *testing.T) {
+			raw, err := os.ReadFile(filepath.Join(workbenchDir, "screens", sc.name))
+			if err != nil {
+				t.Fatalf("read screen %s: %v", sc.name, err)
+			}
+			html := string(raw)
+
+			if !strings.Contains(html, `href="../workbench.css"`) {
+				t.Errorf("%s missing precompiled ../workbench.css link", sc.name)
+			}
+			if !strings.Contains(html, `src="../workbench-a11y.js"`) {
+				t.Errorf("%s missing offline ../workbench-a11y.js script", sc.name)
+			}
+			if strings.Contains(html, `bg-[#D4C4CB]`) {
+				t.Errorf("%s still contains low-contrast bg-[#D4C4CB] switch track", sc.name)
+			}
+			if strings.Contains(html, `animate-pulse`) {
+				t.Errorf("%s still contains infinite animate-pulse class", sc.name)
+			}
+			if reEmptyHiddenPanel.MatchString(html) {
+				t.Errorf("%s contains empty hidden role=tabpanel placeholder", sc.name)
+			}
+			if reEmptyDirSystem.MatchString(html) {
+				t.Errorf("%s contains empty dir-group-system container", sc.name)
+			}
+
+			if sc.isDesktop {
+				if !strings.Contains(html, `<aside aria-label="主对话流"`) {
+					t.Errorf("%s missing <aside aria-label=\"主对话流\">", sc.name)
+				}
+				if !strings.Contains(html, `role="log" aria-label="对话消息"`) {
+					t.Errorf("%s missing role=\"log\" conversation stream", sc.name)
+				}
+				if !strings.Contains(html, `<main aria-label="活动应用工作区"`) {
+					t.Errorf("%s missing <main aria-label=\"活动应用工作区\">", sc.name)
+				}
+				if !strings.Contains(html, `aria-keyshortcuts="Meta+K Control+K"`) {
+					t.Errorf("%s missing aria-keyshortcuts=\"Meta+K Control+K\"", sc.name)
+				}
+			} else {
+				if !strings.Contains(html, `<main `) {
+					t.Errorf("%s missing top-level <main> landmark", sc.name)
+				}
+			}
+
+			if sc.name == "07-system-settings-models.html" {
+				panelIdx := strings.Index(html, `id="tabpanel-settings-models"`)
+				nextPanelIdx := strings.Index(html, `id="tabpanel-settings-appearance"`)
+				previewIdx := strings.Index(html, `外观快速预览`)
+				if panelIdx < 0 || nextPanelIdx < 0 || previewIdx < 0 {
+					t.Fatalf("07 missing expected settings panel or quick preview markers")
+				}
+				if previewIdx < nextPanelIdx {
+					t.Errorf("07 外观快速预览 must appear outside tabpanel-settings-models (after tabpanel-settings-appearance)")
 				}
 			}
 		})
