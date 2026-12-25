@@ -19,6 +19,8 @@ var (
 // RecordReflexQuestion commits the event receipt, question and blocked rule together.
 // Redelivery reads the original receipt, including its answer, without reopening work.
 func (s *Store) RecordReflexQuestion(run model.ReflexRuleRun, j model.ReflexPendingJudgment) (model.ReflexRuleRun, error) {
+	run.ID = strings.TrimSpace(run.ID)
+	j.ID = strings.TrimSpace(j.ID)
 	err := s.db.Update(func(tx *bbolt.Tx) error {
 		lb, jb := tx.Bucket(bucketReflexRuleRuns), tx.Bucket(bucketReflexJudgments)
 		if prior, ok, err := getJSON[model.ReflexRuleRun](lb, []byte(run.ID)); err != nil {

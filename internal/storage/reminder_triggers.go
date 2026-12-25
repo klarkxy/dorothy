@@ -90,7 +90,8 @@ func (s *Store) CommitReminderFire(plan ReminderFirePlan) (model.Reminder, []mod
 			} else {
 				tr.FiredAt = tr.FiredAt.UTC()
 			}
-			if strings.TrimSpace(tr.ID) == "" {
+			tr.ID = strings.TrimSpace(tr.ID)
+			if tr.ID == "" {
 				tr.ID = ReminderTriggerID(remID, tr.ScheduledAt)
 			}
 			if tr.Status == "" {

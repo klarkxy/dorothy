@@ -299,7 +299,8 @@ func ensureSchedulerIndexesTx(tx *bbolt.Tx) error {
 		if err := rb.ForEach(func(k, v []byte) error {
 			var r model.Reminder
 			if err := json.Unmarshal(v, &r); err != nil {
-				return fmt.Errorf("backfill reminder %q: %w", string(k), err)
+				// Skip corrupted rows so a single damaged record never blocks startup.
+				return nil
 			}
 			if reminderDueIndexed(r) {
 				return idxRemDue.Put(timeIDIndexKey(r.FireAt, r.ID), nil)
@@ -315,7 +316,7 @@ func ensureSchedulerIndexesTx(tx *bbolt.Tx) error {
 		if err := tb.ForEach(func(k, v []byte) error {
 			var tr model.ReminderTrigger
 			if err := json.Unmarshal(v, &tr); err != nil {
-				return fmt.Errorf("backfill reminder trigger %q: %w", string(k), err)
+				return nil
 			}
 			if reminderTriggerIncompleteIndexed(tr) {
 				return idxTrigIncomp.Put([]byte(strings.TrimSpace(tr.ID)), nil)
@@ -331,7 +332,7 @@ func ensureSchedulerIndexesTx(tx *bbolt.Tx) error {
 		if err := rb.ForEach(func(k, v []byte) error {
 			var r model.ReflexRule
 			if err := json.Unmarshal(v, &r); err != nil {
-				return fmt.Errorf("backfill reflex rule %q: %w", string(k), err)
+				return nil
 			}
 			if reflexRuleDueIndexed(r) {
 				return idxRulesDue.Put(timeIDIndexKey(r.NextFireAt, strings.TrimSpace(r.ID)), nil)
@@ -347,7 +348,7 @@ func ensureSchedulerIndexesTx(tx *bbolt.Tx) error {
 		if err := lb.ForEach(func(k, v []byte) error {
 			var run model.ReflexRuleRun
 			if err := json.Unmarshal(v, &run); err != nil {
-				return fmt.Errorf("backfill reflex rule run %q: %w", string(k), err)
+				return nil
 			}
 			if reflexRuleRunIncompleteIndexed(run) {
 				return idxRunsIncomp.Put([]byte(strings.TrimSpace(run.ID)), nil)
@@ -364,7 +365,7 @@ func ensureSchedulerIndexesTx(tx *bbolt.Tx) error {
 		if err := bt.ForEach(func(k, v []byte) error {
 			var t model.WaitTicket
 			if err := json.Unmarshal(v, &t); err != nil {
-				return fmt.Errorf("backfill wait ticket %q: %w", string(k), err)
+				return nil
 			}
 			if waitTicketDeadlineIndexed(t) {
 				if err := idxWaitDeadline.Put(timeIDIndexKey(t.DeadlineAt, strings.TrimSpace(t.TicketID)), nil); err != nil {

@@ -343,7 +343,8 @@ func (s *Store) CreateReflexRule(r model.ReflexRule) (model.ReflexRule, error) {
 			return errors.New("storage: reflex_rules bucket missing")
 		}
 		now := s.now()
-		if strings.TrimSpace(r.ID) == "" {
+		r.ID = strings.TrimSpace(r.ID)
+		if r.ID == "" {
 			seq, err := nextCounter(tx, keySeqReflexRule)
 			if err != nil {
 				return err
@@ -395,7 +396,8 @@ func (s *Store) SaveReflexRule(r model.ReflexRule) error {
 		if b == nil {
 			return errors.New("storage: reflex_rules bucket missing")
 		}
-		key := []byte(strings.TrimSpace(r.ID))
+		r.ID = strings.TrimSpace(r.ID)
+		key := []byte(r.ID)
 		prev, ok, err := getJSON[model.ReflexRule](b, key)
 		if err != nil {
 			return err
@@ -582,14 +584,15 @@ func (s *Store) CommitReflexRuleFire(plan ReflexRuleFirePlan) (model.ReflexRule,
 			if run.RuleVersion <= 0 {
 				run.RuleVersion = cur.Version
 			}
+			run.ID = strings.TrimSpace(run.ID)
 			if run.TriggerSlot != nil {
 				u := run.TriggerSlot.UTC()
 				run.TriggerSlot = &u
-				if strings.TrimSpace(run.ID) == "" {
+				if run.ID == "" {
 					run.ID = ReflexRuleScheduleRunID(ruleID, u)
 				}
 			}
-			if strings.TrimSpace(run.ID) == "" {
+			if run.ID == "" {
 				return errors.New("storage: reflex rule run id is required")
 			}
 			if lb.Get([]byte(run.ID)) != nil {
@@ -771,7 +774,8 @@ func (s *Store) UpdateReflexRuleRun(run model.ReflexRuleRun) (model.ReflexRuleRu
 		if b == nil {
 			return errors.New("storage: reflex_rule_runs bucket missing")
 		}
-		key := []byte(strings.TrimSpace(run.ID))
+		run.ID = strings.TrimSpace(run.ID)
+		key := []byte(run.ID)
 		cur, ok, err := getJSON[model.ReflexRuleRun](b, key)
 		if err != nil {
 			return err

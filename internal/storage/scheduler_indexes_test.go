@@ -551,6 +551,392 @@ func TestSchedulerIndexesBackfillOnLegacyDB(t *testing.T) {
 	}
 }
 
+func TestSchedulerIndexesBackfillSkipsCorruptJSON(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "legacy_corrupt_backfill.db")
+	s, err := Open(dbPath)
+	if err != nil {
+		t.Fatalf("Open initial: %v", err)
+	}
+
+	base := time.Date(2026, 6, 1, 10, 0, 0, 0, time.UTC)
+	s.SetNowFunc(func() time.Time { return base })
+
+	remActive, err := s.AddReminderWithOptions(model.Reminder{Text: "valid active", FireAt: base.Add(10 * time.Minute)})
+	if err != nil {
+		t.Fatalf("AddReminderWithOptions active: %v", err)
+	}
+	remFired, err := s.AddReminderWithOptions(model.Reminder{Text: "valid fired", FireAt: base.Add(5 * time.Minute)})
+	if err != nil {
+		t.Fatalf("AddReminderWithOptions fired: %v", err)
+	}
+	_, trigs, committed, err := s.CommitReminderFire(ReminderFirePlan{
+		ReminderID:     remFired.ID,
+		ExpectedFireAt: remFired.FireAt,
+		NextStatus:     model.ReminderFired,
+		LastFiredAt:    base.Add(5 * time.Minute),
+		Triggers: []model.ReminderTrigger{
+			{ScheduledAt: base.Add(5 * time.Minute), Status: model.ReminderTriggerRecorded},
+		},
+	})
+	if err != nil || !committed || len(trigs) != 1 {
+		t.Fatalf("CommitReminderFire: committed=%v trigs=%d err=%v", committed, len(trigs), err)
+	}
+
+	ruleSched, err := s.CreateReflexRule(model.ReflexRule{
+		Name:       "valid-sched",
+		Status:     model.ReflexRuleEnabled,
+		Trigger:    model.ReflexTriggerSpec{Kind: model.ReflexTriggerSchedule},
+		NextFireAt: base.Add(15 * time.Minute),
+	})
+	if err != nil {
+		t.Fatalf("CreateReflexRule: %v", err)
+	}
+	slot1 := base.Add(15 * time.Minute)
+	_, runs, committedRule, err := s.CommitReflexRuleFire(ReflexRuleFirePlan{
+		RuleID:          ruleSched.ID,
+		ExpectedVersion: ruleSched.Version,
+		ExpectedFireAt:  slot1,
+		NextStatus:      model.ReflexRuleEnabled,
+		NextFireAt:      base.Add(20 * time.Minute),
+		LastFiredAt:     slot1,
+		Runs: []model.ReflexRuleRun{
+			{TriggerSlot: &slot1, Status: model.ReflexRuleRunRecorded},
+		},
+	})
+	if err != nil || !committedRule || len(runs) != 1 {
+		t.Fatalf("CommitReflexRuleFire: committed=%v runs=%d err=%v", committedRule, len(runs), err)
+	}
+
+	wtOpenRes, err := s.ArmWaitTicketAtomic(model.WaitTicket{
+		TaskID:     "task-corrupt-1",
+		SegmentID:  "seg-corrupt-1",
+		TargetKind: model.WaitTargetExternalCheck,
+		TargetKey:  "job:corrupt-1",
+		DeadlineAt: base.Add(25 * time.Minute),
+	})
+	if err != nil {
+		t.Fatalf("ArmWaitTicketAtomic open: %v", err)
+	}
+	wtPendingRes, err := s.ArmWaitTicketAtomic(model.WaitTicket{
+		TaskID:     "task-corrupt-2",
+		SegmentID:  "seg-corrupt-2",
+		TargetKind: model.WaitTargetExternalCheck,
+		TargetKey:  "job:corrupt-2",
+		DeadlineAt: base.Add(5 * time.Minute),
+	})
+	if err != nil {
+		t.Fatalf("ArmWaitTicketAtomic pending: %v", err)
+	}
+	if _, err := s.ExpireDueWaitTicketsAtomic(base.Add(6 * time.Minute)); err != nil {
+		t.Fatalf("ExpireDueWaitTicketsAtomic: %v", err)
+	}
+	if err := s.Close(); err != nil {
+		t.Fatalf("Close initial: %v", err)
+	}
+
+	// Simulate an older DB containing corrupt JSON rows in every primary bucket.
+	rawDB, err := bbolt.Open(dbPath, 0o600, &bbolt.Options{Timeout: 5 * time.Second})
+	if err != nil {
+		t.Fatalf("bbolt.Open raw: %v", err)
+	}
+	if err := rawDB.Update(func(tx *bbolt.Tx) error {
+		corrupt := []byte("{corrupt-json")
+		for _, spec := range []struct {
+			bucket []byte
+			key    string
+		}{
+			{bucketReminders, "r-corrupt"},
+			{bucketReminderTriggers, "trig-corrupt"},
+			{bucketReflexRules, "rule-corrupt"},
+			{bucketReflexRuleRuns, "run-corrupt"},
+			{bucketWaitTickets, "wt-corrupt"},
+		} {
+			if err := tx.Bucket(spec.bucket).Put([]byte(spec.key), corrupt); err != nil {
+				return err
+			}
+		}
+		for _, name := range schedulerIndexBuckets {
+			if tx.Bucket(name) != nil {
+				if err := tx.DeleteBucket(name); err != nil {
+					return err
+				}
+			}
+		}
+		return tx.Bucket(bucketMeta).Delete(keySchedulerIndexSchema)
+	}); err != nil {
+		_ = rawDB.Close()
+		t.Fatalf("inject corrupt rows: %v", err)
+	}
+	if err := rawDB.Close(); err != nil {
+		t.Fatalf("close raw db: %v", err)
+	}
+
+	// Re-opening must succeed despite corrupt JSON rows and still backfill all valid items.
+	s2, err := Open(dbPath)
+	if err != nil {
+		t.Fatalf("Open legacy db with corrupt JSON should succeed, got: %v", err)
+	}
+	defer s2.Close()
+
+	var marker []byte
+	if err := s2.db.View(func(tx *bbolt.Tx) error {
+		marker = append([]byte(nil), tx.Bucket(bucketMeta).Get(keySchedulerIndexSchema)...)
+		return nil
+	}); err != nil {
+		t.Fatalf("read schema marker: %v", err)
+	}
+	if !bytes.Equal(marker, schedulerIndexSchemaValue) {
+		t.Fatalf("expected schema marker %q, got %q", string(schedulerIndexSchemaValue), string(marker))
+	}
+
+	if due, err := s2.DueReminders(base.Add(10 * time.Minute)); err != nil || len(due) != 1 || due[0].ID != remActive.ID {
+		t.Fatalf("backfilled DueReminders: got %+v err=%v", due, err)
+	}
+	if incTrigs, err := s2.ListIncompleteReminderTriggers(); err != nil || len(incTrigs) != 1 || incTrigs[0].ID != trigs[0].ID {
+		t.Fatalf("backfilled ListIncompleteReminderTriggers: got %+v err=%v", incTrigs, err)
+	}
+	if dueRules, err := s2.DueReflexRules(base.Add(20 * time.Minute)); err != nil || len(dueRules) != 1 || dueRules[0].ID != ruleSched.ID {
+		t.Fatalf("backfilled DueReflexRules: got %+v err=%v", dueRules, err)
+	}
+	if incRuns, err := s2.ListIncompleteReflexRuleRuns(); err != nil || len(incRuns) != 1 || incRuns[0].ID != runs[0].ID {
+		t.Fatalf("backfilled ListIncompleteReflexRuleRuns: got %+v err=%v", incRuns, err)
+	}
+	if pending, err := s2.ListPendingResumeWaitTickets(); err != nil || len(pending) != 1 || pending[0].TicketID != wtPendingRes.Ticket.TicketID {
+		t.Fatalf("backfilled ListPendingResumeWaitTickets: got %+v err=%v", pending, err)
+	}
+	if expired, err := s2.ExpireDueWaitTicketsAtomic(base.Add(30 * time.Minute)); err != nil || len(expired) != 1 || expired[0].TicketID != wtOpenRes.Ticket.TicketID {
+		t.Fatalf("backfilled ExpireDueWaitTicketsAtomic: got %+v err=%v", expired, err)
+	}
+}
+
+func TestSchedulerIndexesExplicitWhitespaceIDNormalization(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "whitespace_ids.db")
+	s, err := Open(dbPath)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer s.Close()
+
+	base := time.Date(2026, 6, 1, 10, 0, 0, 0, time.UTC)
+	s.SetNowFunc(func() time.Time { return base })
+
+	// 1. CreateReflexRule with padded explicit ID must return trimmed ID matching stored record.
+	grant, err := s.CreateReflexGrant(model.ReflexAuthGrant{
+		Status:      model.ReflexGrantActive,
+		AllowNotify: true,
+	})
+	if err != nil {
+		t.Fatalf("CreateReflexGrant: %v", err)
+	}
+	rule, err := s.CreateReflexRule(model.ReflexRule{
+		ID:         " rule-ws-1 ",
+		Name:       "ws-sched",
+		Status:     model.ReflexRuleEnabled,
+		GrantID:    grant.ID,
+		Trigger:    model.ReflexTriggerSpec{Kind: model.ReflexTriggerSchedule},
+		NextFireAt: base.Add(10 * time.Minute),
+	})
+	if err != nil {
+		t.Fatalf("CreateReflexRule: %v", err)
+	}
+	if rule.ID != "rule-ws-1" {
+		t.Fatalf("expected trimmed rule ID %q, got %q", "rule-ws-1", rule.ID)
+	}
+	if got, ok, err := s.GetReflexRule("rule-ws-1"); err != nil || !ok || got.ID != "rule-ws-1" {
+		t.Fatalf("GetReflexRule: got=%+v ok=%v err=%v", got, ok, err)
+	}
+
+	// 2. CommitReminderFire with padded explicit trigger ID must normalize on create and never overwrite on replay.
+	rem, err := s.AddReminderWithOptions(model.Reminder{Text: "ws rem", FireAt: base.Add(10 * time.Minute)})
+	if err != nil {
+		t.Fatalf("AddReminderWithOptions: %v", err)
+	}
+	_, createdTrigs, committed, err := s.CommitReminderFire(ReminderFirePlan{
+		ReminderID:     rem.ID,
+		ExpectedFireAt: rem.FireAt,
+		NextStatus:     model.ReminderActive,
+		NextFireAt:     base.Add(20 * time.Minute),
+		LastFiredAt:    base.Add(10 * time.Minute),
+		Triggers: []model.ReminderTrigger{
+			{ID: " trig-ws-1 ", ScheduledAt: rem.FireAt, Status: model.ReminderTriggerRecorded},
+		},
+	})
+	if err != nil || !committed || len(createdTrigs) != 1 {
+		t.Fatalf("CommitReminderFire first: committed=%v trigs=%+v err=%v", committed, createdTrigs, err)
+	}
+	if createdTrigs[0].ID != "trig-ws-1" {
+		t.Fatalf("expected trimmed trigger ID %q, got %q", "trig-ws-1", createdTrigs[0].ID)
+	}
+	if _, err := s.ConfirmReminderTrigger("trig-ws-1", "hmsg-ws-1", model.ReminderDeliveryDelivered, 1, "", "", "ok"); err != nil {
+		t.Fatalf("ConfirmReminderTrigger: %v", err)
+	}
+	if got := indexBucketCount(t, s, bucketIdxReminderTriggersIncomp); got != 0 {
+		t.Fatalf("expected 0 incomplete triggers after confirm, got %d", got)
+	}
+
+	// Re-firing with padded duplicate trigger ID must NOT overwrite the confirmed trigger.
+	_, dupTrigs, committed2, err := s.CommitReminderFire(ReminderFirePlan{
+		ReminderID:     rem.ID,
+		ExpectedFireAt: base.Add(20 * time.Minute),
+		NextStatus:     model.ReminderFired,
+		LastFiredAt:    base.Add(20 * time.Minute),
+		Triggers: []model.ReminderTrigger{
+			{ID: " trig-ws-1 ", ScheduledAt: base.Add(20 * time.Minute), Status: model.ReminderTriggerRecorded},
+		},
+	})
+	if err != nil || !committed2 || len(dupTrigs) != 0 {
+		t.Fatalf("CommitReminderFire duplicate padded ID: committed=%v trigs=%+v err=%v", committed2, dupTrigs, err)
+	}
+	if got, ok, err := s.GetReminderTrigger("trig-ws-1"); err != nil || !ok || got.Status != model.ReminderTriggerConfirmed {
+		t.Fatalf("expected confirmed trigger preserved, got=%+v ok=%v err=%v", got, ok, err)
+	}
+	if got := indexBucketCount(t, s, bucketIdxReminderTriggersIncomp); got != 0 {
+		t.Fatalf("expected 0 incomplete triggers after duplicate padded fire, got %d", got)
+	}
+
+	// 3. CommitReflexRuleFire & UpdateReflexRuleRun with padded explicit run ID must normalize and prevent overwrite.
+	slot1 := base.Add(10 * time.Minute)
+	_, createdRuns, committedRule, err := s.CommitReflexRuleFire(ReflexRuleFirePlan{
+		RuleID:          rule.ID,
+		ExpectedVersion: rule.Version,
+		ExpectedFireAt:  slot1,
+		NextStatus:      model.ReflexRuleEnabled,
+		NextFireAt:      base.Add(20 * time.Minute),
+		LastFiredAt:     slot1,
+		Runs: []model.ReflexRuleRun{
+			{ID: " run-ws-1 ", TriggerSlot: &slot1, Status: model.ReflexRuleRunRecorded},
+		},
+	})
+	if err != nil || !committedRule || len(createdRuns) != 1 {
+		t.Fatalf("CommitReflexRuleFire first: committed=%v runs=%+v err=%v", committedRule, createdRuns, err)
+	}
+	if createdRuns[0].ID != "run-ws-1" {
+		t.Fatalf("expected trimmed run ID %q, got %q", "run-ws-1", createdRuns[0].ID)
+	}
+	runToUpdate := createdRuns[0]
+	runToUpdate.ID = " run-ws-1 "
+	runToUpdate.Status = model.ReflexRuleRunSucceeded
+	updatedRun, err := s.UpdateReflexRuleRun(runToUpdate)
+	if err != nil {
+		t.Fatalf("UpdateReflexRuleRun: %v", err)
+	}
+	if updatedRun.ID != "run-ws-1" {
+		t.Fatalf("expected UpdateReflexRuleRun trimmed ID %q, got %q", "run-ws-1", updatedRun.ID)
+	}
+	if got := indexBucketCount(t, s, bucketIdxReflexRuleRunsIncomplete); got != 0 {
+		t.Fatalf("expected 0 incomplete runs after Succeeded, got %d", got)
+	}
+
+	// Re-firing with padded duplicate run ID must NOT overwrite the Succeeded run or re-index it.
+	slot2 := base.Add(20 * time.Minute)
+	_, dupRuns, committedRule2, err := s.CommitReflexRuleFire(ReflexRuleFirePlan{
+		RuleID:          rule.ID,
+		ExpectedVersion: rule.Version,
+		ExpectedFireAt:  slot2,
+		NextStatus:      model.ReflexRuleEnabled,
+		NextFireAt:      base.Add(30 * time.Minute),
+		LastFiredAt:     slot2,
+		Runs: []model.ReflexRuleRun{
+			{ID: " run-ws-1 ", TriggerSlot: &slot2, Status: model.ReflexRuleRunRecorded},
+		},
+	})
+	if err != nil || !committedRule2 || len(dupRuns) != 0 {
+		t.Fatalf("CommitReflexRuleFire duplicate padded ID: committed=%v runs=%+v err=%v", committedRule2, dupRuns, err)
+	}
+	if got, ok, err := s.GetReflexRuleRun("run-ws-1"); err != nil || !ok || got.Status != model.ReflexRuleRunSucceeded {
+		t.Fatalf("expected Succeeded run preserved, got=%+v ok=%v err=%v", got, ok, err)
+	}
+	if got := indexBucketCount(t, s, bucketIdxReflexRuleRunsIncomplete); got != 0 {
+		t.Fatalf("expected 0 incomplete runs after duplicate padded fire, got %d", got)
+	}
+
+	// 4. RecordReflexQuestion with padded run.ID and empty j.ID must replay the original receipt without creating a second judgment.
+	qRun := model.ReflexRuleRun{
+		ID:          " evt-ws-1 ",
+		RuleID:      rule.ID,
+		RuleVersion: rule.Version,
+		Status:      model.ReflexRuleRunRecorded,
+	}
+	qJudgment := model.ReflexPendingJudgment{
+		RuleID:       rule.ID,
+		RuleVersion:  rule.Version,
+		Source:       "github",
+		EventID:      "evt-1",
+		EvidenceHash: "hash-ws-1",
+		Reason:       "needs review",
+		NextStep:     "confirm",
+	}
+	firstQ, err := s.RecordReflexQuestion(qRun, qJudgment)
+	if err != nil {
+		t.Fatalf("RecordReflexQuestion first: %v", err)
+	}
+	if firstQ.ID != "evt-ws-1" || firstQ.Duplicate {
+		t.Fatalf("RecordReflexQuestion first unexpected: %+v", firstQ)
+	}
+	replayQ, err := s.RecordReflexQuestion(qRun, qJudgment)
+	if err != nil {
+		t.Fatalf("RecordReflexQuestion replay: %v", err)
+	}
+	if !replayQ.Duplicate || replayQ.ID != "evt-ws-1" || replayQ.JudgmentID != firstQ.JudgmentID {
+		t.Fatalf("RecordReflexQuestion replay mismatch: first=%+v replay=%+v", firstQ, replayQ)
+	}
+	if got := indexBucketCount(t, s, bucketReflexJudgments); got != 1 {
+		t.Fatalf("expected exactly 1 judgment after replay, got %d", got)
+	}
+}
+
+func TestExpireDueWaitTicketsAtomicSkipsShortIndexKey(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "wait_short_index_key.db")
+	s, err := Open(dbPath)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer s.Close()
+
+	base := time.Date(2026, 6, 1, 10, 0, 0, 0, time.UTC)
+	s.SetNowFunc(func() time.Time { return base })
+
+	armRes, err := s.ArmWaitTicketAtomic(model.WaitTicket{
+		TaskID:     "task-short-key",
+		SegmentID:  "seg-short-key",
+		TargetKind: model.WaitTargetExternalCheck,
+		TargetKey:  "job:short-key",
+		DeadlineAt: base.Add(1 * time.Hour),
+	})
+	if err != nil {
+		t.Fatalf("ArmWaitTicketAtomic: %v", err)
+	}
+
+	// Inject an abnormally short key that sorts before all valid 12-byte encoded timestamps.
+	if err := s.db.Update(func(tx *bbolt.Tx) error {
+		return tx.Bucket(bucketIdxWaitTicketsDeadline).Put([]byte{0x00, 0x01}, nil)
+	}); err != nil {
+		t.Fatalf("inject short index key: %v", err)
+	}
+
+	// Before deadline: should still avoid opening a write transaction.
+	txBefore := currentWriteTxID(t, s)
+	expiredIdle, err := s.ExpireDueWaitTicketsAtomic(base.Add(30 * time.Minute))
+	if err != nil {
+		t.Fatalf("ExpireDueWaitTicketsAtomic idle: %v", err)
+	}
+	if len(expiredIdle) != 0 {
+		t.Fatalf("expected 0 expired tickets before deadline, got %+v", expiredIdle)
+	}
+	if txAfterIdle := currentWriteTxID(t, s); txAfterIdle != txBefore {
+		t.Fatalf("expected 0 write tx while idle with short key: before=%d after=%d", txBefore, txAfterIdle)
+	}
+
+	// After deadline: must skip the leading short key and expire the due ticket.
+	expiredDue, err := s.ExpireDueWaitTicketsAtomic(base.Add(2 * time.Hour))
+	if err != nil {
+		t.Fatalf("ExpireDueWaitTicketsAtomic due: %v", err)
+	}
+	if len(expiredDue) != 1 || expiredDue[0].TicketID != armRes.Ticket.TicketID {
+		t.Fatalf("expected due ticket %s expired despite leading short key, got %+v", armRes.Ticket.TicketID, expiredDue)
+	}
+}
+
 func BenchmarkIdleSchedulerTickStorageScans(b *testing.B) {
 	base := time.Date(2026, 6, 1, 10, 0, 0, 0, time.UTC)
 	now := base.Add(24 * time.Hour)

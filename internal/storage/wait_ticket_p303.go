@@ -1636,9 +1636,15 @@ func (s *Store) ExpireDueWaitTicketsAtomic(now time.Time) ([]model.WaitTicket, e
 		if idx == nil {
 			return nil
 		}
-		k, _ := idx.Cursor().First()
-		if len(k) >= timeKeyLen && bytes.Compare(k[:timeKeyLen], cutoff[:]) <= 0 {
-			hasDue = true
+		c := idx.Cursor()
+		for k, _ := c.First(); k != nil; k, _ = c.Next() {
+			if len(k) < timeKeyLen {
+				continue
+			}
+			if bytes.Compare(k[:timeKeyLen], cutoff[:]) <= 0 {
+				hasDue = true
+			}
+			break
 		}
 		return nil
 	}); err != nil {
