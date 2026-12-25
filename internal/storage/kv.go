@@ -4,6 +4,7 @@
 package storage
 
 import (
+	"bytes"
 	"encoding/binary"
 	"encoding/json"
 	"errors"
@@ -177,6 +178,12 @@ var allBuckets = [][]byte{
 	bucketGeneratedViewBindings,
 	bucketGeneratedViewPointers,
 	bucketGeneratedViewStreamMap,
+	bucketIdxRemindersDue,
+	bucketIdxReminderTriggersIncomp,
+	bucketIdxReflexRulesDue,
+	bucketIdxReflexRuleRunsIncomplete,
+	bucketIdxWaitTicketsDeadline,
+	bucketIdxWaitTicketsPendingResume,
 }
 
 // Store wraps a single-file bbolt database for Dorothy's structured state,
@@ -209,7 +216,7 @@ func Open(dbPath string) (*Store, error) {
 				return fmt.Errorf("create bucket %q: %w", string(name), err)
 			}
 		}
-		return nil
+		return ensureSchedulerIndexesTx(tx)
 	}); err != nil {
 		_ = db.Close()
 		return nil, fmt.Errorf("storage: init buckets: %w", err)
@@ -973,7 +980,7 @@ func (s *Store) AddReminderWithOptions(r model.Reminder) (model.Reminder, error)
 			CreatedAt:      now,
 			UpdatedAt:      now,
 		}
-		return putJSON(tx.Bucket(bucketReminders), []byte(out.ID), out)
+		return putReminderTx(tx, out)
 	})
 	return out, err
 }
@@ -1038,7 +1045,7 @@ func (s *Store) UpdateReminder(r model.Reminder) error {
 			r.LastFiredAt = r.LastFiredAt.UTC()
 		}
 		r.UpdatedAt = s.now()
-		return putJSON(b, []byte(r.ID), r)
+		return putReminderTx(tx, r)
 	})
 }
 
@@ -1064,7 +1071,7 @@ func (s *Store) SetReminderStatus(id string, st model.ReminderStatus) (model.Rem
 		}
 		r.Status = st
 		r.UpdatedAt = s.now()
-		if err := putJSON(b, []byte(id), r); err != nil {
+		if err := putReminderTx(tx, r); err != nil {
 			return err
 		}
 		out = r
@@ -1076,20 +1083,36 @@ func (s *Store) SetReminderStatus(id string, st model.ReminderStatus) (model.Rem
 // DueReminders returns all active reminders whose FireAt is at or before now,
 // sorted earliest FireAt first.
 func (s *Store) DueReminders(now time.Time) ([]model.Reminder, error) {
+	cutoff := encodeTimeKey(now.UTC())
 	var out []model.Reminder
 	err := s.db.View(func(tx *bbolt.Tx) error {
-		b := tx.Bucket(bucketReminders)
-		return b.ForEach(func(_, v []byte) error {
+		idx := tx.Bucket(bucketIdxRemindersDue)
+		rb := tx.Bucket(bucketReminders)
+		if idx == nil || rb == nil {
+			return nil
+		}
+		c := idx.Cursor()
+		for k, _ := c.First(); k != nil; k, _ = c.Next() {
+			if len(k) < timeKeyLen {
+				continue
+			}
+			if bytes.Compare(k[:timeKeyLen], cutoff[:]) > 0 {
+				break
+			}
+			v := rb.Get(k[timeKeyLen:])
+			if v == nil {
+				continue
+			}
 			var r model.Reminder
 			if err := json.Unmarshal(v, &r); err != nil {
 				return fmt.Errorf("storage: unmarshal reminder: %w", err)
 			}
 			if r.Status != model.ReminderActive || r.FireAt.IsZero() || r.FireAt.After(now) {
-				return nil
+				continue
 			}
 			out = append(out, r)
-			return nil
-		})
+		}
+		return nil
 	})
 	if err != nil {
 		return nil, err

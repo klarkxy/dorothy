@@ -20,7 +20,7 @@ var (
 // Redelivery reads the original receipt, including its answer, without reopening work.
 func (s *Store) RecordReflexQuestion(run model.ReflexRuleRun, j model.ReflexPendingJudgment) (model.ReflexRuleRun, error) {
 	err := s.db.Update(func(tx *bbolt.Tx) error {
-		rb, lb, jb := tx.Bucket(bucketReflexRules), tx.Bucket(bucketReflexRuleRuns), tx.Bucket(bucketReflexJudgments)
+		lb, jb := tx.Bucket(bucketReflexRuleRuns), tx.Bucket(bucketReflexJudgments)
 		if prior, ok, err := getJSON[model.ReflexRuleRun](lb, []byte(run.ID)); err != nil {
 			return err
 		} else if ok {
@@ -41,7 +41,7 @@ func (s *Store) RecordReflexQuestion(run model.ReflexRuleRun, j model.ReflexPend
 				// A fresh snapshot may have cleared the presentation fields
 				// even though this same question is still awaiting an answer.
 				rule.BlockedReason, rule.BlockedNextStep = saved.Reason, saved.NextStep
-				return putJSON(rb, []byte(rule.ID), rule)
+				return putReflexRuleTx(tx, rule)
 			}
 			return nil
 		}
@@ -71,11 +71,11 @@ func (s *Store) RecordReflexQuestion(run model.ReflexRuleRun, j model.ReflexPend
 			return err
 		}
 		run.JudgmentID = j.ID
-		if err := putJSON(lb, []byte(run.ID), run); err != nil {
+		if err := putReflexRuleRunTx(tx, run); err != nil {
 			return err
 		}
 		rule.BlockedReason, rule.BlockedNextStep, rule.UpdatedAt = j.Reason, j.NextStep, now
-		return putJSON(rb, []byte(rule.ID), rule)
+		return putReflexRuleTx(tx, rule)
 	})
 	return run, err
 }
@@ -253,7 +253,7 @@ func (s *Store) ResolveReflexJudgment(id, attempt, answer, actor string) (model.
 		}
 		if rule.BlockedReason == j.Reason {
 			rule.BlockedReason, rule.BlockedNextStep, rule.UpdatedAt = "", "", now
-			if err := putJSON(tx.Bucket(bucketReflexRules), []byte(rule.ID), rule); err != nil {
+			if err := putReflexRuleTx(tx, rule); err != nil {
 				return err
 			}
 		}
