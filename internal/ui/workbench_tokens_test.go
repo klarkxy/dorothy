@@ -464,14 +464,155 @@ func htmlHasAncestor(n *html.Node, match func(*html.Node) bool) bool {
 }
 
 var (
-	cssCommentRe          = regexp.MustCompile(`/\*[\s\S]*?\*/`)
-	cssColonSpaceRe       = regexp.MustCompile(`\s*:\s*`)
-	cssCommaSpaceRe       = regexp.MustCompile(`\s*,\s*`)
-	cssOpenParenSpaceRe   = regexp.MustCompile(`\(\s+`)
-	cssCloseParenSpaceRe  = regexp.MustCompile(`\s+\)`)
-	cssImportantSpaceRe   = regexp.MustCompile(`\s*!\s*important\b`)
-	cssLeadingZeroFloatRe = regexp.MustCompile(`(^|[^0-9])0\.([0-9]+)`)
+	cssColonSpaceRe         = regexp.MustCompile(`\s*:\s*`)
+	cssCommaSpaceRe         = regexp.MustCompile(`\s*,\s*`)
+	cssOpenParenSpaceRe     = regexp.MustCompile(`\(\s+`)
+	cssCloseParenSpaceRe    = regexp.MustCompile(`\s+\)`)
+	cssSlashSpaceRe         = regexp.MustCompile(`\s*/\s*`)
+	cssImportantSpaceRe     = regexp.MustCompile(`\s*!\s*important\b`)
+	cssLeadingZeroFloatRe   = regexp.MustCompile(`(^|[^0-9])0\.([0-9]+)`)
+	cssReducedMotionMediaRe = regexp.MustCompile(`@media\s*\(\s*prefers-reduced-motion\s*:\s*reduce\s*\)`)
 )
+
+func stripCSSComments(css string) string {
+	var b strings.Builder
+	b.Grow(len(css))
+	var inQuote byte
+	escaped := false
+	for i := 0; i < len(css); i++ {
+		ch := css[i]
+		if escaped {
+			b.WriteByte(ch)
+			escaped = false
+			continue
+		}
+		if inQuote != 0 {
+			b.WriteByte(ch)
+			if ch == '\\' {
+				escaped = true
+			} else if ch == inQuote {
+				inQuote = 0
+			}
+			continue
+		}
+		if ch == '\\' {
+			b.WriteByte(ch)
+			escaped = true
+			continue
+		}
+		if ch == '\'' || ch == '"' {
+			inQuote = ch
+			b.WriteByte(ch)
+			continue
+		}
+		if ch == '/' && i+1 < len(css) && css[i+1] == '*' {
+			end := strings.Index(css[i+2:], "*/")
+			if end == -1 {
+				break
+			}
+			b.WriteByte(' ')
+			i += 2 + end + 1
+			continue
+		}
+		b.WriteByte(ch)
+	}
+	return b.String()
+}
+
+func splitCSSOutsideDelims(s string, sep byte) []string {
+	var parts []string
+	var inQuote byte
+	escaped := false
+	parenDepth := 0
+	bracketDepth := 0
+	start := 0
+	for i := 0; i < len(s); i++ {
+		ch := s[i]
+		if escaped {
+			escaped = false
+			continue
+		}
+		if inQuote != 0 {
+			if ch == '\\' {
+				escaped = true
+			} else if ch == inQuote {
+				inQuote = 0
+			}
+			continue
+		}
+		switch ch {
+		case '\\':
+			escaped = true
+		case '\'', '"':
+			inQuote = ch
+		case '(':
+			parenDepth++
+		case ')':
+			if parenDepth > 0 {
+				parenDepth--
+			}
+		case '[':
+			bracketDepth++
+		case ']':
+			if bracketDepth > 0 {
+				bracketDepth--
+			}
+		default:
+			if ch == sep && parenDepth == 0 && bracketDepth == 0 {
+				parts = append(parts, s[start:i])
+				start = i + 1
+			}
+		}
+	}
+	parts = append(parts, s[start:])
+	return parts
+}
+
+func findMatchingCSSBrace(s string, openIdx int) int {
+	var inQuote byte
+	escaped := false
+	parenDepth := 0
+	braceDepth := 1
+	for i := openIdx + 1; i < len(s); i++ {
+		ch := s[i]
+		if escaped {
+			escaped = false
+			continue
+		}
+		if inQuote != 0 {
+			if ch == '\\' {
+				escaped = true
+			} else if ch == inQuote {
+				inQuote = 0
+			}
+			continue
+		}
+		switch ch {
+		case '\\':
+			escaped = true
+		case '\'', '"':
+			inQuote = ch
+		case '(':
+			parenDepth++
+		case ')':
+			if parenDepth > 0 {
+				parenDepth--
+			}
+		case '{':
+			if parenDepth == 0 {
+				braceDepth++
+			}
+		case '}':
+			if parenDepth == 0 {
+				braceDepth--
+				if braceDepth == 0 {
+					return i
+				}
+			}
+		}
+	}
+	return -1
+}
 
 func normalizeCSSDeclaration(decl string) string {
 	s := strings.Join(strings.Fields(strings.TrimSpace(decl)), " ")
@@ -479,56 +620,116 @@ func normalizeCSSDeclaration(decl string) string {
 	s = cssCommaSpaceRe.ReplaceAllString(s, ",")
 	s = cssOpenParenSpaceRe.ReplaceAllString(s, "(")
 	s = cssCloseParenSpaceRe.ReplaceAllString(s, ")")
+	s = cssSlashSpaceRe.ReplaceAllString(s, "/")
 	s = cssImportantSpaceRe.ReplaceAllString(s, "!important")
 	s = cssLeadingZeroFloatRe.ReplaceAllString(s, "${1}.${2}")
 	return s
 }
 
+func hasCSSReducedMotionMedia(cssLower string) bool {
+	return cssReducedMotionMediaRe.MatchString(stripCSSComments(cssLower))
+}
+
 func extractCSSRuleDeclarations(cssLower, selector string) [][]string {
-	cleaned := cssCommentRe.ReplaceAllString(cssLower, "")
-	// Require a CSS block/list boundary (^, }, ;, ,, or {) before the selector so
-	// descendant selectors like ".scope .wb-pulse-limited" do not match, while
-	// minified rules immediately following "@media(...){" still match.
-	re := regexp.MustCompile(`(?:^|[};,{])\s*` + regexp.QuoteMeta(selector) + `\s*(?:,[^{]*)?\{([^}]*)\}`)
-	matches := re.FindAllStringSubmatch(cleaned, -1)
-	if len(matches) == 0 {
-		return nil
-	}
-	blocks := make([][]string, 0, len(matches))
-	for _, m := range matches {
-		parts := strings.Split(m[1], ";")
-		decls := make([]string, 0, len(parts))
-		for _, p := range parts {
-			norm := normalizeCSSDeclaration(p)
-			if norm != "" {
-				decls = append(decls, norm)
-			}
+	cleaned := stripCSSComments(cssLower)
+	targetSelector := strings.Join(strings.Fields(strings.TrimSpace(selector)), " ")
+	var blocks [][]string
+
+	var inQuote byte
+	escaped := false
+	parenDepth := 0
+	bracketDepth := 0
+	preludeStart := 0
+
+	for i := 0; i < len(cleaned); i++ {
+		ch := cleaned[i]
+		if escaped {
+			escaped = false
+			continue
 		}
-		blocks = append(blocks, decls)
+		if inQuote != 0 {
+			if ch == '\\' {
+				escaped = true
+			} else if ch == inQuote {
+				inQuote = 0
+			}
+			continue
+		}
+		switch ch {
+		case '\\':
+			escaped = true
+		case '\'', '"':
+			inQuote = ch
+		case '(':
+			parenDepth++
+		case ')':
+			if parenDepth > 0 {
+				parenDepth--
+			}
+		case '[':
+			bracketDepth++
+		case ']':
+			if bracketDepth > 0 {
+				bracketDepth--
+			}
+		case ';', '}':
+			if parenDepth == 0 && bracketDepth == 0 {
+				preludeStart = i + 1
+			}
+		case '{':
+			if parenDepth != 0 || bracketDepth != 0 {
+				continue
+			}
+			prelude := strings.TrimSpace(cleaned[preludeStart:i])
+			if strings.HasPrefix(prelude, "@") {
+				// Enter grouping at-rules (e.g. @media, @supports, @layer) so nested rules are scanned.
+				preludeStart = i + 1
+				continue
+			}
+			closeIdx := findMatchingCSSBrace(cleaned, i)
+			if closeIdx == -1 {
+				return blocks
+			}
+			matched := false
+			for _, sel := range splitCSSOutsideDelims(prelude, ',') {
+				if strings.Join(strings.Fields(strings.TrimSpace(sel)), " ") == targetSelector {
+					matched = true
+					break
+				}
+			}
+			if matched {
+				parts := splitCSSOutsideDelims(cleaned[i+1:closeIdx], ';')
+				decls := make([]string, 0, len(parts))
+				for _, p := range parts {
+					norm := normalizeCSSDeclaration(p)
+					if norm != "" {
+						decls = append(decls, norm)
+					}
+				}
+				blocks = append(blocks, decls)
+			}
+			i = closeIdx
+			preludeStart = closeIdx + 1
+		}
 	}
 	return blocks
 }
 
-func cssRuleMatchesDeclarations(cssLower, selector string, exact bool, wantProps ...string) (bool, [][]string) {
+func cssRuleMatchesDeclarations(cssLower, selector string, wantDecls ...string) (bool, [][]string) {
 	blocks := extractCSSRuleDeclarations(cssLower, selector)
 	if len(blocks) == 0 {
 		return false, nil
 	}
-	normWants := make([]string, len(wantProps))
-	for i, prop := range wantProps {
-		normWants[i] = normalizeCSSDeclaration(prop)
+	normWants := make([]string, len(wantDecls))
+	for i, decl := range wantDecls {
+		normWants[i] = normalizeCSSDeclaration(decl)
 	}
 	for _, decls := range blocks {
 		allMatch := true
 		for _, want := range normWants {
 			found := false
 			for _, decl := range decls {
-				if exact {
-					if decl == want {
-						found = true
-						break
-					}
-				} else if strings.HasPrefix(decl, want) {
+				if decl == want {
 					found = true
 					break
 				}
@@ -545,21 +746,9 @@ func cssRuleMatchesDeclarations(cssLower, selector string, exact bool, wantProps
 	return false, blocks
 }
 
-func assertCSSRuleContains(t *testing.T, cssLower, selector string, wantProps ...string) {
-	t.Helper()
-	ok, seen := cssRuleMatchesDeclarations(cssLower, selector, false, wantProps...)
-	if len(seen) == 0 {
-		t.Errorf("workbench.css missing selector rule %q", selector)
-		return
-	}
-	if !ok {
-		t.Errorf("workbench.css selector %q has no rule block with declarations matching prefix %v (seen=%q)", selector, wantProps, seen)
-	}
-}
-
 func assertCSSRuleHasDeclarations(t *testing.T, cssLower, selector string, wantDecls ...string) {
 	t.Helper()
-	ok, seen := cssRuleMatchesDeclarations(cssLower, selector, true, wantDecls...)
+	ok, seen := cssRuleMatchesDeclarations(cssLower, selector, wantDecls...)
 	if len(seen) == 0 {
 		t.Errorf("workbench.css missing selector rule %q", selector)
 		return
@@ -570,28 +759,57 @@ func assertCSSRuleHasDeclarations(t *testing.T, cssLower, selector string, wantD
 }
 
 func TestCSSRuleAssertionHelpers(t *testing.T) {
-	// Rejects descendant selectors while matching rules immediately after '@media(...){'.
-	if ok, _ := cssRuleMatchesDeclarations(`.scope .wb-pulse-limited{animation:wb-pulse 2s cubic-bezier(.4,0,.6,1) 2}`, ".wb-pulse-limited", true, "animation:wb-pulse 2s cubic-bezier(.4,0,.6,1) 2"); ok {
+	// Rejects descendant selectors while matching rules immediately after '@media(...){'
+	// and adjacent minified rules sharing '}' boundaries.
+	if ok, _ := cssRuleMatchesDeclarations(`.scope .wb-pulse-limited{animation:wb-pulse 2s cubic-bezier(.4,0,.6,1) 2}`, ".wb-pulse-limited", "animation:wb-pulse 2s cubic-bezier(.4,0,.6,1) 2"); ok {
 		t.Fatalf("descendant selector .scope .wb-pulse-limited should not match")
 	}
-	if ok, _ := cssRuleMatchesDeclarations(`@media (prefers-reduced-motion:reduce){.wb-pulse-limited{animation:none!important}}`, ".wb-pulse-limited", true, "animation: none !important"); !ok {
+	if ok, _ := cssRuleMatchesDeclarations(`@media (prefers-reduced-motion:reduce){.wb-pulse-limited{animation:none!important}}`, ".wb-pulse-limited", "animation: none !important"); !ok {
 		t.Fatalf("minified rule immediately after @media(...){ should match")
 	}
-	// Normalizes comma whitespace and leading zeros (0.4 vs .4) without corrupting 10.4.
-	if ok, _ := cssRuleMatchesDeclarations(`.wb-pulse-limited { animation: wb-pulse 2s cubic-bezier(0.4, 0, 0.6, 1) 2; }`, ".wb-pulse-limited", true, "animation:wb-pulse 2s cubic-bezier(.4,0,.6,1) 2"); !ok {
+	if ok, _ := cssRuleMatchesDeclarations(`.a{color:red}.wb-target-min{min-width:24px;min-height:24px}.b{color:blue}`, ".wb-target-min", "min-width:24px", "min-height:24px"); !ok {
+		t.Fatalf("adjacent minified rules sharing '}' boundary should match")
+	}
+	// Quote/paren-aware scanning preserves data URIs containing ';', '}', and '/*' without splitting or truncating blocks.
+	dataURICSS := `.wb-icon{background-image:url("data:image/svg+xml;charset=utf-8,<svg>/*x*/{}</svg>");min-width:24px}`
+	if ok, _ := cssRuleMatchesDeclarations(dataURICSS, ".wb-icon", `background-image:url("data:image/svg+xml;charset=utf-8,<svg>/*x*/{}</svg>")`, "min-width:24px"); !ok {
+		t.Fatalf("data URI declaration with ';', '}', and '/*' inside quotes/url() should remain intact")
+	}
+	// Normalizes comma/slash whitespace and leading zeros (0.4 vs .4) without corrupting 10.4.
+	if ok, _ := cssRuleMatchesDeclarations(`.wb-pulse-limited { animation: wb-pulse 2s cubic-bezier(0.4, 0, 0.6, 1) 2; }`, ".wb-pulse-limited", "animation:wb-pulse 2s cubic-bezier(.4,0,.6,1) 2"); !ok {
 		t.Fatalf("expanded cubic-bezier(0.4, 0, 0.6, 1) should match normalized expectation")
+	}
+	if ok, _ := cssRuleMatchesDeclarations(`.bg-light-switch-off { --tw-bg-opacity: 1; background-color: rgb(143 125 135 / var(--tw-bg-opacity, 1)); }`, ".bg-light-switch-off", "--tw-bg-opacity:1", "background-color:rgb(143 125 135/var(--tw-bg-opacity,1))"); !ok {
+		t.Fatalf("expanded rgb(... / var(...)) declaration should match normalized expectation")
 	}
 	if got := normalizeCSSDeclaration("width: 10.4px"); got != "width:10.4px" {
 		t.Fatalf("expected 10.4px to remain intact, got %q", got)
 	}
-	// Enforces end-of-declaration boundary so iteration count 20/200 does not satisfy 2.
+	// Enforces end-of-declaration boundary so iteration count 20/200 or altered alpha does not satisfy exact checks.
 	for _, bad := range []string{
 		`.wb-pulse-limited{animation:wb-pulse 2s cubic-bezier(.4,0,.6,1) 20}`,
 		`.wb-pulse-limited{animation:wb-pulse 2s cubic-bezier(.4,0,.6,1) 200;}`,
 	} {
-		if ok, _ := cssRuleMatchesDeclarations(bad, ".wb-pulse-limited", true, "animation:wb-pulse 2s cubic-bezier(.4,0,.6,1) 2"); ok {
+		if ok, _ := cssRuleMatchesDeclarations(bad, ".wb-pulse-limited", "animation:wb-pulse 2s cubic-bezier(.4,0,.6,1) 2"); ok {
 			t.Fatalf("rule %q should not satisfy exact iteration count 2", bad)
 		}
+	}
+	if ok, _ := cssRuleMatchesDeclarations(`.bg-light-switch-off{--tw-bg-opacity:1;background-color:rgb(143 125 135/0.5)}`, ".bg-light-switch-off", "background-color:rgb(143 125 135/var(--tw-bg-opacity,1))"); ok {
+		t.Fatalf("altered alpha suffix should not satisfy exact color declaration")
+	}
+	// Whitespace-tolerant @media (prefers-reduced-motion: reduce) check handles both minified and expanded CSS
+	// while ignoring commented-out media queries.
+	for _, valid := range []string{
+		`@media (prefers-reduced-motion:reduce){.wb-pulse-limited{animation:none!important}}`,
+		"@media (prefers-reduced-motion: reduce) {\n  .wb-pulse-limited { animation: none !important; }\n}",
+		`@media(prefers-reduced-motion:reduce){.wb-pulse-limited{animation:none!important}}`,
+	} {
+		if !hasCSSReducedMotionMedia(valid) {
+			t.Fatalf("expected reduced-motion media check to match %q", valid)
+		}
+	}
+	if hasCSSReducedMotionMedia(`/* @media (prefers-reduced-motion: reduce) */ .wb-pulse-limited{animation:none}`) {
+		t.Fatalf("commented-out reduced-motion media query should not match")
 	}
 }
 
@@ -649,15 +867,15 @@ func TestDesktopWorkbenchReferenceScreensStaticA11y(t *testing.T) {
 	assertCSSRuleHasDeclarations(t, cssLower, ".wb-target-min", "min-width:24px", "min-height:24px")
 	assertCSSRuleHasDeclarations(t, cssLower, ".wb-pulse-limited", "animation:wb-pulse 2s cubic-bezier(0.4, 0, 0.6, 1) 2")
 	assertCSSRuleHasDeclarations(t, cssLower, ".wb-pulse-limited", "animation:none!important")
-	assertCSSRuleContains(t, cssLower, ".bg-light-switch-off", "background-color:rgb(143 125 135")
-	assertCSSRuleContains(t, cssLower, ".bg-dark-switch-off", "background-color:rgb(130 115 133")
-	assertCSSRuleContains(t, cssLower, ".bg-dark-primary", "background-color:rgb(229 138 170")
-	assertCSSRuleContains(t, cssLower, ".bg-dark-on-primary", "background-color:rgb(63 0 28")
-	assertCSSRuleContains(t, cssLower, ".bg-dark-surface", "background-color:rgb(31 26 32")
-	assertCSSRuleContains(t, cssLower, ".border-light-control-border", "border-color:rgb(143 125 135")
-	assertCSSRuleContains(t, cssLower, ".border-dark-control-border", "border-color:rgb(130 115 133")
-	if !strings.Contains(cssLower, "@media (prefers-reduced-motion:reduce)") {
-		t.Errorf("workbench.css missing @media (prefers-reduced-motion:reduce) block")
+	assertCSSRuleHasDeclarations(t, cssLower, ".bg-light-switch-off", "--tw-bg-opacity:1", "background-color:rgb(143 125 135/var(--tw-bg-opacity,1))")
+	assertCSSRuleHasDeclarations(t, cssLower, ".bg-dark-switch-off", "--tw-bg-opacity:1", "background-color:rgb(130 115 133/var(--tw-bg-opacity,1))")
+	assertCSSRuleHasDeclarations(t, cssLower, ".bg-dark-primary", "--tw-bg-opacity:1", "background-color:rgb(229 138 170/var(--tw-bg-opacity,1))")
+	assertCSSRuleHasDeclarations(t, cssLower, ".bg-dark-on-primary", "--tw-bg-opacity:1", "background-color:rgb(63 0 28/var(--tw-bg-opacity,1))")
+	assertCSSRuleHasDeclarations(t, cssLower, ".bg-dark-surface", "--tw-bg-opacity:1", "background-color:rgb(31 26 32/var(--tw-bg-opacity,1))")
+	assertCSSRuleHasDeclarations(t, cssLower, ".border-light-control-border", "--tw-border-opacity:1", "border-color:rgb(143 125 135/var(--tw-border-opacity,1))")
+	assertCSSRuleHasDeclarations(t, cssLower, ".border-dark-control-border", "--tw-border-opacity:1", "border-color:rgb(130 115 133/var(--tw-border-opacity,1))")
+	if !hasCSSReducedMotionMedia(cssLower) {
+		t.Errorf("workbench.css missing @media (prefers-reduced-motion: reduce) block")
 	}
 	for _, forbidden := range []string{"#d4c4cb", "rgb(212 196 203"} {
 		if strings.Contains(cssLower, forbidden) {
