@@ -126,6 +126,7 @@ type Event struct {
 	Message             *HistoryMessage         `json:"message,omitempty"`
 	Turn                *TurnEvent              `json:"turn,omitempty"`
 	Snapshot            *StateSnapshot          `json:"snapshot,omitempty"`
+	Memory              *MemorySnapshot         `json:"memory,omitempty"`
 	Status              *RuntimeStatus          `json:"status,omitempty"`
 	Reminder            *Reminder               `json:"reminder,omitempty"`
 	Trigger             *ReminderTrigger        `json:"trigger,omitempty"`
@@ -193,6 +194,14 @@ type StateSnapshot struct {
 	Workspaces           []Workspace           `json:"workspaces,omitempty"`
 	Tasks                []ManagedTask         `json:"tasks,omitempty"`
 	PendingNotifications []PendingNotification `json:"pending_notifications,omitempty"`
+}
+
+// MemorySnapshot is the domain-scoped memory view pushed on EventMemoryChanged.
+type MemorySnapshot struct {
+	Agreements []Agreement  `json:"agreements"`
+	Cognitions []Cognition  `json:"cognitions"`
+	Dream      DreamState   `json:"dream"`
+	Segment    SegmentState `json:"segment"`
 }
 
 // TurnEventType enumerates the streaming event types emitted by internal/acpclient and forwarded by internal/core.

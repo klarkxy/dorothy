@@ -1325,12 +1325,34 @@ func (e *Engine) emitStatusChanged() {
 	})
 }
 
+func (e *Engine) memorySnapshot() model.MemorySnapshot {
+	mem := model.MemorySnapshot{
+		Agreements: []model.Agreement{},
+		Cognitions: []model.Cognition{},
+	}
+	if e.store != nil {
+		if ags, err := e.store.ListAgreements(false); err == nil && ags != nil {
+			mem.Agreements = ags
+		}
+		if cogs, err := e.store.ListCognitions(false); err == nil && cogs != nil {
+			mem.Cognitions = cogs
+		}
+		if dream, err := e.store.GetDreamState(); err == nil {
+			mem.Dream = dream
+		}
+		if seg, err := e.store.GetSegmentState(); err == nil {
+			mem.Segment = seg
+		}
+	}
+	return mem
+}
+
 func (e *Engine) emitMemoryChanged() {
-	snap := e.Snapshot()
+	mem := e.memorySnapshot()
 	e.broadcast(model.Event{
 		Kind:      model.EventMemoryChanged,
 		Timestamp: e.now().UTC(),
-		Snapshot:  &snap,
+		Memory:    &mem,
 	})
 }
 
@@ -1339,7 +1361,6 @@ func (e *Engine) emitReminderChanged(rem *model.Reminder) {
 }
 
 func (e *Engine) emitReminderChangedWithTrigger(rem *model.Reminder, trig *model.ReminderTrigger) {
-	snap := e.Snapshot()
 	var copyRem *model.Reminder
 	if rem != nil {
 		r := *rem
@@ -1355,7 +1376,6 @@ func (e *Engine) emitReminderChangedWithTrigger(rem *model.Reminder, trig *model
 		Timestamp: e.now().UTC(),
 		Reminder:  copyRem,
 		Trigger:   copyTrig,
-		Snapshot:  &snap,
 	})
 }
 

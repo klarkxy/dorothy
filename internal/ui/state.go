@@ -1574,7 +1574,14 @@ func (s *State) applyEventLocked(ev model.Event, syncHost **MCPAppHost, syncApp 
 		}
 
 	case model.EventMemoryChanged:
-		if ev.Snapshot != nil {
+		if ev.Memory != nil {
+			s.agreements = append([]model.Agreement(nil), ev.Memory.Agreements...)
+			s.cognitions = cloneCognitions(ev.Memory.Cognitions)
+			s.dream = ev.Memory.Dream
+			if ev.Memory.Segment.SegmentID != "" {
+				s.segment = ev.Memory.Segment
+			}
+		} else if ev.Snapshot != nil {
 			s.agreements = append([]model.Agreement(nil), ev.Snapshot.Agreements...)
 			s.cognitions = cloneCognitions(ev.Snapshot.Cognitions)
 			s.dream = ev.Snapshot.Dream
@@ -1785,6 +1792,32 @@ func (s *State) upsertReminderLocked(rem model.Reminder) {
 		}
 	}
 	s.reminders = append(s.reminders, rem)
+	sort.Slice(s.reminders, func(i, j int) bool {
+		return compareReminderID(s.reminders[i].ID, s.reminders[j].ID) < 0
+	})
+}
+
+func compareReminderID(a, b string) int {
+	na, okA := parseReminderSeq(a)
+	nb, okB := parseReminderSeq(b)
+	if okA && okB {
+		if na < nb {
+			return -1
+		}
+		if na > nb {
+			return 1
+		}
+		return 0
+	}
+	return strings.Compare(a, b)
+}
+
+func parseReminderSeq(id string) (uint64, bool) {
+	if !strings.HasPrefix(id, "r") {
+		return 0, false
+	}
+	n, err := strconv.ParseUint(strings.TrimPrefix(id, "r"), 10, 64)
+	return n, err == nil
 }
 
 // --- Client-local draft, selection, branch, and cursor accessors (V2-47, V2-48) ---
