@@ -523,7 +523,7 @@
                 </div>
               </article>
             </div>
-            <!-- Secondary tabpanel (offline reference preview; production rendered by internal/ui/system_apps_html.go) -->
+            <!-- Secondary tabpanel (offline mutually-exclusive preview via workbench-a11y.js; production internal/ui/system_apps_html.go renders always-visible stacked sections with scrollIntoView) -->
             <div id="tabpanel-memory-cognition" role="tabpanel" aria-labelledby="tab-memory-cognition" class="flex flex-col gap-sm" hidden>
               <article class="bg-light-surface border border-light-line rounded-md p-md flex flex-col gap-xs">
                 <div class="flex items-center justify-between gap-sm">
@@ -547,7 +547,7 @@
               </article>
               <p data-design-text-token="label-sm" class="font-label text-label-sm text-light-on-surface-subtle tabular-nums px-xs">离线示例节选：展示近期 2 / 12 条认知（其余 10 条由生产 WebView 动态渲染）。</p>
             </div>
-            <!-- Secondary tabpanel (offline reference preview; corresponds to production panel-memory-spine in internal/ui/system_apps_html.go) -->
+            <!-- Secondary tabpanel (offline mutually-exclusive preview via workbench-a11y.js, grouping Summary Spine + segment excerpt; production internal/ui/system_apps_html.go keeps sections stacked/visible with scrollIntoView, where panel-memory-spine holds only Summary Spine and data-section="segments" renders outside it) -->
             <div id="tabpanel-memory-dag" role="tabpanel" aria-labelledby="tab-memory-dag" class="flex flex-col gap-sm" hidden>
               <!-- Summary Spine -->
               <div class="bg-light-surface border border-light-line rounded-md p-md flex flex-col gap-sm shrink-0">

@@ -527,7 +527,7 @@
                 </div>
               </article>
             </div>
-            <!-- Secondary tabpanel (offline reference preview; production rendered by internal/ui/system_apps_html.go) -->
+            <!-- Secondary tabpanel (offline mutually-exclusive preview via workbench-a11y.js; production internal/ui/system_apps_html.go renders always-visible stacked sections with scrollIntoView) -->
             <div id="tabpanel-reflex-reminders" role="tabpanel" aria-labelledby="tab-reflex-reminders" class="flex flex-col gap-sm" hidden>
               <article class="bg-light-surface border border-light-line rounded-md p-md flex flex-col gap-xs">
                 <div class="flex items-center justify-between gap-sm">
@@ -552,7 +552,7 @@
                 <p data-design-text-token="body-sm" class="font-body text-body-sm text-light-on-surface-muted">检查已固定的 Notion 方案文档是否仍有未保存草稿。</p>
               </article>
             </div>
-            <!-- Secondary tabpanel (offline reference preview; corresponds to production panel-schedule-candidates in internal/ui/system_apps_html.go) -->
+            <!-- Secondary tabpanel (offline mutually-exclusive preview via workbench-a11y.js; production internal/ui/system_apps_html.go renders panel-schedule-candidates always-visible in a stacked layout with scrollIntoView rather than toggling hidden) -->
             <div id="tabpanel-reflex-dream" role="tabpanel" aria-labelledby="tab-reflex-dream" class="flex flex-col gap-xs" hidden>
               <span data-design-text-token="label-md" class="font-label text-label-md text-light-on-surface-muted">待审批候选 (1)</span>
               <article class="bg-light-soft-accent/30 border border-light-primary rounded-md p-md flex flex-col gap-sm">

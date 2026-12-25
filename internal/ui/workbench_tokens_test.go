@@ -4,6 +4,7 @@ import (
 	"math"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"testing"
 
@@ -464,20 +465,17 @@ func htmlHasAncestor(n *html.Node, match func(*html.Node) bool) bool {
 
 func assertCSSRuleContains(t *testing.T, cssLower, selector string, wantProps ...string) {
 	t.Helper()
-	needle := selector + "{"
-	offset := 0
+	re := regexp.MustCompile(`(?:^|[};,\s])` + regexp.QuoteMeta(selector) + `\s*\{([^}]*)\}`)
+	matches := re.FindAllStringSubmatch(cssLower, -1)
+	if len(matches) == 0 {
+		t.Errorf("workbench.css missing selector rule %q", selector)
+		return
+	}
 	var seen []string
-	for {
-		rel := strings.Index(cssLower[offset:], needle)
-		if rel < 0 {
-			break
-		}
-		start := offset + rel + len(needle)
-		end := strings.IndexByte(cssLower[start:], '}')
-		if end < 0 {
-			break
-		}
-		block := cssLower[start : start+end]
+	for _, m := range matches {
+		block := strings.Join(strings.Fields(m[1]), " ")
+		// Normalize optional whitespace after ':' so both minified and expanded CSS match.
+		block = strings.ReplaceAll(block, ": ", ":")
 		seen = append(seen, block)
 		allMatch := true
 		for _, prop := range wantProps {
@@ -489,11 +487,6 @@ func assertCSSRuleContains(t *testing.T, cssLower, selector string, wantProps ..
 		if allMatch {
 			return
 		}
-		offset = start + end + 1
-	}
-	if len(seen) == 0 {
-		t.Errorf("workbench.css missing selector rule %q", selector)
-		return
 	}
 	t.Errorf("workbench.css selector %q has no rule block containing %v (seen=%q)", selector, wantProps, seen)
 }
@@ -550,7 +543,7 @@ func TestDesktopWorkbenchReferenceScreensStaticA11y(t *testing.T) {
 	}
 	cssLower := strings.ToLower(string(cssBytes))
 	assertCSSRuleContains(t, cssLower, ".wb-target-min", "min-width:24px", "min-height:24px")
-	assertCSSRuleContains(t, cssLower, ".wb-pulse-limited", "animation:wb-pulse")
+	assertCSSRuleContains(t, cssLower, ".wb-pulse-limited", "animation:wb-pulse 2s cubic-bezier(.4,0,.6,1) 2")
 	assertCSSRuleContains(t, cssLower, ".bg-light-switch-off", "background-color:rgb(143 125 135")
 	assertCSSRuleContains(t, cssLower, ".bg-dark-switch-off", "background-color:rgb(130 115 133")
 	assertCSSRuleContains(t, cssLower, ".bg-dark-primary", "background-color:rgb(229 138 170")
