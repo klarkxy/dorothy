@@ -462,6 +462,55 @@ func htmlHasAncestor(n *html.Node, match func(*html.Node) bool) bool {
 	return false
 }
 
+func assertCSSRuleContains(t *testing.T, cssLower, selector string, wantProps ...string) {
+	t.Helper()
+	needle := selector + "{"
+	offset := 0
+	var seen []string
+	for {
+		rel := strings.Index(cssLower[offset:], needle)
+		if rel < 0 {
+			break
+		}
+		start := offset + rel + len(needle)
+		end := strings.IndexByte(cssLower[start:], '}')
+		if end < 0 {
+			break
+		}
+		block := cssLower[start : start+end]
+		seen = append(seen, block)
+		allMatch := true
+		for _, prop := range wantProps {
+			if !strings.Contains(block, prop) {
+				allMatch = false
+				break
+			}
+		}
+		if allMatch {
+			return
+		}
+		offset = start + end + 1
+	}
+	if len(seen) == 0 {
+		t.Errorf("workbench.css missing selector rule %q", selector)
+		return
+	}
+	t.Errorf("workbench.css selector %q has no rule block containing %v (seen=%q)", selector, wantProps, seen)
+}
+
+func hasClass(n *html.Node, want string) bool {
+	cls, ok := htmlAttr(n, "class")
+	if !ok {
+		return false
+	}
+	for _, tok := range strings.Fields(cls) {
+		if tok == want {
+			return true
+		}
+	}
+	return false
+}
+
 // TestDesktopWorkbenchReferenceScreensStaticA11y statically guards the WCAG 2.2 AA
 // invariants, precompiled CSS parity, and DOM landmark/tablist structure across
 // docs/design/desktop-workbench/.
@@ -471,7 +520,8 @@ func TestDesktopWorkbenchReferenceScreensStaticA11y(t *testing.T) {
 		t.Fatalf("desktop-workbench dir not found: %v", err)
 	}
 
-	// 1. Verify tailwind.config.js mirrors both light and dark non-text contrast tokens.
+	// 1. Verify tailwind.config.js mirrors both light and dark non-text contrast tokens
+	// and scans workbench-a11y.js so dynamic switch classes compile into workbench.css.
 	twBytes, err := os.ReadFile(filepath.Join(workbenchDir, "tailwind.config.js"))
 	if err != nil {
 		t.Fatalf("read tailwind.config.js: %v", err)
@@ -482,6 +532,7 @@ func TestDesktopWorkbenchReferenceScreensStaticA11y(t *testing.T) {
 		`"switch-off": "#8F7D87"`,
 		`"control-border": "#827385"`,
 		`"switch-off": "#827385"`,
+		`"workbench-a11y.js"`,
 		`".wb-target-min"`,
 		`".wb-pulse-limited"`,
 		`prefers-reduced-motion: reduce`,
@@ -491,25 +542,24 @@ func TestDesktopWorkbenchReferenceScreensStaticA11y(t *testing.T) {
 		}
 	}
 
-	// 2. Verify precompiled workbench.css includes compiled target-size, motion, and >=3:1 contrast utilities.
+	// 2. Verify precompiled workbench.css includes selector-scoped target-size, motion,
+	// >=3:1 contrast utilities, and dark switch classes referenced by workbench-a11y.js.
 	cssBytes, err := os.ReadFile(filepath.Join(workbenchDir, "workbench.css"))
 	if err != nil {
 		t.Fatalf("read workbench.css: %v", err)
 	}
 	cssLower := strings.ToLower(string(cssBytes))
-	for _, want := range []string{
-		".wb-target-min{min-width:24px;min-height:24px}",
-		".wb-pulse-limited",
-		"prefers-reduced-motion:reduce",
-		".bg-light-switch-off",
-		"rgb(143 125 135",
-		".border-light-control-border",
-		".border-dark-control-border",
-		"rgb(130 115 133",
-	} {
-		if !strings.Contains(cssLower, want) {
-			t.Errorf("workbench.css missing expected compiled rule/value %q", want)
-		}
+	assertCSSRuleContains(t, cssLower, ".wb-target-min", "min-width:24px", "min-height:24px")
+	assertCSSRuleContains(t, cssLower, ".wb-pulse-limited", "animation:wb-pulse")
+	assertCSSRuleContains(t, cssLower, ".bg-light-switch-off", "background-color:rgb(143 125 135")
+	assertCSSRuleContains(t, cssLower, ".bg-dark-switch-off", "background-color:rgb(130 115 133")
+	assertCSSRuleContains(t, cssLower, ".bg-dark-primary", "background-color:rgb(229 138 170")
+	assertCSSRuleContains(t, cssLower, ".bg-dark-on-primary", "background-color:rgb(63 0 28")
+	assertCSSRuleContains(t, cssLower, ".bg-dark-surface", "background-color:rgb(31 26 32")
+	assertCSSRuleContains(t, cssLower, ".border-light-control-border", "border-color:rgb(143 125 135")
+	assertCSSRuleContains(t, cssLower, ".border-dark-control-border", "border-color:rgb(130 115 133")
+	if !strings.Contains(cssLower, "@media (prefers-reduced-motion:reduce)") {
+		t.Errorf("workbench.css missing @media (prefers-reduced-motion:reduce) block")
 	}
 	for _, forbidden := range []string{"#d4c4cb", "rgb(212 196 203"} {
 		if strings.Contains(cssLower, forbidden) {
@@ -573,6 +623,7 @@ func TestDesktopWorkbenchReferenceScreensStaticA11y(t *testing.T) {
 				idMap           = map[string]*html.Node{}
 				tabs            []*html.Node
 				tabpanels       []*html.Node
+				switches        []*html.Node
 				dirGroupSystem  *html.Node
 				settingsPreview *html.Node
 			)
@@ -646,6 +697,8 @@ func TestDesktopWorkbenchReferenceScreensStaticA11y(t *testing.T) {
 					tabs = append(tabs, n)
 				case "tabpanel":
 					tabpanels = append(tabpanels, n)
+				case "switch":
+					switches = append(switches, n)
 				}
 			})
 
@@ -657,6 +710,26 @@ func TestDesktopWorkbenchReferenceScreensStaticA11y(t *testing.T) {
 			}
 			if mainCount != 1 {
 				t.Errorf("%s <main> count = %d, want 1", sc.name, mainCount)
+			}
+
+			for _, sw := range switches {
+				label, _ := htmlAttr(sw, "aria-label")
+				if !hasClass(sw, "w-10") || !hasClass(sw, "h-6") || !hasClass(sw, "wb-target-min") {
+					t.Errorf("%s switch %q must include w-10, h-6, and wb-target-min classes", sc.name, label)
+				}
+				checked, _ := htmlAttr(sw, "aria-checked")
+				switch checked {
+				case "true":
+					if !hasClass(sw, "bg-light-primary") && !hasClass(sw, "bg-dark-primary") {
+						t.Errorf("%s checked switch %q missing bg-light-primary/bg-dark-primary", sc.name, label)
+					}
+				case "false":
+					if !hasClass(sw, "bg-light-switch-off") && !hasClass(sw, "bg-dark-switch-off") {
+						t.Errorf("%s unchecked switch %q missing bg-light-switch-off/bg-dark-switch-off", sc.name, label)
+					}
+				default:
+					t.Errorf("%s switch %q has invalid aria-checked=%q", sc.name, label, checked)
+				}
 			}
 
 			for _, panel := range tabpanels {
@@ -697,6 +770,40 @@ func TestDesktopWorkbenchReferenceScreensStaticA11y(t *testing.T) {
 				if sc.hasDirectoryNav && dirNavCount != 1 {
 					t.Errorf("%s <nav aria-label=\"分类应用目录树\"> count = %d, want 1", sc.name, dirNavCount)
 				}
+			}
+
+			if sc.name == "05-system-memory-agreements.html" {
+				dagPanel := idMap["tabpanel-memory-dag"]
+				if dagPanel == nil {
+					t.Fatalf("05 missing tabpanel-memory-dag")
+				}
+				dagText := htmlTextContent(dagPanel)
+				for _, want := range []string{"Summary Spine", "seg-1219-04", "seg-1220-01", "seg-1220-02"} {
+					if !strings.Contains(dagText, want) {
+						t.Errorf("05 tabpanel-memory-dag missing %q", want)
+					}
+				}
+			}
+
+			if sc.name == "06-system-reflex-reminders.html" {
+				dreamPanel := idMap["tabpanel-reflex-dream"]
+				if dreamPanel == nil {
+					t.Fatalf("06 missing tabpanel-reflex-dream")
+				}
+				dreamText := htmlTextContent(dreamPanel)
+				for _, want := range []string{"先试跑验证", "批准启用", "暂不采纳"} {
+					if !strings.Contains(dreamText, want) {
+						t.Errorf("06 tabpanel-reflex-dream missing action %q", want)
+					}
+				}
+				// Ensure no duplicate approval button exists outside tabpanel-reflex-dream.
+				htmlWalk(doc, func(n *html.Node) {
+					if n.Type == html.ElementNode && n.Data == "button" && strings.Contains(htmlTextContent(n), "批准启用") {
+						if !htmlHasAncestor(n, func(p *html.Node) bool { return p == dreamPanel }) {
+							t.Errorf("06 批准启用 button must reside inside tabpanel-reflex-dream")
+						}
+					}
+				})
 			}
 
 			if sc.name == "07-system-settings-models.html" {

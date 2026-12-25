@@ -118,7 +118,10 @@ if (typeof module !== "undefined" && module.exports) {
   const path = require("path");
   const plugin = require("tailwindcss/plugin");
   module.exports = {
-    content: [path.join(__dirname, "screens", "*.html")],
+    content: [
+      path.join(__dirname, "screens", "*.html"),
+      path.join(__dirname, "workbench-a11y.js"),
+    ],
     theme: dorothyTheme,
     plugins: [
       require("@tailwindcss/forms"),

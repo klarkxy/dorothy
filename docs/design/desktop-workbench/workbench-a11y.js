@@ -35,12 +35,14 @@
     const inactiveOnly = inactiveCommon.filter((cls) => !initialActive.classList.contains(cls));
 
     const activeLabel = initialActive.querySelector("span[data-design-text-token]");
-    const inactiveLabel = initialInactive[0].querySelector("span[data-design-text-token]");
+    const inactiveLabels = initialInactive
+      .map((t) => t.querySelector("span[data-design-text-token]"))
+      .filter(Boolean);
     const toggleLabelFontMedium = Boolean(
       activeLabel &&
-        inactiveLabel &&
+        inactiveLabels.length === initialInactive.length &&
         activeLabel.classList.contains("font-medium") &&
-        !inactiveLabel.classList.contains("font-medium")
+        inactiveLabels.every((lbl) => !lbl.classList.contains("font-medium"))
     );
 
     return { activeOnly, inactiveOnly, toggleLabelFontMedium };

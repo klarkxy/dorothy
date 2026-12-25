@@ -552,49 +552,38 @@
                 <p data-design-text-token="body-sm" class="font-body text-body-sm text-light-on-surface-muted">检查已固定的 Notion 方案文档是否仍有未保存草稿。</p>
               </article>
             </div>
-            <!-- Secondary tabpanel (offline reference preview; production rendered by internal/ui/system_apps_html.go) -->
-            <div id="tabpanel-reflex-dream" role="tabpanel" aria-labelledby="tab-reflex-dream" class="flex flex-col gap-sm" hidden>
-              <article class="bg-light-soft-accent/30 border border-light-primary rounded-md p-md flex flex-col gap-xs">
-                <div class="flex items-center justify-between gap-sm">
-                  <h3 data-design-text-token="title-sm" class="font-title text-title-sm text-light-on-surface">候选 #1 · core 单测失败时自动归档日志并附差异摘要</h3>
-                  <span data-design-text-token="label-sm" class="font-label text-label-sm px-sm py-0.5 rounded-full bg-light-soft-accent text-light-on-soft-accent shrink-0">待审批 · 零权限</span>
+            <!-- Secondary tabpanel (offline reference preview; corresponds to production panel-schedule-candidates in internal/ui/system_apps_html.go) -->
+            <div id="tabpanel-reflex-dream" role="tabpanel" aria-labelledby="tab-reflex-dream" class="flex flex-col gap-xs" hidden>
+              <span data-design-text-token="label-md" class="font-label text-label-md text-light-on-surface-muted">待审批候选 (1)</span>
+              <article class="bg-light-soft-accent/30 border border-light-primary rounded-md p-md flex flex-col gap-sm">
+                <header class="flex items-center justify-between gap-sm">
+                  <div class="flex items-center gap-xs">
+                    <span class="material-symbols-outlined text-[18px] text-light-primary" aria-hidden="true">bedtime</span>
+                    <h3 data-design-text-token="title-sm" class="font-title text-title-sm text-light-on-soft-accent">做梦提炼的反射候选（待审批 · 当前无执行权）</h3>
+                  </div>
+                  <span data-design-text-token="label-sm" class="font-label text-label-sm px-sm py-0.5 rounded-full bg-light-soft-accent text-light-on-soft-accent shrink-0">候选 #1</span>
+                </header>
+
+                <div class="flex flex-col gap-xs">
+                  <p data-design-text-token="title-sm" class="font-title text-title-sm text-light-on-surface">候选 · core 单测失败时自动归档日志并附差异摘要</p>
+                  <p data-design-text-token="label-sm" class="font-label text-label-sm text-light-on-surface-muted">依据：近 5 次重复操作经验提炼 · 拟授权：只读日志读取 + 本地通知</p>
                 </div>
-                <p data-design-text-token="body-sm" class="font-body text-body-sm text-light-on-surface-muted">依据：近 5 次重复操作经验提炼 · 拟授权：只读日志读取 + 本地通知（可在下方待审批候选区试跑或批准启用）。</p>
+
+                <footer class="flex items-center gap-sm pt-xs">
+                  <button data-component-id="button-secondary" data-component-type="button" data-component-variant="secondary" type="button" class="wb-target-min inline-flex items-center gap-xs px-md py-xs rounded bg-light-surface border border-light-control-border text-light-on-surface hover:bg-light-surface-alt">
+                    <span class="material-symbols-outlined text-[15px] text-light-on-surface-muted" aria-hidden="true">play_arrow</span>
+                    <span data-design-text-token="label-md" class="font-label text-label-md">先试跑验证</span>
+                  </button>
+                  <button data-component-id="button-primary" data-component-type="button" data-component-variant="primary" type="button" class="wb-target-min inline-flex items-center gap-xs px-md py-xs rounded bg-light-primary text-light-on-primary hover:opacity-90">
+                    <span class="material-symbols-outlined text-[15px]" aria-hidden="true">check</span>
+                    <span data-design-text-token="label-md" class="font-label text-label-md">批准启用</span>
+                  </button>
+                  <button type="button" class="wb-target-min inline-flex items-center px-md py-xs rounded text-light-on-surface-muted hover:text-light-on-surface hover:bg-light-surface">
+                    <span data-design-text-token="label-md" class="font-label text-label-md">暂不采纳</span>
+                  </button>
+                </footer>
               </article>
             </div>
-          </div>
-
-          <!-- Highlighted Section: Dreaming Candidate -->
-          <div class="flex flex-col gap-xs shrink-0">
-            <span data-design-text-token="label-md" class="font-label text-label-md text-light-on-surface-muted">待审批候选 (1)</span>
-            <article class="bg-light-soft-accent/30 border border-light-primary rounded-md p-md flex flex-col gap-sm">
-            <header class="flex items-center justify-between gap-sm">
-              <div class="flex items-center gap-xs">
-                <span class="material-symbols-outlined text-[18px] text-light-primary" aria-hidden="true">bedtime</span>
-                <span data-design-text-token="title-sm" class="font-title text-title-sm text-light-on-soft-accent">做梦提炼的反射候选（待审批 · 当前无执行权）</span>
-              </div>
-              <span data-design-text-token="label-sm" class="font-label text-label-sm px-sm py-0.5 rounded-full bg-light-soft-accent text-light-on-soft-accent shrink-0">候选 #1</span>
-            </header>
-
-            <div class="flex flex-col gap-xs">
-              <p data-design-text-token="title-sm" class="font-title text-title-sm text-light-on-surface">候选 · core 单测失败时自动归档日志并附差异摘要</p>
-              <p data-design-text-token="label-sm" class="font-label text-label-sm text-light-on-surface-muted">依据：近 5 次重复操作经验提炼 · 拟授权：只读日志读取 + 本地通知</p>
-            </div>
-
-            <footer class="flex items-center gap-sm pt-xs">
-              <button data-component-id="button-secondary" data-component-type="button" data-component-variant="secondary" type="button" class="inline-flex items-center gap-xs px-md py-xs rounded bg-light-surface border border-light-control-border text-light-on-surface hover:bg-light-surface-alt">
-                <span class="material-symbols-outlined text-[15px] text-light-on-surface-muted" aria-hidden="true">play_arrow</span>
-                <span data-design-text-token="label-md" class="font-label text-label-md">先试跑验证</span>
-              </button>
-              <button data-component-id="button-primary" data-component-type="button" data-component-variant="primary" type="button" class="inline-flex items-center gap-xs px-md py-xs rounded bg-light-primary text-light-on-primary hover:opacity-90">
-                <span class="material-symbols-outlined text-[15px]" aria-hidden="true">check</span>
-                <span data-design-text-token="label-md" class="font-label text-label-md">批准启用</span>
-              </button>
-              <button type="button" class="px-md py-xs rounded text-light-on-surface-muted hover:text-light-on-surface hover:bg-light-surface">
-                <span data-design-text-token="label-md" class="font-label text-label-md">暂不采纳</span>
-              </button>
-            </footer>
-          </article>
           </div>
         </div>
       </main>

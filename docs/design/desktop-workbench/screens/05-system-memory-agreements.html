@@ -541,13 +541,43 @@
                     <span data-design-text-token="mono-sm" class="font-mono text-mono-sm px-xs py-0.5 rounded bg-light-surface-alt text-light-on-surface-muted">c2</span>
                     <h3 data-design-text-token="title-sm" class="font-title text-title-sm text-light-on-surface">PR 审查协作习惯</h3>
                   </div>
-                  <span data-design-text-token="label-sm" class="font-label text-label-sm px-sm py-0.5 rounded-full bg-light-surface-alt text-light-on-surface-muted shrink-0">来自近期 12 条认知</span>
+                  <span data-design-text-token="label-sm" class="font-label text-label-sm px-sm py-0.5 rounded-full bg-light-surface-alt text-light-on-surface-muted shrink-0">高频协作偏好</span>
                 </div>
                 <p data-design-text-token="body-sm" class="font-body text-body-sm text-light-on-surface-muted">先确认测试与单测结果，再聚焦核心变更行号，不自动执行合并或外发评论。</p>
               </article>
+              <p data-design-text-token="label-sm" class="font-label text-label-sm text-light-on-surface-subtle tabular-nums px-xs">离线示例节选：展示近期 2 / 12 条认知（其余 10 条由生产 WebView 动态渲染）。</p>
             </div>
-            <!-- Secondary tabpanel (offline reference preview; production rendered by internal/ui/system_apps_html.go) -->
+            <!-- Secondary tabpanel (offline reference preview; corresponds to production panel-memory-spine in internal/ui/system_apps_html.go) -->
             <div id="tabpanel-memory-dag" role="tabpanel" aria-labelledby="tab-memory-dag" class="flex flex-col gap-sm" hidden>
+              <!-- Summary Spine -->
+              <div class="bg-light-surface border border-light-line rounded-md p-md flex flex-col gap-sm shrink-0">
+                <div class="flex items-center justify-between gap-sm">
+                  <span data-design-text-token="title-sm" class="font-title text-title-sm text-light-on-surface">近期摘要主干（Summary Spine · 零推理滑窗）</span>
+                  <button type="button" class="wb-target-min inline-flex items-center text-light-primary hover:underline shrink-0">
+                    <span data-design-text-token="label-sm" class="font-label text-label-sm">查看交接块原文</span>
+                  </button>
+                </div>
+                <div class="flex items-center gap-sm">
+                  <div class="flex-1 px-md py-sm rounded bg-light-canvas border border-light-line flex flex-col gap-xs">
+                    <span data-design-text-token="mono-sm" class="font-mono text-mono-sm text-light-on-surface">seg-1219-04</span>
+                    <span data-design-text-token="label-sm" class="font-label text-label-sm text-light-on-surface-subtle">已封存 · 已做梦</span>
+                  </div>
+                  <span class="material-symbols-outlined text-[16px] text-light-on-surface-subtle shrink-0" aria-hidden="true">arrow_forward</span>
+                  <div class="flex-1 px-md py-sm rounded bg-light-canvas border border-light-line flex flex-col gap-xs">
+                    <span data-design-text-token="mono-sm" class="font-mono text-mono-sm text-light-on-surface">seg-1220-01</span>
+                    <span data-design-text-token="label-sm" class="font-label text-label-sm text-light-success">已封存 · 交接块就绪</span>
+                  </div>
+                  <span class="material-symbols-outlined text-[16px] text-light-on-surface-subtle shrink-0" aria-hidden="true">arrow_forward</span>
+                  <div class="flex-1 px-md py-sm rounded bg-light-soft-accent border border-light-primary flex flex-col gap-xs">
+                    <span data-design-text-token="mono-sm" class="font-mono text-mono-sm text-light-on-soft-accent">seg-1220-02</span>
+                    <span data-design-text-token="label-sm" class="font-label text-label-sm text-light-on-soft-accent">当前主线 main · 热缓存</span>
+                  </div>
+                </div>
+                <div class="pt-xs border-t border-light-line flex items-center justify-between gap-sm">
+                  <span data-design-text-token="label-sm" class="font-label text-label-sm text-light-on-surface-subtle">做梦游标：已整理至 seg-1219-04 · 0 条冲突待确认</span>
+                  <span data-design-text-token="label-sm" class="font-label text-label-sm text-light-on-surface-subtle tabular-nums">离线示例节选：展示最近 3 / 18 个段</span>
+                </div>
+              </div>
               <article class="bg-light-surface border border-light-line rounded-md p-md flex flex-col gap-xs">
                 <div class="flex items-center justify-between gap-sm">
                   <div class="flex items-center gap-sm">
@@ -558,35 +588,6 @@
                 </div>
                 <p data-design-text-token="body-sm" class="font-body text-body-sm text-light-on-surface-muted">父节点：seg-1220-01 · 关联分叉：fork-01（segments.go 边界单测）</p>
               </article>
-            </div>
-          </div>
-
-          <!-- Bottom Section: Summary Spine -->
-          <div class="bg-light-surface border border-light-line rounded-md p-md flex flex-col gap-sm shrink-0">
-            <div class="flex items-center justify-between gap-sm">
-              <span data-design-text-token="title-sm" class="font-title text-title-sm text-light-on-surface">近期摘要主干（Summary Spine · 零推理滑窗）</span>
-              <button type="button" class="wb-target-min inline-flex items-center text-light-primary hover:underline shrink-0">
-                <span data-design-text-token="label-sm" class="font-label text-label-sm">查看交接块原文</span>
-              </button>
-            </div>
-            <div class="flex items-center gap-sm">
-              <div class="flex-1 px-md py-sm rounded bg-light-canvas border border-light-line flex flex-col gap-xs">
-                <span data-design-text-token="mono-sm" class="font-mono text-mono-sm text-light-on-surface">seg-1219-04</span>
-                <span data-design-text-token="label-sm" class="font-label text-label-sm text-light-on-surface-subtle">已封存 · 已做梦</span>
-              </div>
-              <span class="material-symbols-outlined text-[16px] text-light-on-surface-subtle shrink-0" aria-hidden="true">arrow_forward</span>
-              <div class="flex-1 px-md py-sm rounded bg-light-canvas border border-light-line flex flex-col gap-xs">
-                <span data-design-text-token="mono-sm" class="font-mono text-mono-sm text-light-on-surface">seg-1220-01</span>
-                <span data-design-text-token="label-sm" class="font-label text-label-sm text-light-success">已封存 · 交接块就绪</span>
-              </div>
-              <span class="material-symbols-outlined text-[16px] text-light-on-surface-subtle shrink-0" aria-hidden="true">arrow_forward</span>
-              <div class="flex-1 px-md py-sm rounded bg-light-soft-accent border border-light-primary flex flex-col gap-xs">
-                <span data-design-text-token="mono-sm" class="font-mono text-mono-sm text-light-on-soft-accent">seg-1220-02</span>
-                <span data-design-text-token="label-sm" class="font-label text-label-sm text-light-on-soft-accent">当前主线 main · 热缓存</span>
-              </div>
-            </div>
-            <div class="pt-xs border-t border-light-line flex items-center justify-between gap-sm">
-              <span data-design-text-token="label-sm" class="font-label text-label-sm text-light-on-surface-subtle">做梦游标：已整理至 seg-1219-04 · 0 条冲突待确认</span>
             </div>
           </div>
         </div>
