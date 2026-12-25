@@ -524,13 +524,11 @@ func (e *Engine) resumeReminder(id string) (model.Reminder, bool, error) {
 		}
 		rem.FireAt = nextFire.UTC()
 	}
-	if err := e.store.UpdateReminder(rem); err != nil {
+	persisted, err := e.store.UpdateReminder(rem)
+	if err != nil {
 		return model.Reminder{}, false, err
 	}
-	if persisted, ok, gErr := e.store.GetReminder(rem.ID); gErr == nil && ok {
-		return persisted, true, nil
-	}
-	return rem, true, nil
+	return persisted, true, nil
 }
 
 // parseReminderTime parses absolute timestamps, local date/time strings, clock

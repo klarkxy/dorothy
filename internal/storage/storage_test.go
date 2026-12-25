@@ -344,14 +344,19 @@ func TestRemindersCRUDAndDueReminders(t *testing.T) {
 		t.Fatalf("expected due [r2 r1], got %+v", due)
 	}
 
+	prevUpdatedAt := r1.UpdatedAt
 	r1.Status = model.ReminderFired
 	r1.LastFiredAt = base.Add(10 * time.Minute)
-	if err := s.UpdateReminder(r1); err != nil {
+	updated, err := s.UpdateReminder(r1)
+	if err != nil {
 		t.Fatalf("UpdateReminder: %v", err)
 	}
 	got, ok, err := s.GetReminder(r1.ID)
 	if err != nil || !ok || got.Status != model.ReminderFired {
 		t.Fatalf("GetReminder mismatch: ok=%v err=%v got=%+v", ok, err, got)
+	}
+	if updated.Status != model.ReminderFired || updated.UpdatedAt.IsZero() || !updated.UpdatedAt.Equal(got.UpdatedAt) || updated.UpdatedAt.Before(prevUpdatedAt) {
+		t.Fatalf("UpdateReminder returned stale or mismatched copy: updated=%+v got=%+v prevUpdatedAt=%v", updated, got, prevUpdatedAt)
 	}
 }
 
