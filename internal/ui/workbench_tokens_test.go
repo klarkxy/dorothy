@@ -74,7 +74,7 @@ func TestThemeDualPaletteExactHexFidelity(t *testing.T) {
 	assertColorHex(t, "light.DangerSoft", light.DangerSoft, "#FDECEC")
 	assertColorHex(t, "light.SelectionBar", light.SelectionBar, "#A83862")
 	assertColorHex(t, "light.SwitchKnob", light.SwitchKnob, "#FFFFFF")
-	assertColorHex(t, "light.SwitchOffTrack", light.SwitchOffTrack, "#D4C4CB")
+	assertColorHex(t, "light.SwitchOffTrack", light.SwitchOffTrack, "#8F7D87")
 
 	dark := paletteFor(true)
 	if !dark.Dark {
@@ -107,7 +107,7 @@ func TestThemeDualPaletteExactHexFidelity(t *testing.T) {
 	assertColorHex(t, "dark.DangerSoft", dark.DangerSoft, "#311B1D")
 	assertColorHex(t, "dark.SelectionBar", dark.SelectionBar, "#E58AAA")
 	assertColorHex(t, "dark.SwitchKnob", dark.SwitchKnob, "#FFFFFF")
-	assertColorHex(t, "dark.SwitchOffTrack", dark.SwitchOffTrack, "#443846")
+	assertColorHex(t, "dark.SwitchOffTrack", dark.SwitchOffTrack, "#827385")
 }
 
 // TestThemeDualPaletteWCAGContrast verifies every foreground/background token
@@ -173,9 +173,9 @@ func TestWorkbenchLayoutConstants(t *testing.T) {
 		{"CompactHeight", CompactHeight, 780},
 		{"NarrowBreakpoint", NarrowBreakpoint, 760},
 		{"SelectionBarWidth", SelectionBarWidth, 3},
-		{"SwitchPillWidth", SwitchPillWidth, 34},
-		{"SwitchPillHeight", SwitchPillHeight, 20},
-		{"SwitchKnobSize", SwitchKnobSize, 16},
+		{"SwitchPillWidth", SwitchPillWidth, 40},
+		{"SwitchPillHeight", SwitchPillHeight, 24},
+		{"SwitchKnobSize", SwitchKnobSize, 20},
 		{"SwitchKnobInset", SwitchKnobInset, 2},
 		{"CompactWidth == defaultWidth", CompactWidth, defaultWidth},
 		{"CompactHeight == defaultHeight", CompactHeight, defaultHeight},
@@ -313,8 +313,8 @@ func TestWorkbenchSwitchPillStateAndRendering(t *testing.T) {
 		wantOffTrack   string
 		wantOffHot     string
 	}{
-		{"light", paletteFor(false), "#A83862", "#8C2B4F", "#D4C4CB", "#74636E"},
-		{"dark", paletteFor(true), "#E58AAA", "#F0A3BE", "#443846", "#AB99A5"},
+		{"light", paletteFor(false), "#A83862", "#8C2B4F", "#8F7D87", "#74636E"},
+		{"dark", paletteFor(true), "#E58AAA", "#F0A3BE", "#827385", "#AB99A5"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			tr, knob := uiSwitchPillColors(false, false, tc.p)

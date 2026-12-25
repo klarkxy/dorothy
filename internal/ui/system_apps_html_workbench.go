@@ -299,7 +299,7 @@ button.primary:hover:not(:disabled) { background: var(--doro-primary-hover); }
 button:disabled, button[aria-disabled="true"] { opacity: 0.55; cursor: not-allowed; }
 .actions { display: flex; gap: 8px; flex-wrap: wrap; margin-top: 8px; align-items: center; }
 
-/* Unified 34x20 keyboard-focusable white-dot switch pill (DESIGN.md uiSwitchPill) */
+/* Unified 40x24 keyboard-focusable white-dot switch pill (DESIGN.md uiSwitchPill) */
 .switch-pair { display: inline-flex; align-items: center; gap: 6px; }
 .switch-label { font-size: 12px; color: var(--doro-text-muted); cursor: pointer; white-space: nowrap; }
 .doro-switch {

@@ -49,6 +49,7 @@ const dorothyTheme = {
         "on-user-bubble": "#F1E9ED",
         line: "#312832",
         "control-border": "#827385",
+        "switch-off": "#827385",
         "on-surface": "#F1E9ED",
         "on-surface-muted": "#C2B3BC",
         "on-surface-subtle": "#AB99A5",

@@ -5,6 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <title>桃乐丝 Dorothy — 06 · 系统 App · 反射规则与主动提醒</title>
   <link rel="stylesheet" href="../workbench.css">
+  <script src="../workbench-a11y.js" defer></script>
   <link href="https://fonts.googleapis.com/css2?family=Crimson+Pro:wght@600&display=swap" rel="stylesheet">
   <link href="https://fonts.googleapis.com/css2?family=Noto+Sans+SC:wght@400;500;600&display=swap" rel="stylesheet">
   <link href="https://fonts.googleapis.com/css2?family=Source+Code+Pro&display=swap" rel="stylesheet">
@@ -186,7 +187,7 @@
           <div class="h-8 flex items-center justify-between gap-xs px-sm rounded bg-light-canvas border border-light-control-border focus-within:ring-2 focus-within:ring-light-primary">
             <div class="flex items-center gap-xs min-w-0 flex-1 h-full">
               <span class="material-symbols-outlined text-[14px] text-light-on-surface-subtle shrink-0" aria-hidden="true">search</span>
-              <input type="search" aria-label="筛选应用" placeholder="筛选应用..." class="w-full h-full min-w-0 bg-transparent border-0 p-0 font-label text-label-sm text-light-on-surface placeholder:text-light-on-surface-subtle focus:ring-0 focus:outline-none">
+              <input type="search" aria-label="筛选应用" aria-keyshortcuts="Meta+K Control+K" placeholder="筛选应用..." class="w-full h-full min-w-0 bg-transparent border-0 p-0 font-label text-label-sm text-light-on-surface placeholder:text-light-on-surface-subtle focus:ring-0 focus:outline-none">
             </div>
             <span data-design-text-token="label-sm" aria-hidden="true" class="font-label text-label-sm px-xs rounded bg-light-surface border border-light-line text-light-on-surface-subtle shrink-0">⌘K</span>
           </div>
@@ -289,7 +290,25 @@
               <span class="material-symbols-outlined text-[14px] text-light-on-surface-subtle" aria-hidden="true">chevron_right</span>
               <span data-design-text-token="label-sm" class="font-label text-label-sm text-light-on-surface-muted tabular-nums">系统 App (6)</span>
             </button>
-            <div id="dir-group-system" hidden class="flex flex-col gap-0.5"></div>
+            <!-- Static preview items for collapsed System Apps group (runtime populated by SidebarManager) -->
+            <div id="dir-group-system" class="flex flex-col gap-0.5" hidden>
+              <button type="button" class="w-full flex items-center gap-xs px-sm py-1.5 rounded hover:bg-light-surface-alt text-light-on-surface-muted text-left focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-light-primary">
+                <span class="w-4 flex items-center justify-center shrink-0"><span class="w-2 h-2 rounded-full bg-light-success"></span></span>
+                <span data-design-text-token="label-md" class="font-label text-label-md truncate">任务看板</span>
+              </button>
+              <button type="button" class="w-full flex items-center gap-xs px-sm py-1.5 rounded hover:bg-light-surface-alt text-light-on-surface-muted text-left focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-light-primary">
+                <span class="w-4 flex items-center justify-center shrink-0"><span class="w-2 h-2 rounded-full bg-light-success"></span></span>
+                <span data-design-text-token="label-md" class="font-label text-label-md truncate">记忆与约定</span>
+              </button>
+              <button type="button" class="w-full flex items-center gap-xs px-sm py-1.5 rounded hover:bg-light-surface-alt text-light-on-surface-muted text-left focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-light-primary">
+                <span class="w-4 flex items-center justify-center shrink-0"><span class="w-2 h-2 rounded-full bg-light-success"></span></span>
+                <span data-design-text-token="label-md" class="font-label text-label-md truncate">反射与提醒</span>
+              </button>
+              <button type="button" class="wb-target-min flex items-center gap-xs px-sm py-1 text-left text-light-primary hover:underline">
+                <span class="w-4 shrink-0"></span>
+                <span data-design-text-token="label-sm" class="font-label text-label-sm">展开其余 3 项…</span>
+              </button>
+            </div>
           </div>
 
           <!-- Group 4: MCP Apps (14) -->
@@ -355,7 +374,10 @@
             </div>
           </div>
         </div>
-        <div id="tabpanel-scope-workspace" role="tabpanel" aria-labelledby="tab-scope-workspace" hidden></div>
+        <!-- Static preview structural placeholder (runtime filters directory list by active workspace) -->
+        <div id="tabpanel-scope-workspace" role="tabpanel" aria-labelledby="tab-scope-workspace" class="flex-1 min-h-0 overflow-y-auto px-md py-md" hidden>
+          <p data-design-text-token="body-sm" class="font-body text-body-sm text-light-on-surface-muted">本工作区 (9) 筛选视图示意：静态参考稿默认展示「全部 (32)」，运行时由目录宿主按当前工作区动态过滤条目。</p>
+        </div>
 
         <!-- Pinned Directory Footer -->
         <div class="px-md py-sm border-t border-light-line bg-light-surface flex items-center justify-between shrink-0">
@@ -505,8 +527,16 @@
                 </div>
               </article>
             </div>
-            <div id="tabpanel-reflex-reminders" role="tabpanel" aria-labelledby="tab-reflex-reminders" hidden></div>
-            <div id="tabpanel-reflex-dream" role="tabpanel" aria-labelledby="tab-reflex-dream" hidden></div>
+            <!-- Static preview structural placeholder (production rendered by internal/ui/system_apps_html.go) -->
+            <div id="tabpanel-reflex-reminders" role="tabpanel" aria-labelledby="tab-reflex-reminders" class="bg-light-surface border border-light-line rounded-md p-md flex flex-col gap-xs" hidden>
+              <h3 data-design-text-token="title-sm" class="font-title text-title-sm text-light-on-surface">定时提醒 (2) — 静态预览占位</h3>
+              <p data-design-text-token="body-sm" class="font-body text-body-sm text-light-on-surface-muted">运行时由系统 App 宿主（system_apps_html.go）渲染 2 条免模型确定性定时提醒及其下次触发时间。</p>
+            </div>
+            <!-- Static preview structural placeholder (production rendered by internal/ui/system_apps_html.go) -->
+            <div id="tabpanel-reflex-dream" role="tabpanel" aria-labelledby="tab-reflex-dream" class="bg-light-surface border border-light-line rounded-md p-md flex flex-col gap-xs" hidden>
+              <h3 data-design-text-token="title-sm" class="font-title text-title-sm text-light-on-surface">做梦候选 · 待审批 (1) — 静态预览占位</h3>
+              <p data-design-text-token="body-sm" class="font-body text-body-sm text-light-on-surface-muted">运行时由系统 App 宿主（system_apps_html.go）聚焦展示待主人审批的零权限反射候选列表。</p>
+            </div>
           </div>
 
           <!-- Highlighted Section: Dreaming Candidate -->
