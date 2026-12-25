@@ -277,3 +277,112 @@ func TestScopedMemoryAndReminderEventsOmitSnapshotAndHistory(t *testing.T) {
 		t.Fatalf("expected Trigger ID %q, got %+v", sampleTrig.ID, trigEv.Trigger)
 	}
 }
+
+func TestEmitMemoryAndReminderFallBackToHydrateOnStoreReadError(t *testing.T) {
+	eng, sampleRem, sampleTrig := setupBenchmarkEngine(t)
+
+	ch, unsub := eng.Subscribe()
+	defer unsub()
+	for len(ch) > 0 {
+		<-ch
+	}
+
+	// Close the underlying store to force read errors without closing the event bus.
+	if err := eng.store.Close(); err != nil {
+		t.Fatalf("close store: %v", err)
+	}
+
+	eng.emitMemoryChanged()
+	memEv := waitForEvent(t, ch, 2*time.Second, func(ev model.Event) bool {
+		return ev.Kind == model.EventMemoryChanged
+	})
+	if memEv.Memory != nil || memEv.Snapshot != nil {
+		t.Fatalf("EventMemoryChanged on store read error must omit Memory and Snapshot to trigger hydrate, got Memory=%+v Snapshot=%+v", memEv.Memory, memEv.Snapshot)
+	}
+
+	eng.emitReminderChangedWithTrigger(&sampleRem, &sampleTrig)
+	remEv := waitForEvent(t, ch, 2*time.Second, func(ev model.Event) bool {
+		return ev.Kind == model.EventReminderChanged
+	})
+	if remEv.Reminder != nil || remEv.Snapshot != nil {
+		t.Fatalf("EventReminderChanged on store read error must omit Reminder and Snapshot to trigger hydrate, got Reminder=%+v Snapshot=%+v", remEv.Reminder, remEv.Snapshot)
+	}
+}
+
+func TestEmitReminderChangedRefreshesStaleCopyAndResumePersistsUpdatedAt(t *testing.T) {
+	eng, sampleRem, sampleTrig := setupBenchmarkEngine(t)
+
+	ch, unsub := eng.Subscribe()
+	defer unsub()
+	for len(ch) > 0 {
+		<-ch
+	}
+
+	// Capture stale Active copy before pausing.
+	staleActive := sampleRem
+
+	// Pause the reminder through the action path.
+	pauseResp, err := eng.InvokeAction(context.Background(), model.CallerIdentity{
+		Kind: model.CallerOwnerClient,
+		ID:   "client-a",
+	}, model.ActionInvokeRequest{
+		Action:   model.ActionReminderPause,
+		TargetID: sampleRem.ID,
+	})
+	if err != nil {
+		t.Fatalf("reminder.pause: %v", err)
+	}
+	pausedRem, ok := pauseResp.Data.(model.Reminder)
+	if !ok || pausedRem.Status != model.ReminderPaused {
+		t.Fatalf("expected paused reminder in response, got %#v", pauseResp.Data)
+	}
+	_ = waitForEvent(t, ch, 2*time.Second, func(ev model.Event) bool {
+		return ev.Kind == model.EventReminderChanged
+	})
+
+	// Simulating a concurrent scheduler goroutine emitting with its stale Active copy:
+	// emitReminderChangedWithTrigger must re-read the latest committed Paused state.
+	eng.emitReminderChangedWithTrigger(&staleActive, &sampleTrig)
+	staleEmitEv := waitForEvent(t, ch, 2*time.Second, func(ev model.Event) bool {
+		return ev.Kind == model.EventReminderChanged && ev.Trigger != nil
+	})
+	if staleEmitEv.Reminder == nil {
+		t.Fatalf("expected non-nil Reminder in EventReminderChanged")
+	}
+	if staleEmitEv.Reminder.Status != model.ReminderPaused {
+		t.Fatalf("expected latest committed status %q, got %q", model.ReminderPaused, staleEmitEv.Reminder.Status)
+	}
+	if !staleEmitEv.Reminder.UpdatedAt.Equal(pausedRem.UpdatedAt) {
+		t.Fatalf("expected UpdatedAt %v, got %v", pausedRem.UpdatedAt, staleEmitEv.Reminder.UpdatedAt)
+	}
+
+	// Resume the reminder and verify both response and emitted event carry the newly persisted UpdatedAt.
+	time.Sleep(2 * time.Millisecond)
+	resumeResp, err := eng.InvokeAction(context.Background(), model.CallerIdentity{
+		Kind: model.CallerOwnerClient,
+		ID:   "client-b",
+	}, model.ActionInvokeRequest{
+		Action:   model.ActionReminderResume,
+		TargetID: sampleRem.ID,
+	})
+	if err != nil {
+		t.Fatalf("reminder.resume: %v", err)
+	}
+	resumedRem, ok := resumeResp.Data.(model.Reminder)
+	if !ok || resumedRem.Status != model.ReminderActive {
+		t.Fatalf("expected active reminder in resume response, got %#v", resumeResp.Data)
+	}
+	if !resumedRem.UpdatedAt.After(pausedRem.UpdatedAt) {
+		t.Fatalf("expected resumeReminder UpdatedAt (%v) to be after paused UpdatedAt (%v)", resumedRem.UpdatedAt, pausedRem.UpdatedAt)
+	}
+
+	resumeEv := waitForEvent(t, ch, 2*time.Second, func(ev model.Event) bool {
+		return ev.Kind == model.EventReminderChanged
+	})
+	if resumeEv.Reminder == nil || resumeEv.Reminder.Status != model.ReminderActive {
+		t.Fatalf("expected active reminder in resume event, got %+v", resumeEv.Reminder)
+	}
+	if !resumeEv.Reminder.UpdatedAt.Equal(resumedRem.UpdatedAt) {
+		t.Fatalf("expected resume event UpdatedAt %v, got %v", resumedRem.UpdatedAt, resumeEv.Reminder.UpdatedAt)
+	}
+}

@@ -192,3 +192,116 @@ func TestUpsertReminderPreservesCreationIDOrdering(t *testing.T) {
 		t.Fatalf("expected r2 updated in place, got %+v", rems[1])
 	}
 }
+
+func TestStaleReminderEventsDoNotOverwriteAndRequestHydrate(t *testing.T) {
+	eng := newP215Engine(t, false, nil)
+	st := NewState(eng)
+	defer st.Shutdown()
+
+	t1 := time.Date(2026, 6, 1, 10, 0, 0, 0, time.UTC)
+	t2 := t1.Add(5 * time.Second)
+	t3 := t2.Add(5 * time.Second)
+
+	// Apply newer Paused state at t2.
+	newerPaused := model.Reminder{
+		ID:        "r1",
+		Text:      "Standup",
+		Status:    model.ReminderPaused,
+		UpdatedAt: t2,
+	}
+	if needsHydrate := st.ApplyEvent(model.Event{
+		Kind:     model.EventReminderChanged,
+		Reminder: &newerPaused,
+	}); needsHydrate {
+		t.Fatalf("initial EventReminderChanged should not request hydrate")
+	}
+
+	// Apply stale Active EventReminderChanged at t1 < t2: must NOT overwrite and must request hydrate.
+	staleActive := model.Reminder{
+		ID:        "r1",
+		Text:      "Standup",
+		Status:    model.ReminderActive,
+		UpdatedAt: t1,
+	}
+	if needsHydrate := st.ApplyEvent(model.Event{
+		Kind:     model.EventReminderChanged,
+		Reminder: &staleActive,
+	}); !needsHydrate {
+		t.Fatalf("stale EventReminderChanged must return needsHydrate=true")
+	}
+	st.mu.Lock()
+	gotStatus := st.reminders[0].Status
+	gotUpdatedAt := st.reminders[0].UpdatedAt
+	st.mu.Unlock()
+	if gotStatus != model.ReminderPaused || !gotUpdatedAt.Equal(t2) {
+		t.Fatalf("stale EventReminderChanged overwrote newer state: status=%q updatedAt=%v", gotStatus, gotUpdatedAt)
+	}
+
+	// Apply stale Active EventReminderNotification at t1 < t2: must NOT overwrite,
+	// must still set reminderBanner, and must request hydrate.
+	if needsHydrate := st.ApplyEvent(model.Event{
+		Kind:      model.EventReminderNotification,
+		Timestamp: t2,
+		Reminder:  &staleActive,
+	}); !needsHydrate {
+		t.Fatalf("stale EventReminderNotification must return needsHydrate=true")
+	}
+	st.mu.Lock()
+	gotStatus = st.reminders[0].Status
+	gotBanner := st.reminderBanner
+	st.mu.Unlock()
+	if gotStatus != model.ReminderPaused {
+		t.Fatalf("stale EventReminderNotification overwrote newer status: got %q", gotStatus)
+	}
+	if gotBanner != "Standup" {
+		t.Fatalf("expected reminderBanner %q, got %q", "Standup", gotBanner)
+	}
+
+	// Apply newer Active EventReminderChanged at t3 > t2: must update in place without hydrate.
+	newerActive := model.Reminder{
+		ID:        "r1",
+		Text:      "Standup",
+		Status:    model.ReminderActive,
+		UpdatedAt: t3,
+	}
+	if needsHydrate := st.ApplyEvent(model.Event{
+		Kind:     model.EventReminderChanged,
+		Reminder: &newerActive,
+	}); needsHydrate {
+		t.Fatalf("newer EventReminderChanged must return needsHydrate=false")
+	}
+	st.mu.Lock()
+	gotStatus = st.reminders[0].Status
+	gotUpdatedAt = st.reminders[0].UpdatedAt
+	st.mu.Unlock()
+	if gotStatus != model.ReminderActive || !gotUpdatedAt.Equal(t3) {
+		t.Fatalf("newer EventReminderChanged did not apply: status=%q updatedAt=%v", gotStatus, gotUpdatedAt)
+	}
+}
+
+func TestCompareReminderIDStrictWeakOrdering(t *testing.T) {
+	ids := []string{"r1", "r01", "r2", "r10", "r1_foo", "r2_bar", "custom-1", "a", ""}
+	for _, a := range ids {
+		if c := compareReminderID(a, a); c != 0 {
+			t.Fatalf("irreflexivity failed: compareReminderID(%q, %q) = %d", a, a, c)
+		}
+		for _, b := range ids {
+			ab := compareReminderID(a, b)
+			ba := compareReminderID(b, a)
+			if ab != -ba {
+				t.Fatalf("antisymmetry failed: cmp(%q,%q)=%d, cmp(%q,%q)=%d", a, b, ab, b, a, ba)
+			}
+			for _, c := range ids {
+				bc := compareReminderID(b, c)
+				ac := compareReminderID(a, c)
+				if ab < 0 && bc < 0 && !(ac < 0) {
+					t.Fatalf("transitivity failed: %q < %q < %q but cmp(%q,%q)=%d", a, b, c, a, c, ac)
+				}
+			}
+		}
+	}
+	// Specifically verify the mixed case: r2 < r10 < r1_foo.
+	if !(compareReminderID("r2", "r10") < 0 && compareReminderID("r10", "r1_foo") < 0 && compareReminderID("r2", "r1_foo") < 0) {
+		t.Fatalf("expected r2 < r10 < r1_foo")
+	}
+}
