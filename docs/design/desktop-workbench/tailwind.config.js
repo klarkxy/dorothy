@@ -21,6 +21,8 @@ const dorothyTheme = {
         "user-bubble": "#F5E5EB",
         "on-user-bubble": "#2B2127",
         line: "#E6DCE0",
+        "control-border": "#8F7D87",
+        "switch-off": "#8F7D87",
         "on-surface": "#2B2127",
         "on-surface-muted": "#5D4E57",
         "on-surface-subtle": "#74636E",
@@ -46,6 +48,7 @@ const dorothyTheme = {
         "user-bubble": "#372433",
         "on-user-bubble": "#F1E9ED",
         line: "#312832",
+        "control-border": "#827385",
         "on-surface": "#F1E9ED",
         "on-surface-muted": "#C2B3BC",
         "on-surface-subtle": "#AB99A5",
@@ -112,12 +115,42 @@ const dorothyTheme = {
 
 if (typeof module !== "undefined" && module.exports) {
   const path = require("path");
+  const plugin = require("tailwindcss/plugin");
   module.exports = {
     content: [path.join(__dirname, "screens", "*.html")],
     theme: dorothyTheme,
     plugins: [
       require("@tailwindcss/forms"),
       require("@tailwindcss/container-queries"),
+      plugin(({ addBase, addComponents }) => {
+        addComponents({
+          ".wb-target-min": {
+            minWidth: "24px",
+            minHeight: "24px",
+          },
+          ".wb-pulse-limited": {
+            animation: "wb-pulse 2s cubic-bezier(0.4, 0, 0.6, 1) 2",
+          },
+        });
+        addBase({
+          "@keyframes wb-pulse": {
+            "50%": {
+              opacity: "0.5",
+            },
+          },
+          "@media (prefers-reduced-motion: reduce)": {
+            ".animate-pulse, .wb-pulse-limited": {
+              animation: "none !important",
+            },
+            "*, *::before, *::after": {
+              animationDuration: "0.01ms !important",
+              animationIterationCount: "1 !important",
+              transitionDuration: "0.01ms !important",
+              scrollBehavior: "auto !important",
+            },
+          },
+        });
+      }),
     ],
   };
 } else if (typeof tailwind !== "undefined") {
