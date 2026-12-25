@@ -540,6 +540,11 @@ func TestHistoryLogTriggerIndexClockRollbackWarmAppend(t *testing.T) {
 
 func TestHistoryLogTriggerIndexMismatchedMsgIDDateAndOwningFile(t *testing.T) {
 	dir := t.TempDir()
+	overflowID := "2026-12-19#999999999999999999999999999999"
+	if _, _, ok := parseMsgID(overflowID); ok {
+		t.Fatalf("expected parseMsgID(%q) to fail on int overflow", overflowID)
+	}
+
 	day18 := "## [msg:2026-12-18#001] 2026-12-18T09:00:00Z system\n" +
 		"<!-- meta:{\"trigger_id\":\"dup-mismatch\"} -->\n" +
 		"old file message\n\n"
@@ -548,7 +553,10 @@ func TestHistoryLogTriggerIndexMismatchedMsgIDDateAndOwningFile(t *testing.T) {
 		"newer file mismatched id\n\n" +
 		"## [msg:2026-12-17#777] 2026-12-19T09:05:00Z system\n" +
 		"<!-- meta:{\"trigger_id\":\"only-in-day19\"} -->\n" +
-		"missing date file id\n\n"
+		"missing date file id\n\n" +
+		fmt.Sprintf("## [msg:%s] 2026-12-19T09:10:00Z system\n", overflowID) +
+		"<!-- meta:{\"trigger_id\":\"overflow-seq\"} -->\n" +
+		"overflow sequence message\n\n"
 
 	if err := os.WriteFile(filepath.Join(dir, "2026-12-18.md"), []byte(day18), 0o644); err != nil {
 		t.Fatalf("write day18: %v", err)
@@ -572,6 +580,11 @@ func TestHistoryLogTriggerIndexMismatchedMsgIDDateAndOwningFile(t *testing.T) {
 	gotOnly, found, err := h.FindByTriggerID("only-in-day19")
 	if err != nil || !found || gotOnly.ID != "2026-12-17#777" || gotOnly.Text != "missing date file id" {
 		t.Fatalf("FindByTriggerID(only-in-day19) = (%+v, %v, %v), want 2026-12-17#777", gotOnly, found, err)
+	}
+
+	gotOverflow, found, err := h.FindByTriggerID("overflow-seq")
+	if err != nil || !found || gotOverflow.ID != overflowID || gotOverflow.Text != "overflow sequence message" {
+		t.Fatalf("FindByTriggerID(overflow-seq) = (%+v, %v, %v), want %s", gotOverflow, found, err, overflowID)
 	}
 }
 
