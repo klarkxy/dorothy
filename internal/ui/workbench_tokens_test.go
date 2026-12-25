@@ -5,6 +5,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -474,6 +475,45 @@ var (
 	cssReducedMotionMediaRe = regexp.MustCompile(`@media\s*\(\s*prefers-reduced-motion\s*:\s*reduce\s*\)`)
 )
 
+func isCSSIdentChar(b byte) bool {
+	return (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_' || b == '-'
+}
+
+// consumeUnquotedCSSURL detects an unquoted CSS url(...) token starting at index i
+// and returns the index of its closing ')' (or len(s)-1 if unterminated).
+// Quoted url("...") / url('...') tokens return ok=false so normal quote handling applies.
+func consumeUnquotedCSSURL(s string, i int) (int, bool) {
+	if i+4 > len(s) || !strings.EqualFold(s[i:i+4], "url(") {
+		return 0, false
+	}
+	if i > 0 && isCSSIdentChar(s[i-1]) {
+		return 0, false
+	}
+	j := i + 4
+	for j < len(s) && (s[j] == ' ' || s[j] == '\t' || s[j] == '\n' || s[j] == '\r' || s[j] == '\f') {
+		j++
+	}
+	if j >= len(s) || s[j] == '\'' || s[j] == '"' {
+		return 0, false
+	}
+	escaped := false
+	for ; j < len(s); j++ {
+		ch := s[j]
+		if escaped {
+			escaped = false
+			continue
+		}
+		if ch == '\\' {
+			escaped = true
+			continue
+		}
+		if ch == ')' {
+			return j, true
+		}
+	}
+	return len(s) - 1, true
+}
+
 func stripCSSComments(css string) string {
 	var b strings.Builder
 	b.Grow(len(css))
@@ -493,6 +533,11 @@ func stripCSSComments(css string) string {
 			} else if ch == inQuote {
 				inQuote = 0
 			}
+			continue
+		}
+		if end, ok := consumeUnquotedCSSURL(css, i); ok {
+			b.WriteString(css[i : end+1])
+			i = end
 			continue
 		}
 		if ch == '\\' {
@@ -538,6 +583,10 @@ func splitCSSOutsideDelims(s string, sep byte) []string {
 			} else if ch == inQuote {
 				inQuote = 0
 			}
+			continue
+		}
+		if end, ok := consumeUnquotedCSSURL(s, i); ok {
+			i = end
 			continue
 		}
 		switch ch {
@@ -587,6 +636,10 @@ func findMatchingCSSBrace(s string, openIdx int) int {
 			}
 			continue
 		}
+		if end, ok := consumeUnquotedCSSURL(s, i); ok {
+			i = end
+			continue
+		}
 		switch ch {
 		case '\\':
 			escaped = true
@@ -615,7 +668,63 @@ func findMatchingCSSBrace(s string, openIdx int) int {
 }
 
 func normalizeCSSDeclaration(decl string) string {
-	s := strings.Join(strings.Fields(strings.TrimSpace(decl)), " ")
+	var literals []string
+	var skeleton strings.Builder
+	skeleton.Grow(len(decl))
+
+	var inQuote byte
+	escaped := false
+	quoteStart := 0
+	for i := 0; i < len(decl); i++ {
+		ch := decl[i]
+		if inQuote != 0 {
+			if escaped {
+				escaped = false
+				continue
+			}
+			if ch == '\\' {
+				escaped = true
+				continue
+			}
+			if ch == inQuote {
+				idx := len(literals)
+				literals = append(literals, decl[quoteStart:i+1])
+				skeleton.WriteString("\x00Q" + strconv.Itoa(idx) + "\x00")
+				inQuote = 0
+			}
+			continue
+		}
+		if escaped {
+			skeleton.WriteByte(ch)
+			escaped = false
+			continue
+		}
+		if ch == '\\' {
+			skeleton.WriteByte(ch)
+			escaped = true
+			continue
+		}
+		if ch == '\'' || ch == '"' {
+			inQuote = ch
+			quoteStart = i
+			continue
+		}
+		if end, ok := consumeUnquotedCSSURL(decl, i); ok {
+			idx := len(literals)
+			literals = append(literals, decl[i:end+1])
+			skeleton.WriteString("\x00Q" + strconv.Itoa(idx) + "\x00")
+			i = end
+			continue
+		}
+		skeleton.WriteByte(ch)
+	}
+	if inQuote != 0 {
+		idx := len(literals)
+		literals = append(literals, decl[quoteStart:])
+		skeleton.WriteString("\x00Q" + strconv.Itoa(idx) + "\x00")
+	}
+
+	s := strings.Join(strings.Fields(strings.TrimSpace(skeleton.String())), " ")
 	s = cssColonSpaceRe.ReplaceAllString(s, ":")
 	s = cssCommaSpaceRe.ReplaceAllString(s, ",")
 	s = cssOpenParenSpaceRe.ReplaceAllString(s, "(")
@@ -623,11 +732,91 @@ func normalizeCSSDeclaration(decl string) string {
 	s = cssSlashSpaceRe.ReplaceAllString(s, "/")
 	s = cssImportantSpaceRe.ReplaceAllString(s, "!important")
 	s = cssLeadingZeroFloatRe.ReplaceAllString(s, "${1}.${2}")
+
+	for idx, lit := range literals {
+		s = strings.ReplaceAll(s, "\x00Q"+strconv.Itoa(idx)+"\x00", lit)
+	}
 	return s
 }
 
+func extractCSSReducedMotionMediaBodies(cssLower string) []string {
+	cleaned := stripCSSComments(cssLower)
+	var bodies []string
+
+	var inQuote byte
+	escaped := false
+	parenDepth := 0
+	bracketDepth := 0
+	preludeStart := 0
+
+	for i := 0; i < len(cleaned); i++ {
+		ch := cleaned[i]
+		if escaped {
+			escaped = false
+			continue
+		}
+		if inQuote != 0 {
+			if ch == '\\' {
+				escaped = true
+			} else if ch == inQuote {
+				inQuote = 0
+			}
+			continue
+		}
+		if end, ok := consumeUnquotedCSSURL(cleaned, i); ok {
+			i = end
+			continue
+		}
+		switch ch {
+		case '\\':
+			escaped = true
+		case '\'', '"':
+			inQuote = ch
+		case '(':
+			parenDepth++
+		case ')':
+			if parenDepth > 0 {
+				parenDepth--
+			}
+		case '[':
+			bracketDepth++
+		case ']':
+			if bracketDepth > 0 {
+				bracketDepth--
+			}
+		case ';', '}':
+			if parenDepth == 0 && bracketDepth == 0 {
+				preludeStart = i + 1
+			}
+		case '{':
+			if parenDepth != 0 || bracketDepth != 0 {
+				continue
+			}
+			prelude := strings.TrimSpace(cleaned[preludeStart:i])
+			closeIdx := findMatchingCSSBrace(cleaned, i)
+			if closeIdx == -1 {
+				return bodies
+			}
+			if cssReducedMotionMediaRe.MatchString(prelude) {
+				bodies = append(bodies, cleaned[i+1:closeIdx])
+				i = closeIdx
+				preludeStart = closeIdx + 1
+				continue
+			}
+			if strings.HasPrefix(prelude, "@") {
+				// Enter outer grouping at-rules (e.g. @layer, @supports) to locate nested @media blocks.
+				preludeStart = i + 1
+				continue
+			}
+			i = closeIdx
+			preludeStart = closeIdx + 1
+		}
+	}
+	return bodies
+}
+
 func hasCSSReducedMotionMedia(cssLower string) bool {
-	return cssReducedMotionMediaRe.MatchString(stripCSSComments(cssLower))
+	return len(extractCSSReducedMotionMediaBodies(cssLower)) > 0
 }
 
 func extractCSSRuleDeclarations(cssLower, selector string) [][]string {
@@ -653,6 +842,10 @@ func extractCSSRuleDeclarations(cssLower, selector string) [][]string {
 			} else if ch == inQuote {
 				inQuote = 0
 			}
+			continue
+		}
+		if end, ok := consumeUnquotedCSSURL(cleaned, i); ok {
+			i = end
 			continue
 		}
 		switch ch {
@@ -758,6 +951,38 @@ func assertCSSRuleHasDeclarations(t *testing.T, cssLower, selector string, wantD
 	}
 }
 
+func cssReducedMotionRuleMatchesDeclarations(cssLower, selector string, wantDecls ...string) (bool, [][]string) {
+	bodies := extractCSSReducedMotionMediaBodies(cssLower)
+	if len(bodies) == 0 {
+		return false, nil
+	}
+	var allSeen [][]string
+	for _, body := range bodies {
+		ok, seen := cssRuleMatchesDeclarations(body, selector, wantDecls...)
+		allSeen = append(allSeen, seen...)
+		if ok {
+			return true, allSeen
+		}
+	}
+	return false, allSeen
+}
+
+func assertCSSReducedMotionRuleHasDeclarations(t *testing.T, cssLower, selector string, wantDecls ...string) {
+	t.Helper()
+	if !hasCSSReducedMotionMedia(cssLower) {
+		t.Errorf("workbench.css missing @media (prefers-reduced-motion: reduce) block")
+		return
+	}
+	ok, seen := cssReducedMotionRuleMatchesDeclarations(cssLower, selector, wantDecls...)
+	if len(seen) == 0 {
+		t.Errorf("workbench.css @media (prefers-reduced-motion: reduce) block missing selector rule %q", selector)
+		return
+	}
+	if !ok {
+		t.Errorf("workbench.css @media (prefers-reduced-motion: reduce) selector %q has no rule block with exact declarations %v (seen=%q)", selector, wantDecls, seen)
+	}
+}
+
 func TestCSSRuleAssertionHelpers(t *testing.T) {
 	// Rejects descendant selectors while matching rules immediately after '@media(...){'
 	// and adjacent minified rules sharing '}' boundaries.
@@ -774,6 +999,18 @@ func TestCSSRuleAssertionHelpers(t *testing.T) {
 	dataURICSS := `.wb-icon{background-image:url("data:image/svg+xml;charset=utf-8,<svg>/*x*/{}</svg>");min-width:24px}`
 	if ok, _ := cssRuleMatchesDeclarations(dataURICSS, ".wb-icon", `background-image:url("data:image/svg+xml;charset=utf-8,<svg>/*x*/{}</svg>")`, "min-width:24px"); !ok {
 		t.Fatalf("data URI declaration with ';', '}', and '/*' inside quotes/url() should remain intact")
+	}
+	// Unquoted url(...) tokens containing '/*', '[', ';', and '}' are preserved without comment stripping or delimiter corruption.
+	unquotedURLCSS := `.wb-unquoted{background-image:url(https://example.com/*keep*/[unmatched;a=1);min-width:24px}`
+	if ok, _ := cssRuleMatchesDeclarations(unquotedURLCSS, ".wb-unquoted", `background-image:url(https://example.com/*keep*/[unmatched;a=1)`, "min-width:24px"); !ok {
+		t.Fatalf("unquoted url(...) containing '/*', '[', and ';' should remain intact")
+	}
+	// normalizeCSSDeclaration preserves whitespace, '/', ':', ',', and '0.x' inside quotes and unquoted url(...).
+	if got := normalizeCSSDeclaration(`content: "a / b : 0.5 ,  c"`); got != `content:"a / b : 0.5 ,  c"` {
+		t.Fatalf("quoted string content should not be mutated by normalization, got %q", got)
+	}
+	if got := normalizeCSSDeclaration(`background-image: url(https://example.com/0.5/a)`); got != `background-image:url(https://example.com/0.5/a)` {
+		t.Fatalf("unquoted url(...) content should not be mutated by normalization, got %q", got)
 	}
 	// Normalizes comma/slash whitespace and leading zeros (0.4 vs .4) without corrupting 10.4.
 	if ok, _ := cssRuleMatchesDeclarations(`.wb-pulse-limited { animation: wb-pulse 2s cubic-bezier(0.4, 0, 0.6, 1) 2; }`, ".wb-pulse-limited", "animation:wb-pulse 2s cubic-bezier(.4,0,.6,1) 2"); !ok {
@@ -797,8 +1034,8 @@ func TestCSSRuleAssertionHelpers(t *testing.T) {
 	if ok, _ := cssRuleMatchesDeclarations(`.bg-light-switch-off{--tw-bg-opacity:1;background-color:rgb(143 125 135/0.5)}`, ".bg-light-switch-off", "background-color:rgb(143 125 135/var(--tw-bg-opacity,1))"); ok {
 		t.Fatalf("altered alpha suffix should not satisfy exact color declaration")
 	}
-	// Whitespace-tolerant @media (prefers-reduced-motion: reduce) check handles both minified and expanded CSS
-	// while ignoring commented-out media queries.
+	// Whitespace-tolerant @media (prefers-reduced-motion: reduce) check handles both minified and expanded CSS,
+	// binds the rule check to the media block scope, and ignores commented-out or unscoped rules.
 	for _, valid := range []string{
 		`@media (prefers-reduced-motion:reduce){.wb-pulse-limited{animation:none!important}}`,
 		"@media (prefers-reduced-motion: reduce) {\n  .wb-pulse-limited { animation: none !important; }\n}",
@@ -807,9 +1044,16 @@ func TestCSSRuleAssertionHelpers(t *testing.T) {
 		if !hasCSSReducedMotionMedia(valid) {
 			t.Fatalf("expected reduced-motion media check to match %q", valid)
 		}
+		if ok, _ := cssReducedMotionRuleMatchesDeclarations(valid, ".wb-pulse-limited", "animation:none!important"); !ok {
+			t.Fatalf("expected reduced-motion scoped rule check to match %q", valid)
+		}
 	}
-	if hasCSSReducedMotionMedia(`/* @media (prefers-reduced-motion: reduce) */ .wb-pulse-limited{animation:none}`) {
+	if hasCSSReducedMotionMedia(`/* @media (prefers-reduced-motion: reduce) { .wb-pulse-limited { animation: none !important; } } */ .wb-pulse-limited{animation:none}`) {
 		t.Fatalf("commented-out reduced-motion media query should not match")
+	}
+	unscopedReducedMotion := `.wb-pulse-limited{animation:none!important}@media (prefers-reduced-motion: reduce){.other{animation:none!important}}`
+	if ok, _ := cssReducedMotionRuleMatchesDeclarations(unscopedReducedMotion, ".wb-pulse-limited", "animation:none!important"); ok {
+		t.Fatalf("rule outside @media (prefers-reduced-motion: reduce) should not satisfy scoped reduced-motion check")
 	}
 }
 
@@ -866,7 +1110,7 @@ func TestDesktopWorkbenchReferenceScreensStaticA11y(t *testing.T) {
 	cssLower := strings.ToLower(string(cssBytes))
 	assertCSSRuleHasDeclarations(t, cssLower, ".wb-target-min", "min-width:24px", "min-height:24px")
 	assertCSSRuleHasDeclarations(t, cssLower, ".wb-pulse-limited", "animation:wb-pulse 2s cubic-bezier(0.4, 0, 0.6, 1) 2")
-	assertCSSRuleHasDeclarations(t, cssLower, ".wb-pulse-limited", "animation:none!important")
+	assertCSSReducedMotionRuleHasDeclarations(t, cssLower, ".wb-pulse-limited", "animation:none!important")
 	assertCSSRuleHasDeclarations(t, cssLower, ".bg-light-switch-off", "--tw-bg-opacity:1", "background-color:rgb(143 125 135/var(--tw-bg-opacity,1))")
 	assertCSSRuleHasDeclarations(t, cssLower, ".bg-dark-switch-off", "--tw-bg-opacity:1", "background-color:rgb(130 115 133/var(--tw-bg-opacity,1))")
 	assertCSSRuleHasDeclarations(t, cssLower, ".bg-dark-primary", "--tw-bg-opacity:1", "background-color:rgb(229 138 170/var(--tw-bg-opacity,1))")
@@ -874,9 +1118,6 @@ func TestDesktopWorkbenchReferenceScreensStaticA11y(t *testing.T) {
 	assertCSSRuleHasDeclarations(t, cssLower, ".bg-dark-surface", "--tw-bg-opacity:1", "background-color:rgb(31 26 32/var(--tw-bg-opacity,1))")
 	assertCSSRuleHasDeclarations(t, cssLower, ".border-light-control-border", "--tw-border-opacity:1", "border-color:rgb(143 125 135/var(--tw-border-opacity,1))")
 	assertCSSRuleHasDeclarations(t, cssLower, ".border-dark-control-border", "--tw-border-opacity:1", "border-color:rgb(130 115 133/var(--tw-border-opacity,1))")
-	if !hasCSSReducedMotionMedia(cssLower) {
-		t.Errorf("workbench.css missing @media (prefers-reduced-motion: reduce) block")
-	}
 	for _, forbidden := range []string{"#d4c4cb", "rgb(212 196 203"} {
 		if strings.Contains(cssLower, forbidden) {
 			t.Errorf("workbench.css still contains legacy low-contrast switch color %q", forbidden)
