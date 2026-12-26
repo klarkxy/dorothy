@@ -1325,13 +1325,66 @@ func (e *Engine) emitStatusChanged() {
 	})
 }
 
+func (e *Engine) memorySnapshot() (model.MemorySnapshot, error) {
+	if e.store == nil {
+		return model.MemorySnapshot{}, errors.New("core: store is nil")
+	}
+	ags, err := e.store.ListAgreements(false)
+	if err != nil {
+		return model.MemorySnapshot{}, err
+	}
+	cogs, err := e.store.ListCognitions(false)
+	if err != nil {
+		return model.MemorySnapshot{}, err
+	}
+	dream, err := e.store.GetDreamState()
+	if err != nil {
+		return model.MemorySnapshot{}, err
+	}
+	seg, err := e.store.GetSegmentState()
+	if err != nil {
+		return model.MemorySnapshot{}, err
+	}
+	if ags == nil {
+		ags = []model.Agreement{}
+	}
+	if cogs == nil {
+		cogs = []model.Cognition{}
+	}
+	return model.MemorySnapshot{
+		Agreements: ags,
+		Cognitions: cogs,
+		Dream:      dream,
+		Segment:    seg,
+	}, nil
+}
+
 func (e *Engine) emitMemoryChanged() {
-	snap := e.Snapshot()
-	e.broadcast(model.Event{
+	ev := model.Event{
 		Kind:      model.EventMemoryChanged,
 		Timestamp: e.now().UTC(),
-		Snapshot:  &snap,
-	})
+	}
+	if mem, err := e.memorySnapshot(); err == nil {
+		ev.Memory = &mem
+	}
+	e.broadcast(ev)
+}
+
+func (e *Engine) latestReminder(rem *model.Reminder) *model.Reminder {
+	if rem == nil {
+		return nil
+	}
+	if e.store != nil && strings.TrimSpace(rem.ID) != "" {
+		latest, found, err := e.store.GetReminder(rem.ID)
+		if err != nil {
+			return nil
+		}
+		if found {
+			return &latest
+		}
+	}
+	r := *rem
+	return &r
 }
 
 func (e *Engine) emitReminderChanged(rem *model.Reminder) {
@@ -1339,12 +1392,7 @@ func (e *Engine) emitReminderChanged(rem *model.Reminder) {
 }
 
 func (e *Engine) emitReminderChangedWithTrigger(rem *model.Reminder, trig *model.ReminderTrigger) {
-	snap := e.Snapshot()
-	var copyRem *model.Reminder
-	if rem != nil {
-		r := *rem
-		copyRem = &r
-	}
+	copyRem := e.latestReminder(rem)
 	var copyTrig *model.ReminderTrigger
 	if trig != nil {
 		t := *trig
@@ -1355,7 +1403,6 @@ func (e *Engine) emitReminderChangedWithTrigger(rem *model.Reminder, trig *model
 		Timestamp: e.now().UTC(),
 		Reminder:  copyRem,
 		Trigger:   copyTrig,
-		Snapshot:  &snap,
 	})
 }
 

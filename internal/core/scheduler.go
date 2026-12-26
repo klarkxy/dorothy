@@ -227,10 +227,15 @@ func (e *Engine) finalizeReminderTriggerLocked(ctx context.Context, tr model.Rem
 		}
 		if emitNotif {
 			trCopy := unverified
+			notifRem := e.latestReminder(&remCopy)
+			if notifRem == nil {
+				r := remCopy
+				notifRem = &r
+			}
 			if reachable := e.broadcastDeliverCount(model.Event{
 				Kind:      model.EventReminderNotification,
 				Timestamp: now.UTC(),
-				Reminder:  &remCopy,
+				Reminder:  notifRem,
 				Trigger:   &trCopy,
 			}); reachable > 0 {
 				if updated, dErr := e.store.RecordReminderTriggerDelivered(tr.ID, reachable); dErr == nil {
@@ -327,10 +332,15 @@ func (e *Engine) finalizeReminderTriggerLocked(ctx context.Context, tr model.Rem
 	}
 
 	notifTrig := confirmed
+	notifRem := e.latestReminder(&remCopy)
+	if notifRem == nil {
+		r := remCopy
+		notifRem = &r
+	}
 	if reachable := e.broadcastDeliverCount(model.Event{
 		Kind:      model.EventReminderNotification,
 		Timestamp: now.UTC(),
-		Reminder:  &remCopy,
+		Reminder:  notifRem,
 		Trigger:   &notifTrig,
 	}); reachable > 0 {
 		if delivered, dErr := e.store.RecordReminderTriggerDelivered(tr.ID, reachable); dErr == nil {
@@ -514,10 +524,11 @@ func (e *Engine) resumeReminder(id string) (model.Reminder, bool, error) {
 		}
 		rem.FireAt = nextFire.UTC()
 	}
-	if err := e.store.UpdateReminder(rem); err != nil {
+	persisted, err := e.store.UpdateReminder(rem)
+	if err != nil {
 		return model.Reminder{}, false, err
 	}
-	return rem, true, nil
+	return persisted, true, nil
 }
 
 // parseReminderTime parses absolute timestamps, local date/time strings, clock

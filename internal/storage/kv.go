@@ -1021,12 +1021,13 @@ func (s *Store) GetReminder(id string) (model.Reminder, bool, error) {
 	return out, found, err
 }
 
-// UpdateReminder persists updated fields for an existing Reminder.
-func (s *Store) UpdateReminder(r model.Reminder) error {
+// UpdateReminder persists updated fields for an existing Reminder and returns the stored copy.
+func (s *Store) UpdateReminder(r model.Reminder) (model.Reminder, error) {
 	if strings.TrimSpace(r.ID) == "" {
-		return errors.New("storage: reminder ID must not be empty")
+		return model.Reminder{}, errors.New("storage: reminder ID must not be empty")
 	}
-	return s.db.Update(func(tx *bbolt.Tx) error {
+	var out model.Reminder
+	err := s.db.Update(func(tx *bbolt.Tx) error {
 		b := tx.Bucket(bucketReminders)
 		if b.Get([]byte(r.ID)) == nil {
 			return ErrNotFound
@@ -1038,8 +1039,13 @@ func (s *Store) UpdateReminder(r model.Reminder) error {
 			r.LastFiredAt = r.LastFiredAt.UTC()
 		}
 		r.UpdatedAt = s.now()
-		return putJSON(b, []byte(r.ID), r)
+		if err := putJSON(b, []byte(r.ID), r); err != nil {
+			return err
+		}
+		out = r
+		return nil
 	})
+	return out, err
 }
 
 // SetReminderStatus transitions a Reminder's status.
