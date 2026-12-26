@@ -1,6 +1,7 @@
 package storage
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -342,7 +343,8 @@ func (s *Store) CreateReflexRule(r model.ReflexRule) (model.ReflexRule, error) {
 			return errors.New("storage: reflex_rules bucket missing")
 		}
 		now := s.now()
-		if strings.TrimSpace(r.ID) == "" {
+		r.ID = strings.TrimSpace(r.ID)
+		if r.ID == "" {
 			seq, err := nextCounter(tx, keySeqReflexRule)
 			if err != nil {
 				return err
@@ -360,7 +362,7 @@ func (s *Store) CreateReflexRule(r model.ReflexRule) (model.ReflexRule, error) {
 		}
 		r.CreatedAt = now
 		r.UpdatedAt = now
-		if err := putJSON(b, []byte(r.ID), r); err != nil {
+		if err := putReflexRuleTx(tx, r); err != nil {
 			return err
 		}
 		out = r
@@ -394,7 +396,8 @@ func (s *Store) SaveReflexRule(r model.ReflexRule) error {
 		if b == nil {
 			return errors.New("storage: reflex_rules bucket missing")
 		}
-		key := []byte(strings.TrimSpace(r.ID))
+		r.ID = strings.TrimSpace(r.ID)
+		key := []byte(r.ID)
 		prev, ok, err := getJSON[model.ReflexRule](b, key)
 		if err != nil {
 			return err
@@ -413,7 +416,7 @@ func (s *Store) SaveReflexRule(r model.ReflexRule) error {
 				return err
 			}
 		}
-		return putJSON(b, key, r)
+		return putReflexRuleTx(tx, r)
 	})
 }
 
@@ -449,26 +452,40 @@ func (s *Store) ListReflexRules(includeAll bool) ([]model.ReflexRule, error) {
 // Candidates live in a physically separate bucket and are never scanned here (V2-39).
 func (s *Store) DueReflexRules(now time.Time) ([]model.ReflexRule, error) {
 	nowUTC := now.UTC()
+	cutoff := encodeTimeKey(nowUTC)
 	out := make([]model.ReflexRule, 0)
 	err := s.db.View(func(tx *bbolt.Tx) error {
+		idx := tx.Bucket(bucketIdxReflexRulesDue)
 		b := tx.Bucket(bucketReflexRules)
-		if b == nil {
+		if idx == nil || b == nil {
 			return nil
 		}
-		return b.ForEach(func(k, v []byte) error {
+		c := idx.Cursor()
+		for k, _ := c.First(); k != nil; k, _ = c.Next() {
+			if len(k) < timeKeyLen {
+				continue
+			}
+			if bytes.Compare(k[:timeKeyLen], cutoff[:]) > 0 {
+				break
+			}
+			idBytes := k[timeKeyLen:]
+			v := b.Get(idBytes)
+			if v == nil {
+				continue
+			}
 			var r model.ReflexRule
 			if err := json.Unmarshal(v, &r); err != nil {
-				return fmt.Errorf("storage: unmarshal reflex rule %q: %w", string(k), err)
+				return fmt.Errorf("storage: unmarshal reflex rule %q: %w", string(idBytes), err)
 			}
 			if r.Status != model.ReflexRuleEnabled || r.Trigger.Kind != model.ReflexTriggerSchedule {
-				return nil
+				continue
 			}
 			if r.NextFireAt.IsZero() || r.NextFireAt.After(nowUTC) {
-				return nil
+				continue
 			}
 			out = append(out, r)
-			return nil
-		})
+		}
+		return nil
 	})
 	if err != nil {
 		return nil, err
@@ -567,14 +584,15 @@ func (s *Store) CommitReflexRuleFire(plan ReflexRuleFirePlan) (model.ReflexRule,
 			if run.RuleVersion <= 0 {
 				run.RuleVersion = cur.Version
 			}
+			run.ID = strings.TrimSpace(run.ID)
 			if run.TriggerSlot != nil {
 				u := run.TriggerSlot.UTC()
 				run.TriggerSlot = &u
-				if strings.TrimSpace(run.ID) == "" {
+				if run.ID == "" {
 					run.ID = ReflexRuleScheduleRunID(ruleID, u)
 				}
 			}
-			if strings.TrimSpace(run.ID) == "" {
+			if run.ID == "" {
 				return errors.New("storage: reflex rule run id is required")
 			}
 			if lb.Get([]byte(run.ID)) != nil {
@@ -592,7 +610,7 @@ func (s *Store) CommitReflexRuleFire(plan ReflexRuleFirePlan) (model.ReflexRule,
 			}
 			run.CreatedAt = now
 			run.UpdatedAt = now
-			if err := putJSON(lb, []byte(run.ID), run); err != nil {
+			if err := putReflexRuleRunTx(tx, run); err != nil {
 				return err
 			}
 			created = append(created, run)
@@ -610,7 +628,7 @@ func (s *Store) CommitReflexRuleFire(plan ReflexRuleFirePlan) (model.ReflexRule,
 			cur.LastFiredAt = plan.LastFiredAt.UTC()
 		}
 		cur.UpdatedAt = now
-		if err := putJSON(rb, []byte(cur.ID), cur); err != nil {
+		if err := putReflexRuleTx(tx, cur); err != nil {
 			return err
 		}
 		updated = cur
@@ -675,7 +693,7 @@ func (s *Store) ClaimEventReflexRunIdempotent(
 		}
 		run.CreatedAt = now
 		run.UpdatedAt = now
-		if err := putJSON(lb, []byte(run.ID), run); err != nil {
+		if err := putReflexRuleRunTx(tx, run); err != nil {
 			return err
 		}
 		out = run
@@ -739,7 +757,7 @@ func (s *Store) RecordNonExecutingReflexRun(
 		}
 		run.CreatedAt = now
 		run.UpdatedAt = now
-		if err := putJSON(lb, []byte(run.ID), run); err != nil {
+		if err := putReflexRuleRunTx(tx, run); err != nil {
 			return err
 		}
 		out = run
@@ -756,7 +774,8 @@ func (s *Store) UpdateReflexRuleRun(run model.ReflexRuleRun) (model.ReflexRuleRu
 		if b == nil {
 			return errors.New("storage: reflex_rule_runs bucket missing")
 		}
-		key := []byte(strings.TrimSpace(run.ID))
+		run.ID = strings.TrimSpace(run.ID)
+		key := []byte(run.ID)
 		cur, ok, err := getJSON[model.ReflexRuleRun](b, key)
 		if err != nil {
 			return err
@@ -775,7 +794,7 @@ func (s *Store) UpdateReflexRuleRun(run model.ReflexRuleRun) (model.ReflexRuleRu
 			run.RunID = cur.RunID
 		}
 		run.UpdatedAt = s.now()
-		if err := putJSON(b, key, run); err != nil {
+		if err := putReflexRuleRunTx(tx, run); err != nil {
 			return err
 		}
 		out = run
@@ -838,11 +857,16 @@ func (s *Store) ListReflexRuleRuns(ruleID string) ([]model.ReflexRuleRun, error)
 func (s *Store) ListIncompleteReflexRuleRuns() ([]model.ReflexRuleRun, error) {
 	out := make([]model.ReflexRuleRun, 0)
 	err := s.db.View(func(tx *bbolt.Tx) error {
+		idx := tx.Bucket(bucketIdxReflexRuleRunsIncomplete)
 		b := tx.Bucket(bucketReflexRuleRuns)
-		if b == nil {
+		if idx == nil || b == nil {
 			return nil
 		}
-		return b.ForEach(func(k, v []byte) error {
+		return idx.ForEach(func(k, _ []byte) error {
+			v := b.Get(k)
+			if v == nil {
+				return nil
+			}
 			var r model.ReflexRuleRun
 			if err := json.Unmarshal(v, &r); err != nil {
 				return fmt.Errorf("storage: unmarshal reflex rule run %q: %w", string(k), err)
@@ -905,20 +929,29 @@ func (s *Store) CancelReflexRuleFollowUps(ruleID, reason string) (int, error) {
 		}
 
 		bl := tx.Bucket(bucketReflexRuleRuns)
-		if bl != nil {
-			c := bl.Cursor()
-			for k, v := c.First(); k != nil; k, v = c.Next() {
+		idx := tx.Bucket(bucketIdxReflexRuleRunsIncomplete)
+		if bl != nil && idx != nil {
+			var toCancel []model.ReflexRuleRun
+			_ = idx.ForEach(func(k, _ []byte) error {
+				v := bl.Get(k)
+				if v == nil {
+					return nil
+				}
 				var run model.ReflexRuleRun
 				if err := json.Unmarshal(v, &run); err != nil {
-					continue
+					return nil
 				}
 				if run.RuleID != ruleID || run.Status != model.ReflexRuleRunRecorded {
-					continue
+					return nil
 				}
+				toCancel = append(toCancel, run)
+				return nil
+			})
+			for _, run := range toCancel {
 				run.Status = model.ReflexRuleRunCancelled
 				run.Reason = reason
 				run.UpdatedAt = now
-				if err := putJSON(bl, k, run); err != nil {
+				if err := putReflexRuleRunTx(tx, run); err != nil {
 					return err
 				}
 				cancelled++

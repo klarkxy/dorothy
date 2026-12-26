@@ -1,6 +1,7 @@
 package storage
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -705,7 +706,7 @@ func (s *Store) PrepareWaitTicketAtomic(in model.WaitTicket) (model.WaitTicket, 
 		ticket.CreatedAt = now
 		ticket.UpdatedAt = now
 
-		if err := putJSON(bt, []byte(ticket.TicketID), ticket); err != nil {
+		if err := putWaitTicketTx(tx, ticket); err != nil {
 			return err
 		}
 		counters.TicketsPrepared++
@@ -774,7 +775,7 @@ func (s *Store) ArmWaitTicketAtomic(in model.WaitTicket) (WaitTicketArmResult, e
 				if paired {
 					ticket.Version++
 					ticket.UpdatedAt = now
-					if err := putJSON(bt, []byte(ticket.TicketID), ticket); err != nil {
+					if err := putWaitTicketTx(tx, ticket); err != nil {
 						return err
 					}
 					if err := saveWaitCountersTx(tx, counters, now); err != nil {
@@ -819,7 +820,7 @@ func (s *Store) ArmWaitTicketAtomic(in model.WaitTicket) (WaitTicketArmResult, e
 			transitionTicketToCancelledTx(be, bj, &ticket, &counters, now, cancelReason, "core:arm_guard")
 			ticket.Version++
 			ticket.UpdatedAt = now
-			if err := putJSON(bt, []byte(ticket.TicketID), ticket); err != nil {
+			if err := putWaitTicketTx(tx, ticket); err != nil {
 				return err
 			}
 			if err := saveWaitCountersTx(tx, counters, now); err != nil {
@@ -841,7 +842,7 @@ func (s *Store) ArmWaitTicketAtomic(in model.WaitTicket) (WaitTicketArmResult, e
 			}
 			ticket.Version++
 			ticket.UpdatedAt = now
-			if err := putJSON(bt, []byte(ticket.TicketID), ticket); err != nil {
+			if err := putWaitTicketTx(tx, ticket); err != nil {
 				return err
 			}
 			if err := saveWaitCountersTx(tx, counters, now); err != nil {
@@ -866,7 +867,7 @@ func (s *Store) ArmWaitTicketAtomic(in model.WaitTicket) (WaitTicketArmResult, e
 
 		ticket.Version++
 		ticket.UpdatedAt = now
-		if err := putJSON(bt, []byte(ticket.TicketID), ticket); err != nil {
+		if err := putWaitTicketTx(tx, ticket); err != nil {
 			return err
 		}
 		saveWaitResponsibilityCheckpointTx(tx, ticket, now)
@@ -992,7 +993,7 @@ func (s *Store) MarkWaitTicketSlotYieldedAtomic(ticketID string, yieldedAt time.
 		ticket.ProcessReclaimable = true
 		ticket.Version++
 		ticket.UpdatedAt = s.now()
-		if err := putJSON(bt, []byte(ticket.TicketID), ticket); err != nil {
+		if err := putWaitTicketTx(tx, ticket); err != nil {
 			return err
 		}
 		if err := saveWaitCountersTx(tx, counters, s.now()); err != nil {
@@ -1136,7 +1137,7 @@ func (s *Store) DeliverWaitResultAtomic(in model.WaitResultDelivery) (WaitResult
 				}, now)
 				ticket.Version++
 				ticket.UpdatedAt = now
-				if err := putJSON(bt, []byte(ticket.TicketID), ticket); err != nil {
+				if err := putWaitTicketTx(tx, ticket); err != nil {
 					return err
 				}
 				if err := saveWaitCountersTx(tx, counters, now); err != nil {
@@ -1175,7 +1176,7 @@ func (s *Store) DeliverWaitResultAtomic(in model.WaitResultDelivery) (WaitResult
 				}, now)
 				ticket.Version++
 				ticket.UpdatedAt = now
-				if err := putJSON(bt, []byte(ticket.TicketID), ticket); err != nil {
+				if err := putWaitTicketTx(tx, ticket); err != nil {
 					return err
 				}
 				if err := saveWaitCountersTx(tx, counters, now); err != nil {
@@ -1311,7 +1312,7 @@ func (s *Store) DeliverWaitResultAtomic(in model.WaitResultDelivery) (WaitResult
 				}, now)
 				ticket.Version++
 				ticket.UpdatedAt = now
-				if err := putJSON(bt, []byte(ticket.TicketID), ticket); err != nil {
+				if err := putWaitTicketTx(tx, ticket); err != nil {
 					return err
 				}
 				tCopy := ticket
@@ -1388,7 +1389,7 @@ func (s *Store) DeliverWaitResultAtomic(in model.WaitResultDelivery) (WaitResult
 			}, now)
 			ticket.Version++
 			ticket.UpdatedAt = now
-			if err := putJSON(bt, []byte(ticket.TicketID), ticket); err != nil {
+			if err := putWaitTicketTx(tx, ticket); err != nil {
 				return err
 			}
 			if err := saveWaitCountersTx(tx, counters, now); err != nil {
@@ -1428,7 +1429,7 @@ func (s *Store) DeliverWaitResultAtomic(in model.WaitResultDelivery) (WaitResult
 			}, now)
 			ticket.Version++
 			ticket.UpdatedAt = now
-			if err := putJSON(bt, []byte(ticket.TicketID), ticket); err != nil {
+			if err := putWaitTicketTx(tx, ticket); err != nil {
 				return err
 			}
 			if err := saveWaitCountersTx(tx, counters, now); err != nil {
@@ -1469,7 +1470,7 @@ func (s *Store) DeliverWaitResultAtomic(in model.WaitResultDelivery) (WaitResult
 			}, now)
 			ticket.Version++
 			ticket.UpdatedAt = now
-			if err := putJSON(bt, []byte(ticket.TicketID), ticket); err != nil {
+			if err := putWaitTicketTx(tx, ticket); err != nil {
 				return err
 			}
 			if err := saveWaitCountersTx(tx, counters, now); err != nil {
@@ -1507,7 +1508,7 @@ func (s *Store) DeliverWaitResultAtomic(in model.WaitResultDelivery) (WaitResult
 			}, now)
 			ticket.Version++
 			ticket.UpdatedAt = now
-			if err := putJSON(bt, []byte(ticket.TicketID), ticket); err != nil {
+			if err := putWaitTicketTx(tx, ticket); err != nil {
 				return err
 			}
 			if err := saveWaitCountersTx(tx, counters, now); err != nil {
@@ -1545,7 +1546,7 @@ func (s *Store) DeliverWaitResultAtomic(in model.WaitResultDelivery) (WaitResult
 			}, now)
 			ticket.Version++
 			ticket.UpdatedAt = now
-			if err := putJSON(bt, []byte(ticket.TicketID), ticket); err != nil {
+			if err := putWaitTicketTx(tx, ticket); err != nil {
 				return err
 			}
 			if err := saveWaitCountersTx(tx, counters, now); err != nil {
@@ -1580,7 +1581,7 @@ func (s *Store) DeliverWaitResultAtomic(in model.WaitResultDelivery) (WaitResult
 			}, now)
 			ticket.Version++
 			ticket.UpdatedAt = now
-			if err := putJSON(bt, []byte(ticket.TicketID), ticket); err != nil {
+			if err := putWaitTicketTx(tx, ticket); err != nil {
 				return err
 			}
 			tCopy := ticket
@@ -1598,7 +1599,7 @@ func (s *Store) DeliverWaitResultAtomic(in model.WaitResultDelivery) (WaitResult
 		ticket.Version++
 		ticket.UpdatedAt = now
 
-		if err := putJSON(bt, []byte(ticket.TicketID), ticket); err != nil {
+		if err := putWaitTicketTx(tx, ticket); err != nil {
 			return err
 		}
 		if err := saveWaitCountersTx(tx, counters, now); err != nil {
@@ -1627,6 +1628,31 @@ func (s *Store) ExpireDueWaitTicketsAtomic(now time.Time) ([]model.WaitTicket, e
 		now = s.now()
 	}
 	now = now.UTC()
+	cutoff := encodeTimeKey(now)
+
+	var hasDue bool
+	if err := s.db.View(func(tx *bbolt.Tx) error {
+		idx := tx.Bucket(bucketIdxWaitTicketsDeadline)
+		if idx == nil {
+			return nil
+		}
+		c := idx.Cursor()
+		for k, _ := c.First(); k != nil; k, _ = c.Next() {
+			if len(k) < timeKeyLen {
+				continue
+			}
+			if bytes.Compare(k[:timeKeyLen], cutoff[:]) <= 0 {
+				hasDue = true
+			}
+			break
+		}
+		return nil
+	}); err != nil {
+		return nil, err
+	}
+	if !hasDue {
+		return nil, nil
+	}
 
 	var expired []model.WaitTicket
 	err := s.db.Update(func(tx *bbolt.Tx) error {
@@ -1634,24 +1660,36 @@ func (s *Store) ExpireDueWaitTicketsAtomic(now time.Time) ([]model.WaitTicket, e
 		if err != nil {
 			return err
 		}
+		idx, err := ensureBucketTx(tx, bucketIdxWaitTicketsDeadline)
+		if err != nil {
+			return err
+		}
 		counters := loadWaitCountersTx(tx)
 		changed := false
 
 		var openDue []model.WaitTicket
-		if err := bt.ForEach(func(_, v []byte) error {
+		c := idx.Cursor()
+		for k, _ := c.First(); k != nil; k, _ = c.Next() {
+			if len(k) < timeKeyLen {
+				continue
+			}
+			if bytes.Compare(k[:timeKeyLen], cutoff[:]) > 0 {
+				break
+			}
+			v := bt.Get(k[timeKeyLen:])
+			if v == nil {
+				continue
+			}
 			var t model.WaitTicket
 			if err := json.Unmarshal(v, &t); err != nil {
 				return err
 			}
 			if !t.Status.IsOpen() {
-				return nil
+				continue
 			}
 			if !t.DeadlineAt.IsZero() && !now.Before(t.DeadlineAt) {
 				openDue = append(openDue, t)
 			}
-			return nil
-		}); err != nil {
-			return err
 		}
 
 		for _, t := range openDue {
@@ -1665,7 +1703,7 @@ func (s *Store) ExpireDueWaitTicketsAtomic(now time.Time) ([]model.WaitTicket, e
 			}
 			t.Version++
 			t.UpdatedAt = now
-			if err := putJSON(bt, []byte(t.TicketID), t); err != nil {
+			if err := putWaitTicketTx(tx, t); err != nil {
 				return err
 			}
 			changed = true
@@ -1730,7 +1768,7 @@ func (s *Store) CancelWaitTicketAtomic(ticketID, reason, cancelledBy string) (Wa
 				cancelJudgmentsForTicketTx(bj, ticket.TicketID, now)
 				ticket.Version++
 				ticket.UpdatedAt = now
-				if err := putJSON(bt, []byte(ticket.TicketID), ticket); err != nil {
+				if err := putWaitTicketTx(tx, ticket); err != nil {
 					return err
 				}
 				clearTaskWaitReasonTx(tx, ticket.TaskID, ticket.TicketID, ticket.PendingJudgmentID, now)
@@ -1755,7 +1793,7 @@ func (s *Store) CancelWaitTicketAtomic(ticketID, reason, cancelledBy string) (Wa
 		transitionTicketToCancelledTx(be, bj, &ticket, &counters, now, reason, cancelledBy)
 		ticket.Version++
 		ticket.UpdatedAt = now
-		if err := putJSON(bt, []byte(ticket.TicketID), ticket); err != nil {
+		if err := putWaitTicketTx(tx, ticket); err != nil {
 			return err
 		}
 		clearTaskWaitReasonTx(tx, ticket.TaskID, ticket.TicketID, ticket.PendingJudgmentID, now)
@@ -1815,7 +1853,7 @@ func (s *Store) CancelWaitTicketsByOwnerAtomic(taskID, segmentID, reason, cancel
 				transitionTicketToCancelledTx(be, bj, &t, &counters, now, reason, cancelledBy)
 				t.Version++
 				t.UpdatedAt = now
-				if err := putJSON(bt, []byte(t.TicketID), t); err != nil {
+				if err := putWaitTicketTx(tx, t); err != nil {
 					return err
 				}
 				clearTaskWaitReasonTx(tx, t.TaskID, t.TicketID, t.PendingJudgmentID, now)
@@ -1832,7 +1870,7 @@ func (s *Store) CancelWaitTicketsByOwnerAtomic(taskID, segmentID, reason, cancel
 				cancelJudgmentsForTicketTx(bj, t.TicketID, now)
 				t.Version++
 				t.UpdatedAt = now
-				if err := putJSON(bt, []byte(t.TicketID), t); err != nil {
+				if err := putWaitTicketTx(tx, t); err != nil {
 					return err
 				}
 				clearTaskWaitReasonTx(tx, t.TaskID, t.TicketID, t.PendingJudgmentID, now)
@@ -1933,7 +1971,7 @@ func (s *Store) ClaimWaitTicketResumeAtomic(ticketID, wakeupID string) (model.Wa
 			clearSegmentWaitReasonTx(tx, ticket.SegmentID, ticket.TicketID, now)
 			ticket.Version++
 			ticket.UpdatedAt = now
-			if err := putJSON(bt, []byte(ticket.TicketID), ticket); err != nil {
+			if err := putWaitTicketTx(tx, ticket); err != nil {
 				return err
 			}
 			out = ticket
@@ -1945,7 +1983,7 @@ func (s *Store) ClaimWaitTicketResumeAtomic(ticketID, wakeupID string) (model.Wa
 		ticket.Version++
 		ticket.UpdatedAt = now
 		counters.ResumeTurnsAttempted++
-		if err := putJSON(bt, []byte(ticket.TicketID), ticket); err != nil {
+		if err := putWaitTicketTx(tx, ticket); err != nil {
 			return err
 		}
 		if err := saveWaitCountersTx(tx, counters, now); err != nil {
@@ -2045,7 +2083,7 @@ func (s *Store) ParkWaitTicketPendingJudgmentAtomic(ticketID, reason, detail str
 		}, now)
 		ticket.Version++
 		ticket.UpdatedAt = now
-		if err := putJSON(bt, []byte(ticket.TicketID), ticket); err != nil {
+		if err := putWaitTicketTx(tx, ticket); err != nil {
 			return err
 		}
 
@@ -2098,7 +2136,7 @@ func (s *Store) UpdateWaitTicketResumeTargetAtomic(ticketID, resumeSegmentID, re
 			ticket.ResumeMethod = m
 		}
 		ticket.UpdatedAt = s.now()
-		return putJSON(bt, []byte(ticket.TicketID), ticket)
+		return putWaitTicketTx(tx, ticket)
 	})
 }
 
@@ -2141,7 +2179,7 @@ func (s *Store) RevertWaitTicketResumeAtomic(ticketID string, targetStatus model
 		}
 		ticket.Version++
 		ticket.UpdatedAt = now
-		if err := putJSON(bt, []byte(ticket.TicketID), ticket); err != nil {
+		if err := putWaitTicketTx(tx, ticket); err != nil {
 			return err
 		}
 		out = ticket
@@ -2216,7 +2254,7 @@ func (s *Store) CompleteWaitTicketResumeAtomic(ticketID, resumeSegmentID, resume
 		resolveJudgmentsForTicketTx(bj, ticket.TicketID, &counters, now)
 		ticket.Version++
 		ticket.UpdatedAt = now
-		if err := putJSON(bt, []byte(ticket.TicketID), ticket); err != nil {
+		if err := putWaitTicketTx(tx, ticket); err != nil {
 			return err
 		}
 
@@ -2419,7 +2457,7 @@ func (s *Store) ReconcileWaitTicketsForStartupAtomic(
 			if ticketChanged {
 				ticket.Version++
 				ticket.UpdatedAt = now
-				if err := putJSON(bt, []byte(ticket.TicketID), ticket); err != nil {
+				if err := putWaitTicketTx(tx, ticket); err != nil {
 					return err
 				}
 				changed = true
@@ -2505,6 +2543,41 @@ func (s *Store) ListWaitTickets(filter model.WaitTicketFilter) ([]model.WaitTick
 				return nil
 			}
 			out = append(out, t)
+			return nil
+		})
+	})
+	sort.Slice(out, func(i, j int) bool {
+		return comparePrefixedID(out[i].TicketID, out[j].TicketID, "wt-") < 0
+	})
+	return out, err
+}
+
+// ListPendingResumeWaitTickets returns Fulfilled or TimedOut WaitTickets with
+// ResumeStatus == WaitResumePending and WakeupCount == 1, backed by
+// bucketIdxWaitTicketsPendingResume and ordered by TicketID.
+func (s *Store) ListPendingResumeWaitTickets() ([]model.WaitTicket, error) {
+	if s == nil || s.db == nil {
+		return nil, errors.New("storage: store is closed")
+	}
+	out := make([]model.WaitTicket, 0)
+	err := s.db.View(func(tx *bbolt.Tx) error {
+		idx := tx.Bucket(bucketIdxWaitTicketsPendingResume)
+		b := tx.Bucket(bucketWaitTickets)
+		if idx == nil || b == nil {
+			return nil
+		}
+		return idx.ForEach(func(k, _ []byte) error {
+			v := b.Get(k)
+			if v == nil {
+				return nil
+			}
+			var t model.WaitTicket
+			if err := json.Unmarshal(v, &t); err != nil {
+				return err
+			}
+			if waitTicketPendingResumeIndexed(t) {
+				out = append(out, t)
+			}
 			return nil
 		})
 	})
