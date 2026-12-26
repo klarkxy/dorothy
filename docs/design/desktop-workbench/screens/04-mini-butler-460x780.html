@@ -5,6 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <title>桃乐丝 Dorothy — 04 · 单列迷你管家态（收起工作台）</title>
   <link rel="stylesheet" href="../workbench.css">
+  <script src="../workbench-a11y.js" defer></script>
   <link href="https://fonts.googleapis.com/css2?family=Crimson+Pro:wght@600&display=swap" rel="stylesheet">
   <link href="https://fonts.googleapis.com/css2?family=Noto+Sans+SC:wght@400;500;600&display=swap" rel="stylesheet">
   <link href="https://fonts.googleapis.com/css2?family=Source+Code+Pro&display=swap" rel="stylesheet">
@@ -26,23 +27,23 @@
       </div>
 
       <div class="flex items-center gap-xs shrink-0">
-        <button data-component-id="button-icon" data-component-type="button" data-component-variant="icon" type="button" aria-label="提醒与反射" title="提醒与反射" class="relative inline-flex items-center justify-center w-7 h-7 rounded text-light-on-surface-muted hover:bg-light-surface-alt hover:text-light-on-surface">
-          <span class="material-symbols-outlined text-[17px]">notifications</span>
+        <button data-component-id="button-icon" data-component-type="button" data-component-variant="icon" type="button" aria-label="提醒与反射 2" title="提醒与反射" class="relative inline-flex items-center justify-center w-7 h-7 rounded text-light-on-surface-muted hover:bg-light-surface-alt hover:text-light-on-surface">
+          <span class="material-symbols-outlined text-[17px]" aria-hidden="true">notifications</span>
           <span data-component-id="badge-numeric" data-component-type="badge" data-component-variant="numeric" aria-hidden="true" class="absolute -top-0.5 -right-0.5 inline-flex items-center justify-center min-w-[16px] h-[16px] px-xs rounded-full bg-light-primary text-light-on-primary tabular-nums">
             <span data-design-text-token="label-sm" class="font-label text-label-sm">2</span>
           </span>
         </button>
         <button data-component-id="button-icon" data-component-type="button" data-component-variant="icon" type="button" aria-label="展开应用目录" title="展开应用目录" class="inline-flex items-center justify-center w-7 h-7 rounded text-light-primary bg-light-soft-accent hover:opacity-90">
-          <span class="material-symbols-outlined text-[17px]">dock_to_left</span>
+          <span class="material-symbols-outlined text-[17px]" aria-hidden="true">dock_to_left</span>
         </button>
 
         <div class="w-px h-4 bg-light-line mx-0.5"></div>
 
         <button type="button" aria-label="最小化窗口" title="最小化" class="inline-flex items-center justify-center w-7 h-7 rounded text-light-on-surface-subtle hover:bg-light-surface-alt hover:text-light-on-surface">
-          <span class="material-symbols-outlined text-[16px]">remove</span>
+          <span class="material-symbols-outlined text-[16px]" aria-hidden="true">remove</span>
         </button>
         <button type="button" aria-label="关闭窗口到托盘" title="关闭到托盘" class="inline-flex items-center justify-center w-7 h-7 rounded text-light-on-surface-subtle hover:bg-light-danger-soft hover:text-light-danger">
-          <span class="material-symbols-outlined text-[16px]">close</span>
+          <span class="material-symbols-outlined text-[16px]" aria-hidden="true">close</span>
         </button>
       </div>
     </header>
@@ -126,30 +127,30 @@
           <span class="w-2 h-2 rounded-full bg-light-primary shrink-0" aria-hidden="true"></span>
           <span data-design-text-token="label-md" class="font-label text-label-md text-light-on-surface truncate">后台分叉 · 修复段拓扑边界测试 · 运行中 2m</span>
         </div>
-        <button data-component-id="chip-action" data-component-type="chip" data-component-variant="action" type="button" class="px-sm py-xs rounded bg-light-surface border border-light-line text-light-on-surface hover:bg-light-soft-accent hover:text-light-on-soft-accent shrink-0">
+        <button data-component-id="chip-action" data-component-type="chip" data-component-variant="action" type="button" class="wb-target-min px-sm py-xs rounded bg-light-surface border border-light-control-border text-light-on-surface hover:bg-light-soft-accent hover:text-light-on-soft-accent shrink-0">
           <span data-design-text-token="label-sm" class="font-label text-label-sm">插话</span>
         </button>
       </div>
 
       <!-- Composer Card -->
       <div>
-        <div class="bg-light-surface border border-light-line rounded-md p-md flex flex-col gap-sm">
+        <div class="bg-light-surface border border-light-control-border rounded-md p-md flex flex-col gap-sm">
           <div class="min-h-10">
-            <p data-design-text-token="body-sm" class="font-body text-body-sm text-light-on-surface-subtle text-pretty">向桃乐丝交代需求...</p>
+            <textarea aria-label="向桃乐丝输入消息" rows="2" placeholder="向桃乐丝交代需求..." class="w-full min-h-10 bg-transparent border-0 p-0 resize-none font-body text-body-sm text-light-on-surface placeholder:text-light-on-surface-subtle focus:ring-0 focus:outline-none focus-visible:ring-2 focus-visible:ring-light-primary rounded-sm"></textarea>
           </div>
 
           <div class="flex items-center justify-between gap-xs pt-xs border-t border-light-line min-w-0">
-            <button data-component-id="chip-with-icon" data-component-type="chip" data-component-variant="with-icon" type="button" class="inline-flex items-center gap-xs px-sm py-xs rounded-full bg-light-surface-alt text-light-on-surface-muted hover:text-light-on-surface min-w-0">
+            <button data-component-id="chip-with-icon" data-component-type="chip" data-component-variant="with-icon" type="button" class="wb-target-min inline-flex items-center gap-xs px-sm py-xs rounded-full bg-light-surface-alt text-light-on-surface-muted hover:text-light-on-surface min-w-0">
               <span class="material-symbols-outlined text-[14px] text-light-primary shrink-0" aria-hidden="true">smart_toy</span>
               <span data-design-text-token="label-sm" class="font-label text-label-sm whitespace-nowrap truncate">OpenCode · deepseek-v4.1-flash</span>
               <span class="material-symbols-outlined text-[14px] shrink-0" aria-hidden="true">expand_more</span>
             </button>
             <div class="flex items-center gap-xs shrink-0">
               <button type="button" aria-label="添加图片或文件" title="添加图片或文件" class="inline-flex items-center justify-center w-7 h-7 rounded text-light-on-surface-muted hover:bg-light-surface-alt">
-                <span class="material-symbols-outlined text-[16px]">attach_file</span>
+                <span class="material-symbols-outlined text-[16px]" aria-hidden="true">attach_file</span>
               </button>
               <button type="button" aria-label="引用工作区目录" title="目录" class="inline-flex items-center justify-center w-7 h-7 rounded text-light-on-surface-muted hover:bg-light-surface-alt">
-                <span class="material-symbols-outlined text-[16px]">folder_open</span>
+                <span class="material-symbols-outlined text-[16px]" aria-hidden="true">folder_open</span>
               </button>
               <button type="button" aria-label="向桃乐丝发送" class="inline-flex items-center justify-center w-7 h-7 rounded-full bg-light-primary text-light-on-primary hover:opacity-90">
                 <span class="material-symbols-outlined text-[16px]" aria-hidden="true">arrow_upward</span>
