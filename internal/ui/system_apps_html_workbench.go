@@ -123,6 +123,7 @@ func buildSystemAppThemeVars(dark bool, fontSize int, fontFamily string) string 
 // #doro-theme-vars.
 func buildSystemAppBaseStyles() string {
 	return fmt.Sprintf(`* { box-sizing: border-box; }
+[hidden], [role="tabpanel"][hidden] { display: none !important; }
 body {
   margin: 0;
   padding: 20px 24px;
@@ -388,19 +389,58 @@ button:disabled, button[aria-disabled="true"] { opacity: 0.55; cursor: not-allow
   flex-wrap: wrap;
 }
 .model-row {
-  padding: 10px 12px;
+  padding: 8px 12px;
   background: var(--doro-surface);
   border-top: 1px solid var(--doro-line);
   display: flex;
   justify-content: space-between;
   align-items: center;
   gap: 12px;
-  flex-wrap: wrap;
+  flex-wrap: nowrap;
 }
 .model-row:first-child { border-top: none; }
 .model-row-active {
   background: var(--doro-soft-accent);
   border-left: 3px solid var(--doro-selection-bar);
+}
+.model-info {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  flex: 1 1 auto;
+}
+.model-name {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  max-width: 100%%;
+}
+.model-controls {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  flex-shrink: 0;
+}
+@media (max-width: 520px) {
+  .model-row { flex-wrap: wrap; }
+}
+.uninstalled-harnesses {
+  margin-top: 10px;
+  border: 1px dashed var(--doro-line-strong);
+  border-radius: 10px;
+  padding: 8px 12px;
+  background: var(--doro-canvas);
+}
+.uninstalled-summary {
+  cursor: pointer;
+  font-size: 12.5px;
+  font-weight: 500;
+  color: var(--doro-text-muted);
+  user-select: none;
+}
+.uninstalled-body {
+  margin-top: 10px;
 }
 .diff-removed {
   background: var(--doro-danger-soft);
@@ -620,7 +660,7 @@ func renderOfflineRecoverySection(b *strings.Builder, proj SystemAppProjection, 
 				paramsJSON, _ := json.Marshal(payload)
 				modelNote := ""
 				if switchModel != "" {
-					modelNote = fmt.Sprintf(` · 推荐模型 <code>%s</code>`, html.EscapeString(switchModel))
+					modelNote = fmt.Sprintf(` · 推荐模型 <code title="%s">%s</code>`, html.EscapeString(switchModel), html.EscapeString(formatFriendlyModelID(switchModel)))
 				}
 				fmt.Fprintf(b, `<div class="card" style="margin:8px 0" data-recovery-harness="%s">
   <div class="row">
@@ -689,23 +729,62 @@ func selectRecoveryModel(h model.HarnessSummaryView) (modelID string, allowed bo
 	return "", true, ""
 }
 
-// renderHarnessModelPolicySection renders Screen 07's per-harness model catalog
-// with accessible white-dot dual switches ("允许使用" / "允许自主调用") bound to
-// ActionModelPolicySet and harness re-probe controls.
-func renderHarnessModelPolicySection(b *strings.Builder, harnesses []model.HarnessSummaryView, ver int64, savedHarness, savedModel string) {
-	if len(harnesses) == 0 {
-		return
+// formatFriendlyModelID turns raw encoded ACP/provider model IDs such as
+// "m:custom_provider%3Amagpie:remote-magpie~group~deepseek-v4.1-flash:v:thinking"
+// into concise, single-line human-friendly labels like "deepseek-v4.1-flash · thinking".
+func formatFriendlyModelID(rawID string) string {
+	id := strings.TrimSpace(rawID)
+	if id == "" {
+		return ""
 	}
-	b.WriteString(`<h2><span>各底座探测与双向模型权限</span><span class="subtle">严格区分「允许使用」与「允许自主调用」· 实时生效</span></h2>`)
-	b.WriteString(`<div class="card" data-section="harnesses">`)
-	for hi, h := range harnesses {
-		dotClass := "dot-muted"
-		if h.Availability == model.AvailabilityAvailable {
-			dotClass = "dot-success"
-		} else if h.Availability == model.AvailabilityUnauthenticated || h.Availability == model.AvailabilityQuotaExhausted || h.Availability == model.AvailabilityUnreachable {
-			dotClass = "dot-warning"
+	decoded := unescapeModelSlug(id)
+	_, slugModel, variant := parseStructuredModelID(decoded)
+	name := slugModel
+	if name == "" {
+		name = decoded
+	}
+	if variant == "" {
+		if idx := strings.LastIndex(name, ":v:"); idx >= 0 {
+			variant = strings.TrimSpace(name[idx+3:])
+			name = strings.TrimSpace(name[:idx])
 		}
-		fmt.Fprintf(b, `<div class="harness-group" data-harness-id="%s">
+	}
+	if idx := strings.LastIndex(name, "~"); idx >= 0 && idx+1 < len(name) {
+		name = strings.TrimSpace(name[idx+1:])
+	}
+	if idx := strings.LastIndex(name, "/"); idx >= 0 && idx+1 < len(name) {
+		name = strings.TrimSpace(name[idx+1:])
+	}
+	if name == "" {
+		name = decoded
+	}
+	if variant != "" && !strings.EqualFold(variant, "default") {
+		return name + " · " + variant
+	}
+	return name
+}
+
+func isUninstalledHarness(h model.HarnessSummaryView, savedHarness, actualHarness string) bool {
+	id := strings.TrimSpace(h.ID)
+	if id != "" && (strings.EqualFold(id, strings.TrimSpace(savedHarness)) || strings.EqualFold(id, strings.TrimSpace(actualHarness))) {
+		return false
+	}
+	return !h.Installed
+}
+
+type indexedHarnessView struct {
+	idx int
+	h   model.HarnessSummaryView
+}
+
+func renderSingleHarnessGroup(b *strings.Builder, hi int, h model.HarnessSummaryView, ver int64, savedHarness, savedModel string) {
+	dotClass := "dot-muted"
+	if h.Availability == model.AvailabilityAvailable {
+		dotClass = "dot-success"
+	} else if h.Availability == model.AvailabilityUnauthenticated || h.Availability == model.AvailabilityQuotaExhausted || h.Availability == model.AvailabilityUnreachable {
+		dotClass = "dot-warning"
+	}
+	fmt.Fprintf(b, `<div class="harness-group" data-harness-id="%s">
   <div class="harness-header">
     <div class="inline-group">
       <span class="guard-dot %s" aria-hidden="true"></span>
@@ -716,92 +795,129 @@ func renderHarnessModelPolicySection(b *strings.Builder, harnesses []model.Harne
     </div>
     <button type="button" data-doro-action="harness.probe" data-doro-target="%s">重新探测</button>
   </div>`,
-			html.EscapeString(h.ID),
-			dotClass,
-			html.EscapeString(h.Name),
-			html.EscapeString(h.ID),
-			html.EscapeString(string(h.Availability)),
-			html.EscapeString(string(h.Policy.Mode)),
-			len(h.Models),
-			html.EscapeString(h.ID),
-		)
+		html.EscapeString(h.ID),
+		dotClass,
+		html.EscapeString(h.Name),
+		html.EscapeString(h.ID),
+		html.EscapeString(string(h.Availability)),
+		html.EscapeString(string(h.Policy.Mode)),
+		len(h.Models),
+		html.EscapeString(h.ID),
+	)
 
-		if len(h.Models) == 0 {
-			reason := strings.TrimSpace(h.AvailabilityReason)
-			if reason == "" {
-				reason = "尚未探测到模型目录，可点击「重新探测」刷新。"
+	if len(h.Models) == 0 {
+		reason := strings.TrimSpace(h.AvailabilityReason)
+		if reason == "" {
+			reason = "尚未探测到模型目录，可点击「重新探测」刷新。"
+		}
+		fmt.Fprintf(b, `<div class="model-row"><span class="subtle">%s</span></div>`, html.EscapeString(reason))
+	} else {
+		for mi, m := range h.Models {
+			slug := fmt.Sprintf("%s-%d-%s-%d", sanitizeDOMID(h.ID), hi, sanitizeDOMID(m.ModelID), mi)
+			modelDOMID := "model-" + slug
+			lblUseID := "lbl-" + slug + "-use"
+			swUseID := "sw-" + slug + "-use"
+			lblAutoID := "lbl-" + slug + "-auto"
+			swAutoID := "sw-" + slug + "-auto"
+
+			isDefault := strings.EqualFold(h.ID, savedHarness) && m.ModelID == savedModel
+			rowClass := "model-row"
+			if isDefault {
+				rowClass = "model-row model-row-active"
 			}
-			fmt.Fprintf(b, `<div class="model-row"><span class="subtle">%s</span></div>`, html.EscapeString(reason))
-		} else {
-			for mi, m := range h.Models {
-				slug := fmt.Sprintf("%s-%d-%s-%d", sanitizeDOMID(h.ID), hi, sanitizeDOMID(m.ModelID), mi)
-				modelDOMID := "model-" + slug
-				lblUseID := "lbl-" + slug + "-use"
-				swUseID := "sw-" + slug + "-use"
-				lblAutoID := "lbl-" + slug + "-auto"
-				swAutoID := "sw-" + slug + "-auto"
+			stateBadge := `<span class="badge-muted">仅手动选择</span>`
+			if !m.AllowUse {
+				stateBadge = `<span class="badge-danger">已禁止使用</span>`
+			} else if isDefault {
+				stateBadge = `<span class="badge-trust-system">主线默认</span>`
+			} else if m.AllowAutonomous {
+				stateBadge = `<span class="badge-primary">允许自主</span>`
+			}
 
-				isDefault := strings.EqualFold(h.ID, savedHarness) && m.ModelID == savedModel
-				rowClass := "model-row"
-				if isDefault {
-					rowClass = "model-row model-row-active"
-				}
-				stateBadge := `<span class="badge-muted">仅手动选择</span>`
-				if !m.AllowUse {
-					stateBadge = `<span class="badge-danger">已禁止使用</span>`
-				} else if isDefault {
-					stateBadge = `<span class="badge-trust-system">主线默认</span>`
-				} else if m.AllowAutonomous {
-					stateBadge = `<span class="badge-primary">允许自主</span>`
-				}
-
-				fmt.Fprintf(b, `<div class="%s" data-model-id="%s">
-    <div class="inline-group">
-      <code id="%s">%s</code>
+			friendlyName := formatFriendlyModelID(m.ModelID)
+			fmt.Fprintf(b, `<div class="%s" data-model-id="%s">
+    <div class="model-info">
+      <code id="%s" class="model-name" title="%s">%s</code>
       %s
     </div>
-    <div class="inline-group" style="gap:14px">
+    <div class="model-controls">
       <div class="switch-pair">
         <label id="%s" for="%s" class="switch-label">允许使用</label>`,
-					rowClass,
-					html.EscapeString(m.ModelID),
-					html.EscapeString(modelDOMID),
-					html.EscapeString(m.ModelID),
-					stateBadge,
-					html.EscapeString(lblUseID),
-					html.EscapeString(swUseID),
-				)
-				renderAccessibleSwitchHTML(b, switchHTMLOptions{
-					ID:              swUseID,
-					Checked:         m.AllowUse,
-					AriaLabelledBy:  modelDOMID + " " + lblUseID,
-					SwitchAction:    string(model.ActionModelPolicySet),
-					SwitchField:     "allow_use",
-					HarnessID:       h.ID,
-					ModelID:         m.ModelID,
-					ExpectedVersion: ver,
-				})
-				fmt.Fprintf(b, `</div>
+				rowClass,
+				html.EscapeString(m.ModelID),
+				html.EscapeString(modelDOMID),
+				html.EscapeString(m.ModelID),
+				html.EscapeString(friendlyName),
+				stateBadge,
+				html.EscapeString(lblUseID),
+				html.EscapeString(swUseID),
+			)
+			renderAccessibleSwitchHTML(b, switchHTMLOptions{
+				ID:              swUseID,
+				Checked:         m.AllowUse,
+				AriaLabelledBy:  modelDOMID + " " + lblUseID,
+				SwitchAction:    string(model.ActionModelPolicySet),
+				SwitchField:     "allow_use",
+				HarnessID:       h.ID,
+				ModelID:         m.ModelID,
+				ExpectedVersion: ver,
+			})
+			fmt.Fprintf(b, `</div>
       <div class="switch-pair">
         <label id="%s" for="%s" class="switch-label">允许自主调用</label>`,
-					html.EscapeString(lblAutoID),
-					html.EscapeString(swAutoID),
-				)
-				renderAccessibleSwitchHTML(b, switchHTMLOptions{
-					ID:              swAutoID,
-					Checked:         m.AllowAutonomous,
-					Disabled:        !m.AllowUse,
-					AriaLabelledBy:  modelDOMID + " " + lblAutoID,
-					SwitchAction:    string(model.ActionModelPolicySet),
-					SwitchField:     "allow_autonomous",
-					HarnessID:       h.ID,
-					ModelID:         m.ModelID,
-					ExpectedVersion: ver,
-				})
-				b.WriteString(`</div></div></div>`)
-			}
+				html.EscapeString(lblAutoID),
+				html.EscapeString(swAutoID),
+			)
+			renderAccessibleSwitchHTML(b, switchHTMLOptions{
+				ID:              swAutoID,
+				Checked:         m.AllowAutonomous,
+				Disabled:        !m.AllowUse,
+				AriaLabelledBy:  modelDOMID + " " + lblAutoID,
+				SwitchAction:    string(model.ActionModelPolicySet),
+				SwitchField:     "allow_autonomous",
+				HarnessID:       h.ID,
+				ModelID:         m.ModelID,
+				ExpectedVersion: ver,
+			})
+			b.WriteString(`</div></div></div>`)
 		}
-		b.WriteString(`</div>`)
+	}
+	b.WriteString(`</div>`)
+}
+
+// renderHarnessModelPolicySection renders Screen 07's per-harness model catalog
+// with accessible white-dot dual switches ("允许使用" / "允许自主调用") bound to
+// ActionModelPolicySet and harness re-probe controls. Uninstalled CLIs are
+// collapsed by default inside a <details> section so active harnesses stay clear.
+func renderHarnessModelPolicySection(b *strings.Builder, harnesses []model.HarnessSummaryView, ver int64, savedHarness, actualHarness, savedModel string) {
+	if len(harnesses) == 0 {
+		return
+	}
+	var active []indexedHarnessView
+	var uninstalled []indexedHarnessView
+	for hi, h := range harnesses {
+		item := indexedHarnessView{idx: hi, h: h}
+		if isUninstalledHarness(h, savedHarness, actualHarness) {
+			uninstalled = append(uninstalled, item)
+		} else {
+			active = append(active, item)
+		}
+	}
+
+	b.WriteString(`<h2><span>各底座探测与双向模型权限</span><span class="subtle">严格区分「允许使用」与「允许自主调用」· 实时生效</span></h2>`)
+	b.WriteString(`<div class="card" data-section="harnesses">`)
+	if len(active) == 0 {
+		b.WriteString(`<div class="muted" style="margin-bottom:8px">当前未检测到已安装的底座 CLI。</div>`)
+	}
+	for _, item := range active {
+		renderSingleHarnessGroup(b, item.idx, item.h, ver, savedHarness, savedModel)
+	}
+	if len(uninstalled) > 0 {
+		fmt.Fprintf(b, `<details class="uninstalled-harnesses" data-doro-details="uninstalled-harnesses" data-section="uninstalled-harnesses"><summary class="uninstalled-summary">未安装的底座 (%d)</summary><div class="uninstalled-body">`, len(uninstalled))
+		for _, item := range uninstalled {
+			renderSingleHarnessGroup(b, item.idx, item.h, ver, savedHarness, savedModel)
+		}
+		b.WriteString(`</div></details>`)
 	}
 	b.WriteString(`</div>`)
 }
@@ -812,10 +928,10 @@ func renderHarnessModelPolicySection(b *strings.Builder, harnesses []model.Harne
 // (CreatedAt ascending) before taking the last 3 nodes; zero-timestamp inputs keep
 // their caller-provided ascending order.
 func renderMemorySummarySpine(b *strings.Builder, segments []model.SegmentNode, dream model.DreamState) {
-	b.WriteString(`<section id="panel-memory-spine" role="tabpanel" aria-labelledby="tab-memory-spine" class="card" data-section="summary-spine" data-readonly="true">`)
+	b.WriteString(`<section class="card" data-section="summary-spine" data-readonly="true">`)
 	b.WriteString(`<div class="row"><strong>近期摘要主干（Summary Spine · 零推理滑窗）</strong><span class="badge-muted">只读巡检</span></div>`)
 	if len(segments) == 0 {
-		b.WriteString(`<p class="subtle">暂无按段交接记录；主线旋转或封存后将自动生成零推理交接块。</p>`)
+		b.WriteString(`<p class="subtle">暂无分段归档记录；对话分段封存后将自动生成交接摘要。</p>`)
 	} else {
 		ordered := make([]model.SegmentNode, len(segments))
 		copy(ordered, segments)
@@ -887,7 +1003,7 @@ func renderMemorySummarySpine(b *strings.Builder, segments []model.SegmentNode, 
 // ZERO-permission candidate cards, explicitly showing zero execution privilege
 // and requiring dry-run & owner approval before any rule can run.
 func renderDreamCandidatesSection(b *strings.Builder, candidates []model.ReflexCandidate) {
-	fmt.Fprintf(b, `<div id="panel-schedule-candidates" role="tabpanel" aria-labelledby="tab-schedule-candidates" data-section="dream-candidates"><h2><span>待审批候选（%d · 未启用不执行）</span><span class="badge-primary">审批前零执行权</span></h2>`, len(candidates))
+	fmt.Fprintf(b, `<div id="panel-schedule-candidates" role="tabpanel" aria-labelledby="tab-schedule-candidates" data-section="dream-candidates" data-tab-panel="true" hidden><h2><span>待审批候选（%d · 未启用不执行）</span><span class="badge-primary">审批前零执行权</span></h2>`, len(candidates))
 	if len(candidates) == 0 {
 		b.WriteString(`<div class="card"><div class="muted">暂无待审批做梦候选（审批前零执行权，不会进入调度器）。</div></div></div>`)
 		return

@@ -17,6 +17,10 @@ const (
 	WorkbenchReferenceWidth  = 1440
 	WorkbenchReferenceHeight = 900
 
+	// Default expanded 3-pane workbench window dimensions when expanding from compact mode.
+	WorkbenchExpandedWidth  = 1280
+	WorkbenchExpandedHeight = 840
+
 	// ChatPaneWidth is the expanded left main-conversation column width.
 	ChatPaneWidth = 420
 

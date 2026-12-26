@@ -989,3 +989,313 @@ func TestP90StageD_CodexReviewRegressions(t *testing.T) {
 		}
 	})
 }
+
+func TestLiveE2EPollFixes_SystemAppsUXAndLocalTime(t *testing.T) {
+	// P1-1: Schedule renders reminder fire times in the user's local timezone (Go + JS),
+	// never displaying UTC wall-clock time as if it were local time.
+	t.Run("P1_1_ScheduleLocalTimezoneDisplay", func(t *testing.T) {
+		origLocal := time.Local
+		time.Local = time.FixedZone("CST", 8*3600)
+		defer func() { time.Local = origLocal }()
+
+		utcFire := time.Date(2026, 12, 25, 1, 0, 0, 0, time.UTC) // 09:00 CST
+		doc := RenderSystemAppHTML(SystemAppScheduleID, SystemAppProjection{
+			Reminders: []model.Reminder{
+				{
+					ID:     "rem-tz-1",
+					Text:   "明天早上九点开会",
+					FireAt: utcFire,
+					Status: model.ReminderActive,
+				},
+				{
+					ID:       "rem-tz-2",
+					Text:     "每周例会",
+					CronExpr: "0 9 * * 1",
+					Timezone: "Asia/Shanghai",
+					FireAt:   utcFire,
+					Status:   model.ReminderPaused,
+				},
+			},
+		}, false)
+
+		for _, want := range []string{
+			`<time datetime="2026-12-25T01:00:00Z" data-doro-local-time="2026-12-25T01:00:00Z">2026-12-25 09:00</time>`,
+			`0 9 * * 1 <span class="badge-muted">Asia/Shanghai</span> · 下次 <time datetime="2026-12-25T01:00:00Z"`,
+			`function formatLocalTimes(scope)`,
+			`formatLocalTimes(document);`,
+			`formatLocalTimes(root);`,
+		} {
+			if !strings.Contains(doc, want) {
+				t.Fatalf("Schedule HTML missing local timezone token %q", want)
+			}
+		}
+		if strings.Contains(doc, `>2026-12-25 01:00<`) {
+			t.Fatal("Schedule HTML must not render UTC 01:00 as visible reminder time when local timezone is UTC+8")
+		}
+	})
+
+	// P1-3: Settings tabs genuinely hide inactive tabpanels, collapse uninstalled CLIs
+	// inside <details>, and display friendly short model names with raw IDs in tooltips.
+	t.Run("P1_3_SettingsTabsCollapsedCLIsAndFriendlyModelNames", func(t *testing.T) {
+		cases := map[string]string{
+			"m:custom_provider%3Amagpie:remote-magpie~group~deepseek-v4.1-flash:v:thinking": "deepseek-v4.1-flash · thinking",
+			"m:custom_provider%3Amagpie:remote-magpie~group~deepseek-v4.1-flash":            "deepseek-v4.1-flash",
+			"m:minimax:MiniMax-M4:v:thinking":                                               "MiniMax-M4 · thinking",
+			"m:anthropic:claude-sonnet-4-5:v:default":                                       "claude-sonnet-4-5",
+			"openrouter/anthropic/claude-opus-4":                                            "claude-opus-4",
+			"claude-sonnet-4":                                                               "claude-sonnet-4",
+		}
+		for raw, want := range cases {
+			if got := formatFriendlyModelID(raw); got != want {
+				t.Fatalf("formatFriendlyModelID(%q) = %q, want %q", raw, got, want)
+			}
+		}
+
+		rawModel := "m:custom_provider%3Amagpie:remote-magpie~group~deepseek-v4.1-flash:v:thinking"
+		doc := RenderSystemAppHTML(SystemAppSettingsID, SystemAppProjection{
+			ConfigView: &model.ConfigView{
+				Version:        3,
+				Theme:          "light",
+				FontSize:       14,
+				ModelAvailable: true,
+				Saved:          &model.HarnessSelectionView{Harness: model.HarnessMiniMax, Model: rawModel},
+				Actual:         &model.HarnessSelectionView{Harness: model.HarnessMiniMax, Model: rawModel, VerificationStatus: model.VerifyStatusVerified},
+			},
+			Harnesses: []model.HarnessSummaryView{
+				{
+					ID:           "minimax",
+					Name:         "MiniMax CLI",
+					Installed:    true,
+					Availability: model.AvailabilityAvailable,
+					Policy:       model.DefaultHarnessPolicy("minimax"),
+					Models: []model.EffectiveModelPermission{
+						{HarnessID: "minimax", ModelID: rawModel, AllowUse: true, AllowAutonomous: true},
+					},
+				},
+				{
+					ID:           "codex",
+					Name:         "Codex CLI",
+					Installed:    false,
+					Availability: model.AvailabilityUnreachable, // stale availability must not override Installed=false
+					Policy:       model.DefaultHarnessPolicy("codex"),
+					Models: []model.EffectiveModelPermission{
+						{HarnessID: "codex", ModelID: "o4-mini", AllowUse: true},
+					},
+				},
+				{
+					ID:           "gemini",
+					Name:         "Gemini CLI",
+					Installed:    false,
+					Availability: model.AvailabilityNotInstalled,
+					Policy:       model.DefaultHarnessPolicy("gemini"),
+				},
+			},
+		}, false)
+
+		for _, want := range []string{
+			`<div id="panel-settings-models" role="tabpanel" aria-labelledby="tab-settings-models" data-tab-panel="true">`,
+			`<div id="panel-settings-appearance" role="tabpanel" aria-labelledby="tab-settings-appearance" data-tab-panel="true" hidden>`,
+			`<div id="panel-settings-secrets" role="tabpanel" aria-labelledby="tab-settings-secrets" data-tab-panel="true" hidden>`,
+			`<div id="panel-settings-history" role="tabpanel" aria-labelledby="tab-settings-history" data-tab-panel="true" hidden>`,
+			`function syncTabListPanels(list)`,
+			`function revealTabPanelForElement(el)`,
+			`panel.hidden = !isActive;`,
+			`<details class="uninstalled-harnesses" data-doro-details="uninstalled-harnesses" data-section="uninstalled-harnesses"><summary class="uninstalled-summary">未安装的底座 (2)</summary>`,
+			`data-doro-model="m:custom_provider%3Amagpie:remote-magpie~group~deepseek-v4.1-flash:v:thinking"`,
+			`title="m:custom_provider%3Amagpie:remote-magpie~group~deepseek-v4.1-flash:v:thinking">deepseek-v4.1-flash · thinking</code>`,
+			`<input id="doro-set-model" type="text" name="model" value="m:custom_provider%3Amagpie:remote-magpie~group~deepseek-v4.1-flash:v:thinking" title="m:custom_provider%3Amagpie:remote-magpie~group~deepseek-v4.1-flash:v:thinking">`,
+		} {
+			if !strings.Contains(doc, want) {
+				t.Fatalf("Settings HTML missing %q", want)
+			}
+		}
+		// Ensure installed minimax harness appears BEFORE the collapsed uninstalled <details> section,
+		// and uninstalled codex/gemini appear INSIDE it.
+		minimaxPos := strings.Index(doc, `data-harness-id="minimax"`)
+		detailsPos := strings.Index(doc, `<details class="uninstalled-harnesses"`)
+		codexPos := strings.Index(doc, `data-harness-id="codex"`)
+		if !(minimaxPos > 0 && detailsPos > minimaxPos && codexPos > detailsPos) {
+			t.Fatalf("expected installed harness before collapsed uninstalled details and codex inside it; positions minimax=%d details=%d codex=%d", minimaxPos, detailsPos, codexPos)
+		}
+		if strings.Contains(doc, `<details open`) {
+			t.Fatal("uninstalled CLIs <details> must be collapsed by default")
+		}
+		// Also verify an active effective (actual) harness stays visible even if Installed=false.
+		if isUninstalledHarness(model.HarnessSummaryView{ID: "opencode", Installed: false}, "claude", "opencode") {
+			t.Fatal("active effective actualHarness must not be classified as uninstalled")
+		}
+		if !isUninstalledHarness(model.HarnessSummaryView{ID: "codex", Installed: false, Availability: model.AvailabilityAvailable, Models: []model.EffectiveModelPermission{{ModelID: "o4-mini"}}}, "claude", "opencode") {
+			t.Fatal("uninstalled non-active harness must be classified by !Installed regardless of stale availability/models")
+		}
+	})
+
+	// P2-3: Adding a reminder clears the Schedule local draft & invalidates sidebar when
+	// the draft matches what was submitted, while preserving newer in-flight typing.
+	t.Run("P2_3_ScheduleReminderAddClearsDraftBadge", func(t *testing.T) {
+		eng := newP215Engine(t, true, nil)
+		st := NewState(eng)
+		fakeWV := NewFakeWebViewBackend()
+		st.SetWebViewBackend(fakeWV)
+		defer st.Shutdown()
+
+		var invalidations int
+		st.Sidebar().SetInvalidateHook(func() { invalidations++ })
+
+		if _, err := st.OpenSystemApp(SystemAppScheduleID); err != nil {
+			t.Fatalf("OpenSystemApp schedule: %v", err)
+		}
+		bSched, ok := st.Sidebar().BindingFor(SystemAppScheduleID)
+		if !ok {
+			t.Fatal("missing binding for schedule app")
+		}
+
+		// Simulate typing into reminder form -> sets LocalDraft.
+		draftMsg, _ := json.Marshal(SystemWebViewMessage{
+			Kind:         "local_draft",
+			ViewID:       bSched.ViewID,
+			NavEpoch:     bSched.NavEpoch,
+			Origin:       bSched.Origin,
+			ChannelToken: bSched.ChannelToken,
+			UserDraft:    `reminder-v1:{"text":"九点站会","unless_reply":""}`,
+		})
+		if _, err := st.SystemApps().HandleWebViewMessage(context.Background(), string(draftMsg)); err != nil {
+			t.Fatalf("local_draft failed: %v", err)
+		}
+		if snap := st.Sidebar().Snapshot(); snap.ActivePanel == nil || snap.ActivePanel.LocalDraft == "" {
+			t.Fatalf("expected non-empty LocalDraft while typing, got %+v", snap.ActivePanel)
+		}
+
+		// Submit reminder.add with matching submitted draft -> must succeed AND clear LocalDraft immediately!
+		invBefore := invalidations
+		params, _ := json.Marshal(map[string]string{"text": "九点站会", "when": "+30m"})
+		addMsg, _ := json.Marshal(SystemWebViewMessage{
+			Kind:         "action",
+			ViewID:       bSched.ViewID,
+			NavEpoch:     bSched.NavEpoch,
+			Origin:       bSched.Origin,
+			ChannelToken: bSched.ChannelToken,
+			Action:       model.ActionReminderAdd,
+			Params:       params,
+			UserDraft:    `reminder-v1:{"text":"九点站会","unless_reply":""}`,
+		})
+		replyRaw, err := st.SystemApps().HandleWebViewMessage(context.Background(), string(addMsg))
+		if err != nil {
+			t.Fatalf("reminder.add failed: %v", err)
+		}
+		var rep SystemWebViewReply
+		if err := json.Unmarshal([]byte(replyRaw), &rep); err != nil || !rep.OK {
+			t.Fatalf("expected OK reply for reminder.add, got %+v (%v)", rep, err)
+		}
+		if snap := st.Sidebar().Snapshot(); snap.ActivePanel == nil || snap.ActivePanel.LocalDraft != "" {
+			t.Fatalf("expected LocalDraft cleared after reminder.add, got %+v", snap.ActivePanel)
+		}
+		if invalidations <= invBefore {
+			t.Fatal("expected sidebar invalidate hook to be called when clearing reminder draft")
+		}
+
+		// In-flight typing guard: if the user already typed newer draft content before
+		// reminder.add finishes, the host must NOT wipe the newer LocalDraft.
+		newerDraft := `reminder-v1:{"text":"十点复盘（新草稿）","unless_reply":""}`
+		newerDraftMsg, _ := json.Marshal(SystemWebViewMessage{
+			Kind:         "local_draft",
+			ViewID:       bSched.ViewID,
+			NavEpoch:     bSched.NavEpoch,
+			Origin:       bSched.Origin,
+			ChannelToken: bSched.ChannelToken,
+			UserDraft:    newerDraft,
+		})
+		if _, err := st.SystemApps().HandleWebViewMessage(context.Background(), string(newerDraftMsg)); err != nil {
+			t.Fatalf("newer local_draft failed: %v", err)
+		}
+		staleParams, _ := json.Marshal(map[string]string{"text": "旧提醒", "when": "+30m"})
+		staleAddMsg, _ := json.Marshal(SystemWebViewMessage{
+			Kind:         "action",
+			ViewID:       bSched.ViewID,
+			NavEpoch:     bSched.NavEpoch,
+			Origin:       bSched.Origin,
+			ChannelToken: bSched.ChannelToken,
+			Action:       model.ActionReminderAdd,
+			Params:       staleParams,
+			UserDraft:    `reminder-v1:{"text":"旧提醒","unless_reply":""}`,
+		})
+		if _, err := st.SystemApps().HandleWebViewMessage(context.Background(), string(staleAddMsg)); err != nil {
+			t.Fatalf("stale reminder.add failed: %v", err)
+		}
+		if snap := st.Sidebar().Snapshot(); snap.ActivePanel == nil || snap.ActivePanel.LocalDraft != newerDraft {
+			t.Fatalf("newer in-flight LocalDraft must be preserved across reminder.add, got %+v", snap.ActivePanel)
+		}
+
+		// Also verify client JS snapshots submitted values, clears only matching inputs, and recomputes remaining draft.
+		schedDoc := RenderSystemAppHTML(SystemAppScheduleID, SystemAppProjection{}, false)
+		for _, want := range []string{
+			`var isReminderAdd = action === "reminder.add";`,
+			`var submittedDraftSnap = null;`,
+			`var remainingDraft = serializeReminderDraft(targetForm);`,
+			`invokeHost({ kind: "local_draft", user_draft: remainingDraft, scroll_y: window.scrollY || 0 });`,
+			`var hostClearedDraft = Boolean(pendingReminderDraft && boot && boot.local_draft === pendingReminderDraft && nextBoot && !nextBoot.local_draft);`,
+		} {
+			if !strings.Contains(schedDoc, want) {
+				t.Fatalf("Schedule HTML missing draft-clear JS hook %q", want)
+			}
+		}
+	})
+
+	// P2-4 & P2-7: Schedule & Memory tab semantics, deduplicated reminder controls,
+	// and softened user-facing subtitles.
+	t.Run("P2_4_And_P2_7_TabsDedupedReminderControlsAndCopyPolish", func(t *testing.T) {
+		schedDoc := RenderSystemAppHTML(SystemAppScheduleID, SystemAppProjection{
+			Reminders: []model.Reminder{
+				{ID: "rem-a", Text: "喝水", FireAt: time.Now().Add(time.Hour), Status: model.ReminderActive},
+				{ID: "rem-b", Text: "伸展", FireAt: time.Now().Add(2 * time.Hour), Status: model.ReminderPaused},
+			},
+		}, false)
+
+		for _, want := range []string{
+			`<button id="tab-schedule-reminders" type="button" role="tab" class="seg-tab" aria-selected="true" tabindex="0" aria-controls="panel-schedule-reminders"`,
+			`<div id="panel-schedule-reminders" role="tabpanel" aria-labelledby="tab-schedule-reminders" data-section="reminders" data-tab-panel="true">`,
+			`<div id="panel-schedule-reflex" role="tabpanel" aria-labelledby="tab-schedule-reflex" data-section="reflex-rules" data-tab-panel="true" hidden>`,
+			`<div id="panel-schedule-candidates" role="tabpanel" aria-labelledby="tab-schedule-candidates" data-section="dream-candidates" data-tab-panel="true" hidden>`,
+			`data-doro-switch-action="reminder.toggle"`,
+			`data-doro-action="reminder.delete" data-doro-target="rem-a"`,
+		} {
+			if !strings.Contains(schedDoc, want) {
+				t.Fatalf("Schedule HTML missing %q", want)
+			}
+		}
+		for _, forbid := range []string{
+			`data-doro-action="reminder.pause"`,
+			`data-doro-action="reminder.resume"`,
+			`Core 确定性生命循环`,
+		} {
+			if strings.Contains(schedDoc, forbid) {
+				t.Fatalf("Schedule HTML should not contain %q", forbid)
+			}
+		}
+
+		memDoc := RenderSystemAppHTML(SystemAppMemoryID, SystemAppProjection{}, false)
+		for _, want := range []string{
+			`<div id="panel-memory-agreements" role="tabpanel" aria-labelledby="tab-memory-agreements" data-section="agreements" data-tab-panel="true">`,
+			`<div id="panel-memory-cognitions" role="tabpanel" aria-labelledby="tab-memory-cognitions" data-section="cognitions" data-tab-panel="true" hidden>`,
+			`<div id="panel-memory-spine" role="tabpanel" aria-labelledby="tab-memory-spine" data-tab-panel="true" hidden>`,
+			`按段历史 (0)`,
+		} {
+			if !strings.Contains(memDoc, want) {
+				t.Fatalf("Memory HTML missing %q", want)
+			}
+		}
+		if strings.Contains(memDoc, `按段历史 · DAG`) {
+			t.Fatal("Memory tab should not expose internal DAG jargon")
+		}
+
+		setDoc := RenderSystemAppHTML(SystemAppSettingsID, SystemAppProjection{}, false)
+		for _, forbid := range []string{
+			`共用自描述配置服务与业务事件`,
+			`无需 App Context、外部 Bridge 或模型推理`,
+			`自描述配置项`,
+		} {
+			if strings.Contains(setDoc, forbid) {
+				t.Fatalf("Settings HTML should not contain internal jargon %q", forbid)
+			}
+		}
+	})
+}

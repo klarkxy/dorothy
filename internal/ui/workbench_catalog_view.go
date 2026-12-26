@@ -110,7 +110,7 @@ func (s *State) renderWorkbenchCatalogShelf(c *ui.Context, colors palette, sb Si
 							Border(1, colors.Line).
 							Shrink(0).
 							Children(func() {
-								ui.Text(c, "⌘K").FontSize(10.5).TextColor(colors.Text3).NoWrap()
+								ui.Text(c, catalogSearchShortcutLabel()).FontSize(10.5).TextColor(colors.Text3).NoWrap()
 							})
 					})
 					searchBox.Border(1, searchBorder)
@@ -191,16 +191,16 @@ func (s *State) renderWorkbenchCatalogShelf(c *ui.Context, colors palette, sb Si
 					}
 
 					// Group 3: 系统 App (N)
-					s.renderCatalogCategoryGroup(c, colors, catalogGroupSystem, "系统 App", cat.SystemItems, cat.Query != "", openEntry)
+					s.renderCatalogCategoryGroup(c, colors, catalogGroupSystem, "系统 App", cat.SystemItems, cat.OpenItems, cat.Query != "", openEntry)
 
 					// Group 4: MCP Apps (N)
 					if len(cat.MCPItems) > 0 {
-						s.renderCatalogCategoryGroup(c, colors, catalogGroupMCP, "MCP Apps", cat.MCPItems, cat.Query != "", openEntry)
+						s.renderCatalogCategoryGroup(c, colors, catalogGroupMCP, "MCP Apps", cat.MCPItems, cat.OpenItems, cat.Query != "", openEntry)
 					}
 
 					// Group 5: 外部网页与详情 (N)
 					if len(cat.ExternalItems) > 0 {
-						s.renderCatalogCategoryGroup(c, colors, catalogGroupExternal, "外部网页与详情", cat.ExternalItems, cat.Query != "", openEntry)
+						s.renderCatalogCategoryGroup(c, colors, catalogGroupExternal, "外部网页与详情", cat.ExternalItems, cat.OpenItems, cat.Query != "", openEntry)
 					}
 				})
 
@@ -460,8 +460,28 @@ func (s *State) renderCatalogPinnedGroup(c *ui.Context, colors palette, items []
 	})
 }
 
-func (s *State) renderCatalogCategoryGroup(c *ui.Context, colors palette, groupKey, heading string, items []WorkbenchCatalogEntry, searching bool, openEntry func(string)) {
+func catalogActiveShownInOpenGroup(openItems []WorkbenchCatalogEntry, openGroupExpanded bool, appID string) bool {
+	if !openGroupExpanded || appID == "" {
+		return false
+	}
+	for _, item := range openItems {
+		if item.AppID == appID && item.IsActive {
+			return true
+		}
+	}
+	return false
+}
+
+func catalogCategoryRowHighlighted(entry WorkbenchCatalogEntry, activeShownInOpenGroup bool) bool {
+	if !entry.IsActive {
+		return false
+	}
+	return !activeShownInOpenGroup
+}
+
+func (s *State) renderCatalogCategoryGroup(c *ui.Context, colors palette, groupKey, heading string, items []WorkbenchCatalogEntry, openItems []WorkbenchCatalogEntry, searching bool, openEntry func(string)) {
 	expanded := s.sidebar.IsCatalogGroupExpanded(groupKey)
+	openGroupExpanded := s.sidebar.IsCatalogGroupExpanded(catalogGroupOpen)
 	showAll := searching || groupKey == catalogGroupSystem || s.sidebar.isCatalogGroupShowAll(groupKey)
 
 	ui.Column(c.Key("catalog-group-" + groupKey)).FillWidth().Gap(3).Children(func() {
@@ -505,11 +525,17 @@ func (s *State) renderCatalogCategoryGroup(c *ui.Context, colors palette, groupK
 				Cursor(ui.CursorPointer).
 				Transition(uiColorTransition)
 			fg := colors.Text
-			if entry.IsActive {
+			shownInOpen := catalogActiveShownInOpenGroup(openItems, openGroupExpanded, entry.AppID)
+			if catalogCategoryRowHighlighted(entry, shownInOpen) {
 				row.Background(colors.AccentSoft)
 				fg = colors.OnAccentSoft
-			} else if row.Hovered() {
-				row.Background(colors.Surface2)
+			} else {
+				if entry.IsActive && shownInOpen {
+					fg = colors.Text2
+				}
+				if row.Hovered() {
+					row.Background(colors.Surface2)
+				}
 			}
 			row.Children(func() {
 				tok := trustDomainTokensForPalette(entry.TrustDomain, colors)

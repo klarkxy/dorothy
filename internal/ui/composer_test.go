@@ -75,6 +75,7 @@ func TestComposerFailedQuoteAndChangedRetry(t *testing.T) {
 	st := NewState(bridge)
 	defer st.Shutdown()
 	st.SetWebViewBackend(NewFakeWebViewBackend())
+	st.Sidebar().RegisterBuiltinSampleApps()
 	if _, err := st.OpenSideApp(SampleAppExternalID); err != nil {
 		t.Fatal(err)
 	}

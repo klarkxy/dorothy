@@ -1712,6 +1712,74 @@ func TestModelFormattingSearchAndEffortSlider(t *testing.T) {
 		t.Fatalf("compactModelName leaked raw encoded slug: %q", got)
 	}
 
+	// P1-2: Cold-start Magpie/custom routing prefixes ("~" and "/") must strip
+	// cleanly to the terminal model segment before async probe finishes.
+	magpieID := "m:custom_provider%3Amagpie:remote-magpie~group~deepseek-v4.1-flash:v:thinking"
+	m4 := formatModelOption(model.ModelOption{ID: magpieID}, "MiniMax Code")
+	if m4.Title != "deepseek-v4.1-flash" || m4.Subtitle != "自定义 · magpie" || len(m4.Badges) != 1 || m4.Badges[0] != "深度思考" {
+		t.Fatalf("unexpected Magpie cold-start formatting: %+v", m4)
+	}
+	if !matchesModelQuery(m4, "magpie") || !matchesModelQuery(m4, "deepseek") {
+		t.Fatalf("expected Magpie model search to match both provider and model segment: %+v", m4)
+	}
+	if got := compactModelName(magpieID); got != "deepseek-v4.1-flash · 思考" {
+		t.Fatalf("unexpected Magpie compactModelName: got %q want %q", got, "deepseek-v4.1-flash · 思考")
+	}
+	m5 := formatModelOption(model.ModelOption{ID: "m:openrouter:anthropic/claude-sonnet-4:v:thinking"}, "MiniMax Code")
+	if m5.Title != "claude-sonnet-4" || m5.Subtitle != "OpenRouter" || len(m5.Badges) != 1 || m5.Badges[0] != "深度思考" {
+		t.Fatalf("unexpected slash-routed model formatting: %+v", m5)
+	}
+	m6 := formatModelOption(model.ModelOption{ID: "remote-magpie~group~deepseek-v4.1-flash"}, "MiniMax Code")
+	if m6.Title != "deepseek-v4.1-flash" || m6.Subtitle != "remote-magpie" {
+		t.Fatalf("unexpected bare tilde-routed model formatting: %+v", m6)
+	}
+	m7 := formatModelOption(model.ModelOption{ID: magpieID, Name: compactModelName(magpieID)}, "MiniMax Code")
+	if m7.Title != "deepseek-v4.1-flash" || len(m7.Badges) != 1 || m7.Badges[0] != "深度思考" {
+		t.Fatalf("unexpected cold-start picker model formatting: %+v", m7)
+	}
+	// Regression: "/thinking" suffix must be stripped BEFORE lastModelSegment so
+	// "M4/thinking" and "provider/M4/thinking" keep title "M4" + 深度思考 badge.
+	for _, tc := range []model.ModelOption{
+		{ID: "M4/thinking"},
+		{ID: "provider/M4/thinking"},
+		{ID: "m:minimax:M4:v:", Name: "M4/thinking"},
+		{ID: "m:minimax:M4:v:", Name: "provider/M4/thinking"},
+		{ID: "m:custom_provider%3Amagpie:remote-magpie~group~M4/thinking"},
+	} {
+		got := formatModelOption(tc, "MiniMax Code")
+		if got.Title != "M4" || len(got.Badges) != 1 || got.Badges[0] != "深度思考" {
+			t.Fatalf("formatModelOption(%+v) = %+v, want Title=\"M4\" and badge 深度思考", tc, got)
+		}
+	}
+
+	// Verify cold-start composer chip and Agent Picker (before probe populates Models) never leak "remote-magpie~group~".
+	coldSnap := sampleSnapshot()
+	coldSnap.Config.Harness = model.HarnessConfig{Kind: model.HarnessMiniMax, Model: magpieID}
+	coldSnap.Agents = []model.DiscoveredAgent{
+		{ID: "minimax", Name: "MiniMax Code", Installed: true, Probed: false},
+	}
+	coldState := NewState(newFakeBridge(coldSnap))
+	ttCold := ui.NewTester(coldState.Render, defaultWidth, defaultHeight)
+	ttCold.Frame()
+	if !ttCold.HasText("MiniMax · deepseek-v4.1-flash · 思考") {
+		t.Fatalf("expected clean cold-start composer chip; texts=%v", ttCold.Texts())
+	}
+	for _, txt := range ttCold.Texts() {
+		if strings.Contains(txt, "remote-magpie~group~") {
+			t.Fatalf("routing prefix leaked into cold-start composer: %q", txt)
+		}
+	}
+	coldState.SetOverlay(OverlayAgentPicker)
+	ttCold.Frame()
+	if !ttCold.HasText("deepseek-v4.1-flash") {
+		t.Fatalf("expected clean cold-start model in Agent Picker; texts=%v", ttCold.Texts())
+	}
+	for _, txt := range ttCold.Texts() {
+		if strings.Contains(txt, "remote-magpie~group~") {
+			t.Fatalf("routing prefix leaked into cold-start Agent Picker: %q", txt)
+		}
+	}
+
 	// 2. Verify search filtering + effort slider appearing only after concrete model selection.
 	snap := sampleSnapshot()
 	snap.Config.Theme = "dark"

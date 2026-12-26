@@ -165,7 +165,8 @@ func TestP90StageB_ThreePaneShellWindowControlIsolationAndFocusCollapse(t *testi
 	tt := ui.NewTester(st.Render, WorkbenchReferenceWidth, WorkbenchReferenceHeight)
 	tt.Frame()
 
-	for _, want := range []string{"桃乐丝", "应用目录", "筛选应用", "⌘K", "已打开 (1)", "回收非活跃", "接入网页 / MCP", "设置", "MCP App · GitHub Server"} {
+	shortcutLbl := catalogSearchShortcutLabel()
+	for _, want := range []string{"桃乐丝", "应用目录", "筛选应用", shortcutLbl, "已打开 (1)", "回收非活跃", "接入网页 / MCP", "设置", "MCP App · GitHub Server"} {
 		if !tt.HasText(want) {
 			t.Fatalf("expanded 3-pane missing %q; texts=%v", want, tt.Texts())
 		}
@@ -202,7 +203,7 @@ func TestP90StageB_ThreePaneShellWindowControlIsolationAndFocusCollapse(t *testi
 	if !st.Sidebar().CatalogCollapsed() {
 		t.Fatal("expected catalog collapsed after clicking 收起目录")
 	}
-	if !tt.HasText("应用目录 (") || !tt.HasText("1 已打开") || !tt.HasText("⌘K") {
+	if !tt.HasText("应用目录 (") || !tt.HasText("1 已打开") || !tt.HasText(shortcutLbl) {
 		t.Fatalf("collapsed focus mode missing reopen pill or open count; texts=%v", tt.Texts())
 	}
 	if _, ok := tt.Find("关闭当前视图"); !ok {
@@ -265,6 +266,7 @@ func TestP90StageB_ReclaimInactiveAndUnsavedDraftProtection(t *testing.T) {
 	defer st.Shutdown()
 
 	sb := st.Sidebar()
+	sb.RegisterBuiltinSampleApps()
 	// Open 4 panels: Memory (inactive, clean), Schedule (inactive, pinned, clean),
 	// External (inactive, has LocalDraft), Board (active).
 	if _, err := st.OpenSystemApp(SystemAppMemoryID); err != nil {
@@ -779,6 +781,7 @@ func TestP90StageBC_RenderViewPNGOffscreenAndZeroClippingOverlap(t *testing.T) {
 		st := NewState(newFakeBridge(p90WorkbenchSnapshot(false)))
 		st.SetWebViewBackend(NewFakeWebViewBackend())
 		defer st.Shutdown()
+		st.Sidebar().RegisterBuiltinSampleApps()
 		_, _ = st.OpenSideApp(SampleAppExternalID)
 		_ = st.Sidebar().SetPanelDraft(SampleAppExternalID, "第 3 段本地草稿")
 		st.Sidebar().SetCatalogCollapsed(true)
@@ -822,6 +825,7 @@ func TestP90StageBC_RenderViewPNGOffscreenAndZeroClippingOverlap(t *testing.T) {
 
 	// 7. <760px Narrow Overlay (plus draft-close does not prematurely set restore flags)
 	t.Run("640x780_NarrowOverlay", func(t *testing.T) {
+		t.Setenv("DOROTHY_ENABLE_SAMPLE_APPS", "1")
 		st := NewState(newFakeBridge(p90WorkbenchSnapshot(false)))
 		st.SetWebViewBackend(NewFakeWebViewBackend())
 		defer st.Shutdown()
@@ -962,5 +966,168 @@ func TestWorkbenchTopbarNoOverlapAt920And760AndDorothyAppProtocolRegistered(t *t
 	}
 	if !settingsStillOpen {
 		t.Fatalf("expected Settings to remain open while switching to Memory in narrow mode; openTabs=%+v", sbSnap.OpenTabs)
+	}
+}
+
+func TestWorkbenchShellLiveE2EFixes_ExpandWidthCatalogShortcutHighlightAndBadges(t *testing.T) {
+	// 1. P2-2: Shortcut label adapts to OS (macOS -> ⌘K, Windows/Linux -> Ctrl+K).
+	if got := catalogSearchShortcutLabelForOS("darwin"); got != "⌘K" {
+		t.Fatalf("darwin shortcut mismatch: got %q want %q", got, "⌘K")
+	}
+	if got := catalogSearchShortcutLabelForOS("windows"); got != "Ctrl+K" {
+		t.Fatalf("windows shortcut mismatch: got %q want %q", got, "Ctrl+K")
+	}
+	if got := catalogSearchShortcutLabelForOS("linux"); got != "Ctrl+K" {
+		t.Fatalf("linux shortcut mismatch: got %q want %q", got, "Ctrl+K")
+	}
+
+	// 2. P2-1: Production catalog hides sample fixture apps by default; explicit opt-in exposes them.
+	t.Setenv("DOROTHY_ENABLE_SAMPLE_APPS", "")
+	snap := p90WorkbenchSnapshot(false)
+	st := NewState(newFakeBridge(snap))
+	st.SetWebViewBackend(NewFakeWebViewBackend())
+	defer st.Shutdown()
+
+	for _, desc := range st.Sidebar().Catalog() {
+		if desc.AppID == SampleAppSettingsID || desc.AppID == SampleAppBoardID || desc.AppID == SampleAppExternalID {
+			t.Fatalf("sample fixture app %q leaked into default production catalog", desc.AppID)
+		}
+	}
+
+	// 3. P1-4: Clicking 工作台 from compact 460x780 expands to comfortable 1280x840 and restores to 460x780.
+	winW, winH := CompactWidth, CompactHeight
+	var resizeLog [][2]int
+	st.SetWindowControls(&WindowControls{
+		Size: func() (int, int) { return winW, winH },
+		Resize: func(w, h int) {
+			winW, winH = w, h
+			resizeLog = append(resizeLog, [2]int{w, h})
+		},
+	})
+
+	ttCompact := ui.NewTester(st.Render, winW, winH)
+	ttCompact.Frame()
+	// P2-7: Composer a11y label uses "给桃乐丝的消息" (never "给 Dorothy 的消息").
+	if _, ok := ttCompact.Find("给桃乐丝的消息"); !ok {
+		t.Fatalf("expected composer a11y label 给桃乐丝的消息; texts=%v", ttCompact.Texts())
+	}
+	if _, leaked := ttCompact.Find("给 Dorothy 的消息"); leaked {
+		t.Fatal("legacy composer a11y label 给 Dorothy 的消息 should be removed")
+	}
+
+	if err := ttCompact.Click("工作台"); err != nil {
+		t.Fatalf("click 工作台: %v", err)
+	}
+	if len(resizeLog) != 1 || resizeLog[0][0] != WorkbenchExpandedWidth || resizeLog[0][1] != WorkbenchExpandedHeight {
+		t.Fatalf("expected workbench expand to %dx%d, got resizeLog=%v", WorkbenchExpandedWidth, WorkbenchExpandedHeight, resizeLog)
+	}
+
+	ttExpanded := ui.NewTester(st.Render, winW, winH)
+	ttExpanded.Frame()
+	assertNoPairwiseOverlap(t, ttExpanded, []string{
+		"桃乐丝", "收起工作台", "应用目录", "收起目录",
+		"系统 App · 本地可信", "刷新", "固定", "关闭当前视图",
+		"最小化", "最大化或还原", "收起到托盘",
+	}, float32(WorkbenchExpandedWidth), TopBarHeight)
+	for _, sampleTitle := range []string{"设置样例", "看板样例", "外部写作样例"} {
+		if ttExpanded.HasText(sampleTitle) {
+			t.Fatalf("sample fixture app title %q leaked into rendered App Catalog; texts=%v", sampleTitle, ttExpanded.Texts())
+		}
+	}
+
+	// 4. P2-6: Active System App highlights in 已打开 ONLY (no duplicate pink highlight in 系统 App while 已打开 is expanded).
+	cat := st.Sidebar().BuildCatalogSnapshot("")
+	var activeSysEntry *WorkbenchCatalogEntry
+	for i := range cat.SystemItems {
+		if cat.SystemItems[i].IsActive {
+			activeSysEntry = &cat.SystemItems[i]
+			break
+		}
+	}
+	if activeSysEntry == nil || !activeSysEntry.IsOpen {
+		t.Fatalf("expected active open System App in SystemItems, got %+v", cat.SystemItems)
+	}
+	if !catalogActiveShownInOpenGroup(cat.OpenItems, true, activeSysEntry.AppID) {
+		t.Fatal("expected active open System App to be present in filtered OpenItems")
+	}
+	if catalogCategoryRowHighlighted(*activeSysEntry, catalogActiveShownInOpenGroup(cat.OpenItems, true, activeSysEntry.AppID)) {
+		t.Fatal("active System App must not receive duplicate strong highlight in 系统 App while 已打开 is expanded and shows it")
+	}
+	if !catalogCategoryRowHighlighted(*activeSysEntry, catalogActiveShownInOpenGroup(cat.OpenItems, false, activeSysEntry.AppID)) {
+		t.Fatal("active System App should receive fallback highlight in 系统 App when 已打开 is collapsed")
+	}
+	// If filtered OpenItems does not contain the active app (e.g. cross-origin search mismatch),
+	// the visible category row must retain its active highlight instead of suppressing it.
+	if catalogActiveShownInOpenGroup(nil, true, activeSysEntry.AppID) {
+		t.Fatal("expected activeShownInOpenGroup=false when OpenItems does not include the active app")
+	}
+	if !catalogCategoryRowHighlighted(*activeSysEntry, catalogActiveShownInOpenGroup(nil, true, activeSysEntry.AppID)) {
+		t.Fatal("active app must retain highlight in category group when filtered out of OpenItems")
+	}
+
+	// Collapsing workbench restores original compact 460x780 dimensions.
+	if err := ttExpanded.Click("收起工作台"); err != nil {
+		t.Fatalf("click 收起工作台: %v", err)
+	}
+	if len(resizeLog) != 2 || resizeLog[1][0] != CompactWidth || resizeLog[1][1] != CompactHeight {
+		t.Fatalf("expected workbench collapse to restore %dx%d, got resizeLog=%v", CompactWidth, CompactHeight, resizeLog)
+	}
+
+	// 5. P2-7: Expanded DeepUI generated views show "生成视图 · 静态快照" / "生成视图 · 动态刷新" instead of "系统 App · 静态视图".
+	if shortLbl, fullLbl := deepViewSideBadgeLabels(model.ViewTrustModelStatic); shortLbl != "生成视图" || fullLbl != "生成视图 · 静态快照" {
+		t.Fatalf("unexpected static DeepUI badge labels: %q / %q", shortLbl, fullLbl)
+	}
+	if shortLbl, fullLbl := deepViewSideBadgeLabels(model.ViewTrustHostVerified); shortLbl != "生成视图" || fullLbl != "生成视图 · 动态刷新" {
+		t.Fatalf("unexpected refreshable DeepUI badge labels: %q / %q", shortLbl, fullLbl)
+	}
+
+	proj := st.sanitizedViewProjectionLocked()
+	staticDesc := SideAppDescriptor{
+		AppID:     DeepViewSideAppID("gv-static-1"),
+		Title:     "静态对比表",
+		Trust:     AppTrustSystem,
+		Origin:    DeepViewSideAppOrigin,
+		ReadOnly:  true,
+		DataTrust: model.ViewTrustModelStatic,
+	}
+	if _, err := st.Sidebar().OpenDeepViewApp(staticDesc, proj, false); err != nil {
+		t.Fatalf("OpenDeepViewApp static: %v", err)
+	}
+	ttDVStatic := ui.NewTester(st.Render, WorkbenchExpandedWidth, WorkbenchExpandedHeight)
+	ttDVStatic.Frame()
+	if !ttDVStatic.HasText("生成视图 · 静态快照") {
+		t.Fatalf("expected 生成视图 · 静态快照 badge for static DeepUI side app; texts=%v", ttDVStatic.Texts())
+	}
+	if ttDVStatic.HasText("系统 App · 静态视图") {
+		t.Fatalf("legacy badge 系统 App · 静态视图 should not appear for DeepUI side app; texts=%v", ttDVStatic.Texts())
+	}
+
+	liveDesc := SideAppDescriptor{
+		AppID:     DeepViewSideAppID("gv-live-1"),
+		Title:     "实时任务表",
+		Trust:     AppTrustSystem,
+		Origin:    DeepViewSideAppOrigin,
+		ReadOnly:  true,
+		DataTrust: model.ViewTrustHostVerified,
+	}
+	if _, err := st.Sidebar().OpenDeepViewApp(liveDesc, proj, false); err != nil {
+		t.Fatalf("OpenDeepViewApp host-verified: %v", err)
+	}
+	ttDVLive := ui.NewTester(st.Render, WorkbenchExpandedWidth, WorkbenchExpandedHeight)
+	ttDVLive.Frame()
+	if !ttDVLive.HasText("生成视图 · 动态刷新") {
+		t.Fatalf("expected 生成视图 · 动态刷新 badge for bound/refreshable DeepUI side app; texts=%v", ttDVLive.Texts())
+	}
+
+	// Explicit opt-in via RegisterBuiltinSampleApps exposes sample fixtures on demand.
+	st.Sidebar().RegisterBuiltinSampleApps()
+	foundSample := 0
+	for _, desc := range st.Sidebar().Catalog() {
+		if desc.AppID == SampleAppSettingsID || desc.AppID == SampleAppBoardID || desc.AppID == SampleAppExternalID {
+			foundSample++
+		}
+	}
+	if foundSample != 3 {
+		t.Fatalf("expected 3 sample apps after RegisterBuiltinSampleApps, got %d", foundSample)
 	}
 }

@@ -359,16 +359,14 @@ func (s *State) renderWorkbenchActiveAppPane(
 	panel := *sb.ActivePanel
 	narrow := mode == LayoutModeNarrowOverlay
 	focusCollapsed := mode == LayoutModeFocusCollapsed
+	isDeepView := IsDeepViewSideAppID(panel.AppID)
 	domain := ResolveWorkbenchTrustDomain(panel.Trust, panel.Origin, panel.IsMCPApp)
 	trustDetail := ""
-	switch {
-	case IsDeepViewSideAppID(panel.AppID):
-		trustDetail = humanizeDeepViewTrust(panel.DataTrust)
-	case domain == TrustDomainMCP:
+	if domain == TrustDomainMCP {
 		trustDetail = panel.ServerLabel
 	}
 
-	showRefresh := !IsDeepViewSideAppID(panel.AppID) || panel.DataTrust == model.ViewTrustHostVerified
+	showRefresh := !isDeepView || panel.DataTrust == model.ViewTrustHostVerified
 	// Compute responsive topbar budgets so the title and trust badge never crush
 	// or overflow onto the right-hand toolbar / OS window controls at 760-1440px.
 	compactReopenPill := focusCollapsed && sidePaneW < 660
@@ -391,7 +389,7 @@ func (s *State) renderWorkbenchActiveAppPane(
 		if compactReopenPill {
 			leftFixed += 116
 		} else {
-			leftFixed += 224
+			leftFixed += 240
 		}
 	}
 	middleBudget := sidePaneW - rightFixed - leftFixed
@@ -450,7 +448,8 @@ func (s *State) renderWorkbenchActiveAppPane(
 					if totalApps < len(sb.OpenTabs) {
 						totalApps = len(sb.OpenTabs)
 					}
-					reopenTooltip := fmt.Sprintf("展开分类应用目录 (⌘K) · %d 已打开", len(sb.OpenTabs))
+					shortcutLbl := catalogSearchShortcutLabel()
+					reopenTooltip := fmt.Sprintf("展开分类应用目录 (%s) · %d 已打开", shortcutLbl, len(sb.OpenTabs))
 					reopenPill := ui.ButtonBase(c.Key("focus-reopen-catalog")).
 						Height(28).
 						PaddingX(8).
@@ -478,7 +477,7 @@ func (s *State) renderWorkbenchActiveAppPane(
 						if !compactReopenPill {
 							ui.Icon(c, iconChevronRight).FontSize(12).TextColor(colors.Text3).Shrink(0)
 							ui.Box(c).Padding(1, 4).Radius(4).Background(colors.Surface).Border(1, colors.Line).Shrink(0).Children(func() {
-								ui.Text(c, "⌘K").FontSize(10).TextColor(colors.Text3).NoWrap()
+								ui.Text(c, shortcutLbl).FontSize(10).TextColor(colors.Text3).NoWrap()
 							})
 						}
 					})
@@ -504,7 +503,11 @@ func (s *State) renderWorkbenchActiveAppPane(
 						Ellipsis("…").
 						Shrink(1).
 						MinWidth(0)
-					uiTrustDomainBadgeAdaptive(c, domain, trustDetail, badgeMode, colors)
+					if isDeepView {
+						uiDeepViewBadgeAdaptive(c, panel.DataTrust, badgeMode, colors)
+					} else {
+						uiTrustDomainBadgeAdaptive(c, domain, trustDetail, badgeMode, colors)
+					}
 					if strings.TrimSpace(panel.LocalDraft) != "" {
 						draftLabel := "草稿未存"
 						if middleBudget < 150 {
