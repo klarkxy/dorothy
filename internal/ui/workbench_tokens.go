@@ -35,10 +35,11 @@ const (
 	// marking locked bidirectional selections.
 	SelectionBarWidth = 3
 
-	// Unified white-dot switch pill geometry (34x20 track, 16px knob, 2px inset).
-	SwitchPillWidth  = 34
-	SwitchPillHeight = 20
-	SwitchKnobSize   = 16
+	// Unified white-dot switch pill geometry (40x24 track, 20px knob, 2px inset;
+	// WCAG 2.2 SC 2.5.8 24x24px minimum target size).
+	SwitchPillWidth  = 40
+	SwitchPillHeight = 24
+	SwitchKnobSize   = 20
 	SwitchKnobInset  = 2
 
 	// Strict 4px base spacing grid from DESIGN.md.

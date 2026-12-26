@@ -124,7 +124,7 @@ var lightPalette = palette{
 	DangerSoft:     ui.Hex("#FDECEC"),
 	SelectionBar:   ui.Hex("#A83862"),
 	SwitchKnob:     ui.Hex("#FFFFFF"),
-	SwitchOffTrack: ui.Hex("#D4C4CB"),
+	SwitchOffTrack: ui.Hex("#8F7D87"),
 	Scrim:          ui.Hex("#1C1419").Alpha(0.24),
 	ShadowPop:      ui.Hex("#2B2127").Alpha(0.14),
 	ShadowSoft:     ui.Hex("#2B2127").Alpha(0.05),
@@ -160,7 +160,7 @@ var darkPalette = palette{
 	DangerSoft:     ui.Hex("#311B1D"),
 	SelectionBar:   ui.Hex("#E58AAA"),
 	SwitchKnob:     ui.Hex("#FFFFFF"),
-	SwitchOffTrack: ui.Hex("#443846"),
+	SwitchOffTrack: ui.Hex("#827385"),
 	Scrim:          ui.Hex("#0A080C").Alpha(0.46),
 	ShadowPop:      ui.Hex("#000000").Alpha(0.45),
 	ShadowSoft:     ui.Transparent,
@@ -590,7 +590,7 @@ func uiSwitchPillColors(checked, hot bool, colors palette) (track, knob ui.Color
 	return track, knob
 }
 
-// uiSwitchPill draws the unified 34x20 toggle pill visual (white circular dot
+// uiSwitchPill draws the unified 40x24 toggle pill visual (white circular dot
 // + rose/sakura active track / warm-gray inactive track) inside a SwitchBase container.
 func uiSwitchPill(c *ui.Context, checked, hot bool, colors palette) ui.Element {
 	track, knob := uiSwitchPillColors(checked, hot, colors)
@@ -613,7 +613,7 @@ func uiSwitchPill(c *ui.Context, checked, hot bool, colors palette) ui.Element {
 		})
 }
 
-// uiSwitch draws a standalone 34x20 pill toggle using mygo's SwitchBase for
+// uiSwitch draws a standalone 40x24 pill toggle using mygo's SwitchBase for
 // keyboard focusability and RoleSwitch accessibility.
 func uiSwitch(c *ui.Context, key, label string, on *bool, colors palette) ui.Element {
 	sw := ui.SwitchBase(c.Key(key), on).

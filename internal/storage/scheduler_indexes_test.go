@@ -75,7 +75,7 @@ func TestSchedulerIndexesLifecycleTransitions(t *testing.T) {
 
 	// Reschedule r1 -> old index key removed, new index key added (still 2 entries).
 	r1.FireAt = base.Add(15 * time.Minute)
-	if err := s.UpdateReminder(r1); err != nil {
+	if _, err := s.UpdateReminder(r1); err != nil {
 		t.Fatalf("UpdateReminder r1: %v", err)
 	}
 	if got := indexBucketCount(t, s, bucketIdxRemindersDue); got != 2 {

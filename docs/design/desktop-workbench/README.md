@@ -3,7 +3,7 @@
 本文档沉淀 **Dorothy（桃乐丝）桌面端工作台** 的定稿 UI/UX 设计系统、8 张核心界面参考稿及面向 `internal/ui/` 的工程落点，供后续施工会话直接对照实现。
 
 - **设计基线**：[DESIGN.md](DESIGN.md)（亮色「玫瑰与信笺」与暗色「夜樱与梅紫」双主题 Token、三层信任域、字体、间距、键盘可访问性与组件约定）
-- **本地样式与配置**：[tailwind.config.js](tailwind.config.js)（版本固定主题配置）与 [workbench.css](workbench.css)（已预编译自包含样式表，8 页 `screens/*.html` 直接加载，支持仓库内离线预览）
+- **本地样式与配置**：[tailwind.config.js](tailwind.config.js)（版本固定主题配置）、[workbench.css](workbench.css)（已预编译自包含样式表）与 [workbench-a11y.js](workbench-a11y.js)（最小离线键盘交互脚本，支持 `tablist` 方向键 roving `tabindex`、`aria-expanded`、`role="switch"` 与 `⌘K`/`Ctrl+K` 走查），8 页 `screens/*.html` 直接加载，支持仓库内离线预览
 - **Stitch 源画布**：https://stitch.google.com/projects/14998421116052558266 （画布仅保留 `DESIGN.md` 与定稿 8 页，已清理早期探索废稿）
 - **品牌头像素材**：直接复用仓库内 [dot-avatar.svg](../../../internal/ui/icons/dot-avatar.svg)（所有 `screens/*.html` 均已指向该相对路径，可直接用本地浏览器离线打开预览）；吉祥物配图见 [dot-arrival.jpg](../../mascot/dot-arrival.jpg)
 
@@ -26,7 +26,7 @@
 
 ## 2. 不可妥协的 UI/UX 核心规范
 
-1. **一桃乐丝、一主线、无会话列表**：左侧始终是 `420px`–`460px` 单一连续主线对话（`main`），不设多会话侧边栏；后台分叉任务以无边框贴条呈现（支持 `插话引导` / `进度`），不破坏主线心智。
+1. **一桃乐丝、一主线、无会话列表（含双模式 `<main>` 地标归属约定）**：左侧始终是 `420px`–`460px` 单一连续主线对话（`main` 会话线程），不设多会话侧边栏；后台分叉任务以无边框贴条呈现（支持 `插话引导` / `进度`），不破坏主线心智。在 HTML/ARIA 地标语义上：展开三栏与双栏专注态（`01`–`03`、`05`–`08`）由右侧活动应用面板担任页面唯一顶层 `<main aria-label="活动应用工作区">`（三栏态中 `<nav aria-label="分类应用目录树">` 与 `<main>` 为并列顶层地标，不嵌套在 `<main>` 内，与 `03` 专注态范围一致），左侧主对话列使用顶层 `<aside aria-label="主对话流">` 包裹 `<div role="log" aria-label="对话消息">`（避免 `<main>` 嵌套在 `<aside>` 内）；`460×780` 单列迷你态（`04`）无右侧工作区，主对话流本身即为顶层 `<main>`。
 2. **三栏可折叠目录（面向 30–50+ 混合 App 规模化）**：
    - 展开态为「左侧对话 `420px` + 中间分类应用目录 `236px` + 右侧当前活动 App `1fr`」，三栏共享连续 `48px` 顶栏水平基线。
    - 目录顶部提供 `34px` 搜索框（`筛选应用... ⌘K`）与 `30px` 分段切换（`本工作区` / `全部`）；所有分组行严格对齐 `16px` 左侧状态槽位。
@@ -44,7 +44,7 @@
 5. **双向协作与状态自洽**：
    - 右侧锁定选区（`3px` 玫瑰/樱梅色左侧竖条 + `已引用` 标签）与左侧输入框顶部引用芯片视觉语言统一。
    - 左侧摘要卡片实时反映右侧状态（如 `已在右侧展开`、`定位到 L42-L58`），但必须核对当前活动面板、目标对象及选区快照（`ActivePanel`、`ViewID`、`NavEpoch`、`ActiveObjectID` 与 `Selection`/`RangeLabel`），一旦对象切换、面板关闭或引用过期即隐藏「`定位到 ...`」；PR 审阅主按钮为「`在对话中讨论选区`」与「`在 GitHub 打开`」，不提供越权自动合并入口；外部写作页采用版本核对非覆盖建议卡（`接受替换` / `仅复制文本` / `丢弃建议`）。
-   - **开关与键盘可访问性**：全站开关组件统一为「白圆点 + 玫瑰激活轨 / 暖灰关闭轨」（与 `theme.go` 的 `uiSwitchPill` 一致），并必须使用可键盘聚焦的原生控件（`<button type="button" role="switch" aria-checked="...">` 或 `<input type="checkbox" role="switch">`），通过 `<label for>` + `aria-labelledby`（或显式 `aria-label`）程序化关联可见名称，支持 `Tab`/`Shift+Tab` 聚焦（显示 `2px` 主题色 `focus-visible` 焦点环）与 `Space`/`Enter` 切换。
+   - **开关与键盘可访问性**：全站开关组件统一为「`40×24px` 胶囊轨 + `20px` 白圆点（`2px` 内边距）+ 玫瑰激活轨 / `>=3:1` 对比度暖灰关闭轨（浅色 `#8F7D87` / 暗色 `#827385`）」（与 `theme.go` 的 `uiSwitchPill` 及 `workbench_tokens.go` 一致，满足 WCAG 2.2 AA 最小目标尺寸与非文本对比度），并必须使用可键盘聚焦的原生控件（`<button type="button" role="switch" aria-checked="...">` 或 `<input type="checkbox" role="switch">`），通过 `<label for>` + `aria-labelledby`（或显式 `aria-label`）程序化关联可见名称，支持 `Tab`/`Shift+Tab` 聚焦（显示 `2px` 主题色 `focus-visible` 焦点环）与 `Space`/`Enter` 切换。目录搜索框与专注态展开目录按钮声明 `aria-keyshortcuts="Meta+K Control+K"`。静态参考稿中，`05`/`06`/`07` 的次级 `tabpanel-*` 与折叠的 `dir-group-system` 填入代表性业务示例节选，`tabpanel-scope-workspace` 保留最小结构示意，并由 `workbench-a11y.js` 提供离线互斥 `hidden` 面板切换走查；生产运行时由 `internal/ui/system_apps_html.go` 通过 `data-doro-*` 与 `panel-*` 契约负责事件分发与动态渲染，且采用常驻堆叠布局配合 `scrollIntoView` 跳转（其中记忆页的 `panel-memory-spine` 仅含 Summary Spine 滑窗，完整段历史 `data-section="segments"` 位于其外）。
 6. **无模型离线生命循环韧性（D97）**：
    - 无可用推理模型时采用温和琥珀色状态（`Core 运行中 · 暂无可用模型`），禁止恐慌式全屏报错。
    - 免模型定时提醒与确定性反射照常运行；主人留言安全落盘并标明「`已安全落盘 · 待模型恢复后处理（保留原话）`」；输入区可继续排队留言；右侧设置支持离线重新探测登录态或一键切换可用底座并恢复待办。

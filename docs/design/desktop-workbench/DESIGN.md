@@ -30,6 +30,8 @@ colors:
     user-bubble: "#F5E5EB"
     on-user-bubble: "#2B2127"
     line: "#E6DCE0"
+    control-border: "#8F7D87"
+    switch-off: "#8F7D87"
     on-surface: "#2B2127"
     on-surface-muted: "#5D4E57"
     on-surface-subtle: "#74636E"
@@ -54,6 +56,8 @@ colors:
     user-bubble: "#372433"
     on-user-bubble: "#F1E9ED"
     line: "#312832"
+    control-border: "#827385"
+    switch-off: "#827385"
     on-surface: "#F1E9ED"
     on-surface-muted: "#C2B3BC"
     on-surface-subtle: "#AB99A5"
@@ -199,12 +203,23 @@ motion:
 
 ## Accessibility & Keyboard Interaction
 
+- **Dual-Mode `<main>` Landmark Ownership**:
+  - Dorothy always maintains a single continuous conversation thread (`main` session), while HTML/ARIA landmark roles adapt to the active window mode:
+  - **Expanded 3-Zone & Focus 2-Zone Desktop Modes (`01`–`03`, `05`–`08`)**: The right Active App Panel is the page's sole top-level `<main aria-label="活动应用工作区">`. In expanded 3-zone screens (`01`, `02`, `05`–`08`), `<nav aria-label="分类应用目录树">` is a sibling top-level landmark outside `<main>` (matching `03` focus mode where `<main>` strictly wraps the right Active App viewport). The left conversation shell is a top-level `<aside aria-label="主对话流">` containing `<div role="log" aria-label="对话消息">` for the message stream (never nesting `<main>` inside `<aside>` or `<nav>` inside `<main>`).
+  - **Single-Column Mini Butler Mode (`04-mini-butler-460x780.html`)**: With no right App workspace mounted, the conversation stream itself is the page's sole top-level `<main>`.
+- **Non-Text Contrast & Minimum Target Size (WCAG 2.2 AA)**:
+  - Interactive control borders (`light.control-border` `#8F7D87`, `dark.control-border` `#827385`) and inactive switch tracks (`light.switch-off` `#8F7D87`, `dark.switch-off` `#827385`) achieve `>= 3:1` contrast against adjacent surfaces and knobs while preserving `light.line` / `dark.line` for decorative dividers.
+  - All interactive controls meet the `24×24px` minimum target size (`.wb-target-min`). Toggle switches (`uiSwitchPill`) use a `40×24px` pill track (`w-10 h-6`) with a `20px` circular white knob (`w-5 h-5`) and `2px` inset, synced across `DESIGN.md`, `tailwind.config.js`, and `internal/ui/`.
 - **Native Focusable Switches (`uiSwitchPill`)**: Every toggle switch MUST be implemented with a native keyboard-focusable control (`<button type="button" role="switch" aria-checked="true|false">` or `<input type="checkbox" role="switch">`), never a non-focusable `<span>` or `<div>`.
 - **Programmatic Labels**: Every switch MUST bind a programmatic accessible name to its visible context—either via `<label for="...">` plus `aria-labelledby` combining the row subject (e.g., model ID) and action text (`允许使用` / `允许自主调用`), or via an explicit `aria-label` when rendered without adjacent text (as in [06-system-reflex-reminders.html](screens/06-system-reflex-reminders.html)). Decorative thumb elements inside the switch MUST carry `aria-hidden="true"`.
 - **Keyboard Operation & Visible Focus**:
-  - `Tab` / `Shift+Tab` traverses all interactive buttons, switches, and toolbar controls in DOM order with a visible `2px` primary focus ring (`focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-light-primary` / `dark-primary` with `1px` offset).
+  - `Tab` / `Shift+Tab` traverses interactive controls in DOM order with a visible `2px` primary focus ring (`focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-light-primary` / `dark-primary` with `1px` offset).
+  - `role="tablist"` segmented switchers use roving `tabindex` (`0` on active tab, `-1` on inactive tabs) with `ArrowLeft` / `ArrowRight` / `Home` / `End` keyboard navigation. Static reference screens include [workbench-a11y.js](workbench-a11y.js) for offline keyboard walkthroughs; in production, the host runtime (`internal/ui/system_apps_html.go`) owns tab, switch, and IPC event handling via `data-doro-*` attributes (`data-doro-tab-target`, `data-doro-switch-action`, `panel-*` IDs).
   - `Space` and `Enter` toggle focused `role="switch"` controls immediately, updating `aria-checked` and persisting the change with the same live-effect feedback as pointer clicks.
-  - `⌘K` / `Ctrl+K` focuses the App Directory search field (auto-expanding the directory when in focus mode); `Esc` closes transient confirmation dialogs or clears search focus without discarding `LocalDraft`.
+  - `⌘K` / `Ctrl+K` focuses the App Directory search field (auto-expanding the directory when in focus mode); the search `<input>` and focus-mode directory expand `<button>` declare `aria-keyshortcuts="Meta+K Control+K"` while visual `<kbd>` hints carry `aria-hidden="true"`. `Esc` closes transient confirmation dialogs or clears search focus without discarding `LocalDraft`.
+- **Offline Interactive Reference Preview vs. Production WebView Contract**:
+  - In `screens/*.html`, secondary system-app `tabpanel-*` containers (`05`, `06`, `07`) and the collapsed `dir-group-system` list include **representative business preview excerpts**, while `tabpanel-scope-workspace` provides a **minimal structural preview** so offline keyboard walkthroughs have non-empty targets.
+  - Offline previews use [workbench-a11y.js](workbench-a11y.js) for standard mutually-exclusive `hidden` `tabpanel` switching (e.g., `05`'s `tabpanel-memory-dag` groups Summary Spine + segment history excerpt; `06`'s `tabpanel-reflex-dream` holds the dream candidate approval card). By contrast, the production WebView renderer (`internal/ui/system_apps_html.go`) renders all sections in an always-visible stacked layout and navigates via `scrollIntoView` (binding IPC via `data-doro-*` attributes and `panel-*` IDs; in Memory, `panel-memory-spine` holds only the Summary Spine sliding window while full segment history renders in a separate `data-section="segments"` block outside `panel-memory-spine`).
 
 ## Components & Committed Assets
 
@@ -213,6 +228,7 @@ Canonical styles, assets, and HTML component patterns are committed directly in 
 - **Shared Styles & Theme Config**
   - [tailwind.config.js](tailwind.config.js) — Version-pinned Tailwind CSS v3 theme tokens mirrored from this spec
   - [workbench.css](workbench.css) — Precompiled self-contained stylesheet loaded by all 8 `screens/*.html` for offline/direct preview
+  - [workbench-a11y.js](workbench-a11y.js) — Minimal zero-dependency offline keyboard walkthrough script (`tablist` roving `tabindex`, `aria-expanded`, `role="switch"`, `⌘K`/`Ctrl+K`) loaded by `screens/*.html`
 - **Shared Brand Assets**
   - [dot-avatar.svg](../../../internal/ui/icons/dot-avatar.svg) — Shared Dorothy avatar SVG reused by `internal/ui/` and all 8 `screens/*.html`
   - [dot-arrival.jpg](../../mascot/dot-arrival.jpg) — Dorothy mascot illustration
