@@ -157,7 +157,7 @@ func readRawIPCBody(r *http.Request, required bool) (json.RawMessage, *ActionExe
 		}
 		return nil, nil
 	}
-	defer r.Body.Close()
+	defer func() { _ = r.Body.Close() }()
 	body, err := io.ReadAll(io.LimitReader(r.Body, maxIPCRequestBytes))
 	if err != nil {
 		return nil, &ActionExecError{Status: http.StatusBadRequest, Code: "invalid_json", Message: fmt.Sprintf("read body: %v", err)}
@@ -550,7 +550,7 @@ func writeIPCInfoAtomic(path string, info model.IPCInfo) error {
 }
 
 func decodeIPCJSON(r *http.Request, dst any) error {
-	defer r.Body.Close()
+	defer func() { _ = r.Body.Close() }()
 	body, err := io.ReadAll(io.LimitReader(r.Body, maxIPCRequestBytes))
 	if err != nil {
 		return fmt.Errorf("read body: %w", err)

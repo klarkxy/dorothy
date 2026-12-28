@@ -223,7 +223,7 @@ func TestGV06_1_BoundManagedTaskSummaryFilterDedupZeroModelTurns(t *testing.T) {
 			{
 				ID: "task-3", Workspace: "ws-alpha", Title: "部署脚本", Status: "failed",
 				FailureReason: "", // Unknown reason -> must remain ProjectedNull / "未知", never 0!
-				Version: 1, ActiveAttemptID: "att-33", AttemptCount: 1,
+				Version:       1, ActiveAttemptID: "att-33", AttemptCount: 1,
 				CreatedAt: now.Add(-36 * time.Hour), UpdatedAt: now.Add(-12 * time.Hour),
 			},
 			{

@@ -10,17 +10,17 @@ import (
 )
 
 type flowNodeLayout struct {
-	node      deepui.FlowNode
-	layer     int
-	order     int
-	w, h      float32
-	x, y      float32 // top-left in canvas-local coordinates
-	titleTL   *ui.TextLayout
-	detailTL  *ui.TextLayout
-	titleW    float32
-	titleH    float32
-	detailW   float32
-	detailH   float32
+	node     deepui.FlowNode
+	layer    int
+	order    int
+	w, h     float32
+	x, y     float32 // top-left in canvas-local coordinates
+	titleTL  *ui.TextLayout
+	detailTL *ui.TextLayout
+	titleW   float32
+	titleH   float32
+	detailW  float32
+	detailH  float32
 }
 
 type flowEdgeInfo struct {

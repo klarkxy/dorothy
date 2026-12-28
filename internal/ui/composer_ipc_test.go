@@ -38,7 +38,7 @@ func TestComposerLocalCoreReceipt(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer eng.Close()
+	defer func() { _ = eng.Close() }()
 	address := eng.IPCInfo()
 	bridge := func(t *testing.T, credential string) *desktop.RemoteBridge {
 		t.Helper()

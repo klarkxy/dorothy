@@ -430,7 +430,7 @@ func TestGV08_UI_EndToEndACPStreamingExpandEditPinRefreshPromoteAndModelFreeOffl
 	if err := eng2.Start(ctx); err != nil {
 		t.Fatalf("eng2.Start: %v", err)
 	}
-	defer eng2.Close()
+	defer func() { _ = eng2.Close() }()
 
 	st2 := NewState(eng2)
 	st2.nowFn = nowFn

@@ -272,7 +272,6 @@ func (s *Store) CleanupOrphanGeneratedViewRevisions(workspaceID string) (model.O
 		if bDefs != nil {
 			var delDefs [][]byte
 			_ = bDefs.ForEach(func(k, v []byte) error {
-				keyStr := string(k)
 				var rev model.GeneratedViewDefinitionRevision
 				if err := json.Unmarshal(v, &rev); err != nil {
 					report.SkippedCount++
@@ -282,7 +281,7 @@ func (s *Store) CleanupOrphanGeneratedViewRevisions(workspaceID string) (model.O
 					report.SkippedCount++
 					return nil
 				}
-				if protectedRevs[keyStr] {
+				if protectedRevs[string(k)] {
 					report.SkippedCount++
 					return nil
 				}
@@ -301,7 +300,6 @@ func (s *Store) CleanupOrphanGeneratedViewRevisions(workspaceID string) (model.O
 		if bSnaps != nil {
 			var delSnaps [][]byte
 			_ = bSnaps.ForEach(func(k, v []byte) error {
-				snapID := string(k)
 				var snap model.GeneratedViewResultSnapshot
 				if err := json.Unmarshal(v, &snap); err != nil {
 					report.SkippedCount++
@@ -311,7 +309,7 @@ func (s *Store) CleanupOrphanGeneratedViewRevisions(workspaceID string) (model.O
 					report.SkippedCount++
 					return nil
 				}
-				if protectedSnaps[snapID] {
+				if protectedSnaps[string(k)] {
 					report.SkippedCount++
 					return nil
 				}

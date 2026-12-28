@@ -16,7 +16,7 @@ func TestClientForkSessionCapabilityGuardAndRPC(t *testing.T) {
 	t.Run("unsupported_never_sends_fork_rpc", func(t *testing.T) {
 		var forkRPCCount atomic.Int32
 		client := startInlinePipeClient(t, false, &forkRPCCount)
-		defer client.Close()
+		defer func() { _ = client.Close() }()
 
 		if client.Capabilities().CanFork {
 			t.Fatal("expected CanFork=false when agent did not advertise SessionCapabilities.Fork")
@@ -33,7 +33,7 @@ func TestClientForkSessionCapabilityGuardAndRPC(t *testing.T) {
 	t.Run("supported_returns_distinct_forked_session_id", func(t *testing.T) {
 		var forkRPCCount atomic.Int32
 		client := startInlinePipeClient(t, true, &forkRPCCount)
-		defer client.Close()
+		defer func() { _ = client.Close() }()
 
 		if !client.Capabilities().CanFork {
 			t.Fatal("expected CanFork=true when agent advertised SessionCapabilities.Fork")

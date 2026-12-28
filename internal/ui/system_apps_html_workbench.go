@@ -700,9 +700,10 @@ func renderHarnessModelPolicySection(b *strings.Builder, harnesses []model.Harne
 	b.WriteString(`<div class="card" data-section="harnesses">`)
 	for hi, h := range harnesses {
 		dotClass := "dot-muted"
-		if h.Availability == model.AvailabilityAvailable {
+		switch h.Availability {
+		case model.AvailabilityAvailable:
 			dotClass = "dot-success"
-		} else if h.Availability == model.AvailabilityUnauthenticated || h.Availability == model.AvailabilityQuotaExhausted || h.Availability == model.AvailabilityUnreachable {
+		case model.AvailabilityUnauthenticated, model.AvailabilityQuotaExhausted, model.AvailabilityUnreachable:
 			dotClass = "dot-warning"
 		}
 		fmt.Fprintf(b, `<div class="harness-group" data-harness-id="%s">

@@ -515,7 +515,7 @@ func (b *MyGoWebViewBackend) Create(opts WebViewCreateOptions) (WebViewInstance,
 		// GV-03 expanded DeepUI side views run strictly on dorothy-app://deepui-view
 		// and can ONLY call dorothyDeepView.Dispatch (verified by VerifyNativeDeepViewPage;
 		// both dorothySystem.Dispatch and dorothyKanban.Dispatch reject them).
-		Untrusted:  !(isBuiltinSystem || isDeepViewSide),
+		Untrusted:  !isBuiltinSystem && !isDeepViewSide,
 		ZoomFactor: opts.ZoomFactor,
 	}
 	if (isBuiltinSystem || isDeepViewSide) && opts.Origin != "" {

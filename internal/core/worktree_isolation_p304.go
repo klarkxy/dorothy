@@ -956,7 +956,7 @@ func (e *Engine) DetectWorkCopyConflicts(
 	if err != nil {
 		return model.WorkCopyConflictReport{}, &ActionExecError{Status: http.StatusInternalServerError, Code: "conflict_check_failed", Message: err.Error()}
 	}
-	defer os.RemoveAll(tmpDir)
+	defer func() { _ = os.RemoveAll(tmpDir) }()
 
 	var conflicts []model.WorkCopyConflictEntry
 	var cleanAuto []string
@@ -1258,15 +1258,15 @@ func (e *Engine) CleanupOwnedWorkCopy(
 		// Fail closed on untracked/orphan worktree paths with no verified lease record.
 		target := strings.TrimSpace(req.TargetPath)
 		return model.WorkCopyCleanupResult{
-				WorkCopyPath: target,
-				Cleaned:      false,
-				RefusedCode:  "orphan_unverified_worktree",
-				Reason:       "refusing automatic cleanup of orphan/untracked directory without a verified Dorothy-owned lease record",
-			}, &ActionExecError{
-				Status:  http.StatusConflict,
-				Code:    "orphan_unverified_worktree",
-				Message: fmt.Sprintf("refusing cleanup of orphan/unverified path %q", target),
-			}
+			WorkCopyPath: target,
+			Cleaned:      false,
+			RefusedCode:  "orphan_unverified_worktree",
+			Reason:       "refusing automatic cleanup of orphan/untracked directory without a verified Dorothy-owned lease record",
+		}, &ActionExecError{
+			Status:  http.StatusConflict,
+			Code:    "orphan_unverified_worktree",
+			Message: fmt.Sprintf("refusing cleanup of orphan/unverified path %q", target),
+		}
 	}
 
 	lease, found, err := e.store.GetWorkCopyLease(leaseID)
@@ -2394,7 +2394,7 @@ func hashFile(path string) (int64, string, bool, error) {
 		}
 		return 0, "", false, err
 	}
-	defer f.Close()
+	defer func() { _ = f.Close() }()
 	info, err := f.Stat()
 	if err != nil {
 		return 0, "", false, err
@@ -2454,7 +2454,7 @@ func hashDirectoryTargets(rootDir string, targets []string) (map[string]string, 
 	sort.Strings(keys)
 	fpHash := sha256.New()
 	for _, k := range keys {
-		fmt.Fprintf(fpHash, "%s=%s\n", k, hashes[k])
+		_, _ = fmt.Fprintf(fpHash, "%s=%s\n", k, hashes[k])
 	}
 	return hashes, hex.EncodeToString(fpHash.Sum(nil)), nil
 }
@@ -2526,7 +2526,7 @@ func copyNonGitDirectorySafe(srcRoot, dstRoot string) error {
 			if oErr != nil {
 				return oErr
 			}
-			defer in.Close()
+			defer func() { _ = in.Close() }()
 			out, cErr := os.Create(target)
 			if cErr != nil {
 				return cErr
@@ -2551,7 +2551,7 @@ func copyNonGitDirectorySafe(srcRoot, dstRoot string) error {
 		if err != nil {
 			return err
 		}
-		defer in.Close()
+		defer func() { _ = in.Close() }()
 		out, err := os.Create(target)
 		if err != nil {
 			return err
@@ -2690,8 +2690,10 @@ func translateWorkCopyError(err error) *ActionExecError {
 	}
 	var wcErr *storage.WorkCopyConflictError
 	if errors.As(err, &wcErr) {
-		var details any = wcErr.BlockingLease
-		if details == nil {
+		var details any
+		if wcErr.BlockingLease != nil {
+			details = wcErr.BlockingLease
+		} else if wcErr.BlockingWorkspaceLease != nil {
 			details = wcErr.BlockingWorkspaceLease
 		}
 		return &ActionExecError{

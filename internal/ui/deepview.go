@@ -105,10 +105,6 @@ func newDeepViewStore() *deepViewStore {
 	}
 }
 
-func (s *deepViewStore) cardState(cardKey, src string) *deepViewCardState {
-	return s.cardStateWithScope(cardKey, src, DeepViewCardScope{})
-}
-
 // setValue updates a bound input value for cardKey so reactive formulas
 // recompute on the next frame, marking the control as user-edited.
 func (s *deepViewStore) setValue(cardKey, inputID string, v deepui.Value) {
@@ -375,10 +371,6 @@ func renderDeepInvalidatedNotices(c *ui.Context, st *deepViewCardState, cardKey 
 				})
 			})
 	}
-}
-
-func renderDeepCardFallback(c *ui.Context, cardKey, src string, streaming bool, colors palette) {
-	renderDeepCardFallbackWithReason(c, cardKey, src, streaming, false, "", colors)
 }
 
 func renderDeepCardFallbackWithReason(c *ui.Context, cardKey, src string, streaming, aborted bool, reason string, colors palette) {
@@ -2207,13 +2199,14 @@ func formatDeepViewSummary(doc *deepui.Doc, env deepui.Env) string {
 				label = n.ID
 			}
 			valStr := formatDisplayValue(v)
-			if n.Type == deepui.TypeToggle {
+			switch n.Type {
+			case deepui.TypeToggle:
 				if v.Kind == deepui.ValBool && v.Bool {
 					valStr = "开启"
 				} else {
 					valStr = "关闭"
 				}
-			} else if n.Type == deepui.TypeChoice {
+			case deepui.TypeChoice:
 				valStr = formatChoiceDisplay(n, v)
 			}
 			if n.Unit != "" && valStr != "" {

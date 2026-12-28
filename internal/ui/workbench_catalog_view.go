@@ -341,7 +341,7 @@ func (s *State) renderCatalogOpenGroup(c *ui.Context, colors palette, cat Workbe
 				row.Background(colors.Surface2)
 			}
 			row.Children(func() {
-				mainBtn := ui.ButtonBase(c.Key("cat-open-sel-"+entry.AppID)).
+				mainBtn := ui.ButtonBase(c.Key("cat-open-sel-" + entry.AppID)).
 					Grow(1).
 					MinWidth(0).
 					Gap(6).
@@ -545,7 +545,7 @@ func (s *State) renderCatalogCategoryGroup(c *ui.Context, colors palette, groupK
 			}
 		}
 		if hiddenCount > 0 {
-			moreBtn := ui.ButtonBase(c.Key("cat-more-" + groupKey)).
+			moreBtn := ui.ButtonBase(c.Key("cat-more-"+groupKey)).
 				FillWidth().
 				Padding(4, 8).
 				Gap(6).

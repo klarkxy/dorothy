@@ -1007,7 +1007,8 @@ func (p *WritingSamplePage) handleObserveProbe(script string) (any, error) {
 		selectedText := ""
 		beforeCtx := ""
 		afterCtx := ""
-		if p.selectionKind == SelectionRange {
+		switch p.selectionKind {
+		case SelectionRange:
 			s := clampInt(p.startOffset, 0, len(runes))
 			e := clampInt(p.endOffset, s, len(runes))
 			selectedText = string(runes[s:e])
@@ -1017,7 +1018,7 @@ func (p *WritingSamplePage) handleObserveProbe(script string) (any, error) {
 			if idx+1 < len(doc.paragraphs) {
 				afterCtx = doc.paragraphs[idx+1].Text
 			}
-		} else if p.selectionKind == SelectionCaret {
+		case SelectionCaret:
 			pos := clampInt(p.startOffset, 0, len(runes))
 			beforeCtx = string(runes[:pos])
 			afterCtx = string(runes[pos:])

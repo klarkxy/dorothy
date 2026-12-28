@@ -528,9 +528,10 @@ func stripCSSComments(css string) string {
 		}
 		if inQuote != 0 {
 			b.WriteByte(ch)
-			if ch == '\\' {
+			switch ch {
+			case '\\':
 				escaped = true
-			} else if ch == inQuote {
+			case inQuote:
 				inQuote = 0
 			}
 			continue
@@ -578,9 +579,10 @@ func splitCSSOutsideDelims(s string, sep byte) []string {
 			continue
 		}
 		if inQuote != 0 {
-			if ch == '\\' {
+			switch ch {
+			case '\\':
 				escaped = true
-			} else if ch == inQuote {
+			case inQuote:
 				inQuote = 0
 			}
 			continue
@@ -629,9 +631,10 @@ func findMatchingCSSBrace(s string, openIdx int) int {
 			continue
 		}
 		if inQuote != 0 {
-			if ch == '\\' {
+			switch ch {
+			case '\\':
 				escaped = true
-			} else if ch == inQuote {
+			case inQuote:
 				inQuote = 0
 			}
 			continue
@@ -756,9 +759,10 @@ func extractCSSReducedMotionMediaBodies(cssLower string) []string {
 			continue
 		}
 		if inQuote != 0 {
-			if ch == '\\' {
+			switch ch {
+			case '\\':
 				escaped = true
-			} else if ch == inQuote {
+			case inQuote:
 				inQuote = 0
 			}
 			continue
@@ -837,9 +841,10 @@ func extractCSSRuleDeclarations(cssLower, selector string) [][]string {
 			continue
 		}
 		if inQuote != 0 {
-			if ch == '\\' {
+			switch ch {
+			case '\\':
 				escaped = true
-			} else if ch == inQuote {
+			case inQuote:
 				inQuote = 0
 			}
 			continue

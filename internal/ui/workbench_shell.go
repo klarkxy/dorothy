@@ -69,7 +69,7 @@ func ComputeWorkbenchColumnWidths(winW float32, mode WorkbenchLayoutMode) (chatW
 // entire frame (active App topbar in expanded/focus modes; chat topbar ONLY in
 // compact 460x780 single-column mode).
 func uiWorkbenchWindowControls(c *ui.Context, keyPrefix string, controls *WindowControls, colors palette, showMaximize bool) {
-	ui.Row(c.Key(keyPrefix+"-os-win-controls")).AlignItems(ui.Center).Gap(2).Shrink(0).Children(func() {
+	ui.Row(c.Key(keyPrefix + "-os-win-controls")).AlignItems(ui.Center).Gap(2).Shrink(0).Children(func() {
 		if uiIconButton(c, keyPrefix+"-win-minimize", "最小化", iconMinus, iconBtnWindow, colors, false).Clicked() && controls != nil && controls.Minimize != nil {
 			controls.Minimize()
 		}

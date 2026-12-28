@@ -126,7 +126,7 @@ func isMCPAppSandboxOrigin(origin string) bool {
 	}
 	for i := 0; i < len(id); i++ {
 		ch := id[i]
-		if !((ch >= '0' && ch <= '9') || (ch >= 'a' && ch <= 'f')) {
+		if (ch < '0' || ch > '9') && (ch < 'a' || ch > 'f') {
 			return false
 		}
 	}

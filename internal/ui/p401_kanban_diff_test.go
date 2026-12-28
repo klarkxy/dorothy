@@ -38,10 +38,9 @@ type p401Harness struct {
 }
 
 type p401FakeToolLauncher struct {
-	mu          sync.Mutex
-	available   map[string]bool
-	openCalls   []string
-	failMessage string
+	mu        sync.Mutex
+	available map[string]bool
+	openCalls []string
 }
 
 func newP401FakeToolLauncher(avail map[string]bool) *p401FakeToolLauncher {

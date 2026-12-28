@@ -95,9 +95,7 @@ type State struct {
 	// Client-local navigation, selection, and conflict state (never synced across clients, V2-47, V2-48)
 	activeBranchRef     string
 	selectedWorkspaceID string
-	selectedTaskID      string
 	localSelection      string
-	conflictBanner      string
 	coreOffline         bool
 
 	// Live streaming turn buffer
@@ -2792,7 +2790,7 @@ func parseReminderSchedule(raw string, now time.Time) (*time.Time, string, error
 	if strings.HasPrefix(strings.ToLower(text), "cron:") {
 		expr := strings.TrimSpace(text[5:])
 		if len(strings.Fields(expr)) != 5 {
-			return nil, "", fmt.Errorf("Cron 表达式需要 5 段（例如 0 9 * * *）")
+			return nil, "", fmt.Errorf("cron 表达式需要 5 段（例如 0 9 * * *）")
 		}
 		return nil, expr, nil
 	}
@@ -2881,13 +2879,6 @@ func parseReminderSchedule(raw string, now time.Time) (*time.Time, string, error
 	}
 
 	return nil, "", fmt.Errorf("无法识别时间 %q（支持 +30m、明天 09:00 或 5 段 Cron）", text)
-}
-
-func formatLocalTime(t time.Time) string {
-	if t.IsZero() {
-		return "—"
-	}
-	return t.Local().Format("01-02 15:04")
 }
 
 func formatMonthDayTime(t time.Time) string {
