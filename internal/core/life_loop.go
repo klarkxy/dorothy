@@ -226,7 +226,7 @@ func (e *Engine) onClock(ctx context.Context, tick clockInput) {
 	}
 	now := tick.at
 	e.checkDueReminders(ctx, now)
-	e.checkDueReflexRules(ctx, now)
+	e.checkDueReflexRules(ctx, now, tick.startup)
 	if tick.startup {
 		if _, err := e.ReconcileWaitTicketsOnStartup(ctx); err != nil {
 			e.emitError("recover wait tickets: " + err.Error())
@@ -238,9 +238,7 @@ func (e *Engine) onClock(ctx context.Context, tick clockInput) {
 	}
 	e.checkDueWaitTickets(ctx, now)
 	e.checkPRWatches(ctx, now)
-	if e.caps != nil {
-		e.caps.ProcessDueWaitPolls(ctx, now)
-	}
+	e.checkDueWaitPolls(ctx, now)
 	if !e.standalone {
 		e.checkReviewAnalyses(ctx)
 		e.reapIdleAgent(now)

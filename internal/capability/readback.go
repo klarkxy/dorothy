@@ -12,6 +12,7 @@ import (
 	"slices"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	"dorothy/internal/model"
@@ -629,6 +630,30 @@ func (m *Manager) evaluateWaitForEvent(
 	return m.applyReadbackToWait(snap.ID, evID, evRev, res)
 }
 
+const defaultWaitPollConcurrency = 4
+
+// HasDueWaitPolls reports whether any active ReadbackBoundedPoll wait has
+// NextCheckAt <= now without executing external I/O.
+func (m *Manager) HasDueWaitPolls(now time.Time) bool {
+	if now.IsZero() {
+		now = m.nowFn().UTC()
+	}
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	if m.closed {
+		return false
+	}
+	for _, w := range m.waits {
+		if w.Status != "watching" || !w.Trackable || w.ReadbackMode != model.ReadbackBoundedPoll {
+			continue
+		}
+		if w.NextCheckAt != nil && !w.NextCheckAt.After(now) {
+			return true
+		}
+	}
+	return false
+}
+
 // ProcessDueWaitPolls evaluates all active ReadbackBoundedPoll waits whose NextCheckAt <= now (PR #55 review item 3).
 // Invoked from Core's scheduler tick with zero LLM inference.
 func (m *Manager) ProcessDueWaitPolls(ctx context.Context, now time.Time) []model.CapabilityEventOutcome {
@@ -658,14 +683,62 @@ func (m *Manager) ProcessDueWaitPolls(ctx context.Context, now time.Time) []mode
 	}
 	m.mu.RUnlock()
 
+	if len(dueIDs) == 0 {
+		return nil
+	}
+
 	sort.Strings(dueIDs)
-	var outcomes []model.CapabilityEventOutcome
-	for _, id := range dueIDs {
+	if len(dueIDs) == 1 {
 		if ctx.Err() != nil {
-			break
+			return nil
 		}
-		if out, err := m.EvaluateWaitPoll(ctx, id); err == nil {
-			outcomes = append(outcomes, out)
+		if out, err := m.EvaluateWaitPoll(ctx, dueIDs[0]); err == nil {
+			return []model.CapabilityEventOutcome{out}
+		}
+		return nil
+	}
+
+	type pollResult struct {
+		outcome model.CapabilityEventOutcome
+		ok      bool
+	}
+	results := make([]pollResult, len(dueIDs))
+	workers := defaultWaitPollConcurrency
+	if len(dueIDs) < workers {
+		workers = len(dueIDs)
+	}
+	jobs := make(chan int)
+	var wg sync.WaitGroup
+	wg.Add(workers)
+	for range workers {
+		go func() {
+			defer wg.Done()
+			for idx := range jobs {
+				if ctx.Err() != nil {
+					return
+				}
+				if out, err := m.EvaluateWaitPoll(ctx, dueIDs[idx]); err == nil {
+					results[idx] = pollResult{outcome: out, ok: true}
+				}
+			}
+		}()
+	}
+
+dispatch:
+	for idx := range dueIDs {
+		select {
+		case <-ctx.Done():
+			break dispatch
+		case jobs <- idx:
+		}
+	}
+	close(jobs)
+	wg.Wait()
+
+	outcomes := make([]model.CapabilityEventOutcome, 0, len(dueIDs))
+	for _, r := range results {
+		if r.ok {
+			outcomes = append(outcomes, r.outcome)
 		}
 	}
 	return outcomes

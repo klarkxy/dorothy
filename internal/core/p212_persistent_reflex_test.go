@@ -361,7 +361,11 @@ func TestP212_V2_77_SummaryDryRunToDailyScheduleToFailureEventZeroInference(t *t
 	clk.Set(time.Date(2026, 12, 18, 8, 0, 1, 0, tokyo))
 	eng.runSchedulerTick(context.Background())
 
-	runsAfterDaily, _ := eng.ListReflexRuleRuns(owner, rule.ID)
+	var runsAfterDaily []model.ReflexRuleRun
+	waitForCondition(t, 2*time.Second, "daily scheduled reflex run succeeded", func() bool {
+		runsAfterDaily, _ = eng.ListReflexRuleRuns(owner, rule.ID)
+		return len(runsAfterDaily) == 1 && runsAfterDaily[0].Status == model.ReflexRuleRunSucceeded
+	})
 	if len(runsAfterDaily) != 1 || runsAfterDaily[0].Status != model.ReflexRuleRunSucceeded || runsAfterDaily[0].RuleVersion != 1 || runsAfterDaily[0].ModelCalls != 0 {
 		t.Fatalf("expected 1 succeeded v1 run with 0 model calls, got %+v", runsAfterDaily)
 	}
@@ -1014,7 +1018,11 @@ func TestP212_V2_41_ConflictingWritesLoopBreakerAmbiguousCommentRemoteDisconnect
 	clk.Set(healthyFire.Add(time.Second))
 	eng.runSchedulerTick(context.Background())
 
-	healthyRuns, _ := eng.ListReflexRuleRuns(owner, healthyRule.ID)
+	var healthyRuns []model.ReflexRuleRun
+	waitForCondition(t, 2*time.Second, "healthy scheduled reflex run succeeded", func() bool {
+		healthyRuns, _ = eng.ListReflexRuleRuns(owner, healthyRule.ID)
+		return len(healthyRuns) == 1 && healthyRuns[0].Status == model.ReflexRuleRunSucceeded
+	})
 	if len(healthyRuns) != 1 || healthyRuns[0].Status != model.ReflexRuleRunSucceeded {
 		t.Fatalf("healthy scheduled rule must not be blocked by other blocked rules, got %+v", healthyRuns)
 	}
@@ -1503,7 +1511,16 @@ func TestP212_VerifierRegressions(t *testing.T) {
 	clk.Advance(5 * time.Minute)
 	eng.runSchedulerTick(context.Background())
 
-	cuRuns, _ := eng.ListReflexRuleRuns(owner, catchUpRule.ID)
+	var cuRuns []model.ReflexRuleRun
+	waitForCondition(t, 2*time.Second, "catch_up MaxFires=1 rule run succeeded", func() bool {
+		cuRuns, _ = eng.ListReflexRuleRuns(owner, catchUpRule.ID)
+		for _, r := range cuRuns {
+			if r.Status == model.ReflexRuleRunSucceeded {
+				return true
+			}
+		}
+		return false
+	})
 	succeededCU := 0
 	for _, r := range cuRuns {
 		if r.Status == model.ReflexRuleRunSucceeded {
@@ -1513,6 +1530,10 @@ func TestP212_VerifierRegressions(t *testing.T) {
 	if succeededCU != 1 {
 		t.Fatalf("expected MaxFires=1 rule under catch_up to succeed exactly 1 time, got %d (runs=%+v)", succeededCU, cuRuns)
 	}
+	waitForCondition(t, 2*time.Second, "catch_up MaxFires=1 rule expired", func() bool {
+		cur, _ := eng.GetReflexRule(owner, catchUpRule.ID)
+		return cur.Status == model.ReflexRuleExpired && cur.FireCount == 1
+	})
 	cuAfter, _ := eng.GetReflexRule(owner, catchUpRule.ID)
 	if cuAfter.Status != model.ReflexRuleExpired || cuAfter.FireCount != 1 {
 		t.Fatalf("expected catch_up MaxFires=1 rule expired with FireCount=1, got status=%s count=%d", cuAfter.Status, cuAfter.FireCount)

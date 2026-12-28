@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net/http"
 	"strings"
+	"time"
 
 	"dorothy/internal/capability"
 	"dorothy/internal/model"
@@ -55,6 +56,45 @@ func (e *Engine) initCapabilitiesLocked() {
 // Capabilities returns the Engine's explicit external capability manager (P2-13).
 func (e *Engine) Capabilities() *capability.Manager {
 	return e.caps
+}
+
+// checkDueWaitPolls offloads due ReadbackBoundedPoll wait evaluations to a
+// single-flight background goroutine tracked by e.wg so slow external CLI/MCP
+// polls never stall the scheduler tick loop.
+func (e *Engine) checkDueWaitPolls(ctx context.Context, now time.Time) {
+	if e.caps == nil {
+		return
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if ctx.Err() != nil || !e.pollingWaits.CompareAndSwap(false, true) {
+		return
+	}
+	if !e.caps.HasDueWaitPolls(now) {
+		e.pollingWaits.Store(false)
+		return
+	}
+	e.lifeMu.Lock()
+	if e.closed || !e.started {
+		e.lifeMu.Unlock()
+		e.pollingWaits.Store(false)
+		return
+	}
+	runCtx := ctx
+	if runCtx.Done() == nil && e.runCtx != nil {
+		runCtx = e.runCtx
+	}
+	e.wg.Add(1)
+	e.lifeMu.Unlock()
+	go func() {
+		defer e.wg.Done()
+		defer e.pollingWaits.Store(false)
+		if runCtx.Err() != nil {
+			return
+		}
+		e.caps.ProcessDueWaitPolls(runCtx, now)
+	}()
 }
 
 func (e *Engine) onCapabilityWaitNotified(wait model.CapabilityWaitRecord, res model.CapabilityInvokeResult) {

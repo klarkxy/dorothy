@@ -1699,67 +1699,145 @@ func (e *Engine) computeNextRuleFire(t model.ReflexTriggerSpec, now time.Time) (
 	return time.Time{}, &ActionExecError{Status: http.StatusBadRequest, Code: "invalid_request", Message: "schedule trigger requires cron_expr, interval, when, or fire_at"}
 }
 
-func (e *Engine) checkDueReflexRules(ctx context.Context, now time.Time) {
-	if e.store == nil || (ctx != nil && ctx.Err() != nil) {
+type scheduledReflexRun struct {
+	rule model.ReflexRule
+	run  model.ReflexRuleRun
+}
+
+func (e *Engine) markReflexRunInFlightLocked(runID string) bool {
+	if e.reflexRunsInFlight == nil {
+		e.reflexRunsInFlight = make(map[string]bool)
+	}
+	if e.reflexRunsInFlight[runID] {
+		return false
+	}
+	e.reflexRunsInFlight[runID] = true
+	return true
+}
+
+func (e *Engine) clearReflexRunsInFlight(runs []scheduledReflexRun) {
+	if len(runs) == 0 {
 		return
 	}
 	e.reflexRuleSchedMu.Lock()
-	defer e.reflexRuleSchedMu.Unlock()
+	for _, item := range runs {
+		delete(e.reflexRunsInFlight, item.run.ID)
+	}
+	e.reflexRuleSchedMu.Unlock()
+}
 
-	// 1. Reconcile any durably recorded schedule/event runs interrupted before completion (crash recovery).
-	e.reconcilePendingReflexRuleRunsLocked(ctx, now)
-
-	// 2. Scan enabled scheduled persistent rules (physically isolated from candidates).
-	due, err := e.store.DueReflexRules(now)
-	if err != nil || len(due) == 0 {
+func (e *Engine) checkDueReflexRules(ctx context.Context, now time.Time, startup bool) {
+	if e.store == nil {
+		return
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if ctx.Err() != nil {
 		return
 	}
 
-	for _, rule := range due {
-		if ctx != nil && ctx.Err() != nil {
-			return
-		}
-		// Check exit conditions before firing.
-		if rule.ExitCondition.ExpiresAt != nil && !rule.ExitCondition.ExpiresAt.IsZero() && !now.Before(*rule.ExitCondition.ExpiresAt) {
-			rule.Status = model.ReflexRuleExpired
-			rule.NextFireAt = time.Time{}
-			_ = e.store.SaveReflexRule(rule)
-			e.emitReflexRuleChanged(&rule, nil)
-			continue
-		}
-		if rule.ExitCondition.MaxFires > 0 && rule.FireCount >= rule.ExitCondition.MaxFires {
-			rule.Status = model.ReflexRuleExpired
-			rule.NextFireAt = time.Time{}
-			_ = e.store.SaveReflexRule(rule)
-			e.emitReflexRuleChanged(&rule, nil)
-			continue
-		}
+	var toRun []scheduledReflexRun
 
-		plan, planErr := planReflexRuleScheduleFire(rule, now)
-		if planErr != nil {
-			e.emitError(fmt.Sprintf("plan reflex rule %s: %v", rule.ID, planErr))
-			continue
-		}
-		if len(plan.Runs) == 0 {
-			continue
-		}
+	e.reflexRuleSchedMu.Lock()
+	// 1. Collect any durably recorded schedule/event runs interrupted before completion (crash recovery),
+	// skipping runs already executing in a background goroutine.
+	toRun = append(toRun, e.collectPendingReflexRuleRunsLocked(ctx)...)
 
-		updatedRule, createdRuns, committed, commitErr := e.store.CommitReflexRuleFire(plan)
-		if commitErr != nil {
-			e.emitError(fmt.Sprintf("commit reflex rule fire %s: %v", rule.ID, commitErr))
-			continue
-		}
-		if !committed || len(createdRuns) == 0 {
-			continue
-		}
-
-		for _, run := range createdRuns {
-			if run.Status == model.ReflexRuleRunSkipped {
+	// 2. Scan enabled scheduled persistent rules (physically isolated from candidates).
+	if due, err := e.store.DueReflexRules(now); err == nil && len(due) > 0 {
+		for _, rule := range due {
+			if ctx.Err() != nil {
+				break
+			}
+			// Check exit conditions before firing.
+			if rule.ExitCondition.ExpiresAt != nil && !rule.ExitCondition.ExpiresAt.IsZero() && !now.Before(*rule.ExitCondition.ExpiresAt) {
+				rule.Status = model.ReflexRuleExpired
+				rule.NextFireAt = time.Time{}
+				_ = e.store.SaveReflexRule(rule)
+				e.emitReflexRuleChanged(&rule, nil)
 				continue
 			}
-			e.finalizeReflexRuleRunLocked(ctx, updatedRule, run, nil, now)
+			if rule.ExitCondition.MaxFires > 0 && rule.FireCount >= rule.ExitCondition.MaxFires {
+				rule.Status = model.ReflexRuleExpired
+				rule.NextFireAt = time.Time{}
+				_ = e.store.SaveReflexRule(rule)
+				e.emitReflexRuleChanged(&rule, nil)
+				continue
+			}
+
+			plan, planErr := planReflexRuleScheduleFire(rule, now)
+			if planErr != nil {
+				e.emitError(fmt.Sprintf("plan reflex rule %s: %v", rule.ID, planErr))
+				continue
+			}
+			if len(plan.Runs) == 0 {
+				continue
+			}
+
+			updatedRule, createdRuns, committed, commitErr := e.store.CommitReflexRuleFire(plan)
+			if commitErr != nil {
+				e.emitError(fmt.Sprintf("commit reflex rule fire %s: %v", rule.ID, commitErr))
+				continue
+			}
+			if !committed || len(createdRuns) == 0 {
+				continue
+			}
+
+			for _, run := range createdRuns {
+				if run.Status == model.ReflexRuleRunSkipped {
+					continue
+				}
+				if e.markReflexRunInFlightLocked(run.ID) {
+					toRun = append(toRun, scheduledReflexRun{rule: updatedRule, run: run})
+				}
+			}
 		}
 	}
+	e.reflexRuleSchedMu.Unlock()
+
+	if len(toRun) == 0 {
+		return
+	}
+	if ctx.Err() != nil {
+		e.clearReflexRunsInFlight(toRun)
+		return
+	}
+
+	if startup {
+		defer e.clearReflexRunsInFlight(toRun)
+		for _, item := range toRun {
+			if ctx.Err() != nil {
+				return
+			}
+			e.finalizeScheduledReflexRuleRun(ctx, item.rule, item.run, now)
+		}
+		return
+	}
+
+	e.lifeMu.Lock()
+	if e.closed || !e.started {
+		e.lifeMu.Unlock()
+		e.clearReflexRunsInFlight(toRun)
+		return
+	}
+	runCtx := ctx
+	if runCtx.Done() == nil && e.runCtx != nil {
+		runCtx = e.runCtx
+	}
+	e.wg.Add(1)
+	e.lifeMu.Unlock()
+
+	go func() {
+		defer e.wg.Done()
+		defer e.clearReflexRunsInFlight(toRun)
+		for _, item := range toRun {
+			if runCtx.Err() != nil {
+				return
+			}
+			e.finalizeScheduledReflexRuleRun(runCtx, item.rule, item.run, now)
+		}
+	}()
 }
 
 func planReflexRuleScheduleFire(rule model.ReflexRule, now time.Time) (storage.ReflexRuleFirePlan, error) {
@@ -1837,14 +1915,18 @@ func planReflexRuleScheduleFire(rule model.ReflexRule, now time.Time) (storage.R
 	}, nil
 }
 
-func (e *Engine) reconcilePendingReflexRuleRunsLocked(ctx context.Context, now time.Time) {
+func (e *Engine) collectPendingReflexRuleRunsLocked(ctx context.Context) []scheduledReflexRun {
 	pending, err := e.store.ListIncompleteReflexRuleRuns()
 	if err != nil || len(pending) == 0 {
-		return
+		return nil
 	}
+	var ready []scheduledReflexRun
 	for _, run := range pending {
 		if ctx != nil && ctx.Err() != nil {
-			return
+			return ready
+		}
+		if e.reflexRunsInFlight != nil && e.reflexRunsInFlight[run.ID] {
+			continue
 		}
 		rule, found, rErr := e.store.GetReflexRule(run.RuleID)
 		if rErr != nil {
@@ -1856,8 +1938,11 @@ func (e *Engine) reconcilePendingReflexRuleRunsLocked(ctx context.Context, now t
 			_, _ = e.store.UpdateReflexRuleRun(run)
 			continue
 		}
-		e.finalizeReflexRuleRunLocked(ctx, rule, run, nil, now)
+		if e.markReflexRunInFlightLocked(run.ID) {
+			ready = append(ready, scheduledReflexRun{rule: rule, run: run})
+		}
 	}
+	return ready
 }
 
 // --- Deterministic Event & Webhook Dispatcher (V2-11, V2-38, V2-41, V2-77) ---
@@ -2343,6 +2428,26 @@ func (e *Engine) finalizeReflexRuleRunLocked(
 	event *model.ReflexEvent,
 	now time.Time,
 ) (model.ReflexRuleRun, *model.ReflexEvent) {
+	return e.finalizeReflexRuleRun(ctx, rule, run, event, now, true)
+}
+
+func (e *Engine) finalizeScheduledReflexRuleRun(
+	ctx context.Context,
+	rule model.ReflexRule,
+	run model.ReflexRuleRun,
+	now time.Time,
+) (model.ReflexRuleRun, *model.ReflexEvent) {
+	return e.finalizeReflexRuleRun(ctx, rule, run, nil, now, false)
+}
+
+func (e *Engine) finalizeReflexRuleRun(
+	ctx context.Context,
+	rule model.ReflexRule,
+	run model.ReflexRuleRun,
+	event *model.ReflexEvent,
+	now time.Time,
+	schedLockHeld bool,
+) (model.ReflexRuleRun, *model.ReflexEvent) {
 	// 1. Re-load latest live rule state to guard against concurrent pause/revoke/version change/max_fires.
 	latestRule, found, rErr := e.store.GetReflexRule(rule.ID)
 	if rErr != nil || !found || latestRule.Status == model.ReflexRulePaused || latestRule.Status == model.ReflexRuleRevoked || latestRule.Status == model.ReflexRuleDraft || latestRule.Status == model.ReflexRuleSuperseded {
@@ -2359,10 +2464,19 @@ func (e *Engine) finalizeReflexRuleRunLocked(
 		if updated, uErr := e.store.UpdateReflexRuleRun(run); uErr == nil {
 			run = updated
 		}
+		if !schedLockHeld {
+			e.reflexRuleSchedMu.Lock()
+			if cur, ok, err := e.store.GetReflexRule(rule.ID); err == nil && ok {
+				latestRule = cur
+			}
+		}
 		if latestRule.Status != model.ReflexRuleExpired {
 			latestRule.Status = model.ReflexRuleExpired
 			latestRule.NextFireAt = time.Time{}
 			_ = e.store.SaveReflexRule(latestRule)
+		}
+		if !schedLockHeld {
+			e.reflexRuleSchedMu.Unlock()
 		}
 		return run, nil
 	}
@@ -2377,9 +2491,18 @@ func (e *Engine) finalizeReflexRuleRunLocked(
 		if updated, uErr := e.store.UpdateReflexRuleRun(run); uErr == nil {
 			run = updated
 		}
+		if !schedLockHeld {
+			e.reflexRuleSchedMu.Lock()
+			if cur, ok, err := e.store.GetReflexRule(rule.ID); err == nil && ok {
+				rule = cur
+			}
+		}
 		rule.BlockedReason = authErr.Code
 		rule.BlockedNextStep = run.NextStep
 		_ = e.store.SaveReflexRule(rule)
+		if !schedLockHeld {
+			e.reflexRuleSchedMu.Unlock()
+		}
 		e.emitReflexRuleChanged(&rule, &run)
 		return run, nil
 	}
@@ -2553,6 +2676,12 @@ func (e *Engine) finalizeReflexRuleRunLocked(
 	}
 
 	// Update rule fire count, wait state completion, and exit conditions.
+	if !schedLockHeld {
+		e.reflexRuleSchedMu.Lock()
+		if cur, ok, err := e.store.GetReflexRule(rule.ID); err == nil && ok {
+			rule = cur
+		}
+	}
 	rule.FireCount++
 	rule.LastFiredAt = now.UTC()
 	if rule.Condition != nil && rule.Condition.Kind == model.ReflexConditionPRReady && rule.WaitState != nil {
@@ -2568,6 +2697,9 @@ func (e *Engine) finalizeReflexRuleRunLocked(
 		rule.NextFireAt = time.Time{}
 	}
 	_ = e.store.SaveReflexRule(rule)
+	if !schedLockHeld {
+		e.reflexRuleSchedMu.Unlock()
+	}
 
 	if run.NotificationSent {
 		ruleCopy := rule

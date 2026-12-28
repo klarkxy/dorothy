@@ -206,9 +206,11 @@ type Engine struct {
 
 	reflexMu              sync.Mutex
 	reflexRuleSchedMu     sync.Mutex
+	reflexRunsInFlight    map[string]bool
 	reviewPending         atomic.Bool
 	reviewActive          atomic.Bool
 	watchingPRs           atomic.Bool
+	pollingWaits          atomic.Bool
 	reflexRunSeq          atomic.Uint64
 	reflexReqLocks        map[string]*reflexRequestLock
 	reflexWriteVerifier   ReflexWriteVerifier

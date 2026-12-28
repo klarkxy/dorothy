@@ -878,7 +878,12 @@ func TestP213_GeminiReviewRegressions_AuthScopeAndSchedulerPoll(t *testing.T) {
 	nowMu.Unlock()
 	eng.runSchedulerTick(context.Background())
 
-	wAfter, ok := eng.Capabilities().GetWait("w-a-view")
+	var wAfter model.CapabilityWaitRecord
+	var ok bool
+	waitForCondition(t, 2*time.Second, "bounded_poll wait w-a-view satisfied", func() bool {
+		wAfter, ok = eng.Capabilities().GetWait("w-a-view")
+		return ok && wAfter.Status == "satisfied" && wAfter.NotifiedCount == 1
+	})
 	if !ok || wAfter.Status != "satisfied" || wAfter.NotifiedCount != 1 {
 		t.Fatalf("expected runSchedulerTick to drive bounded_poll wait w-a-view to satisfied, got %+v ok=%v", wAfter, ok)
 	}
