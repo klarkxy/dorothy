@@ -1384,3 +1384,15 @@ func TestDesktopWorkbenchReferenceScreensStaticA11y(t *testing.T) {
 		})
 	}
 }
+
+// TestSystemAppBaseStylesReducedMotion verifies embedded WebView stylesheets
+// suppress button and .doro-switch transitions under @media (prefers-reduced-motion: reduce)
+// (WCAG 2.2 SC 2.3.3 / Technique C39).
+func TestSystemAppBaseStylesReducedMotion(t *testing.T) {
+	cssLower := strings.ToLower(buildSystemAppBaseStyles())
+	if !hasCSSReducedMotionMedia(cssLower) {
+		t.Fatalf("system app base styles missing @media (prefers-reduced-motion: reduce) block")
+	}
+	assertCSSReducedMotionRuleHasDeclarations(t, cssLower, "button", "transition: none")
+	assertCSSReducedMotionRuleHasDeclarations(t, cssLower, ".doro-switch", "transition: none")
+}

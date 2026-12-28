@@ -328,6 +328,9 @@ button:disabled, button[aria-disabled="true"] { opacity: 0.55; cursor: not-allow
   display: block;
   pointer-events: none;
 }
+@media (prefers-reduced-motion: reduce) {
+  button, .doro-switch { transition: none; }
+}
 
 /* Summary Spine & 2x2 Offline Guard Grid */
 .spine-track { display: flex; align-items: stretch; gap: 8px; flex-wrap: wrap; margin-top: 8px; }

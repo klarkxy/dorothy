@@ -380,100 +380,88 @@ func (s *State) renderInlineBanners(c *ui.Context, colors palette, enqueue func(
 			whenLabel = "提醒 · " + s.reminderBannerAt.Local().Format("15:04")
 		}
 		ui.Box(c).FillWidth().Padding(10, 18, 0, 18).Shrink(0).Children(func() {
-			ui.Row(c).
-				FillWidth().
-				AlignItems(ui.Start).
-				Gap(10).
-				Padding(10, 12).
-				Radius(12).
-				Background(colors.AccentSoft).
-				Children(func() {
-					ui.Box(c).Margin(2, 0, 0, 0).Shrink(0).Children(func() {
-						ui.Icon(c, iconBellRing).FontSize(16).TextColor(colors.Accent)
+			reminderLabel := whenLabel
+			if trimmed := strings.TrimSpace(s.reminderBanner); trimmed != "" {
+				reminderLabel = whenLabel + " " + trimmed
+			}
+			uiInlineBanner(c, "inline-reminder-banner", inlineBannerStatus, reminderLabel, colors, func() {
+				ui.Box(c).Margin(2, 0, 0, 0).Shrink(0).Children(func() {
+					ui.Icon(c, iconBellRing).FontSize(16).TextColor(colors.Accent)
+				})
+				ui.Column(c).Grow(1).MinWidth(0).Gap(4).Children(func() {
+					ui.Text(c, whenLabel).
+						FontSize(11.5).
+						FontWeight(500).
+						TextColor(colors.Accent).
+						FontFeatures("tnum").
+						NoWrap()
+					ui.Scroll(c.Key("reminder-body")).FillWidth().MaxHeight(72).Children(func() {
+						ui.Text(c, s.reminderBanner).FontSize(13.5).LineHeight(1.5).TextColor(colors.Text).Selectable()
 					})
-					ui.Column(c).Grow(1).MinWidth(0).Gap(4).Children(func() {
-						ui.Text(c, whenLabel).
-							FontSize(11.5).
-							FontWeight(500).
-							TextColor(colors.Accent).
-							FontFeatures("tnum").
-							NoWrap()
-						ui.Scroll(c.Key("reminder-body")).FillWidth().MaxHeight(72).Children(func() {
-							ui.Text(c, s.reminderBanner).FontSize(13.5).LineHeight(1.5).TextColor(colors.Text).Selectable()
+					ui.Row(c).Gap(6).Margin(4, 0, 0, 0).AlignItems(ui.Center).Children(func() {
+						ack := ui.ButtonBase(c.Key("dismiss-reminder")).
+							Height(26).
+							PaddingX(10).
+							Radius(7).
+							Center().
+							Cursor(ui.CursorPointer).
+							Background(colors.Surface).
+							Border(1, colors.Line).
+							Transition(uiColorTransition)
+						if ack.Hovered() {
+							ack.Background(colors.Surface2)
+						}
+						ack.Children(func() {
+							ui.Text(c, "知道了").FontSize(12).TextColor(colors.Text).NoWrap()
 						})
-						ui.Row(c).Gap(6).Margin(4, 0, 0, 0).AlignItems(ui.Center).Children(func() {
-							ack := ui.ButtonBase(c.Key("dismiss-reminder")).
-								Height(26).
-								PaddingX(10).
-								Radius(7).
-								Center().
-								Cursor(ui.CursorPointer).
-								Background(colors.Surface).
-								Border(1, colors.Line).
-								Transition(uiColorTransition)
-							if ack.Hovered() {
-								ack.Background(colors.Surface2)
-							}
-							ack.Children(func() {
-								ui.Text(c, "知道了").FontSize(12).TextColor(colors.Text).NoWrap()
-							})
-							if ack.Clicked() {
-								s.reminderBanner = ""
-							}
+						if ack.Clicked() {
+							s.reminderBanner = ""
+						}
 
-							snooze := ui.ButtonBase(c.Key("snooze-reminder")).
-								Height(26).
-								PaddingX(10).
-								Radius(7).
-								Center().
-								Cursor(ui.CursorPointer).
-								Transition(uiColorTransition)
-							snoozeFg := colors.Text2
-							if snooze.Hovered() {
-								snooze.Background(colors.Hover)
-								snoozeFg = colors.Text
-							}
-							snooze.Children(func() {
-								ui.Text(c, "10 分钟后再提醒").FontSize(12).TextColor(snoozeFg).NoWrap()
-							})
-							if snooze.Clicked() {
-								fireAt := s.now().Add(10 * time.Minute)
-								text := s.reminderBanner
-								s.reminderBanner = ""
-								enqueue(model.Command{
-									Kind:   model.CmdAddReminder,
-									Text:   text,
-									FireAt: &fireAt,
-								})
-							}
+						snooze := ui.ButtonBase(c.Key("snooze-reminder")).
+							Height(26).
+							PaddingX(10).
+							Radius(7).
+							Center().
+							Cursor(ui.CursorPointer).
+							Transition(uiColorTransition)
+						snoozeFg := colors.Text2
+						if snooze.Hovered() {
+							snooze.Background(colors.Hover)
+							snoozeFg = colors.Text
+						}
+						snooze.Children(func() {
+							ui.Text(c, "10 分钟后再提醒").FontSize(12).TextColor(snoozeFg).NoWrap()
 						})
+						if snooze.Clicked() {
+							fireAt := s.now().Add(10 * time.Minute)
+							text := s.reminderBanner
+							s.reminderBanner = ""
+							enqueue(model.Command{
+								Kind:   model.CmdAddReminder,
+								Text:   text,
+								FireAt: &fireAt,
+							})
+						}
 					})
 				})
+			})
 		})
 	}
 	if s.errorBanner != "" {
+		message := s.errorBanner
+		if strings.HasPrefix(message, "core_offline:") {
+			message = "与本地 Core 的连接已断开，正在重连。草稿保留在当前窗口。"
+		}
 		ui.Box(c).FillWidth().Padding(8, 16, 0, 16).Shrink(0).Children(func() {
-			ui.Row(c).
-				FillWidth().
-				AlignItems(ui.Center).
-				Justify(ui.SpaceBetween).
-				Gap(10).
-				Padding(8, 12).
-				Radius(10).
-				Background(colors.DangerSoft).
-				Border(1, colors.Danger.Alpha(0.18)).
-				Children(func() {
-					ui.Scroll(c.Key("error-body")).Grow(1).MinWidth(0).MaxHeight(56).Children(func() {
-						message := s.errorBanner
-						if strings.HasPrefix(message, "core_offline:") {
-							message = "与本地 Core 的连接已断开，正在重连。草稿保留在当前窗口。"
-						}
-						ui.Text(c, message).FontSize(12.5).LineHeight(1.45).TextColor(colors.Danger).Selectable()
-					})
-					if uiButton(c, "dismiss-error", "关闭", nil, btnGhost, colors, false).Clicked() {
-						s.errorBanner = ""
-					}
+			uiInlineBanner(c, "inline-error-banner", inlineBannerAlert, message, colors, func() {
+				ui.Scroll(c.Key("error-body")).Grow(1).MinWidth(0).MaxHeight(56).Children(func() {
+					ui.Text(c, message).FontSize(12.5).LineHeight(1.45).TextColor(colors.Danger).Selectable()
 				})
+				if uiButton(c, "dismiss-error", "关闭", nil, btnGhost, colors, false).Clicked() {
+					s.errorBanner = ""
+				}
+			})
 		})
 	}
 }
@@ -722,7 +710,7 @@ func (s *State) renderStreamingReply(c *ui.Context, colors palette, mdOpts *mark
 				Background(colors.AccentSoft).
 				Border(1, colors.Accent.Alpha(0.18)).
 				Children(func() {
-					uiPulseDot(c, colors.Accent, 6, true)
+					uiPulseDot(c.Key("stream-thinking-pulse"), colors.Accent, 6, true)
 					ui.Text(c, activity).FontSize(12).FontWeight(500).TextColor(colors.Text).MinWidth(0).MaxLines(1).Ellipsis("…")
 				})
 		}

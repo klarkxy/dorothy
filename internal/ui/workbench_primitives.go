@@ -170,3 +170,41 @@ func uiOfflineStatusBanner(c *ui.Context, key, message, badgeText string, colors
 	})
 	return card
 }
+
+type inlineBannerTone uint8
+
+const (
+	inlineBannerStatus inlineBannerTone = iota
+	inlineBannerAlert
+)
+
+// uiInlineBanner renders a keyed live-region banner container using ui.RoleStatus
+// for advisory notices (WCAG 2.2 SC 4.1.3 / ARIA22) and ui.RoleAlert for errors
+// (WCAG 2.2 SC 4.1.3 / ARIA19). It never moves keyboard focus into the banner.
+func uiInlineBanner(c *ui.Context, key string, tone inlineBannerTone, label string, colors palette, content func()) ui.Element {
+	row := ui.Row(c.Key(key)).
+		FillWidth().
+		Gap(10)
+	if tone == inlineBannerAlert {
+		row.AlignItems(ui.Center).
+			Justify(ui.SpaceBetween).
+			Padding(8, 12).
+			Radius(10).
+			Background(colors.DangerSoft).
+			Border(1, colors.Danger.Alpha(0.18)).
+			Role(ui.RoleAlert)
+	} else {
+		row.AlignItems(ui.Start).
+			Padding(10, 12).
+			Radius(12).
+			Background(colors.AccentSoft).
+			Role(ui.RoleStatus)
+	}
+	if trimmed := strings.TrimSpace(label); trimmed != "" {
+		row.Label(trimmed)
+	}
+	if content != nil {
+		row.Children(content)
+	}
+	return row
+}

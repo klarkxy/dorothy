@@ -123,10 +123,10 @@ func RenderKanbanDeliverablesDocument(
 		body.WriteString(`</ul></div>`)
 	}
 	if snap.Base.BranchHeadMoved {
-		body.WriteString(`<div class="banner warn">提示：源仓库主分支 HEAD 已向前移动，当前差异仍锚定在原基准提交，未覆盖主人工作区。</div>`)
+		body.WriteString(`<div class="banner warn" role="status">提示：源仓库主分支 HEAD 已向前移动，当前差异仍锚定在原基准提交，未覆盖主人工作区。</div>`)
 	}
 	if len(snap.MissingEvidence) > 0 {
-		body.WriteString(`<div class="banner warn" data-missing-evidence="true"><strong>证据缺口：</strong><ul>`)
+		body.WriteString(`<div class="banner warn" role="status" data-missing-evidence="true"><strong>证据缺口：</strong><ul>`)
 		for _, gap := range snap.MissingEvidence {
 			fmt.Fprintf(&body, `<li>%s</li>`, html.EscapeString(gap))
 		}
@@ -177,7 +177,7 @@ func RenderKanbanDeliverablesDocument(
 
 	// Conflict banner if stale write-back or concurrent disk mutation occurred.
 	if activeConflict != nil {
-		fmt.Fprintf(&body, `<section class="card conflict" data-conflict-id="%s" data-draft-preserved="true">`, html.EscapeString(activeConflict.ConflictID))
+		fmt.Fprintf(&body, `<section class="card conflict" role="alert" data-conflict-id="%s" data-draft-preserved="true">`, html.EscapeString(activeConflict.ConflictID))
 		fmt.Fprintf(&body, `<h2>写入冲突：已保留当前现稿（%s）</h2>`, html.EscapeString(activeConflict.Reason))
 		fmt.Fprintf(&body, `<p class="muted">文件 %s 在打开 v%d 差异后发生变化（最新产物 v%d）。以下为新旧版本差异：</p>`,
 			html.EscapeString(activeConflict.FilePath), activeConflict.OpenedArtifactVersion, activeConflict.LatestArtifactVersion)
@@ -254,7 +254,7 @@ func RenderKanbanDeliverablesDocument(
 		body.WriteString(`</div>`)
 
 		if activeDiff.DegradedHint != "" {
-			fmt.Fprintf(&body, `<div class="banner warn" data-degraded-reason="%s">%s</div>`,
+			fmt.Fprintf(&body, `<div class="banner warn" role="status" data-degraded-reason="%s">%s</div>`,
 				html.EscapeString(activeDiff.DegradedReason), html.EscapeString(activeDiff.DegradedHint))
 		}
 		if !activeDiff.OpenInOriginalTool.Available && activeDiff.OpenInOriginalTool.Reason != "" {
@@ -371,6 +371,7 @@ func RenderKanbanDeliverablesDocument(
   .kb-input { flex: 1; min-width: 0; padding: 5px 8px; font: inherit; font-size: 12px; border-radius: 6px; border: 1px solid %s; background: transparent; color: inherit; }
   button.act { font: inherit; font-size: 11.5px; padding: 4px 9px; border-radius: 6px; border: 1px solid %s; background: transparent; color: inherit; cursor: pointer; }
   button:focus-visible, input:focus-visible { outline: 2px solid %s; outline-offset: 2px; }
+  .sr-only { position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px; overflow: hidden; clip: rect(0, 0, 0, 0); white-space: nowrap; border: 0; }
   [hidden] { display: none !important; }
   @media (max-width: 560px) {
     body { padding: 8px; font-size: 12.5px; }
@@ -380,12 +381,34 @@ func RenderKanbanDeliverablesDocument(
 </style>
 </head>
 <body data-offline="true" data-view-id="%s" data-nav-epoch="%d" data-origin="%s">
+<div id="doro-dlv-feedback" class="sr-only" role="status" aria-live="polite" aria-atomic="true"></div>
 <div id="doro-app-root">%s</div>
 <script>
 (function(){
+  function collectLiveNotice(container) {
+    var alerts = [];
+    var statuses = [];
+    if (container && container.querySelectorAll) {
+      var alertNodes = container.querySelectorAll('[role="alert"]');
+      for (var i = 0; i < alertNodes.length; i++) {
+        var at = (alertNodes[i].textContent || '').replace(/\s+/g, ' ').trim();
+        if (at) alerts.push(at);
+      }
+      var statusNodes = container.querySelectorAll('[role="status"]');
+      for (var j = 0; j < statusNodes.length; j++) {
+        var st = (statusNodes[j].textContent || '').replace(/\s+/g, ' ').trim();
+        if (st) statuses.push(st);
+      }
+    }
+    return {
+      alertText: alerts.join(' '),
+      statusText: statuses.join(' ')
+    };
+  }
   window.__dorothySystemApplyUpdate = function(nextBodyHTML, nextBoot) {
     var root = document.getElementById('doro-app-root');
     if (!root || typeof nextBodyHTML !== 'string') return false;
+    var prevNotice = collectLiveNotice(root);
     var scrollY = window.scrollY || 0;
     var drafts = {};
     var inputs = root.querySelectorAll('input[data-followup-input]');
@@ -398,6 +421,23 @@ func RenderKanbanDeliverablesDocument(
     var selStart = activeEl && typeof activeEl.selectionStart === 'number' ? activeEl.selectionStart : null;
     var selEnd = activeEl && typeof activeEl.selectionEnd === 'number' ? activeEl.selectionEnd : null;
     root.innerHTML = nextBodyHTML;
+    var nextNotice = collectLiveNotice(root);
+    var feedback = document.getElementById('doro-dlv-feedback');
+    if (feedback && (nextNotice.alertText !== prevNotice.alertText || nextNotice.statusText !== prevNotice.statusText)) {
+      if (nextNotice.alertText && nextNotice.alertText !== prevNotice.alertText) {
+        feedback.setAttribute('role', 'alert');
+        feedback.setAttribute('aria-live', 'assertive');
+        feedback.textContent = nextNotice.alertText;
+      } else if (nextNotice.statusText && nextNotice.statusText !== prevNotice.statusText) {
+        feedback.setAttribute('role', 'status');
+        feedback.setAttribute('aria-live', 'polite');
+        feedback.textContent = nextNotice.statusText;
+      } else if (!nextNotice.alertText && !nextNotice.statusText) {
+        feedback.setAttribute('role', 'status');
+        feedback.setAttribute('aria-live', 'polite');
+        feedback.textContent = '';
+      }
+    }
     if (nextBoot && typeof nextBoot === 'object') {
       if (nextBoot.view_id) document.body.setAttribute('data-view-id', String(nextBoot.view_id));
       if (typeof nextBoot.nav_epoch === 'number') document.body.setAttribute('data-nav-epoch', String(nextBoot.nav_epoch));

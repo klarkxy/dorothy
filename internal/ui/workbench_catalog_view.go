@@ -371,35 +371,38 @@ func (s *State) renderCatalogOpenGroup(c *ui.Context, colors palette, cat Workbe
 					})
 				}
 
-				// Show close '×' ONLY on active or hovered row (never cluttering dormant/inactive rows).
+				// Always mount close '×' at 24x24px so keyboard and touch users can close
+				// inactive open apps without hovering (WCAG 2.2 SC 2.1.1 / SC 2.5.8).
+				closeBtn := ui.ButtonBase(c.Key("cat-open-close-"+entry.AppID)).
+					Size(24, 24).
+					Radius(4).
+					Center().
+					Label("关闭 " + entry.Title).
+					Tooltip("关闭 " + entry.Title + "（含未保存草稿时先确认）").
+					Cursor(ui.CursorPointer).
+					Transition(uiColorTransition).
+					Shrink(0)
+				xFg := colors.Text3.Alpha(0.55)
 				if entry.IsActive || rowHovered {
-					closeBtn := ui.ButtonBase(c.Key("cat-open-close-"+entry.AppID)).
-						Size(20, 20).
-						Radius(4).
-						Center().
-						Label("关闭 " + entry.Title).
-						Tooltip("关闭 " + entry.Title + "（含未保存草稿时先确认）").
-						Cursor(ui.CursorPointer).
-						Shrink(0)
-					xFg := colors.Text3
-					if closeBtn.Hovered() {
-						closeBtn.Background(colors.Surface)
-						xFg = colors.Danger
-					}
-					closeBtn.Children(func() {
-						ui.Icon(c, iconX).FontSize(11).TextColor(xFg)
-					})
-					if closeBtn.Clicked() {
-						appID := entry.AppID
-						controls := s.windowControls
-						deferAction(func() {
-							if closed, _ := s.sidebar.RequestCloseApp(appID); closed && controls != nil && controls.Resize != nil {
-								if w, h, ok := s.sidebar.PlanWindowRestore(); ok {
-									controls.Resize(w, h)
-								}
+					xFg = colors.Text3
+				}
+				if closeBtn.Hovered() || closeBtn.Focused() {
+					closeBtn.Background(colors.Surface)
+					xFg = colors.Danger
+				}
+				closeBtn.Children(func() {
+					ui.Icon(c, iconX).FontSize(11).TextColor(xFg)
+				})
+				if closeBtn.Clicked() {
+					appID := entry.AppID
+					controls := s.windowControls
+					deferAction(func() {
+						if closed, _ := s.sidebar.RequestCloseApp(appID); closed && controls != nil && controls.Resize != nil {
+							if w, h, ok := s.sidebar.PlanWindowRestore(); ok {
+								controls.Resize(w, h)
 							}
-						})
-					}
+						}
+					})
 				}
 			})
 		}

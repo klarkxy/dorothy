@@ -546,7 +546,7 @@ func (s *State) renderToolActivityRow(c *ui.Context, rowKey string, step model.T
 		// 16px kind shape glyph
 		if isRunning {
 			ui.Box(c).Size(16, 16).Center().Shrink(0).Children(func() {
-				uiPulseDot(c, colors.Accent, 6, true)
+				uiPulseDot(c.Key("tool-pulse-"+rowKey), colors.Accent, 6, true)
 			})
 		} else {
 			ui.Box(c).Size(16, 16).Shrink(0).Draw(func(p *ui.Painter, r ui.Rect) {

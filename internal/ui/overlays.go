@@ -639,7 +639,7 @@ func (s *State) renderAgentPickerColumns(
 						MaxLines(1).
 						Ellipsis("…")
 					if selectedAgent.Probing {
-						uiPulseDot(c, colors.Accent, 5, true)
+						uiPulseDot(c.Key("probe-pulse-"+selectedAgent.ID), colors.Accent, 5, true)
 					} else {
 						if uiIconButton(c, "probe-agent-"+selectedAgent.ID, "重新获取模型", iconRefresh, iconBtnSmall, colors, false).Clicked() {
 							if s.probedOnOpen != nil {

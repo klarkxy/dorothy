@@ -538,18 +538,65 @@ func uiVSep(c *ui.Context, colors palette) {
 	ui.Box(c).Width(1).Height(16).Margin(0, 4).Background(colors.LineStrong).Shrink(0)
 }
 
+const (
+	pulseDotPeriod   = 1600 * time.Millisecond
+	pulseDotCycles   = 3
+	pulseDotMaxTotal = pulseDotPeriod * pulseDotCycles // 4.8s (< 5s WCAG 2.2 SC 2.2.2)
+)
+
+type pulseDotState struct {
+	startedAt time.Time
+	pulsing   bool
+}
+
+func pulseDotFrame(elapsed time.Duration, pulse, reduceMotion bool) (drawRing bool, phase float32, nextTick time.Duration) {
+	if !pulse || reduceMotion {
+		return false, 0, 0
+	}
+	if elapsed < 0 {
+		elapsed = 0
+	}
+	if elapsed >= pulseDotMaxTotal {
+		return false, 0, 0
+	}
+	ms := float64(elapsed % pulseDotPeriod)
+	phase = float32(ms / float64(pulseDotPeriod))
+	nextTick = 120 * time.Millisecond
+	if remaining := pulseDotMaxTotal - elapsed; remaining < nextTick {
+		nextTick = remaining
+	}
+	return true, phase, nextTick
+}
+
 func uiPulseDot(c *ui.Context, color ui.Color, size float32, pulse bool) ui.Element {
 	box := size + 4
-	return ui.Box(c).Size(box, box).Shrink(0).Draw(func(p *ui.Painter, r ui.Rect) {
+	el := ui.Box(c).Size(box, box).Shrink(0)
+	reduceMotion := c.Preferences().ReduceMotion || c.Instant()
+	state := ui.Local(el, "pulse-dot-state", func() pulseDotState {
+		return pulseDotState{}
+	})
+	if !pulse || reduceMotion {
+		state.pulsing = false
+		state.startedAt = time.Time{}
+	} else if !state.pulsing {
+		state.pulsing = true
+		state.startedAt = c.Now()
+	}
+	return el.Draw(func(p *ui.Painter, r ui.Rect) {
 		cx, cy := r.X+r.W/2, r.Y+r.H/2
-		if pulse {
-			const period = 1600
-			ms := float64(p.Now().UnixMilli() % period)
-			t := float32(ms / period)
-			p.After(120 * time.Millisecond)
-			ringR := size/2 + t*2.5
-			ringRect := ui.Rect{X: cx - ringR, Y: cy - ringR, W: ringR * 2, H: ringR * 2}
-			p.Stroke(ringRect, color.Alpha((1-t)*0.7), ringR, 1.2)
+		if pulse && !reduceMotion && state.pulsing {
+			now := p.Now()
+			if state.startedAt.IsZero() {
+				state.startedAt = now
+			}
+			if drawRing, t, nextTick := pulseDotFrame(now.Sub(state.startedAt), pulse, reduceMotion); drawRing {
+				if nextTick > 0 {
+					p.After(nextTick)
+				}
+				ringR := size/2 + t*2.5
+				ringRect := ui.Rect{X: cx - ringR, Y: cy - ringR, W: ringR * 2, H: ringR * 2}
+				p.Stroke(ringRect, color.Alpha((1-t)*0.7), ringR, 1.2)
+			}
 		}
 		dotRect := ui.Rect{X: cx - size/2, Y: cy - size/2, W: size, H: size}
 		p.Fill(dotRect, color, size/2)
