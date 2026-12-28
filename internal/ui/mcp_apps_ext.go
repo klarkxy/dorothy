@@ -46,7 +46,6 @@ const (
 	mcpExtErrInvalidRequest  = -32600
 	mcpExtErrMethodNotFound  = -32601
 	mcpExtErrInvalidParams   = -32602
-	mcpExtErrInternal        = -32603
 	mcpExtErrChannelRevoked  = -32000
 	mcpExtErrForbidden       = -32001
 	mcpExtErrPayloadTooLarge = -32002

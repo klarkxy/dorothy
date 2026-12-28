@@ -451,11 +451,6 @@ func isPeriodicDreamEligible(cfg model.DreamConfig, dreamState model.DreamState,
 	return true, ""
 }
 
-func (e *Engine) resolveReminderSchedule(fireAt *time.Time, when, cronExpr string) (time.Time, error) {
-	t, _, _, err := e.resolveReminderScheduleWithOptions(fireAt, when, cronExpr, "", "")
-	return t, err
-}
-
 func (e *Engine) resolveReminderScheduleWithOptions(
 	fireAt *time.Time,
 	when string,
