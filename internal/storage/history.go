@@ -58,11 +58,14 @@ func (m historyMeta) isEmpty() bool {
 // HistoryLog manages daily append-only Markdown conversation files under historyDir
 // as well as D162 per-segment Markdown archives under historyDir/segments/.
 type HistoryLog struct {
-	dir       string
-	mu        sync.RWMutex
-	seqByDate map[string]int
-	nowFunc   func() time.Time
-	segDocs   *SegmentDocStore
+	dir          string
+	mu           sync.RWMutex
+	seqByDate    map[string]int
+	latestLoaded bool
+	latestDate   string
+	latestSeq    int
+	nowFunc      func() time.Time
+	segDocs      *SegmentDocStore
 }
 
 type dayFile struct {
@@ -107,6 +110,9 @@ func NewHistoryLogWithNow(historyDir string, nowFn func() time.Time) (*HistoryLo
 		return nil, err
 	}
 	h.seqByDate[today] = maxSeq
+	if err := h.loadLatestWatermarkLocked(); err != nil {
+		return nil, err
+	}
 	return h, nil
 }
 
@@ -231,6 +237,9 @@ func (h *HistoryLog) AppendMessage(msg model.HistoryMessage) (model.HistoryMessa
 	}
 
 	h.seqByDate[dateStr] = nextSeq
+	if h.latestLoaded {
+		h.advanceLatestLocked(dateStr, nextSeq)
+	}
 
 	return model.HistoryMessage{
 		ID:             msgID,
@@ -364,6 +373,39 @@ func (h *HistoryLog) Recent(limit int) ([]model.HistoryMessage, error) {
 	return out, nil
 }
 
+// HasMessagesSince reports whether at least one message exists strictly after
+// afterMsgID. If afterMsgID is empty, it reports whether any message exists.
+func (h *HistoryLog) HasMessagesSince(afterMsgID string) (bool, error) {
+	var afterDate string
+	var afterSeq int
+	if afterMsgID != "" {
+		var ok bool
+		afterDate, afterSeq, ok = parseMsgID(afterMsgID)
+		if !ok {
+			return false, fmt.Errorf("storage: invalid afterMsgID %q", afterMsgID)
+		}
+	}
+
+	h.mu.RLock()
+	if h.latestLoaded {
+		has := h.hasMessagesAfterLocked(afterDate, afterSeq)
+		h.mu.RUnlock()
+		return has, nil
+	}
+	h.mu.RUnlock()
+
+	h.mu.Lock()
+	if !h.latestLoaded {
+		if err := h.loadLatestWatermarkLocked(); err != nil {
+			h.mu.Unlock()
+			return false, err
+		}
+	}
+	has := h.hasMessagesAfterLocked(afterDate, afterSeq)
+	h.mu.Unlock()
+	return has, nil
+}
+
 // Since returns messages strictly after afterMsgID in chronological order
 // (oldest to newest). If afterMsgID is empty, messages are returned from the
 // beginning. A positive limit caps the number of returned messages.
@@ -379,7 +421,18 @@ func (h *HistoryLog) Since(afterMsgID string, limit int) ([]model.HistoryMessage
 	}
 
 	h.mu.RLock()
+	if !h.latestLoaded {
+		h.mu.RUnlock()
+		if err := h.ensureLatestWatermark(); err != nil {
+			return nil, err
+		}
+		h.mu.RLock()
+	}
 	defer h.mu.RUnlock()
+
+	if h.latestLoaded && !h.hasMessagesAfterLocked(afterDate, afterSeq) {
+		return []model.HistoryMessage{}, nil
+	}
 
 	files, err := h.listDayFiles(true) // oldest first
 	if err != nil {
@@ -462,6 +515,84 @@ func (h *HistoryLog) Search(query string, limit int) ([]model.HistorySearchHit, 
 		return []model.HistorySearchHit{}, nil
 	}
 	return hits, nil
+}
+
+func (h *HistoryLog) ensureLatestWatermark() error {
+	h.mu.RLock()
+	loaded := h.latestLoaded
+	h.mu.RUnlock()
+	if loaded {
+		return nil
+	}
+
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.latestLoaded {
+		return nil
+	}
+	return h.loadLatestWatermarkLocked()
+}
+
+func (h *HistoryLog) loadLatestWatermarkLocked() error {
+	files, err := h.listDayFiles(false) // newest first
+	if err != nil {
+		return err
+	}
+	h.latestDate = ""
+	h.latestSeq = 0
+	for _, df := range files {
+		maxSeq, ok := h.seqByDate[df.date]
+		if !ok {
+			maxSeq, err = h.scanMaxSeqForDate(df.date)
+			if err != nil {
+				return err
+			}
+			h.seqByDate[df.date] = maxSeq
+		}
+		if maxSeq > 0 {
+			h.latestDate = df.date
+			h.latestSeq = maxSeq
+			break
+		}
+	}
+	h.latestLoaded = true
+	return nil
+}
+
+func (h *HistoryLog) advanceLatestLocked(dateStr string, seq int) {
+	if dateStr == "" || seq <= 0 {
+		return
+	}
+	if h.latestDate == "" || compareMsgPos(dateStr, seq, h.latestDate, h.latestSeq) > 0 {
+		h.latestDate = dateStr
+		h.latestSeq = seq
+	}
+}
+
+func (h *HistoryLog) hasMessagesAfterLocked(afterDate string, afterSeq int) bool {
+	if h.latestDate == "" || h.latestSeq <= 0 {
+		return false
+	}
+	if afterDate == "" {
+		return true
+	}
+	return compareMsgPos(h.latestDate, h.latestSeq, afterDate, afterSeq) > 0
+}
+
+func compareMsgPos(dateA string, seqA int, dateB string, seqB int) int {
+	if dateA < dateB {
+		return -1
+	}
+	if dateA > dateB {
+		return 1
+	}
+	if seqA < seqB {
+		return -1
+	}
+	if seqA > seqB {
+		return 1
+	}
+	return 0
 }
 
 func (h *HistoryLog) scanMaxSeqForDate(dateStr string) (int, error) {
