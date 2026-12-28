@@ -418,12 +418,14 @@ button:disabled, button[aria-disabled="true"] { opacity: 0.55; cursor: not-allow
 .diff-context {
   padding: 2px 10px;
   color: var(--doro-text-muted);
-}`,
+}
+%s`,
 		SwitchPillWidth,
 		SwitchPillHeight,
 		SwitchKnobInset,
 		SwitchKnobSize,
 		SwitchKnobSize,
+		webviewSROnlyCSS(),
 	)
 }
 
@@ -1023,11 +1025,11 @@ func RenderOfflineRecoveryHTML(status MinimalRecoveryStatus, dark bool) string {
 <style>%s</style>
 </head>
 <body data-system-app="offline-recovery" data-offline="true" data-theme="%s" data-trust-domain="system">
-<div id="doro-app-root">%s</div>
+%s
 </body>
 </html>`,
 		buildSystemAppStyles(dark, model.DefaultFontSize, ""),
 		themeName,
-		b.String(),
+		renderSystemAppMainRoot(b.String()),
 	)
 }

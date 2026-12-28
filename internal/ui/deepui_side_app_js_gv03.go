@@ -78,6 +78,31 @@ const deepViewSideAppScriptTemplate = `(function() {
     return n;
   }
 
+  function sanitizeDomId(raw) {
+    var cleaned = String(raw || "").replace(/[^A-Za-z0-9_-]+/g, "-").replace(/^-+|-+$/g, "");
+    return cleaned || "ctrl";
+  }
+
+  function bindControlLabel(labelEl, controlEl, idBase) {
+    if (!labelEl || !controlEl) return;
+    var ctrlId = "dv-ctrl-" + sanitizeDomId(idBase);
+    var labelId = ctrlId + "-label";
+    controlEl.setAttribute("id", ctrlId);
+    labelEl.setAttribute("id", labelId);
+    if (labelEl.tagName === "LABEL") {
+      labelEl.setAttribute("for", ctrlId);
+    }
+    controlEl.setAttribute("aria-labelledby", labelId);
+  }
+
+  function setAccessibleLabel(controlEl, labelText) {
+    if (!controlEl) return;
+    var text = String(labelText || "").trim();
+    if (text) {
+      controlEl.setAttribute("aria-label", text);
+    }
+  }
+
   function findByAttr(container, attr, val) {
     if (!container || !container.querySelectorAll) return null;
     var list = container.querySelectorAll("[" + attr + "]");
@@ -464,7 +489,8 @@ const deepViewSideAppScriptTemplate = `(function() {
         var numValObj = (p.values && p.values[node.node_id]) || node.value;
         var curVal = (numValObj && numValObj.num !== undefined && numValObj.num !== null) ? numValObj.num : 0;
         var head = el("div", "dv-control-head");
-        head.appendChild(el("span", "", node.label || node.node_id));
+        var headLabel = el("label", "", node.label || node.node_id);
+        head.appendChild(headLabel);
         var strongVal = el("strong", "", String(curVal) + (node.unit ? " " + node.unit : ""));
         strongVal.setAttribute("data-dv-key", "ctrl-val:" + node.node_id);
         head.appendChild(strongVal);
@@ -472,6 +498,7 @@ const deepViewSideAppScriptTemplate = `(function() {
         var inp = document.createElement("input");
         inp.type = node.type === "slider" ? "range" : "number";
         inp.setAttribute("data-dv-key", numKey);
+        bindControlLabel(headLabel, inp, node.node_id || relPath);
         inp.value = liveDrafts[numKey] !== undefined ? liveDrafts[numKey] : String(curVal);
         if (node.control && node.control.constraint) {
           if (node.control.constraint.min !== undefined) inp.min = String(node.control.constraint.min);
@@ -547,10 +574,14 @@ const deepViewSideAppScriptTemplate = `(function() {
         var iWrap = el("div", "dv-card dv-control");
         var iKey = "ctrl:" + node.node_id;
         var iValObj = (p.values && p.values[node.node_id]) || node.value;
-        iWrap.appendChild(el("div", "dv-control-head", node.label || node.node_id));
+        var iHead = el("div", "dv-control-head");
+        var iLabel = el("label", "", node.label || node.node_id);
+        iHead.appendChild(iLabel);
+        iWrap.appendChild(iHead);
         var txt = el("input", "dv-input");
         txt.type = "text";
         txt.setAttribute("data-dv-key", iKey);
+        bindControlLabel(iLabel, txt, node.node_id || relPath);
         txt.value = liveDrafts[iKey] !== undefined ? liveDrafts[iKey] : ((iValObj && iValObj.str) ? iValObj.str : "");
         txt.addEventListener("input", function() { liveDrafts[iKey] = txt.value; });
         txt.addEventListener("change", function() {
@@ -566,8 +597,10 @@ const deepViewSideAppScriptTemplate = `(function() {
         var tCard = el("div", "dv-card");
         var tools = el("div", "dv-table-tools");
         var filterKey = "table-filter:" + td.table_key;
+        var tableLabel = node.label || td.table_key || "表格";
         var colSel = el("select", "dv-select");
         colSel.setAttribute("data-dv-key", "table-col:" + td.table_key);
+        setAccessibleLabel(colSel, tableLabel + " 筛选列");
         colSel.appendChild(new Option("全部列", ""));
         (td.columns || []).forEach(function(col) {
           var opt = new Option(col.label || col.key, col.key);
@@ -578,6 +611,7 @@ const deepViewSideAppScriptTemplate = `(function() {
         filterIn.type = "text";
         filterIn.setAttribute("data-dv-key", filterKey);
         filterIn.placeholder = "离线筛选…";
+        setAccessibleLabel(filterIn, tableLabel + " 离线筛选");
         filterIn.value = liveDrafts[filterKey] !== undefined ? liveDrafts[filterKey] : (td.filter_value || "");
         filterIn.addEventListener("input", function() { liveDrafts[filterKey] = filterIn.value; });
         var applyFilter = function() {

@@ -557,14 +557,12 @@ func (m *SidebarManager) RefreshOpenSystemViews(appIDs []string, proj ViewSnapsh
 }
 
 func extractSystemAppRootHTML(htmlDoc string) (string, bool) {
-	const openTag = `<div id="doro-app-root">`
-	const closeMarker = `</div>` + "\n" + `<script>`
-	start := strings.Index(htmlDoc, openTag)
+	start := strings.Index(htmlDoc, systemAppRootOpenTag)
 	if start < 0 {
 		return "", false
 	}
-	bodyStart := start + len(openTag)
-	end := strings.Index(htmlDoc[bodyStart:], closeMarker)
+	bodyStart := start + len(systemAppRootOpenTag)
+	end := strings.Index(htmlDoc[bodyStart:], systemAppRootCloseMarker)
 	if end < 0 {
 		return "", false
 	}

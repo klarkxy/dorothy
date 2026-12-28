@@ -161,10 +161,11 @@ func RenderDeepViewSideAppHTML(proj DeepViewComputedProjection, boot DeepViewSid
     background: var(--dv-surface2); font-size: 12px;
   }
   .dv-status-note { margin-top: 10px; font-size: 11.5px; color: var(--dv-muted); }
+%s
 </style>
 </head>
 <body>
-<div id="doro-deepview-root" data-generated-view-id="%s" data-snapshot-id="%s" data-presentation-rev="%d">%s</div>
+%s
 <script>
 %s
 </script>
@@ -173,10 +174,12 @@ func RenderDeepViewSideAppHTML(proj DeepViewComputedProjection, boot DeepViewSid
 		html.EscapeString(proj.Theme),
 		html.EscapeString(pageTitle),
 		bg, surface, surface2, fg, muted, line, accent, accentSoft, warnBg, warnFg, fontSize,
-		html.EscapeString(proj.GeneratedViewID),
-		html.EscapeString(proj.SnapshotID),
-		proj.PresentationRev,
-		ssrBody,
+		webviewSROnlyCSS(),
+		renderWebViewMainLandmark(deepViewRootID, [][2]string{
+			{"data-generated-view-id", proj.GeneratedViewID},
+			{"data-snapshot-id", proj.SnapshotID},
+			{"data-presentation-rev", fmt.Sprintf("%d", proj.PresentationRev)},
+		}, ssrBody),
 		scriptBody,
 	)
 }

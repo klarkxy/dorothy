@@ -60,8 +60,8 @@ func TestP90StageD_DualThemeTokensAndOfflineCSP(t *testing.T) {
 					`data-trust-domain="system"`,
 					tc.themeAttr,
 					`系统 App · 本地可信`,
-					`<div id="doro-app-root">`,
-					"</div>\n<script>",
+					`<main id="doro-app-root">`,
+					"</main>\n<script>",
 					`window.__dorothySystemApplyUpdate`,
 				} {
 					if !strings.Contains(doc, want) {

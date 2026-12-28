@@ -274,7 +274,9 @@ func RenderKanbanDeliverablesDocument(
 		}
 
 		// Follow-up requirement input anchored strictly to this diff session.
-		fmt.Fprintf(&body, `<div class="followup-box"><input id="input-followup" type="text" class="kb-input" tabindex="0" data-followup-input="%s" placeholder="针对此差异（%s@v%d）补充要求…"><button id="btn-submit-followup" type="button" class="act" tabindex="0" data-dlv-action="append_followup" data-diff-session-id="%s">绑定差异补充要求</button></div>`,
+		followupLabel := fmt.Sprintf("针对差异 %s@v%d 补充要求", activeDiff.FilePath, activeDiff.ArtifactVersion)
+		fmt.Fprintf(&body, `<div class="followup-box">%s<input id="input-followup" type="text" class="kb-input" tabindex="0" data-followup-input="%s" placeholder="针对此差异（%s@v%d）补充要求…"><button id="btn-submit-followup" type="button" class="act" tabindex="0" data-dlv-action="append_followup" data-diff-session-id="%s">绑定差异补充要求</button></div>`,
+			renderSROnlyLabel("input-followup", followupLabel),
 			html.EscapeString(activeDiff.DiffSessionID),
 			html.EscapeString(activeDiff.FilePath),
 			activeDiff.ArtifactVersion,
@@ -377,10 +379,11 @@ func RenderKanbanDeliverablesDocument(
     .nav-hint { display: none; }
     .followup-box { flex-direction: column; }
   }
+%s
 </style>
 </head>
 <body data-offline="true" data-view-id="%s" data-nav-epoch="%d" data-origin="%s">
-<div id="doro-app-root">%s</div>
+%s
 <script>
 (function(){
   window.__dorothySystemApplyUpdate = function(nextBodyHTML, nextBoot) {
@@ -495,10 +498,11 @@ func RenderKanbanDeliverablesDocument(
 		border,
 		border,
 		accent,
+		webviewSROnlyCSS(),
 		html.EscapeString(viewID),
 		navEpoch,
 		html.EscapeString(origin),
-		body.String(),
+		renderSystemAppMainRoot(body.String()),
 	)
 }
 

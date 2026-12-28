@@ -1298,11 +1298,12 @@ func RenderSideAppHTML(desc SideAppDescriptor, proj ViewSnapshotProjection, dark
   .muted { color: %s; font-size: 12.5px; margin: 0 0 12px 0; }
   .card { background: %s; border: 1px solid rgba(128,128,128,0.2); border-radius: 10px; padding: 12px; margin-bottom: 10px; }
   .badge { display: inline-block; padding: 1px 8px; border-radius: 99px; background: %s; color: #fff; font-size: 11px; margin-left: 6px; }
+%s
 </style>
 </head>
 <body>%s</body>
 </html>`,
-		html.EscapeString(pageTitle), bg, fg, muted, card, accent, body.String(),
+		html.EscapeString(pageTitle), bg, fg, muted, card, accent, webviewSROnlyCSS(), renderWebViewMainRoot(body.String()),
 	)
 }
 

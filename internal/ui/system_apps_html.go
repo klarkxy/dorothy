@@ -84,7 +84,7 @@ func RenderSystemAppHTML(appID string, proj SystemAppProjection, dark bool) stri
 </head>
 <body data-system-app="%s" data-offline="true" data-theme="%s" data-trust-domain="system">
 <div id="doro-feedback" class="status-banner" role="status" aria-live="polite"></div>
-<div id="doro-app-root">%s</div>
+%s
 <script>
 (function() {
   var boot = %s;
@@ -420,7 +420,7 @@ func RenderSystemAppHTML(appID string, proj SystemAppProjection, dark bool) stri
 		buildSystemAppBaseStyles(),
 		html.EscapeString(appID),
 		themeAttr,
-		rootContent,
+		renderSystemAppMainRoot(rootContent),
 		bootJSON,
 	)
 }
@@ -643,9 +643,12 @@ func renderSystemSettingsBody(b *strings.Builder, proj SystemAppProjection) {
 				html.EscapeString(sec.Key), html.EscapeString(status))
 		}
 	}
-	b.WriteString(`<form data-doro-form="protected_secret" data-doro-kind="protected_secret" style="margin-top:8px">
-  <div class="row"><input type="text" name="secret_key" placeholder="环境变量名（如 OPENAI_API_KEY）"><input type="password" name="secret_value" autocomplete="off" placeholder="受保护凭据值"><button type="submit">写入凭据</button></div>
-</form></div>`)
+	fmt.Fprintf(b, `<form data-doro-form="protected_secret" data-doro-kind="protected_secret" style="margin-top:8px">
+  <div class="row">%s<input id="doro-secret-key" type="text" name="secret_key" placeholder="环境变量名（如 OPENAI_API_KEY）">%s<input id="doro-secret-value" type="password" name="secret_value" autocomplete="off" placeholder="受保护凭据值"><button type="submit">写入凭据</button></div>
+</form></div>`,
+		renderSROnlyLabel("doro-secret-key", "环境变量名"),
+		renderSROnlyLabel("doro-secret-value", "受保护凭据值"),
+	)
 
 	b.WriteString(`<h2>配置历史与回退</h2><div id="panel-settings-history" role="tabpanel" aria-labelledby="tab-settings-history" class="card" data-section="history">`)
 	if len(proj.ConfigHistory) == 0 {
@@ -748,7 +751,7 @@ func renderSystemMemoryBody(b *strings.Builder, proj SystemAppProjection) {
 	if len(activeCognitions) == 0 {
 		b.WriteString(`<div class="card"><div class="muted">暂无长期认知。</div></div>`)
 	} else {
-		for _, cg := range activeCognitions {
+		for i, cg := range activeCognitions {
 			pinTag := ""
 			if cg.Pinned {
 				pinTag = ` <span class="badge-primary">已置顶</span>`
@@ -761,11 +764,14 @@ func renderSystemMemoryBody(b *strings.Builder, proj SystemAppProjection) {
 				fmt.Fprintf(b, `<div class="subtle">最近修订：v%d · 来源 %s · %s</div>`,
 					last.Version, html.EscapeString(last.Source), html.EscapeString(last.Reason))
 			}
+			cogInputID := fmt.Sprintf("doro-cog-text-%s-%d", sanitizeDOMID(cg.ID), i)
 			fmt.Fprintf(b, `<form data-doro-form="cognition.update" data-doro-target="%s" style="margin-top:8px">
     <input type="hidden" name="_expected_version" value="%d">
-    <div class="row"><input type="text" name="text" value="%s" data-doro-draft="true" style="flex:1"><button type="submit">保存修订</button><button type="button" data-doro-action="cognition.remove" data-doro-target="%s">删除</button></div>
+    <div class="row">%s<input id="%s" type="text" name="text" value="%s" data-doro-draft="true" style="flex:1"><button type="submit">保存修订</button><button type="button" data-doro-action="cognition.remove" data-doro-target="%s">删除</button></div>
   </form></article>`,
-				html.EscapeString(cg.ID), cg.Version, html.EscapeString(cg.Text), html.EscapeString(cg.ID))
+				html.EscapeString(cg.ID), cg.Version,
+				renderSROnlyLabel(cogInputID, fmt.Sprintf("修订认知 %s", cg.ID)),
+				html.EscapeString(cogInputID), html.EscapeString(cg.Text), html.EscapeString(cg.ID))
 		}
 	}
 	b.WriteString(`</div>`)
@@ -804,10 +810,13 @@ func renderSystemScheduleBody(b *strings.Builder, proj SystemAppProjection) {
   <button id="tab-schedule-candidates" type="button" role="tab" class="seg-tab" aria-selected="false" tabindex="-1" aria-controls="panel-schedule-candidates" data-doro-tab-target="dream-candidates">做梦候选 · 待审批 (%d)</button>
 </div>`, len(proj.ReflexRules), len(proj.Reminders), len(proj.Candidates))
 
-	b.WriteString(`<form class="card" data-doro-form="reminder.add" data-section="reminder-add">
-  <div class="row"><input type="text" name="text" placeholder="新提醒内容" data-doro-draft="true" style="flex:1"><input type="text" name="when" value="+30m" style="width:110px"><button type="submit" class="primary">添加提醒</button></div>
+	fmt.Fprintf(b, `<form class="card" data-doro-form="reminder.add" data-section="reminder-add">
+  <div class="row">%s<input id="doro-reminder-text" type="text" name="text" placeholder="新提醒内容" data-doro-draft="true" style="flex:1">%s<input id="doro-reminder-when" type="text" name="when" value="+30m" style="width:110px"><button type="submit" class="primary">添加提醒</button></div>
   <label>此前收到这句回复就不提醒<input type="text" name="unless_reply" data-doro-draft="true" placeholder="可选，整句匹配"></label>
-</form>`)
+</form>`,
+		renderSROnlyLabel("doro-reminder-text", "新提醒内容"),
+		renderSROnlyLabel("doro-reminder-when", "提醒时间"),
+	)
 
 	fmt.Fprintf(b, `<div id="panel-schedule-reminders" role="tabpanel" aria-labelledby="tab-schedule-reminders" data-section="reminders"><h2>提醒（%d）</h2>`, len(proj.Reminders))
 	if len(proj.Reminders) == 0 {

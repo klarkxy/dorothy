@@ -133,12 +133,13 @@ func RenderKanbanDocument(cards []KanbanCard, selectedTaskID string, filterDraft
   .kb-detail { margin: 0 0 10px 0; padding: 8px 10px; border-radius: 8px; font: 11.5px/1.45 ui-monospace, SFMono-Regular, Consolas, monospace; border: 1px solid %s; background: %s; color: %s; white-space: pre-wrap; word-break: break-word; max-height: 220px; overflow: auto; }
   button.act { font: inherit; font-size: 11.5px; padding: 4px 10px; border-radius: 8px; border: 1px solid %s; background: %s; color: inherit; cursor: pointer; }
   button.act:hover { border-color: %s; background: %s; color: %s; }
+%s
 </style>
 </head>
 <body data-offline="true" data-theme="%s" data-trust-domain="system" data-view-id="%s" data-nav-epoch="%d" data-origin="%s">
 <div id="kb-feedback" class="kb-feedback" role="status" aria-live="polite"></div>
 <pre id="kb-detail" class="kb-detail" hidden></pre>
-<div id="doro-app-root">%s</div>
+%s
 <script>
 (function(){
   var textRequired = { steer_soft: true, steer_interrupt: true, master_message: true, report: true };
@@ -182,6 +183,11 @@ func RenderKanbanDocument(cards []KanbanCard, selectedTaskID string, filterDraft
     if (!feedbackEl) return;
     feedbackEl.textContent = text || '';
     feedbackEl.className = text ? (isErr ? 'kb-feedback visible err' : 'kb-feedback visible') : 'kb-feedback';
+  }
+  function clearInputError(inp) {
+    if (!inp) return;
+    inp.removeAttribute('aria-invalid');
+    inp.removeAttribute('aria-describedby');
   }
   function formatDetail(action, data) {
     if (!data || typeof data !== 'object') return '';
@@ -271,6 +277,13 @@ func RenderKanbanDocument(cards []KanbanCard, selectedTaskID string, filterDraft
     }
     return Promise.reject(new Error('kanban host bridge unavailable'));
   };
+  document.addEventListener('input', function(ev) {
+    var target = ev.target;
+    if (!target || !target.hasAttribute || !target.hasAttribute('data-kanban-input')) return;
+    if (target.getAttribute('aria-invalid') === 'true' || target.getAttribute('aria-describedby') === 'kb-feedback') {
+      clearInputError(target);
+    }
+  });
   document.addEventListener('click', function(ev) {
     var btn = ev.target && ev.target.closest ? ev.target.closest('button[data-kanban-action]') : null;
     if (!btn) return;
@@ -284,10 +297,14 @@ func RenderKanbanDocument(cards []KanbanCard, selectedTaskID string, filterDraft
     if (textRequired[action] && !text) {
       if (input) {
         input.setAttribute('aria-invalid', 'true');
+        input.setAttribute('aria-describedby', 'kb-feedback');
         input.focus();
       }
       showFeedback('请先在卡片输入框中填写内容。', true);
       return;
+    }
+    if (input) {
+      clearInputError(input);
     }
     var ds = document.body ? document.body.dataset : {};
     var payload = {
@@ -321,7 +338,7 @@ func RenderKanbanDocument(cards []KanbanCard, selectedTaskID string, filterDraft
         var liveInput = findCardInput(root, taskId) || input;
         if (liveInput && (liveInput.value || '').trim() === text) {
           liveInput.value = '';
-          liveInput.removeAttribute('aria-invalid');
+          clearInputError(liveInput);
         }
       }
       var data = parsed && typeof parsed === 'object' && ('data' in parsed) ? parsed.data : parsed;
@@ -372,11 +389,12 @@ func RenderKanbanDocument(cards []KanbanCard, selectedTaskID string, filterDraft
 		border, cardBg, fg,
 		borderStrong, cardBg,
 		accent, softAccent, onSoftAccent,
+		webviewSROnlyCSS(),
 		themeAttr,
 		html.EscapeString(viewID),
 		navEpoch,
 		html.EscapeString(origin),
-		body.String(),
+		renderSystemAppMainRoot(body.String()),
 	)
 }
 
@@ -492,7 +510,16 @@ func renderKanbanSection(b *strings.Builder, heading, sectionKey string, cards [
 
 		allActions := append(append([]string{"select", "open_deliverables"}, c.AvailableActions...), c.SegmentActions...)
 		if cardNeedsTextInput(allActions) {
-			fmt.Fprintf(b, `<input type="text" class="kb-input" data-kanban-input="%s" placeholder="输入引导内容、直接留言或进展说明…">`, html.EscapeString(c.TaskID))
+			inputID := "kb-input-" + sanitizeDOMID(c.TaskID)
+			labelText := fmt.Sprintf("任务 %s 引导内容、直接留言或进展说明", c.TaskID)
+			if title := strings.TrimSpace(c.Title); title != "" {
+				labelText = fmt.Sprintf("任务 %s（%s）引导内容、直接留言或进展说明", c.TaskID, title)
+			}
+			fmt.Fprintf(b, `%s<input id="%s" type="text" class="kb-input" data-kanban-input="%s" placeholder="输入引导内容、直接留言或进展说明…">`,
+				renderSROnlyLabel(inputID, labelText),
+				html.EscapeString(inputID),
+				html.EscapeString(c.TaskID),
+			)
 		}
 		if len(allActions) > 0 {
 			b.WriteString(`<div class="actions">`)

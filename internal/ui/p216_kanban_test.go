@@ -2660,7 +2660,7 @@ func TestP216_MargoIntegrationRegressions(t *testing.T) {
 	if !strings.Contains(drawerHTML, fmt.Sprintf(`data-view-id="%s"`, drawerSnap.ViewID)) ||
 		!strings.Contains(drawerHTML, fmt.Sprintf(`data-nav-epoch="%d"`, drawerSnap.NavEpoch)) ||
 		!strings.Contains(drawerHTML, `background: #161317`) ||
-		!strings.Contains(drawerHTML, `<div id="doro-app-root">`) ||
+		!strings.Contains(drawerHTML, `<main id="doro-app-root">`) ||
 		!strings.Contains(drawerHTML, `window.__dorothySystemApplyUpdate`) {
 		t.Fatalf("drawer open HTML missing live view_id/nav_epoch, dark theme, or in-place update root")
 	}
