@@ -458,23 +458,23 @@ func TestP220_V233_V245_V202_FreshBootModelFreeMultiClientAndCoreRestart(t *test
 			DataDir:    dataDir,
 			Standalone: true,
 			OwnerToken: ownerToken,
+			Now:        clk.Now,
+			NewACPClient: func() acpclient.SessionRunner {
+				f := &p204FakeFactory{
+					onStart: func(_ *p204FakeClient, _ acpclient.StartOptions) error {
+						modelStarts.Add(1)
+						return errors.New("standalone must never start ACP")
+					},
+					onPrompt: func(_ context.Context, _ *p204FakeClient, _, _ string, _ func(model.TurnEvent)) (string, error) {
+						modelPrompts.Add(1)
+						return "", errors.New("standalone must never infer")
+					},
+				}
+				return f.New()
+			},
 		})
 		if err != nil {
 			t.Fatalf("StartLocal standalone: %v", err)
-		}
-		eng.nowFn = clk.Now
-		eng.newACPClient = func() acpclient.SessionRunner {
-			f := &p204FakeFactory{
-				onStart: func(_ *p204FakeClient, _ acpclient.StartOptions) error {
-					modelStarts.Add(1)
-					return errors.New("standalone must never start ACP")
-				},
-				onPrompt: func(_ context.Context, _ *p204FakeClient, _, _ string, _ func(model.TurnEvent)) (string, error) {
-					modelPrompts.Add(1)
-					return "", errors.New("standalone must never infer")
-				},
-			}
-			return f.New()
 		}
 		return eng
 	}
