@@ -4,7 +4,6 @@ import (
 	"errors"
 	"fmt"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"regexp"
 	"runtime"
@@ -54,7 +53,8 @@ var droppedHostEnvPrefixes = []string{
 // ACP CLIs plus user-registered custom agents. Every agent starts with an implicit
 // "default" ("CLI 默认") model option so the UI can render and launch immediately.
 func DiscoverAgents(custom []model.CustomAgentConfig) []model.DiscoveredAgent {
-	return discoverAgentsWithFinder(custom, findExecutable)
+	agents, _ := DiscoverAgentsInDir("", custom)
+	return agents
 }
 
 // DiscoverAgentsInDir scans PATH and common CLI install directories for the 23
@@ -62,7 +62,10 @@ func DiscoverAgents(custom []model.CustomAgentConfig) []model.DiscoveredAgent {
 // < agent.json < CustomAgentConfig). Malformed or conflicting manifests are
 // isolated and returned in errs without affecting other agents.
 func DiscoverAgentsInDir(agentsDir string, custom []model.CustomAgentConfig) ([]model.DiscoveredAgent, []RegistryError) {
-	return discoverAgentsInDirWithFinder(agentsDir, custom, findExecutable)
+	dirs := searchDirsFn()
+	return discoverAgentsInDirWithFinder(agentsDir, custom, func(name string) (string, bool) {
+		return findExecutableInDirs(name, dirs)
+	})
 }
 
 func discoverAgentsWithFinder(custom []model.CustomAgentConfig, finder func(string) (string, bool)) []model.DiscoveredAgent {
@@ -311,7 +314,20 @@ func searchDirs() []string {
 	return out
 }
 
+var searchDirsFn = searchDirs
+
 func findExecutable(name string) (string, bool) {
+	name = strings.TrimSpace(name)
+	if name == "" {
+		return "", false
+	}
+	if strings.ContainsAny(name, `/\`) {
+		return findExecutableInDirs(name, nil)
+	}
+	return findExecutableInDirs(name, searchDirsFn())
+}
+
+func findExecutableInDirs(name string, dirs []string) (string, bool) {
 	name = strings.TrimSpace(name)
 	if name == "" {
 		return "", false
@@ -325,18 +341,10 @@ func findExecutable(name string) (string, bool) {
 		return "", false
 	}
 
-	for _, dir := range searchDirs() {
+	for _, dir := range dirs {
 		if exe, ok := lookInDir(dir, name); ok {
 			return exe, true
 		}
-	}
-
-	// Fallback to exec.LookPath for relative PATH entries, never returning .ps1 shims on Windows.
-	if exe, err := exec.LookPath(name); err == nil {
-		if runtime.GOOS == "windows" && strings.EqualFold(filepath.Ext(exe), ".ps1") {
-			return "", false
-		}
-		return exe, true
 	}
 	return "", false
 }

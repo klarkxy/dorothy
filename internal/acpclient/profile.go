@@ -234,7 +234,7 @@ func prepareOpenCodeWithPermission(cwd string, baseEnv map[string]string, cfg mo
 }
 
 // ResolveCommand finds the first runnable executable from profile.Command and
-// profile.Fallbacks using exec.LookPath and common npm global bin directories.
+// profile.Fallbacks using PATH and common CLI install directories.
 // It never invokes --help because ACP adapters block waiting on stdin JSON-RPC.
 func ResolveCommand(profile HarnessProfile) (string, []string, error) {
 	candidates := make([][]string, 0, 1+len(profile.Fallbacks))
@@ -247,13 +247,14 @@ func ResolveCommand(profile HarnessProfile) (string, []string, error) {
 		return "", nil, fmt.Errorf("harness %q has no configured command", profile.Kind)
 	}
 
+	dirs := searchDirsFn()
 	var tried []string
 	for _, argv := range candidates {
 		if len(argv) == 0 || strings.TrimSpace(argv[0]) == "" {
 			continue
 		}
 		tried = append(tried, argv[0])
-		if exe, ok := findExecutable(argv[0]); ok {
+		if exe, ok := findExecutableInDirs(argv[0], dirs); ok {
 			return exe, cloneStrings(argv[1:]), nil
 		}
 	}
@@ -263,21 +264,7 @@ func ResolveCommand(profile HarnessProfile) (string, []string, error) {
 
 func lookInDir(dir, name string) (string, bool) {
 	if runtime.GOOS == "windows" {
-		// Prefer .exe / .cmd / .bat / .com; never select .ps1 shims.
-		exts := []string{".exe", ".cmd", ".bat", ".com"}
-		if filepath.Ext(name) != "" {
-			if strings.EqualFold(filepath.Ext(name), ".ps1") {
-				return "", false
-			}
-			exts = []string{""}
-		}
-		for _, ext := range exts {
-			p := filepath.Join(dir, name+ext)
-			if st, err := os.Stat(p); err == nil && !st.IsDir() {
-				return p, true
-			}
-		}
-		return "", false
+		return lookInDirWindows(dir, name, os.Getenv("PATHEXT"))
 	}
 
 	p := filepath.Join(dir, name)
@@ -285,6 +272,58 @@ func lookInDir(dir, name string) (string, bool) {
 		return p, true
 	}
 	return "", false
+}
+
+func lookInDirWindows(dir, name, pathExt string) (string, bool) {
+	// Prefer .exe / .cmd / .bat / .com, then any custom PATHEXT extensions; never select .ps1 shims.
+	var exts []string
+	if ext := filepath.Ext(name); ext != "" {
+		if strings.EqualFold(ext, ".ps1") {
+			return "", false
+		}
+		exts = []string{""}
+	} else {
+		exts = windowsExecutableExts(pathExt)
+	}
+	for _, ext := range exts {
+		p := filepath.Join(dir, name+ext)
+		if st, err := os.Stat(p); err == nil && !st.IsDir() {
+			return p, true
+		}
+	}
+	return "", false
+}
+
+func windowsExecutableExts(pathExt string) []string {
+	exts := []string{".exe", ".cmd", ".bat", ".com"}
+	if strings.TrimSpace(pathExt) == "" {
+		return exts
+	}
+	seen := map[string]struct{}{
+		".exe": {},
+		".cmd": {},
+		".bat": {},
+		".com": {},
+	}
+	for _, raw := range strings.Split(pathExt, ";") {
+		ext := strings.TrimSpace(raw)
+		if ext == "" {
+			continue
+		}
+		if !strings.HasPrefix(ext, ".") {
+			ext = "." + ext
+		}
+		lower := strings.ToLower(ext)
+		if lower == "." || lower == ".ps1" {
+			continue
+		}
+		if _, ok := seen[lower]; ok {
+			continue
+		}
+		seen[lower] = struct{}{}
+		exts = append(exts, lower)
+	}
+	return exts
 }
 
 func writeJSONAtomic(path string, v any) error {
