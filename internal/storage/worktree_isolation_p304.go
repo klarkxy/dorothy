@@ -1,6 +1,7 @@
 package storage
 
 import (
+	"cmp"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -8,7 +9,6 @@ import (
 	"path/filepath"
 	"runtime"
 	"slices"
-	"sort"
 	"strings"
 	"time"
 
@@ -131,7 +131,7 @@ func NormalizeWritableTargets(targets []string) ([]string, error) {
 	if len(out) == 0 {
 		return []string{"."}, nil
 	}
-	sort.Strings(out)
+	slices.Sort(out)
 	return out, nil
 }
 
@@ -482,8 +482,8 @@ func (s *Store) ListWorkCopyLeases(filterTaskID, filterSegmentID string) ([]mode
 			return nil
 		})
 	})
-	sort.Slice(out, func(i, j int) bool {
-		return comparePrefixedID(out[i].LeaseID, out[j].LeaseID, "wcl-") < 0
+	slices.SortFunc(out, func(a, b model.WorkCopyLease) int {
+		return comparePrefixedID(a.LeaseID, b.LeaseID, "wcl-")
 	})
 	return out, err
 }
@@ -1330,11 +1330,11 @@ func (s *Store) ListWorkCopyArtifacts(taskID, leaseID string) ([]model.WorkCopyA
 			return nil
 		})
 	})
-	sort.Slice(out, func(i, j int) bool {
-		if out[i].ArtifactVersion != out[j].ArtifactVersion {
-			return out[i].ArtifactVersion < out[j].ArtifactVersion
+	slices.SortFunc(out, func(a, b model.WorkCopyArtifactBundle) int {
+		if c := cmp.Compare(a.ArtifactVersion, b.ArtifactVersion); c != 0 {
+			return c
 		}
-		return comparePrefixedID(out[i].ArtifactID, out[j].ArtifactID, "art-") < 0
+		return comparePrefixedID(a.ArtifactID, b.ArtifactID, "art-")
 	})
 	return out, err
 }

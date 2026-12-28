@@ -5,13 +5,14 @@ package storage
 
 import (
 	"bytes"
+	"cmp"
 	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
-	"sort"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -469,8 +470,8 @@ func (s *Store) ListAgreements(includeInactive bool) ([]model.Agreement, error) 
 	if err != nil {
 		return nil, err
 	}
-	sort.Slice(out, func(i, j int) bool {
-		return comparePrefixedID(out[i].ID, out[j].ID, "a") < 0
+	slices.SortFunc(out, func(a, b model.Agreement) int {
+		return comparePrefixedID(a.ID, b.ID, "a")
 	})
 	return out, nil
 }
@@ -713,8 +714,8 @@ func (s *Store) ListCognitions(includeInactive bool) ([]model.Cognition, error) 
 	if err != nil {
 		return nil, err
 	}
-	sort.Slice(out, func(i, j int) bool {
-		return comparePrefixedID(out[i].ID, out[j].ID, "c") < 0
+	slices.SortFunc(out, func(a, b model.Cognition) int {
+		return comparePrefixedID(a.ID, b.ID, "c")
 	})
 	return out, nil
 }
@@ -729,18 +730,20 @@ func (s *Store) TopCognitions(limit int) ([]model.Cognition, error) {
 	if err != nil {
 		return nil, err
 	}
-	sort.Slice(active, func(i, j int) bool {
-		a, b := active[i], active[j]
+	slices.SortFunc(active, func(a, b model.Cognition) int {
 		if a.Pinned != b.Pinned {
-			return a.Pinned
+			if a.Pinned {
+				return -1
+			}
+			return 1
 		}
-		if !a.ConfirmedAt.Equal(b.ConfirmedAt) {
-			return a.ConfirmedAt.After(b.ConfirmedAt)
+		if c := b.ConfirmedAt.Compare(a.ConfirmedAt); c != 0 {
+			return c
 		}
-		if !a.UpdatedAt.Equal(b.UpdatedAt) {
-			return a.UpdatedAt.After(b.UpdatedAt)
+		if c := b.UpdatedAt.Compare(a.UpdatedAt); c != 0 {
+			return c
 		}
-		return comparePrefixedID(a.ID, b.ID, "c") < 0
+		return comparePrefixedID(a.ID, b.ID, "c")
 	})
 	if len(active) > limit {
 		active = active[:limit]
@@ -1006,8 +1009,8 @@ func (s *Store) ListReminders(includeAll bool) ([]model.Reminder, error) {
 	if err != nil {
 		return nil, err
 	}
-	sort.Slice(out, func(i, j int) bool {
-		return comparePrefixedID(out[i].ID, out[j].ID, "r") < 0
+	slices.SortFunc(out, func(a, b model.Reminder) int {
+		return comparePrefixedID(a.ID, b.ID, "r")
 	})
 	return out, nil
 }
@@ -1123,11 +1126,11 @@ func (s *Store) DueReminders(now time.Time) ([]model.Reminder, error) {
 	if err != nil {
 		return nil, err
 	}
-	sort.Slice(out, func(i, j int) bool {
-		if !out[i].FireAt.Equal(out[j].FireAt) {
-			return out[i].FireAt.Before(out[j].FireAt)
+	slices.SortFunc(out, func(a, b model.Reminder) int {
+		if c := a.FireAt.Compare(b.FireAt); c != 0 {
+			return c
 		}
-		return comparePrefixedID(out[i].ID, out[j].ID, "r") < 0
+		return comparePrefixedID(a.ID, b.ID, "r")
 	})
 	return out, nil
 }
@@ -2183,11 +2186,11 @@ func (s *Store) ListWriteIntents() ([]model.WriteIntentRecord, error) {
 			return nil
 		})
 	})
-	sort.Slice(out, func(i, j int) bool {
-		if !out[i].CreatedAt.Equal(out[j].CreatedAt) {
-			return out[i].CreatedAt.Before(out[j].CreatedAt)
+	slices.SortFunc(out, func(a, b model.WriteIntentRecord) int {
+		if c := a.CreatedAt.Compare(b.CreatedAt); c != 0 {
+			return c
 		}
-		return out[i].Key < out[j].Key
+		return cmp.Compare(a.Key, b.Key)
 	})
 	return out, err
 }

@@ -4,6 +4,7 @@
 package capability
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -14,7 +15,6 @@ import (
 	"path/filepath"
 	"regexp"
 	"slices"
-	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -363,7 +363,7 @@ func (m *Manager) teardownConnection(name string, remove bool) (model.Capability
 			waitsToPersist = append(waitsToPersist, cloneWaitRecord(*w))
 		}
 	}
-	sort.Strings(affectedWaits)
+	slices.Sort(affectedWaits)
 
 	if remove {
 		delete(m.connections, key)
@@ -468,7 +468,7 @@ func (m *Manager) RevokeOperation(connName, opName, reason string) (model.Capabi
 			waitsToPersist = append(waitsToPersist, cloneWaitRecord(*w))
 		}
 	}
-	sort.Strings(affectedWaits)
+	slices.Sort(affectedWaits)
 	cfgCopy := cloneConnectionConfig(mc.cfg)
 	m.mu.Unlock()
 
@@ -511,7 +511,7 @@ func (m *Manager) ListCatalog(includeRevoked bool, workspaceFilter string, allow
 	for name := range m.connections {
 		names = append(names, name)
 	}
-	sort.Strings(names)
+	slices.Sort(names)
 
 	conns := make([]model.CapabilityHealth, 0, len(names))
 	ops := make([]model.CapabilityOperationStatus, 0)
@@ -900,8 +900,8 @@ func (m *Manager) buildHealthLocked(mc *managedConnection) model.CapabilityHealt
 	for _, info := range mc.discoveredTools {
 		discovered = append(discovered, info.meta)
 	}
-	sort.Slice(discovered, func(i, j int) bool {
-		return discovered[i].Name < discovered[j].Name
+	slices.SortFunc(discovered, func(a, b model.CapabilityDiscoveredTool) int {
+		return cmp.Compare(a.Name, b.Name)
 	})
 
 	trackable := cfg.Kind != model.CapabilityKindExternalPage && cfg.Readback != model.ReadbackUnobservable
@@ -950,7 +950,7 @@ func (m *Manager) buildHealthLocked(mc *managedConnection) model.CapabilityHealt
 			waits = append(waits, w.ID)
 		}
 	}
-	sort.Strings(waits)
+	slices.Sort(waits)
 
 	state := mc.state
 	if state == "" {

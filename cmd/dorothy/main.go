@@ -23,7 +23,7 @@ import (
 
 	"github.com/egoist/mygo"
 	mygoui "github.com/egoist/mygo/ui"
-	"go.etcd.io/bbolt"
+	bbolterrors "go.etcd.io/bbolt/errors"
 
 	"dorothy/internal/core"
 	"dorothy/internal/model"
@@ -80,7 +80,7 @@ type connectedCore struct {
 // connectOrStartCore probes for an already-running local Dorothy Core first and
 // attaches via RemoteBridge (so exiting the desktop detaches without stopping Core).
 // Only when no healthy Core exists does it acquire the bbolt lock via StartLocal.
-// If another process wins the startup race (bbolt.ErrTimeout), it re-probes and
+// If another process wins the startup race (bbolt/errors.ErrTimeout), it re-probes and
 // attaches rather than creating a second authoritative Core (V2-45, V2-49).
 func connectOrStartCore(ctx context.Context, dataDir, doroBinDir string, opts cliOptions) (*connectedCore, error) {
 	kind := model.ClientKindDesktop
@@ -131,7 +131,7 @@ func connectOrStartCore(ctx context.Context, dataDir, doroBinDir string, opts cl
 		}, nil
 	}
 
-	if errors.Is(err, bbolt.ErrTimeout) {
+	if errors.Is(err, bbolterrors.ErrTimeout) {
 		deadline := time.Now().Add(attachRetryMax)
 		for time.Now().Before(deadline) {
 			if info, ok, pErr := ui.ProbeLocalCore(ctx, dataDir); pErr == nil && ok {

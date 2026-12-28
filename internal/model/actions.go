@@ -3,7 +3,6 @@ package model
 import (
 	"encoding/json"
 	"slices"
-	"sort"
 	"strings"
 	"time"
 )
@@ -33,99 +32,99 @@ func WithoutRestrictedEnv(env []string) []string {
 type ActionName string
 
 const (
-	ActionList             ActionName = "action.list"
-	ActionStatusGet        ActionName = "status.get"
-	ActionAgentList        ActionName = "agent.list"
-	ActionConfigList       ActionName = "config.list"
-	ActionConfigDescribe   ActionName = "config.describe"
-	ActionConfigGet        ActionName = "config.get"
-	ActionConfigSet        ActionName = "config.set"
-	ActionConfigReset      ActionName = "config.reset"
-	ActionConfigHistory    ActionName = "config.history"
-	ActionConfigRollback   ActionName = "config.rollback"
-	ActionHarnessList      ActionName = "harness.list"
-	ActionHarnessStatus    ActionName = "harness.status"
-	ActionHarnessProbe     ActionName = "harness.probe"
-	ActionHarnessPolicyGet ActionName = "harness.policy.get"
-	ActionHarnessPolicySet ActionName = "harness.policy.set"
-	ActionModelPolicySet   ActionName = "model.policy.set"
-	ActionMessageWithdraw  ActionName = "message.withdraw"
-	ActionHistoryRecent    ActionName = "history.recent"
-	ActionHistorySearch    ActionName = "history.search"
-	ActionHistoryGet       ActionName = "history.get"
-	ActionAgreementList    ActionName = "agreement.list"
-	ActionAgreementAdd     ActionName = "agreement.add"
-	ActionAgreementRemove  ActionName = "agreement.remove"
-	ActionCognitionList    ActionName = "cognition.list"
-	ActionCognitionHistory ActionName = "cognition.history"
-	ActionCognitionAdd     ActionName = "cognition.add"
-	ActionCognitionUpdate  ActionName = "cognition.update"
-	ActionCognitionRemove  ActionName = "cognition.remove"
-	ActionReminderList     ActionName = "reminder.list"
-	ActionReminderAdd      ActionName = "reminder.add"
-	ActionReminderPause    ActionName = "reminder.pause"
-	ActionReminderResume   ActionName = "reminder.resume"
-	ActionReminderDelete   ActionName = "reminder.delete"
-	ActionReminderTriggers ActionName = "reminder.triggers"
-	ActionReminderAck      ActionName = "reminder.ack"
-	ActionTaskList         ActionName = "task.list"
-	ActionTaskCreate       ActionName = "task.create"
-	ActionTaskGet          ActionName = "task.get"
-	ActionTaskUpdate       ActionName = "task.update"
-	ActionTaskReport       ActionName = "task.report"
-	ActionTaskComplete     ActionName = "task.complete"
-	ActionTaskCancel       ActionName = "task.cancel"
-	ActionTaskAttempts     ActionName = "task.attempts"
-	ActionTaskRetry        ActionName = "task.retry"
-	ActionTaskTakeover     ActionName = "task.takeover"
-	ActionTaskVerify       ActionName = "task.verify"
-	ActionWorkspaceList    ActionName = "workspace.list"
-	ActionWorkspaceGet     ActionName = "workspace.get"
-	ActionWorkspaceResolve ActionName = "workspace.resolve"
-	ActionBranchList       ActionName = "branch.list"
-	ActionBranchAdvance    ActionName = "branch.advance"
-	ActionNotificationList ActionName = "notification.list"
-	ActionNotificationAck  ActionName = "notification.ack"
-	ActionBrowserAction    ActionName = "browser.action"
-	ActionSegmentList      ActionName = "segment.list"
-	ActionSegmentTree      ActionName = "segment.tree"
-	ActionSegmentRead      ActionName = "segment.read"
-	ActionSegmentFork      ActionName = "segment.fork"
-	ActionSegmentMessage   ActionName = "segment.message"
-	ActionSegmentSteer     ActionName = "segment.steer"
-	ActionSegmentTakeover  ActionName = "segment.takeover"
-	ActionSegmentRelease   ActionName = "segment.release"
-	ActionSegmentPause     ActionName = "segment.pause"
-	ActionSegmentResume    ActionName = "segment.resume"
-	ActionSegmentCancel    ActionName = "segment.cancel"
-	ActionSegmentSeal      ActionName = "segment.seal"
-	ActionSegmentMerge     ActionName = "segment.merge"
-	ActionSegmentRotate    ActionName = "segment.rotate"
-	ActionDreamTrigger        ActionName = "dream.trigger"
-	ActionDreamCandidate      ActionName = "dream.candidate"
-	ActionReflexList          ActionName = "reflex.list"
-	ActionReflexSave          ActionName = "reflex.save"
-	ActionReflexTestRun       ActionName = "reflex.test_run"
-	ActionReflexEnable        ActionName = "reflex.enable"
-	ActionReflexUpdate        ActionName = "reflex.update"
-	ActionReflexPause         ActionName = "reflex.pause"
-	ActionReflexResume        ActionName = "reflex.resume"
-	ActionReflexRollback      ActionName = "reflex.rollback"
-	ActionReflexRevoke        ActionName = "reflex.revoke"
-	ActionReflexRuns          ActionName = "reflex.runs"
-	ActionReflexCandidateList ActionName = "reflex.candidate.list"
-	ActionReflexCandidateAdd  ActionName = "reflex.candidate.add"
-	ActionReflexGrantManage   ActionName = "reflex.grant.manage"
-	ActionAppList             ActionName = "app.list"
-	ActionAppRegister         ActionName = "app.register"
-	ActionAppRemove           ActionName = "app.remove"
-	ActionAppProbe            ActionName = "app.probe"
-	ActionAppRevoke           ActionName = "app.revoke"
-	ActionAppInvoke           ActionName = "app.invoke"
-	ActionAppRefresh          ActionName = "app.refresh"
-	ActionAppWatch            ActionName = "app.watch"
-	ActionAppWatchList        ActionName = "app.watch.list"
-	ActionAppEvent            ActionName = "app.event"
+	ActionList                     ActionName = "action.list"
+	ActionStatusGet                ActionName = "status.get"
+	ActionAgentList                ActionName = "agent.list"
+	ActionConfigList               ActionName = "config.list"
+	ActionConfigDescribe           ActionName = "config.describe"
+	ActionConfigGet                ActionName = "config.get"
+	ActionConfigSet                ActionName = "config.set"
+	ActionConfigReset              ActionName = "config.reset"
+	ActionConfigHistory            ActionName = "config.history"
+	ActionConfigRollback           ActionName = "config.rollback"
+	ActionHarnessList              ActionName = "harness.list"
+	ActionHarnessStatus            ActionName = "harness.status"
+	ActionHarnessProbe             ActionName = "harness.probe"
+	ActionHarnessPolicyGet         ActionName = "harness.policy.get"
+	ActionHarnessPolicySet         ActionName = "harness.policy.set"
+	ActionModelPolicySet           ActionName = "model.policy.set"
+	ActionMessageWithdraw          ActionName = "message.withdraw"
+	ActionHistoryRecent            ActionName = "history.recent"
+	ActionHistorySearch            ActionName = "history.search"
+	ActionHistoryGet               ActionName = "history.get"
+	ActionAgreementList            ActionName = "agreement.list"
+	ActionAgreementAdd             ActionName = "agreement.add"
+	ActionAgreementRemove          ActionName = "agreement.remove"
+	ActionCognitionList            ActionName = "cognition.list"
+	ActionCognitionHistory         ActionName = "cognition.history"
+	ActionCognitionAdd             ActionName = "cognition.add"
+	ActionCognitionUpdate          ActionName = "cognition.update"
+	ActionCognitionRemove          ActionName = "cognition.remove"
+	ActionReminderList             ActionName = "reminder.list"
+	ActionReminderAdd              ActionName = "reminder.add"
+	ActionReminderPause            ActionName = "reminder.pause"
+	ActionReminderResume           ActionName = "reminder.resume"
+	ActionReminderDelete           ActionName = "reminder.delete"
+	ActionReminderTriggers         ActionName = "reminder.triggers"
+	ActionReminderAck              ActionName = "reminder.ack"
+	ActionTaskList                 ActionName = "task.list"
+	ActionTaskCreate               ActionName = "task.create"
+	ActionTaskGet                  ActionName = "task.get"
+	ActionTaskUpdate               ActionName = "task.update"
+	ActionTaskReport               ActionName = "task.report"
+	ActionTaskComplete             ActionName = "task.complete"
+	ActionTaskCancel               ActionName = "task.cancel"
+	ActionTaskAttempts             ActionName = "task.attempts"
+	ActionTaskRetry                ActionName = "task.retry"
+	ActionTaskTakeover             ActionName = "task.takeover"
+	ActionTaskVerify               ActionName = "task.verify"
+	ActionWorkspaceList            ActionName = "workspace.list"
+	ActionWorkspaceGet             ActionName = "workspace.get"
+	ActionWorkspaceResolve         ActionName = "workspace.resolve"
+	ActionBranchList               ActionName = "branch.list"
+	ActionBranchAdvance            ActionName = "branch.advance"
+	ActionNotificationList         ActionName = "notification.list"
+	ActionNotificationAck          ActionName = "notification.ack"
+	ActionBrowserAction            ActionName = "browser.action"
+	ActionSegmentList              ActionName = "segment.list"
+	ActionSegmentTree              ActionName = "segment.tree"
+	ActionSegmentRead              ActionName = "segment.read"
+	ActionSegmentFork              ActionName = "segment.fork"
+	ActionSegmentMessage           ActionName = "segment.message"
+	ActionSegmentSteer             ActionName = "segment.steer"
+	ActionSegmentTakeover          ActionName = "segment.takeover"
+	ActionSegmentRelease           ActionName = "segment.release"
+	ActionSegmentPause             ActionName = "segment.pause"
+	ActionSegmentResume            ActionName = "segment.resume"
+	ActionSegmentCancel            ActionName = "segment.cancel"
+	ActionSegmentSeal              ActionName = "segment.seal"
+	ActionSegmentMerge             ActionName = "segment.merge"
+	ActionSegmentRotate            ActionName = "segment.rotate"
+	ActionDreamTrigger             ActionName = "dream.trigger"
+	ActionDreamCandidate           ActionName = "dream.candidate"
+	ActionReflexList               ActionName = "reflex.list"
+	ActionReflexSave               ActionName = "reflex.save"
+	ActionReflexTestRun            ActionName = "reflex.test_run"
+	ActionReflexEnable             ActionName = "reflex.enable"
+	ActionReflexUpdate             ActionName = "reflex.update"
+	ActionReflexPause              ActionName = "reflex.pause"
+	ActionReflexResume             ActionName = "reflex.resume"
+	ActionReflexRollback           ActionName = "reflex.rollback"
+	ActionReflexRevoke             ActionName = "reflex.revoke"
+	ActionReflexRuns               ActionName = "reflex.runs"
+	ActionReflexCandidateList      ActionName = "reflex.candidate.list"
+	ActionReflexCandidateAdd       ActionName = "reflex.candidate.add"
+	ActionReflexGrantManage        ActionName = "reflex.grant.manage"
+	ActionAppList                  ActionName = "app.list"
+	ActionAppRegister              ActionName = "app.register"
+	ActionAppRemove                ActionName = "app.remove"
+	ActionAppProbe                 ActionName = "app.probe"
+	ActionAppRevoke                ActionName = "app.revoke"
+	ActionAppInvoke                ActionName = "app.invoke"
+	ActionAppRefresh               ActionName = "app.refresh"
+	ActionAppWatch                 ActionName = "app.watch"
+	ActionAppWatchList             ActionName = "app.watch.list"
+	ActionAppEvent                 ActionName = "app.event"
 	ActionWorkflowPlan             ActionName = "workflow.plan"
 	ActionWorkflowGet              ActionName = "workflow.get"
 	ActionWorkflowInspect          ActionName = "workflow.inspect"
@@ -366,16 +365,16 @@ func memoryAccessRank(m MemoryAccess) int {
 
 // SegmentScope binds the maximum authority granted to a segment node (D133, D159).
 type SegmentScope struct {
-	Role             SegmentRole    `json:"role"`
-	Workspace        string         `json:"workspace,omitempty"`
-	RestrictProjects bool           `json:"restrict_projects,omitempty"`
-	AllowedProjects  []string       `json:"allowed_projects,omitempty"`
-	TaskID           string         `json:"task_id,omitempty"`
-	ParentSegmentID  string         `json:"parent_segment_id,omitempty"`
-	Memory           MemoryAccess   `json:"memory"`
-	AllowedActions   []ActionName   `json:"allowed_actions,omitempty"`
-	AllowFork        bool           `json:"allow_fork"`
-	AllowConfigWrite bool           `json:"allow_config_write"`
+	Role             SegmentRole  `json:"role"`
+	Workspace        string       `json:"workspace,omitempty"`
+	RestrictProjects bool         `json:"restrict_projects,omitempty"`
+	AllowedProjects  []string     `json:"allowed_projects,omitempty"`
+	TaskID           string       `json:"task_id,omitempty"`
+	ParentSegmentID  string       `json:"parent_segment_id,omitempty"`
+	Memory           MemoryAccess `json:"memory"`
+	AllowedActions   []ActionName `json:"allowed_actions,omitempty"`
+	AllowFork        bool         `json:"allow_fork"`
+	AllowConfigWrite bool         `json:"allow_config_write"`
 }
 
 // IsProjectRestricted reports whether this segment scope is confined to AllowedProjects
@@ -616,7 +615,7 @@ func RedactConfigView(cfg AppConfig, standalone, modelAvailable, needsRotation b
 		for k := range cfg.Harness.ExtraEnv {
 			keys = append(keys, k)
 		}
-		sort.Strings(keys)
+		slices.Sort(keys)
 		for _, k := range keys {
 			secrets = append(secrets, SecretStatusView{
 				Scope:      "harness.extra_env",
@@ -644,7 +643,7 @@ func RedactConfigView(cfg AppConfig, standalone, modelAvailable, needsRotation b
 				for k := range ca.Env {
 					envKeys = append(envKeys, k)
 				}
-				sort.Strings(envKeys)
+				slices.Sort(envKeys)
 				for _, k := range envKeys {
 					secrets = append(secrets, SecretStatusView{
 						Scope:      "custom_agent:" + ca.ID + ".env",
@@ -664,10 +663,10 @@ func RedactConfigView(cfg AppConfig, standalone, modelAvailable, needsRotation b
 		}
 	}
 	return ConfigView{
-		WorkspaceDir:        cfg.WorkspaceDir,
-		Harness:             cfg.Harness.Kind,
-		Model:               cfg.Harness.Model,
-		Effort:              cfg.Harness.Effort,
+		WorkspaceDir: cfg.WorkspaceDir,
+		Harness:      cfg.Harness.Kind,
+		Model:        cfg.Harness.Model,
+		Effort:       cfg.Harness.Effort,
 		Saved: &HarnessSelectionView{
 			Harness: cfg.Harness.Kind,
 			Model:   cfg.Harness.Model,
@@ -711,9 +710,9 @@ type ConfigSetRequest struct {
 
 type ManagedTask struct {
 	// The first verified completion of this run survives later edits to the task.
-	CompletionVersion   int                         `json:"completion_version,omitempty"`
-	CompletedAt         time.Time                   `json:"completed_at,omitzero"`
-	CompletionAttemptID string                      `json:"completion_attempt_id,omitempty"`
+	CompletionVersion   int       `json:"completion_version,omitempty"`
+	CompletedAt         time.Time `json:"completed_at,omitzero"`
+	CompletionAttemptID string    `json:"completion_attempt_id,omitempty"`
 
 	ID                 string                      `json:"id"`
 	Kind               TaskKind                    `json:"kind,omitempty"`

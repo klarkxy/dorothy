@@ -9,7 +9,7 @@ import (
 	"io"
 	"net/http"
 	"net/url"
-	"sort"
+	"slices"
 	"strings"
 	"time"
 
@@ -173,7 +173,7 @@ func handleAppImportPlugin(
 		}
 	}
 	if len(conflicts) > 0 && !overwrite {
-		sort.Strings(conflicts)
+		slices.Sort(conflicts)
 		fmt.Fprintf(stderr, "doro: connection name conflict: %s already registered (pass --overwrite to replace or --rename <server>=<alias> to choose another alias)\n", strings.Join(conflicts, ", "))
 		return 1
 	}

@@ -444,7 +444,7 @@ func renderKanbanSection(b *strings.Builder, heading, sectionKey string, cards [
 			metaParts = append(metaParts, fmt.Sprintf("底座: %s/%s", c.Harness, c.Model))
 		}
 		if c.AttemptCount > 0 || c.ActiveAttemptID != "" {
-			metaParts = append(metaParts, fmt.Sprintf("尝试 #%d (%s, 重试 %d 次)", maxIntKanban(c.AttemptCount, len(c.Attempts)), c.ActiveAttemptID, c.CumulativeRetries))
+			metaParts = append(metaParts, fmt.Sprintf("尝试 #%d (%s, 重试 %d 次)", max(c.AttemptCount, len(c.Attempts)), c.ActiveAttemptID, c.CumulativeRetries))
 		}
 		if c.WorktreePath != "" {
 			metaParts = append(metaParts, "副本: "+c.WorktreePath)
@@ -583,11 +583,4 @@ func cardNeedsTextInput(actions []string) bool {
 		}
 	}
 	return false
-}
-
-func maxIntKanban(a, b int) int {
-	if a >= b {
-		return a
-	}
-	return b
 }

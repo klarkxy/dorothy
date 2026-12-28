@@ -493,7 +493,7 @@ func (d *KanbanDeliverablesController) AttemptDiffWriteBack(
 		}
 	}
 	d.metrics.WriteBackSaved++
-	d.recordTraceLocked("writeback_saved", fmt.Sprintf("task=%s file=%s sha=%s", sess.TaskID, sess.FilePath, newHash[:minIntP401(12, len(newHash))]))
+	d.recordTraceLocked("writeback_saved", fmt.Sprintf("task=%s file=%s sha=%s", sess.TaskID, sess.FilePath, newHash[:min(12, len(newHash))]))
 	d.mu.Unlock()
 	d.pushDeliverablesDOM()
 
@@ -847,11 +847,4 @@ func sanitizeDiffIDPart(s string) string {
 		return b.String()[:20]
 	}
 	return b.String()
-}
-
-func minIntP401(a, b int) int {
-	if a < b {
-		return a
-	}
-	return b
 }

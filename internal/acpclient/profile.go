@@ -7,7 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
-	"sort"
+	"slices"
 	"strings"
 
 	"dorothy/internal/model"
@@ -454,7 +454,7 @@ func buildChildEnv(base []string, overrides map[string]string, prependPath strin
 		for k := range overrides {
 			keys = append(keys, k)
 		}
-		sort.Strings(keys)
+		slices.Sort(keys)
 		for _, k := range keys {
 			if k == "" {
 				continue

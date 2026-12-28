@@ -9,7 +9,7 @@ import (
 	"path/filepath"
 	"strings"
 
-	"go.etcd.io/bbolt"
+	bbolterrors "go.etcd.io/bbolt/errors"
 
 	"dorothy/internal/model"
 	"dorothy/internal/storage"
@@ -42,7 +42,7 @@ func StartLocal(ctx context.Context, opts LocalOptions) (*Engine, model.AppConfi
 	}
 	store, err := storage.Open(filepath.Join(dataDir, "dorothy.db"))
 	if err != nil {
-		if errors.Is(err, bbolt.ErrTimeout) {
+		if errors.Is(err, bbolterrors.ErrTimeout) {
 			err = fmt.Errorf("data directory in use; use doro status to check the existing Core: %w", err)
 		}
 		return nil, model.AppConfig{}, err

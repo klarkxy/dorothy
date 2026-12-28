@@ -14,7 +14,7 @@ import (
 	"testing"
 	"time"
 
-	"go.etcd.io/bbolt"
+	bbolterrors "go.etcd.io/bbolt/errors"
 
 	"dorothy/internal/acpclient"
 	"dorothy/internal/model"
@@ -46,8 +46,8 @@ func TestV245HeadlessCoreTwoCLIsAndDetachVsStop(t *testing.T) {
 	if second != nil {
 		_ = second.Close()
 	}
-	if !errors.Is(err, bbolt.ErrTimeout) {
-		t.Fatalf("expected bbolt.ErrTimeout for competing Core, got %v", err)
+	if !errors.Is(err, bbolterrors.ErrTimeout) {
+		t.Fatalf("expected bbolt/errors.ErrTimeout for competing Core, got %v", err)
 	}
 
 	info := eng.IPCInfo()

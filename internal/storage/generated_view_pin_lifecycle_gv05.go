@@ -5,7 +5,6 @@ import (
 	"errors"
 	"fmt"
 	"slices"
-	"sort"
 	"strconv"
 	"strings"
 
@@ -335,11 +334,11 @@ func (s *Store) CleanupOrphanGeneratedViewRevisions(workspaceID string) (model.O
 		for id := range protectedSnaps {
 			report.ProtectedSnapshotIDs = append(report.ProtectedSnapshotIDs, id)
 		}
-		sort.Strings(report.ProtectedDefinitionIDs)
-		sort.Strings(report.ProtectedRevisionKeys)
-		sort.Strings(report.ProtectedSnapshotIDs)
-		sort.Strings(report.DeletedRevisionKeys)
-		sort.Strings(report.DeletedSnapshotIDs)
+		slices.Sort(report.ProtectedDefinitionIDs)
+		slices.Sort(report.ProtectedRevisionKeys)
+		slices.Sort(report.ProtectedSnapshotIDs)
+		slices.Sort(report.DeletedRevisionKeys)
+		slices.Sort(report.DeletedSnapshotIDs)
 		return nil
 	})
 	return report, err

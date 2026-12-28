@@ -10,7 +10,6 @@ import (
 	"path/filepath"
 	"regexp"
 	"slices"
-	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -238,8 +237,8 @@ func (s *Store) ListSegmentNodes() ([]model.SegmentNode, error) {
 	if err != nil {
 		return nil, err
 	}
-	sort.Slice(out, func(i, j int) bool {
-		return comparePrefixedID(out[i].SegmentID, out[j].SegmentID, "seg-") < 0
+	slices.SortFunc(out, func(a, b model.SegmentNode) int {
+		return comparePrefixedID(a.SegmentID, b.SegmentID, "seg-")
 	})
 	return out, nil
 }
@@ -1639,8 +1638,8 @@ func (s *Store) MainReachableSealedSegments() ([]model.SegmentNode, error) {
 	if err != nil {
 		return nil, err
 	}
-	sort.Slice(out, func(i, j int) bool {
-		return comparePrefixedID(out[i].SegmentID, out[j].SegmentID, "seg-") < 0
+	slices.SortFunc(out, func(a, b model.SegmentNode) int {
+		return comparePrefixedID(a.SegmentID, b.SegmentID, "seg-")
 	})
 	return out, nil
 }
@@ -1719,8 +1718,8 @@ func (s *Store) RebuildSegmentIndexFromDocs(docs *SegmentDocStore) (int, error) 
 			} else if ok {
 				continue
 			}
-			sort.Slice(nodes, func(i, j int) bool {
-				return comparePrefixedID(nodes[i].SegmentID, nodes[j].SegmentID, "seg-") < 0
+			slices.SortFunc(nodes, func(a, b model.SegmentNode) int {
+				return comparePrefixedID(a.SegmentID, b.SegmentID, "seg-")
 			})
 			head := nodes[len(nodes)-1]
 			var bg []string
