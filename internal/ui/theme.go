@@ -69,6 +69,7 @@ type palette struct {
 	Hover          ui.Color
 	Line           ui.Color
 	LineStrong     ui.Color
+	ControlBorder  ui.Color
 	Text           ui.Color
 	Text2          ui.Color
 	Text3          ui.Color
@@ -104,6 +105,7 @@ var lightPalette = palette{
 	Hover:          ui.Hex("#2B2127").Alpha(0.05),
 	Line:           ui.Hex("#E6DCE0"),
 	LineStrong:     ui.Hex("#D4C4CB"),
+	ControlBorder:  ui.Hex("#8F7D87"),
 	Text:           ui.Hex("#2B2127"),
 	Text2:          ui.Hex("#5D4E57"),
 	Text3:          ui.Hex("#74636E"),
@@ -140,6 +142,7 @@ var darkPalette = palette{
 	Hover:          ui.Hex("#F1E9ED").Alpha(0.06),
 	Line:           ui.Hex("#312832"),
 	LineStrong:     ui.Hex("#443846"),
+	ControlBorder:  ui.Hex("#827385"),
 	Text:           ui.Hex("#F1E9ED"),
 	Text2:          ui.Hex("#C2B3BC"),
 	Text3:          ui.Hex("#AB99A5"),
@@ -223,8 +226,8 @@ func buildDorothyTheme(dark bool, fontSize float32, fontStack string) *ui.Theme 
 	t.Danger = colors.Danger
 	t.Success = colors.Success
 	t.Selection = colors.Accent.Alpha(0.22)
-	t.Focus = colors.Accent.Alpha(0.5)
-	t.FocusRingWidth = 1.5
+	t.Focus = colors.Accent
+	t.FocusRingWidth = 2
 	t.FocusRingOffset = 1
 	t.Scrollbar = colors.LineStrong
 	t.ScrollbarWidth = 5
@@ -402,7 +405,7 @@ func uiQChip(c *ui.Context, key, label string, icon *ui.SVG, pressed bool, color
 		Radius(13).
 		Transition(uiColorTransition).
 		Shrink(0)
-	bg, border, fg := colors.Surface, colors.LineStrong, colors.Text2
+	bg, border, fg := colors.Surface, colors.ControlBorder, colors.Text2
 	switch {
 	case pressed:
 		bg, border, fg = colors.AccentSoft, colors.Accent, colors.Accent
@@ -469,7 +472,7 @@ func uiField(c *ui.Context, key string, value *string, placeholder, label string
 		Background(colors.Surface).
 		Radius(9).
 		Transition(uiColorTransition)
-	border := colors.LineStrong
+	border := colors.ControlBorder
 	row.Children(func() {
 		in := ui.TextInputBase(c.Key(key), value).
 			Grow(1).
@@ -568,8 +571,8 @@ func uiWindowButtons(c *ui.Context, controls *WindowControls, colors palette) {
 	})
 }
 
-// uiSwitchPillColors resolves the track and unified white-dot knob colors for
-// uiSwitchPill across both light ("玫瑰与信笺") and dark ("夜樱与梅紫") themes.
+// uiSwitchPillColors resolves the track and high-contrast circular knob colors
+// for uiSwitchPill across both light ("玫瑰与信笺") and dark ("夜樱与梅紫") themes.
 func uiSwitchPillColors(checked, hot bool, colors palette) (track, knob ui.Color) {
 	track = colors.SwitchOffTrack
 	if track.A == 0 {
@@ -580,10 +583,19 @@ func uiSwitchPillColors(checked, hot bool, colors palette) (track, knob ui.Color
 		if hot {
 			track = colors.AccentHover
 		}
-	} else if hot {
-		track = colors.Text3
+		knob = colors.OnAccent
+		if knob.A == 0 {
+			knob = colors.SwitchKnob
+		}
+	} else {
+		if hot {
+			track = colors.Text3
+		}
+		knob = colors.SwitchKnob
+		if colors.Dark && hot && colors.Canvas.A != 0 {
+			knob = colors.Canvas
+		}
 	}
-	knob = colors.SwitchKnob
 	if knob.A == 0 {
 		knob = ui.Hex("#FFFFFF")
 	}
@@ -649,7 +661,7 @@ func uiChipButton(c *ui.Context, key, label string, plain bool, colors palette) 
 			fg = colors.Text
 		}
 	} else {
-		btn.Background(colors.Surface).Border(1, colors.LineStrong)
+		btn.Background(colors.Surface).Border(1, colors.ControlBorder)
 		if btn.Hovered() || btn.Pressed() {
 			btn.Background(colors.Surface2)
 		}

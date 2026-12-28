@@ -9,6 +9,7 @@ const deepViewSideAppScriptTemplate = `(function() {
   "use strict";
   var boot = %s;
   var state = %s;
+  var themeTokens = %s;
   var liveDrafts = Object.create(null);
   var mountedLayoutSig = "";
   window.__dorothyDeepViewBoot = boot;
@@ -46,28 +47,18 @@ const deepViewSideAppScriptTemplate = `(function() {
   function applyTheme(p) {
     if (!p) return;
     var root = document.documentElement;
-    root.setAttribute("data-theme", p.dark ? "dark" : "light");
+    var mode = p.dark ? "dark" : "light";
+    root.setAttribute("data-theme", mode);
     if (p.font_size && p.font_size > 0) {
       root.style.setProperty("--dv-font-size", p.font_size + "px");
     }
-    if (p.dark) {
-      root.style.setProperty("--dv-bg", "#161317");
-      root.style.setProperty("--dv-surface", "#1F1A20");
-      root.style.setProperty("--dv-surface2", "#29222B");
-      root.style.setProperty("--dv-fg", "#F1E9ED");
-      root.style.setProperty("--dv-muted", "#C2B3BC");
-      root.style.setProperty("--dv-line", "#352C38");
-      root.style.setProperty("--dv-accent", "#E58AAA");
-      root.style.setProperty("--dv-accent-soft", "rgba(229,138,170,0.18)");
-    } else {
-      root.style.setProperty("--dv-bg", "#FAF7F4");
-      root.style.setProperty("--dv-surface", "#FFFFFF");
-      root.style.setProperty("--dv-surface2", "#F3EDF0");
-      root.style.setProperty("--dv-fg", "#2B2127");
-      root.style.setProperty("--dv-muted", "#65565F");
-      root.style.setProperty("--dv-line", "#E6DCE2");
-      root.style.setProperty("--dv-accent", "#A83862");
-      root.style.setProperty("--dv-accent-soft", "rgba(168,56,98,0.12)");
+    var vars = themeTokens && themeTokens[mode];
+    if (vars) {
+      for (var key in vars) {
+        if (Object.prototype.hasOwnProperty.call(vars, key)) {
+          root.style.setProperty(key, vars[key]);
+        }
+      }
     }
   }
 

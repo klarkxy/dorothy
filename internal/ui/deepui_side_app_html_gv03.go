@@ -25,13 +25,6 @@ import (
 //     origin, channel_token). Never invokes dorothySystem.Dispatch or
 //     dorothyKanban.Dispatch.
 func RenderDeepViewSideAppHTML(proj DeepViewComputedProjection, boot DeepViewSideBootstrap, dark bool) string {
-	bg, surface, surface2, fg, muted, line, accent, accentSoft, warnBg, warnFg :=
-		"#FAF7F4", "#FFFFFF", "#F3EDF0", "#2B2127", "#65565F", "#E6DCE2", "#A83862", "rgba(168,56,98,0.12)", "rgba(176,112,20,0.12)", "#8A5A10"
-	if dark {
-		bg, surface, surface2, fg, muted, line, accent, accentSoft, warnBg, warnFg =
-			"#161317", "#1F1A20", "#29222B", "#F1E9ED", "#C2B3BC", "#352C38", "#E58AAA", "rgba(229,138,170,0.18)", "rgba(224,168,75,0.16)", "#E0A84B"
-	}
-
 	fontSize := proj.FontSize
 	if fontSize <= 0 {
 		fontSize = model.DefaultFontSize
@@ -41,10 +34,20 @@ func RenderDeepViewSideAppHTML(proj DeepViewComputedProjection, boot DeepViewSid
 		pageTitle = "卡片详情"
 	}
 
+	dvVars := append(deepViewThemeTokenList(dark), webViewCSSVar{
+		name:  "--dv-font-size",
+		value: fmt.Sprintf("%dpx", fontSize),
+	})
+	themeVars := buildWebViewThemeVars(dark, fontSize, "", dvVars...)
+	themeTokenMapsJSON := safeEmbedJSON(map[string]map[string]string{
+		"light": deepViewThemeTokenMap(false),
+		"dark":  deepViewThemeTokenMap(true),
+	})
+
 	projJSON := safeEmbedJSON(proj)
 	bootJSON := safeEmbedJSON(boot)
 	ssrBody := renderDeepViewSSRBody(proj)
-	scriptBody := fmt.Sprintf(deepViewSideAppScriptTemplate, bootJSON, projJSON)
+	scriptBody := fmt.Sprintf(deepViewSideAppScriptTemplate, bootJSON, projJSON, themeTokenMapsJSON)
 
 	return fmt.Sprintf(`<!DOCTYPE html>
 <html lang="zh-CN" data-theme="%s">
@@ -54,19 +57,7 @@ func RenderDeepViewSideAppHTML(proj DeepViewComputedProjection, boot DeepViewSid
 <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src 'none'; connect-src 'none'; frame-src 'none'; form-action 'none'; base-uri 'none'">
 <title>Dorothy DeepUI View - %s</title>
 <style>
-  :root {
-    --dv-bg: %s;
-    --dv-surface: %s;
-    --dv-surface2: %s;
-    --dv-fg: %s;
-    --dv-muted: %s;
-    --dv-line: %s;
-    --dv-accent: %s;
-    --dv-accent-soft: %s;
-    --dv-warn-bg: %s;
-    --dv-warn-fg: %s;
-    --dv-font-size: %dpx;
-  }
+%s
   * { box-sizing: border-box; }
   body {
     margin: 0;
@@ -93,7 +84,7 @@ func RenderDeepViewSideAppHTML(proj DeepViewComputedProjection, boot DeepViewSid
     padding: 2px 8px;
     border-radius: 999px;
     background: var(--dv-accent-soft);
-    color: var(--dv-accent);
+    color: var(--dv-on-accent-soft);
     font-weight: 600;
     font-size: 11px;
   }
@@ -113,7 +104,7 @@ func RenderDeepViewSideAppHTML(proj DeepViewComputedProjection, boot DeepViewSid
   .dv-control-head { display: flex; justify-content: space-between; font-size: 12.5px; color: var(--dv-muted); }
   .dv-choices { display: flex; flex-wrap: wrap; gap: 6px; }
   .dv-btn {
-    border: 1px solid var(--dv-line);
+    border: 1px solid var(--dv-control-border);
     background: var(--dv-surface);
     color: var(--dv-fg);
     border-radius: 8px;
@@ -125,18 +116,22 @@ func RenderDeepViewSideAppHTML(proj DeepViewComputedProjection, boot DeepViewSid
   .dv-btn-active {
     background: var(--dv-accent-soft);
     border-color: var(--dv-accent);
-    color: var(--dv-accent);
+    color: var(--dv-on-accent-soft);
     font-weight: 600;
   }
-  .dv-btn-primary { background: var(--dv-accent); border-color: var(--dv-accent); color: #fff; }
+  .dv-btn-primary { background: var(--dv-accent); border-color: var(--dv-accent); color: var(--dv-on-accent); }
   .dv-input, .dv-select {
-    border: 1px solid var(--dv-line);
+    border: 1px solid var(--dv-control-border);
     background: var(--dv-bg);
     color: var(--dv-fg);
     border-radius: 8px;
     padding: 6px 9px;
     font: inherit;
     font-size: 12.5px;
+  }
+  button:focus-visible, input:focus-visible, select:focus-visible, textarea:focus-visible, [tabindex]:focus-visible {
+    outline: 2px solid var(--dv-focus);
+    outline-offset: 2px;
   }
   .dv-table-tools { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin-bottom: 8px; }
   .dv-table-tools .dv-input { flex: 1 1 160px; min-width: 120px; }
@@ -172,7 +167,7 @@ func RenderDeepViewSideAppHTML(proj DeepViewComputedProjection, boot DeepViewSid
 </html>`,
 		html.EscapeString(proj.Theme),
 		html.EscapeString(pageTitle),
-		bg, surface, surface2, fg, muted, line, accent, accentSoft, warnBg, warnFg, fontSize,
+		themeVars,
 		html.EscapeString(proj.GeneratedViewID),
 		html.EscapeString(proj.SnapshotID),
 		proj.PresentationRev,

@@ -1608,7 +1608,7 @@ func renderDeepNumber(c *ui.Context, st *deepViewCardState, node *deepui.Node, e
 			Padding(0, 4, 0, 10).
 			Radius(8).
 			Background(colors.Surface).
-			Border(1, colors.LineStrong).
+			Border(1, colors.ControlBorder).
 			AlignItems(ui.Center).
 			Gap(4).
 			Children(func() {
@@ -1709,7 +1709,7 @@ func renderDeepChoice(c *ui.Context, st *deepViewCardState, node *deepui.Node, e
 					Cursor(ui.CursorPointer).
 					Transition(uiColorTransition)
 
-				bg, border, fg := colors.Surface, colors.LineStrong, colors.Text
+				bg, border, fg := colors.Surface, colors.ControlBorder, colors.Text
 				weight := 400
 				switch {
 				case sel:
@@ -1839,7 +1839,7 @@ func renderDeepInput(c *ui.Context, st *deepViewCardState, node *deepui.Node, en
 		if node.Label != "" {
 			ui.Text(c, node.Label).FontSize(12).TextColor(colors.Text2)
 		}
-		border := colors.LineStrong
+		border := colors.ControlBorder
 		if node.Multiline {
 			box := ui.Column(c.Key(pathKey+"-ta-box")).
 				FillWidth().
@@ -1921,7 +1921,7 @@ func renderDeepOptions(c *ui.Context, st *deepViewCardState, node *deepui.Node, 
 			} else if actionsDisabled {
 				btn.Tooltip("生成完成后可选择")
 			}
-			border := colors.LineStrong
+			border := colors.ControlBorder
 			fg := colors.Text
 			if actionsDisabled {
 				border = colors.Line

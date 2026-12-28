@@ -767,7 +767,7 @@ func (s *State) renderComposer(c *ui.Context, colors palette, sb SidebarSnapshot
 					Shadow(0, 6, 18, 0, colors.ShadowSoft)
 			}
 
-			borderCol := colors.LineStrong
+			borderCol := colors.ControlBorder
 			if dropped := card.DroppedFiles(); len(dropped) > 0 {
 				s.addAttachmentsLocked(dropped, "")
 			}
