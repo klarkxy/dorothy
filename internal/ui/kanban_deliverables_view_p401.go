@@ -153,12 +153,14 @@ func RenderKanbanDeliverablesDocument(
 	for _, t := range tabs {
 		sel := "false"
 		cls := "tab"
+		tabIdx := "-1"
 		if activeTab == t.id {
 			sel = "true"
 			cls = "tab active"
+			tabIdx = "0"
 		}
-		fmt.Fprintf(&body, `<button id="tab-%s" type="button" role="tab" aria-selected="%s" aria-controls="%s" class="%s" tabindex="0" data-dlv-action="switch_tab" data-tab="%s">%s</button>`,
-			t.id, sel, t.controls, cls, t.id, html.EscapeString(t.label))
+		fmt.Fprintf(&body, `<button id="tab-%s" type="button" role="tab" aria-selected="%s" aria-controls="%s" class="%s" tabindex="%s" data-dlv-action="switch_tab" data-tab="%s">%s</button>`,
+			t.id, sel, t.controls, cls, tabIdx, t.id, html.EscapeString(t.label))
 	}
 	body.WriteString(`</div>`)
 
@@ -193,7 +195,11 @@ func RenderKanbanDeliverablesDocument(
 	}
 
 	// Changed files list & active file diff viewer.
-	fmt.Fprintf(&body, `<section id="panel-files" role="tabpanel" aria-labelledby="tab-diff" class="card" data-section="files"%s><h2>变更文件与差异</h2>`, filesHiddenAttr)
+	filesLabelledBy := "tab-diff"
+	if activeTab == "summary" {
+		filesLabelledBy = "tab-summary"
+	}
+	fmt.Fprintf(&body, `<section id="panel-files" role="tabpanel" aria-labelledby="%s" class="card" data-section="files"%s><h2>变更文件与差异</h2>`, filesLabelledBy, filesHiddenAttr)
 	if len(snap.Files) == 0 {
 		body.WriteString(`<p class="muted">当前产物包未记录文件改动。</p>`)
 	} else {
@@ -370,7 +376,7 @@ func RenderKanbanDeliverablesDocument(
   .followup-box { display: flex; gap: 6px; margin-top: 8px; }
   .kb-input { flex: 1; min-width: 0; padding: 5px 8px; font: inherit; font-size: 12px; border-radius: 6px; border: 1px solid %s; background: transparent; color: inherit; }
   button.act { font: inherit; font-size: 11.5px; padding: 4px 9px; border-radius: 6px; border: 1px solid %s; background: transparent; color: inherit; cursor: pointer; }
-  button:focus-visible, input:focus-visible { outline: 2px solid %s; outline-offset: 2px; }
+  %s
   [hidden] { display: none !important; }
   @media (max-width: 560px) {
     body { padding: 8px; font-size: 12.5px; }
@@ -382,6 +388,7 @@ func RenderKanbanDeliverablesDocument(
 <body data-offline="true" data-view-id="%s" data-nav-epoch="%d" data-origin="%s">
 <div id="doro-app-root">%s</div>
 <script>
+%s
 (function(){
   window.__dorothySystemApplyUpdate = function(nextBodyHTML, nextBoot) {
     var root = document.getElementById('doro-app-root');
@@ -462,6 +469,17 @@ func RenderKanbanDeliverablesDocument(
     }
     window.__dorothyDeliverablesDispatch(payload);
   });
+  if (typeof window.__dorothyBindTablistKeyboard === 'function') {
+    window.__dorothyBindTablistKeyboard(document, '[role="tab"][data-dlv-action="switch_tab"]', function(nextTab) {
+      if (!nextTab) return;
+      var nextName = nextTab.getAttribute('data-tab') || '';
+      var panelFiles = document.getElementById('panel-files');
+      if (panelFiles) {
+        panelFiles.setAttribute('aria-labelledby', nextName === 'summary' ? 'tab-summary' : 'tab-diff');
+      }
+      window.__dorothyDeliverablesDispatch({ action: 'switch_tab', tab: nextName || undefined });
+    });
+  }
   document.addEventListener('keydown', function(ev) {
     if (ev.target && (ev.target.tagName === 'INPUT' || ev.target.tagName === 'TEXTAREA')) {
       if (ev.key === 'Escape') { ev.target.blur(); }
@@ -494,11 +512,12 @@ func RenderKanbanDeliverablesDocument(
 		dangerBg, dangerFg,
 		border,
 		border,
-		accent,
+		buildWebViewFocusVisibleCSS(accent),
 		html.EscapeString(viewID),
 		navEpoch,
 		html.EscapeString(origin),
 		body.String(),
+		buildWebViewTablistControllerJS(),
 	)
 }
 

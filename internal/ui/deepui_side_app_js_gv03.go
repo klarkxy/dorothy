@@ -170,10 +170,40 @@ const deepViewSideAppScriptTemplate = `(function() {
     return null;
   }
 
+  function safeDomID(raw) {
+    return String(raw || "").replace(/[^a-zA-Z0-9_-]/g, "-");
+  }
+
+  function computeProgressMeta(node) {
+    var minVal = 0;
+    var maxVal = 100;
+    var nowVal = null;
+    if (node && node.percent && typeof node.percent.num === "number" && Number.isFinite(node.percent.num)) {
+      nowVal = node.percent.num;
+    } else if (node && node.percent && node.percent.display !== undefined && node.percent.display !== "") {
+      var parsedPct = parseFloat(String(node.percent.display));
+      if (Number.isFinite(parsedPct)) nowVal = parsedPct;
+    } else if (node && node.value && typeof node.value.num === "number" && Number.isFinite(node.value.num)) {
+      nowVal = node.value.num;
+      if (node.max && typeof node.max.num === "number" && Number.isFinite(node.max.num) && node.max.num > 0) {
+        maxVal = node.max.num;
+      }
+    }
+    var hasNow = !Boolean(node && node.unknown) && nowVal !== null && Number.isFinite(nowVal);
+    var pct = (node && node.percent && node.percent.display) ? node.percent.display + "%%" : ((node && node.value_label) || (hasNow ? String(nowVal) + "%%" : ""));
+    var label = (node && node.label) ? String(node.label) : "进度";
+    var text = ((node && node.label) ? String(node.label) : "") + (pct ? " " + pct : "");
+    return { min: minVal, max: maxVal, now: nowVal, hasNow: hasNow, label: label, text: text.trim() };
+  }
+
   function buildTableRowsFragment(td) {
     var frag = document.createDocumentFragment();
-    (td.visible_rows || []).forEach(function(r) {
+    (td.visible_rows || []).forEach(function(r, ri) {
       var tr = el("tr", r.selected ? "dv-row-item dv-row-selected" : "dv-row-item");
+      var rowKey = r.row_id || String(ri);
+      tr.setAttribute("tabindex", "0");
+      tr.setAttribute("aria-selected", r.selected ? "true" : "false");
+      tr.setAttribute("data-dv-key", "table-row:" + td.table_key + ":" + rowKey);
       tr.setAttribute("data-row-id", r.row_id || "");
       (r.cells || []).forEach(function(cell) {
         var tdEl = document.createElement("td");
@@ -186,8 +216,16 @@ const deepViewSideAppScriptTemplate = `(function() {
         }
         tr.appendChild(tdEl);
       });
-      tr.addEventListener("click", function() {
+      var toggleRow = function() {
         dispatchHost({ kind: "select_row", table_id: td.table_key, row_id: r.row_id, clear_selection: Boolean(r.selected) });
+      };
+      tr.addEventListener("click", toggleRow);
+      tr.addEventListener("keydown", function(ev) {
+        if (!ev || ev.ctrlKey || ev.metaKey || ev.altKey) return;
+        if (ev.key === "Enter" || ev.key === " " || ev.key === "Spacebar") {
+          ev.preventDefault();
+          toggleRow();
+        }
       });
       frag.appendChild(tr);
     });
@@ -244,6 +282,21 @@ const deepViewSideAppScriptTemplate = `(function() {
             var valStr = node.unknown ? "未知" : ((node.value && node.value.display) ? node.value.display : "—");
             if (!node.unknown && node.unit) valStr += " " + node.unit;
             mEl.textContent = valStr;
+          }
+          return;
+        }
+        case "progress": {
+          var prEl = findByAttr(container, "data-dv-key", "progress:" + relPath);
+          if (prEl) {
+            var pm = computeProgressMeta(node);
+            prEl.setAttribute("role", "progressbar");
+            prEl.setAttribute("aria-valuemin", String(pm.min));
+            prEl.setAttribute("aria-valuemax", String(pm.max));
+            if (pm.hasNow) prEl.setAttribute("aria-valuenow", String(pm.now));
+            else prEl.removeAttribute("aria-valuenow");
+            prEl.setAttribute("aria-label", pm.label);
+            var prText = prEl.querySelector("[data-dv-progress-text]");
+            if (prText) prText.textContent = pm.text;
           }
           return;
         }
@@ -316,6 +369,15 @@ const deepViewSideAppScriptTemplate = `(function() {
               lbl += td.sort_asc ? " ↑" : " ↓";
             }
             sBtn.textContent = lbl;
+            var thEl = sBtn.parentElement;
+            if (thEl && thEl.tagName === "TH") {
+              if (td.sortable) {
+                var sortVal = td.sort_column_index === ci ? (td.sort_asc ? "ascending" : "descending") : "none";
+                thEl.setAttribute("aria-sort", sortVal);
+              } else {
+                thEl.removeAttribute("aria-sort");
+              }
+            }
           });
           var tbody = findByAttr(container, "data-dv-table-body", td.table_key);
           if (tbody) {
@@ -409,12 +471,23 @@ const deepViewSideAppScriptTemplate = `(function() {
         var wrap = el("div", "dv-card dv-stack");
         var children = node.children || [];
         var tabsKey = node.stable_id ? ("decl:" + node.node_id) : ("path:" + relPath);
+        var domPrefix = "dv-tabs-" + safeDomID(tabsKey);
         var activeIdx = (p.tab_selected && (p.tab_selected[tabsKey] !== undefined ? p.tab_selected[tabsKey] : p.tab_selected["id:" + node.node_id])) || 0;
         if (activeIdx < 0 || activeIdx >= children.length) activeIdx = 0;
         var bar = el("div", "dv-choices");
+        bar.setAttribute("role", "tablist");
+        bar.setAttribute("aria-label", node.label || "标签页");
         children.forEach(function(ch, idx) {
-          var btn = el("button", idx === activeIdx ? "dv-btn dv-btn-active" : "dv-btn", ch.label || ("标签 " + (idx + 1)));
+          var isActive = idx === activeIdx;
+          var tabID = domPrefix + "-tab-" + idx;
+          var panelID = domPrefix + "-panel-" + idx;
+          var btn = el("button", isActive ? "dv-btn dv-btn-active" : "dv-btn", ch.label || ("标签 " + (idx + 1)));
           btn.type = "button";
+          btn.id = tabID;
+          btn.setAttribute("role", "tab");
+          btn.setAttribute("aria-selected", isActive ? "true" : "false");
+          btn.setAttribute("tabindex", isActive ? "0" : "-1");
+          btn.setAttribute("aria-controls", panelID);
           btn.setAttribute("data-dv-key", "tab:" + tabsKey + ":" + idx);
           btn.addEventListener("click", function() {
             dispatchHost({ kind: "set_tab", tabs_id: node.node_id || tabsKey, tab_index: idx });
@@ -422,7 +495,14 @@ const deepViewSideAppScriptTemplate = `(function() {
           bar.appendChild(btn);
         });
         wrap.appendChild(bar);
-        if (children[activeIdx]) wrap.appendChild(renderNode(children[activeIdx], p, relPath + "/t" + activeIdx));
+        if (children[activeIdx]) {
+          var panel = el("div", "dv-tabpanel");
+          panel.id = domPrefix + "-panel-" + activeIdx;
+          panel.setAttribute("role", "tabpanel");
+          panel.setAttribute("aria-labelledby", domPrefix + "-tab-" + activeIdx);
+          panel.appendChild(renderNode(children[activeIdx], p, relPath + "/t" + activeIdx));
+          wrap.appendChild(panel);
+        }
         return wrap;
       }
       case "text": {
@@ -453,8 +533,16 @@ const deepViewSideAppScriptTemplate = `(function() {
       }
       case "progress": {
         var pr = el("div", "dv-card");
-        var pct = (node.percent && node.percent.display) ? node.percent.display + "%%" : (node.value_label || "");
-        pr.appendChild(el("div", "dv-control-head", (node.label || "") + " " + pct));
+        var pm = computeProgressMeta(node);
+        pr.setAttribute("data-dv-key", "progress:" + relPath);
+        pr.setAttribute("role", "progressbar");
+        pr.setAttribute("aria-valuemin", String(pm.min));
+        pr.setAttribute("aria-valuemax", String(pm.max));
+        if (pm.hasNow) pr.setAttribute("aria-valuenow", String(pm.now));
+        pr.setAttribute("aria-label", pm.label);
+        var prHead = el("div", "dv-control-head", pm.text);
+        prHead.setAttribute("data-dv-progress-text", "1");
+        pr.appendChild(prHead);
         return pr;
       }
       case "slider":
@@ -607,6 +695,8 @@ const deepViewSideAppScriptTemplate = `(function() {
           var lbl = col.label || col.key;
           if (td.sortable && td.sort_column_index === ci) lbl += td.sort_asc ? " ↑" : " ↓";
           if (td.sortable) {
+            var sortState = td.sort_column_index === ci ? (td.sort_asc ? "ascending" : "descending") : "none";
+            th.setAttribute("aria-sort", sortState);
             var sBtn = el("button", "", lbl);
             sBtn.type = "button";
             sBtn.setAttribute("data-dv-sort-btn", td.table_key + ":" + ci);
@@ -678,6 +768,11 @@ const deepViewSideAppScriptTemplate = `(function() {
     return true;
   }
 
+  if (typeof window.__dorothyBindTablistKeyboard === "function") {
+    window.__dorothyBindTablistKeyboard(document, '[role="tab"][data-dv-key^="tab:"]', function(nextTab) {
+      if (nextTab && typeof nextTab.click === "function") nextTab.click();
+    });
+  }
   window.__dorothyDeepViewDispatch = dispatchHost;
   window.__dorothyDeepViewApplyUpdate = applyUpdate;
   applyTheme(state);

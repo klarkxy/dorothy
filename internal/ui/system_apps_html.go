@@ -86,6 +86,7 @@ func RenderSystemAppHTML(appID string, proj SystemAppProjection, dark bool) stri
 <div id="doro-feedback" class="status-banner" role="status" aria-live="polite"></div>
 <div id="doro-app-root">%s</div>
 <script>
+%s
 (function() {
   var boot = %s;
   window.__dorothySystemView = boot;
@@ -380,25 +381,9 @@ func RenderSystemAppHTML(appID string, proj SystemAppProjection, dark bool) stri
     }
   }
 
-  document.addEventListener("keydown", function(ev) {
-    var tab = ev.target && ev.target.closest ? ev.target.closest('[role="tab"][data-doro-tab-target]') : null;
-    if (!tab) return;
-    var list = tab.closest('[role="tablist"]');
-    if (!list) return;
-    var tabs = Array.prototype.slice.call(list.querySelectorAll('[role="tab"]'));
-    var idx = tabs.indexOf(tab);
-    if (idx < 0 || tabs.length === 0) return;
-    var nextIdx = -1;
-    if (ev.key === "ArrowRight") nextIdx = (idx + 1) %% tabs.length;
-    else if (ev.key === "ArrowLeft") nextIdx = (idx - 1 + tabs.length) %% tabs.length;
-    else if (ev.key === "Home") nextIdx = 0;
-    else if (ev.key === "End") nextIdx = tabs.length - 1;
-    if (nextIdx >= 0) {
-      ev.preventDefault();
-      tabs[nextIdx].focus();
-      activateTab(tabs[nextIdx]);
-    }
-  });
+  if (typeof window.__dorothyBindTablistKeyboard === "function") {
+    window.__dorothyBindTablistKeyboard(document, '[role="tab"][data-doro-tab-target]', activateTab);
+  }
 
   document.addEventListener("input", function(ev) {
     var el = ev.target;
@@ -421,6 +406,7 @@ func RenderSystemAppHTML(appID string, proj SystemAppProjection, dark bool) stri
 		html.EscapeString(appID),
 		themeAttr,
 		rootContent,
+		buildWebViewTablistControllerJS(),
 		bootJSON,
 	)
 }
@@ -562,28 +548,34 @@ func renderSystemSettingsBody(b *strings.Builder, proj SystemAppProjection) {
 	lightBtnClass := ""
 	darkBtnClass := ""
 	sysBtnClass := ""
+	lightPressed := "false"
+	darkPressed := "false"
+	sysPressed := "false"
 	switch strings.ToLower(strings.TrimSpace(theme)) {
 	case "light":
 		lightBtnClass = "primary"
+		lightPressed = "true"
 	case "dark":
 		darkBtnClass = "primary"
+		darkPressed = "true"
 	default:
 		sysBtnClass = "primary"
+		sysPressed = "true"
 	}
 	fmt.Fprintf(b, `<section class="card" data-section="appearance-preview">
   <div class="row">
     <div class="inline-group">
       <strong>外观快速预览</strong>
-      <button type="button" class="%s" data-doro-action="config.set" data-doro-expected-version="%d" data-doro-params='{"theme":"light"}'>玫瑰与信笺（浅色）</button>
-      <button type="button" class="%s" data-doro-action="config.set" data-doro-expected-version="%d" data-doro-params='{"theme":"dark"}'>夜樱与梅紫（暗色）</button>
-      <button type="button" class="%s" data-doro-action="config.set" data-doro-expected-version="%d" data-doro-params='{"theme":"system"}'>跟随系统</button>
+      <button type="button" class="%s" aria-pressed="%s" data-doro-action="config.set" data-doro-expected-version="%d" data-doro-params='{"theme":"light"}'>玫瑰与信笺（浅色）</button>
+      <button type="button" class="%s" aria-pressed="%s" data-doro-action="config.set" data-doro-expected-version="%d" data-doro-params='{"theme":"dark"}'>夜樱与梅紫（暗色）</button>
+      <button type="button" class="%s" aria-pressed="%s" data-doro-action="config.set" data-doro-expected-version="%d" data-doro-params='{"theme":"system"}'>跟随系统</button>
     </div>
     <span class="subtle">正文字号 %dpx · 字体 %s</span>
   </div>
 </section>`,
-		lightBtnClass, ver,
-		darkBtnClass, ver,
-		sysBtnClass, ver,
+		lightBtnClass, lightPressed, ver,
+		darkBtnClass, darkPressed, ver,
+		sysBtnClass, sysPressed, ver,
 		fontSize, html.EscapeString(chatFontLabel(fontFamily)),
 	)
 

@@ -265,10 +265,7 @@ code {
   color: var(--doro-text);
   border-color: var(--doro-line);
 }
-.seg-tab:focus-visible, button:focus-visible, input:focus-visible, select:focus-visible, textarea:focus-visible {
-  outline: 2px solid var(--doro-primary);
-  outline-offset: 2px;
-}
+%s
 input, select, textarea {
   background: var(--doro-canvas);
   color: var(--doro-text);
@@ -419,6 +416,7 @@ button:disabled, button[aria-disabled="true"] { opacity: 0.55; cursor: not-allow
   padding: 2px 10px;
   color: var(--doro-text-muted);
 }`,
+		buildWebViewFocusVisibleCSS("var(--doro-primary)"),
 		SwitchPillWidth,
 		SwitchPillHeight,
 		SwitchKnobInset,

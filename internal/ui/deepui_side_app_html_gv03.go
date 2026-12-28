@@ -44,7 +44,7 @@ func RenderDeepViewSideAppHTML(proj DeepViewComputedProjection, boot DeepViewSid
 	projJSON := safeEmbedJSON(proj)
 	bootJSON := safeEmbedJSON(boot)
 	ssrBody := renderDeepViewSSRBody(proj)
-	scriptBody := fmt.Sprintf(deepViewSideAppScriptTemplate, bootJSON, projJSON)
+	scriptBody := buildWebViewTablistControllerJS() + "\n" + fmt.Sprintf(deepViewSideAppScriptTemplate, bootJSON, projJSON)
 
 	return fmt.Sprintf(`<!DOCTYPE html>
 <html lang="zh-CN" data-theme="%s">
@@ -161,6 +161,7 @@ func RenderDeepViewSideAppHTML(proj DeepViewComputedProjection, boot DeepViewSid
     background: var(--dv-surface2); font-size: 12px;
   }
   .dv-status-note { margin-top: 10px; font-size: 11.5px; color: var(--dv-muted); }
+  %s
 </style>
 </head>
 <body>
@@ -173,6 +174,7 @@ func RenderDeepViewSideAppHTML(proj DeepViewComputedProjection, boot DeepViewSid
 		html.EscapeString(proj.Theme),
 		html.EscapeString(pageTitle),
 		bg, surface, surface2, fg, muted, line, accent, accentSoft, warnBg, warnFg, fontSize,
+		buildWebViewFocusVisibleCSS("var(--dv-accent)"),
 		html.EscapeString(proj.GeneratedViewID),
 		html.EscapeString(proj.SnapshotID),
 		proj.PresentationRev,
@@ -214,21 +216,37 @@ func renderDeepViewSSRBody(proj DeepViewComputedProjection) string {
 	for _, tKey := range proj.TableOrder {
 		tbl := proj.Tables[tKey]
 		fmt.Fprintf(&b, `<div class="dv-card" data-table-key="%s"><table class="dv-table"><thead><tr>`, html.EscapeString(tbl.TableKey))
-		for _, col := range tbl.Columns {
+		for ci, col := range tbl.Columns {
 			lbl := col.Label
 			if lbl == "" {
 				lbl = col.Key
 			}
-			fmt.Fprintf(&b, `<th>%s</th>`, html.EscapeString(lbl))
+			if tbl.Sortable {
+				ariaSort := "none"
+				if tbl.SortColumnIndex == ci {
+					if tbl.SortAsc {
+						ariaSort = "ascending"
+					} else {
+						ariaSort = "descending"
+					}
+				}
+				fmt.Fprintf(&b, `<th aria-sort="%s">%s</th>`, ariaSort, html.EscapeString(lbl))
+			} else {
+				fmt.Fprintf(&b, `<th>%s</th>`, html.EscapeString(lbl))
+			}
 		}
 		b.WriteString(`</tr></thead><tbody>`)
-		for _, row := range tbl.VisibleRows {
+		for ri, row := range tbl.VisibleRows {
 			cls := "dv-row-item"
 			if row.Selected {
 				cls = "dv-row-item dv-row-selected"
 			}
-			fmt.Fprintf(&b, `<tr class="%s" data-row-id="%s" data-selected="%t">`,
-				cls, html.EscapeString(row.RowID), row.Selected)
+			rowKey := row.RowID
+			if rowKey == "" {
+				rowKey = fmt.Sprintf("%d", ri)
+			}
+			fmt.Fprintf(&b, `<tr class="%s" tabindex="0" aria-selected="%t" data-dv-key="table-row:%s:%s" data-row-id="%s" data-selected="%t">`,
+				cls, row.Selected, html.EscapeString(tbl.TableKey), html.EscapeString(rowKey), html.EscapeString(row.RowID), row.Selected)
 			for _, cell := range row.Cells {
 				if cell.Unknown {
 					fmt.Fprintf(&b, `<td><span class="dv-unknown">%s</span></td>`, html.EscapeString(cell.Display))

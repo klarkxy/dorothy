@@ -133,6 +133,7 @@ func RenderKanbanDocument(cards []KanbanCard, selectedTaskID string, filterDraft
   .kb-detail { margin: 0 0 10px 0; padding: 8px 10px; border-radius: 8px; font: 11.5px/1.45 ui-monospace, SFMono-Regular, Consolas, monospace; border: 1px solid %s; background: %s; color: %s; white-space: pre-wrap; word-break: break-word; max-height: 220px; overflow: auto; }
   button.act { font: inherit; font-size: 11.5px; padding: 4px 10px; border-radius: 8px; border: 1px solid %s; background: %s; color: inherit; cursor: pointer; }
   button.act:hover { border-color: %s; background: %s; color: %s; }
+  %s
 </style>
 </head>
 <body data-offline="true" data-theme="%s" data-trust-domain="system" data-view-id="%s" data-nav-epoch="%d" data-origin="%s">
@@ -372,6 +373,7 @@ func RenderKanbanDocument(cards []KanbanCard, selectedTaskID string, filterDraft
 		border, cardBg, fg,
 		borderStrong, cardBg,
 		accent, softAccent, onSoftAccent,
+		buildWebViewFocusVisibleCSS(accent),
 		themeAttr,
 		html.EscapeString(viewID),
 		navEpoch,
