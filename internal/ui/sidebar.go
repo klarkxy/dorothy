@@ -2911,33 +2911,30 @@ func (s *State) renderAppsDrawerPopover(c *ui.Context, colors palette, sb Sideba
 	dark := colors.Dark
 	catalog := s.sidebar.Catalog()
 
-	scrim := ui.Box(c.Key("apps-drawer-scrim")).
-		Absolute().
-		Top(TopBarHeight).
-		Right(0).
-		Bottom(0).
-		Left(0).
-		Background(colors.Scrim).
-		OnClick(func() {
+	uiModalOverlay(
+		c,
+		colors,
+		"apps-drawer-card",
+		ui.RoleDialog,
+		"侧边 App",
+		func() {
 			s.sidebar.SetDrawerOpen(false)
-		})
-	if scrim.OverlayShortcut(0, ui.KeyEscape) {
-		s.sidebar.SetDrawerOpen(false)
-		return
-	}
-
-	ui.Column(c.Key("apps-drawer-card")).
-		Absolute().
-		Top(TopBarHeight+6).
-		Right(12).
-		Width(272).
-		Padding(12).
-		Gap(8).
-		Radius(14).
-		Background(colors.Surface).
-		Border(1, colors.LineStrong).
-		Shadow(0, 8, 24, 0, colors.ShadowPop).
-		Children(func() {
+		},
+		modalOverlayOptions{
+			ScrimKey:              "apps-drawer-scrim",
+			Placement:             modalPlacementTopRightBelowTopBar,
+			DismissOnOutsideClick: true,
+			StylePanel: func(panel ui.Element) {
+				panel.Width(272).
+					Padding(12).
+					Gap(8).
+					Radius(14).
+					Background(colors.Surface).
+					Border(1, colors.LineStrong).
+					Shadow(0, 8, 24, 0, colors.ShadowPop)
+			},
+		},
+		func() {
 			ui.Row(c).FillWidth().Justify(ui.SpaceBetween).AlignItems(ui.Center).Children(func() {
 				ui.Text(c, "侧边 App").FontSize(13).FontWeight(600).TextColor(colors.Text)
 				status := "降级"
