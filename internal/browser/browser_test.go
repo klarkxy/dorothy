@@ -127,10 +127,9 @@ func TestBuildLaunchArgs(t *testing.T) {
 				cliJS,
 				"--user-data-dir", filepath.Join(dataDir, "chrome-profile"),
 				"--output-dir", filepath.Join(dataDir, "screenshots"),
-				"--allow-unrestricted-file-access",
 				"--browser", "chrome",
 			},
-			wantAbsent: []string{"--headless"},
+			wantAbsent: []string{"--headless", "--allow-unrestricted-file-access"},
 		},
 		{
 			name:       "prefer chrome missing falls back to playwright chromium and headless",
@@ -140,10 +139,9 @@ func TestBuildLaunchArgs(t *testing.T) {
 				cliJS,
 				"--user-data-dir", filepath.Join(dataDir, "chrome-profile"),
 				"--output-dir", filepath.Join(dataDir, "screenshots"),
-				"--allow-unrestricted-file-access",
 				"--headless",
 			},
-			wantAbsent: []string{"--browser"},
+			wantAbsent: []string{"--browser", "--allow-unrestricted-file-access"},
 		},
 		{
 			name:       "prefer chrome false omits browser chrome even when chrome exists",
@@ -152,9 +150,8 @@ func TestBuildLaunchArgs(t *testing.T) {
 			wantHas: []string{
 				"--user-data-dir", filepath.Join(dataDir, "chrome-profile"),
 				"--output-dir", filepath.Join(dataDir, "screenshots"),
-				"--allow-unrestricted-file-access",
 			},
-			wantAbsent: []string{"--browser", "--headless"},
+			wantAbsent: []string{"--browser", "--headless", "--allow-unrestricted-file-access"},
 		},
 	}
 
@@ -400,7 +397,7 @@ func TestActionTranslationWrappingAndSummary(t *testing.T) {
 		{Name: "browser_click", Args: map[string]any{"target": "e2"}},
 		{Name: "browser_press_key", Args: map[string]any{"key": "Enter"}},
 		{Name: "browser_press_key", Args: map[string]any{"key": "Enter"}},
-		{Name: "browser_take_screenshot", Args: map[string]any{"filename": wantShot, "scale": "css", "fullPage": true}},
+		{Name: "browser_take_screenshot", Args: map[string]any{"filename": "shot-20261217-091530.123.png", "scale": "css", "fullPage": true}},
 		{Name: "browser_navigate_back", Args: map[string]any{}},
 		{Name: "browser_tabs", Args: map[string]any{"action": "list"}},
 		{Name: "browser_evaluate", Args: map[string]any{"function": "() => document.title"}},
@@ -533,5 +530,169 @@ func assertWrappedWithNonce(t *testing.T, content, wantSource, wantSubstr string
 	}
 	if !strings.Contains(m[2], wantSubstr) {
 		t.Fatalf("fenced body %q missing %q", m[2], wantSubstr)
+	}
+}
+
+func TestNavigateURLSchemeAllowlist(t *testing.T) {
+	mgr := NewManager(ManagerOptions{DataDir: t.TempDir()})
+	var calls *[]recordedCall
+	mgr.connectFn = func(ctx context.Context) (mcpSession, error) {
+		sess, c := startInMemoryMCPServer(t, false, nil)
+		calls = c
+		return sess, nil
+	}
+
+	ctx := context.Background()
+
+	rejected := []string{
+		"file:///etc/passwd",
+		"file:///tmp/canary-marker.txt",
+		"javascript:alert(1)",
+		"data:text/html,<h1>hi</h1>",
+		"chrome://settings",
+		"about:blank",
+		"ftp://example.com/file",
+		"https:///missing-host",
+		"http://:8080/no-hostname",
+		"example.com/no-scheme",
+	}
+	for _, rawURL := range rejected {
+		resp, err := mgr.Execute(ctx, model.BrowserActionRequest{Action: "navigate", URL: rawURL})
+		if err == nil || resp.OK {
+			t.Fatalf("expected navigate to reject %q, got resp=%+v err=%v", rawURL, resp, err)
+		}
+	}
+	if calls != nil && len(*calls) != 0 {
+		t.Fatalf("rejected navigate URLs must not invoke MCP tools, got calls=%#v", *calls)
+	}
+
+	allowed := []string{
+		"http://example.com/path?q=1",
+		"https://example.com:8443/login",
+		"HTTPS://EXAMPLE.COM/case",
+	}
+	for _, rawURL := range allowed {
+		resp, err := mgr.Execute(ctx, model.BrowserActionRequest{Action: "navigate", URL: rawURL})
+		if err != nil || !resp.OK {
+			t.Fatalf("expected navigate to allow %q, got resp=%+v err=%v", rawURL, resp, err)
+		}
+	}
+	if calls == nil || len(*calls) != len(allowed) {
+		t.Fatalf("expected %d navigate MCP calls, got %#v", len(allowed), calls)
+	}
+}
+
+func TestScreenshotPathConfinement(t *testing.T) {
+	root := t.TempDir()
+	dataDir := filepath.Join(root, "data")
+	screenshotsDir := filepath.Join(dataDir, "screenshots")
+	outsideDir := filepath.Join(root, "outside")
+	if err := os.MkdirAll(screenshotsDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(outsideDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	existingSubdir := filepath.Join(screenshotsDir, "existing-dir")
+	if err := os.MkdirAll(existingSubdir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	// Set up symlink escape fixtures inside screenshotsDir.
+	symlinkDir := filepath.Join(screenshotsDir, "escape-dir")
+	if err := os.Symlink(outsideDir, symlinkDir); err != nil {
+		t.Skipf("symlink creation unavailable: %v", err)
+	}
+	outsideFile := filepath.Join(outsideDir, "existing.png")
+	if err := os.WriteFile(outsideFile, []byte("x"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	symlinkFile := filepath.Join(screenshotsDir, "escape-file.png")
+	if err := os.Symlink(outsideFile, symlinkFile); err != nil {
+		t.Fatal(err)
+	}
+	danglingLink := filepath.Join(screenshotsDir, "dangling-escape")
+	if err := os.Symlink(filepath.Join(root, "nonexistent-outside"), danglingLink); err != nil {
+		t.Fatal(err)
+	}
+
+	mgr := NewManager(ManagerOptions{DataDir: dataDir})
+	var calls *[]recordedCall
+	mgr.connectFn = func(ctx context.Context) (mcpSession, error) {
+		sess, c := startInMemoryMCPServer(t, false, nil)
+		calls = c
+		return sess, nil
+	}
+
+	ctx := context.Background()
+
+	escapedCanaryDir := filepath.Join(root, "escaped-canary-dir")
+	rejectedPaths := []string{
+		"../outside.png",
+		"../../escaped-canary-dir/canary-shot.png",
+		filepath.Join("nested", "..", "..", "escaped-canary-dir", "shot.png"),
+		filepath.Join(outsideDir, "abs-outside.png"),
+		screenshotsDir,
+		".",
+		"./",
+		"nested/",
+		"existing-dir",
+		filepath.Join("escape-dir", "sub", "shot.png"),
+		"escape-file.png",
+		filepath.Join("dangling-escape", "shot.png"),
+	}
+	for _, outPath := range rejectedPaths {
+		resp, err := mgr.Execute(ctx, model.BrowserActionRequest{Action: "screenshot", OutPath: outPath})
+		if err == nil || resp.OK {
+			t.Fatalf("expected screenshot to reject out_path=%q, got resp=%+v err=%v", outPath, resp, err)
+		}
+	}
+	if calls != nil && len(*calls) != 0 {
+		t.Fatalf("rejected screenshot paths must not invoke MCP tools, got calls=%#v", *calls)
+	}
+	if _, err := os.Stat(escapedCanaryDir); !os.IsNotExist(err) {
+		t.Fatalf("escaped canary directory %q should not have been created", escapedCanaryDir)
+	}
+	if _, err := os.Stat(filepath.Join(outsideDir, "sub")); !os.IsNotExist(err) {
+		t.Fatalf("symlink escape subdirectory inside %q should not have been created", outsideDir)
+	}
+
+	// Normal relative paths and absolute path inside screenshotsDir succeed.
+	validCases := []struct {
+		outPath     string
+		wantRel     string
+		wantAbsPath string
+	}{
+		{
+			outPath:     "page.png",
+			wantRel:     "page.png",
+			wantAbsPath: filepath.Join(screenshotsDir, "page.png"),
+		},
+		{
+			outPath:     filepath.Join("nested", "sub", "shot.png"),
+			wantRel:     filepath.Join("nested", "sub", "shot.png"),
+			wantAbsPath: filepath.Join(screenshotsDir, "nested", "sub", "shot.png"),
+		},
+		{
+			outPath:     filepath.Join(screenshotsDir, "abs-inside", "ok.png"),
+			wantRel:     filepath.Join("abs-inside", "ok.png"),
+			wantAbsPath: filepath.Join(screenshotsDir, "abs-inside", "ok.png"),
+		},
+	}
+	for i, tc := range validCases {
+		resp, err := mgr.Execute(ctx, model.BrowserActionRequest{Action: "screenshot", OutPath: tc.outPath})
+		if err != nil || !resp.OK {
+			t.Fatalf("expected screenshot to allow out_path=%q, got resp=%+v err=%v", tc.outPath, resp, err)
+		}
+		if resp.ScreenshotPath != tc.wantAbsPath {
+			t.Fatalf("ScreenshotPath for %q = %q, want %q", tc.outPath, resp.ScreenshotPath, tc.wantAbsPath)
+		}
+		gotFilename, _ := (*calls)[i].Args["filename"].(string)
+		if gotFilename != tc.wantRel {
+			t.Fatalf("MCP filename arg for %q = %q, want %q", tc.outPath, gotFilename, tc.wantRel)
+		}
+		if info, err := os.Stat(filepath.Dir(tc.wantAbsPath)); err != nil || !info.IsDir() {
+			t.Fatalf("expected parent dir %q to be created, err=%v", filepath.Dir(tc.wantAbsPath), err)
+		}
 	}
 }
