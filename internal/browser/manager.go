@@ -420,6 +420,10 @@ func (m *Manager) defaultConnect(ctx context.Context) (mcpSession, error) {
 		chromePath = m.findChrome()
 	}
 
+	if err := os.MkdirAll(m.screenshotsDir, 0o755); err != nil {
+		return nil, fmt.Errorf("create screenshots dir: %w", err)
+	}
+
 	args := BuildLaunchArgs(cliJS, m.dataDir, m.cfg, chromePath)
 	cmd := exec.Command(nodeBin, args...)
 	cmd.Dir = m.screenshotsDir

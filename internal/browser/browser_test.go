@@ -582,6 +582,37 @@ func TestNavigateURLSchemeAllowlist(t *testing.T) {
 	}
 }
 
+func TestFirstNonScreenshotActionCreatesScreenshotsDirBeforeConnect(t *testing.T) {
+	dataDir := filepath.Join(t.TempDir(), "fresh-data")
+	screenshotsDir := filepath.Join(dataDir, "screenshots")
+
+	if _, err := os.Stat(screenshotsDir); !os.IsNotExist(err) {
+		t.Fatalf("expected screenshotsDir %q not to exist before first action, err=%v", screenshotsDir, err)
+	}
+
+	mgr := NewManager(ManagerOptions{DataDir: dataDir})
+	dirExistedAtConnect := false
+	mgr.connectFn = func(ctx context.Context) (mcpSession, error) {
+		info, err := os.Stat(screenshotsDir)
+		if err == nil && info.IsDir() {
+			dirExistedAtConnect = true
+		}
+		sess, _ := startInMemoryMCPServer(t, false, nil)
+		return sess, nil
+	}
+
+	resp, err := mgr.Execute(context.Background(), model.BrowserActionRequest{
+		Action: "navigate",
+		URL:    "https://example.com/",
+	})
+	if err != nil || !resp.OK {
+		t.Fatalf("first navigate failed: resp=%+v err=%v", resp, err)
+	}
+	if !dirExistedAtConnect {
+		t.Fatalf("expected screenshotsDir %q to exist before connectFn starts child process", screenshotsDir)
+	}
+}
+
 func TestScreenshotPathConfinement(t *testing.T) {
 	root := t.TempDir()
 	dataDir := filepath.Join(root, "data")
