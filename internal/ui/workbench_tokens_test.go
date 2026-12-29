@@ -1736,3 +1736,49 @@ func TestWebViewTemplatesWCAGContrastAndTokens(t *testing.T) {
 		}
 	}
 }
+
+func TestComposerCardBorderColorContrast(t *testing.T) {
+	themes := []struct {
+		name   string
+		colors palette
+	}{
+		{"light", lightPalette},
+		{"dark", darkPalette},
+	}
+	states := []struct {
+		name     string
+		focused  bool
+		dragOver bool
+		want     func(palette) ui.Color
+	}{
+		{"default", false, false, func(p palette) ui.Color { return p.ControlBorder }},
+		{"focused", true, false, func(p palette) ui.Color { return p.Accent }},
+		{"drag_over", false, true, func(p palette) ui.Color { return p.Accent }},
+		{"focused_and_drag_over", true, true, func(p palette) ui.Color { return p.Accent }},
+	}
+
+	for _, th := range themes {
+		for _, st := range states {
+			got := composerCardBorderColor(st.focused, st.dragOver, th.colors)
+			want := st.want(th.colors)
+			if got != want {
+				t.Errorf("%s/%s composerCardBorderColor = %v, want %v", th.name, st.name, got, want)
+			}
+			if got.A != 255 {
+				t.Errorf("%s/%s composerCardBorderColor alpha = %d, want opaque 255", th.name, st.name, got.A)
+			}
+			for _, bg := range []struct {
+				name string
+				col  ui.Color
+			}{
+				{"canvas", th.colors.Canvas},
+				{"surface", th.colors.Surface},
+				{"surface2", th.colors.Surface2},
+			} {
+				if ratio := wcagContrastRatio(got, bg.col); ratio < 3.0 {
+					t.Errorf("%s/%s composer border on %s contrast = %.2f:1, want >= 3.0:1", th.name, st.name, bg.name, ratio)
+				}
+			}
+		}
+	}
+}

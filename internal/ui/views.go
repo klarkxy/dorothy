@@ -767,13 +767,10 @@ func (s *State) renderComposer(c *ui.Context, colors palette, sb SidebarSnapshot
 					Shadow(0, 6, 18, 0, colors.ShadowSoft)
 			}
 
-			borderCol := colors.ControlBorder
 			if dropped := card.DroppedFiles(); len(dropped) > 0 {
 				s.addAttachmentsLocked(dropped, "")
 			}
-			if card.FileDragOver() {
-				borderCol = colors.Accent
-			}
+			borderCol := composerCardBorderColor(false, card.FileDragOver(), colors)
 			card.Children(func() {
 				if sb.ActiveSelection != nil || sb.PendingDraftQuote != nil {
 					s.renderWorkbenchSelectionChip(c, colors, sb)
@@ -895,9 +892,7 @@ func (s *State) renderComposer(c *ui.Context, colors palette, sb SidebarSnapshot
 					s.restoreComposerFocus = false
 					area.Focus()
 				}
-				if area.Focused() && !card.FileDragOver() {
-					borderCol = colors.Accent.Alpha(0.52)
-				}
+				borderCol = composerCardBorderColor(area.Focused(), card.FileDragOver(), colors)
 
 				area.OnTextKey(func(k ui.TextKey) bool {
 					if k.Key != ui.KeyEnter || k.Mods != 0 {
@@ -1064,6 +1059,15 @@ func (s *State) renderComposer(c *ui.Context, colors palette, sb SidebarSnapshot
 			})
 			card.Border(1, borderCol)
 		})
+}
+
+// composerCardBorderColor resolves the accessible border color for the chat
+// composer card across default, focused, and drag-over states.
+func composerCardBorderColor(focused, dragOver bool, colors palette) ui.Color {
+	if dragOver || focused {
+		return colors.Accent
+	}
+	return colors.ControlBorder
 }
 
 func (s *State) activeAgreementsLocked() []model.Agreement {
