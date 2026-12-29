@@ -34,14 +34,10 @@ func RenderDeepViewSideAppHTML(proj DeepViewComputedProjection, boot DeepViewSid
 		pageTitle = "卡片详情"
 	}
 
-	dvVars := append(deepViewThemeTokenList(dark), webViewCSSVar{
-		name:  "--dv-font-size",
-		value: fmt.Sprintf("%dpx", fontSize),
-	})
-	themeVars := buildWebViewThemeVars(dark, fontSize, "", dvVars...)
+	themeVars := buildWebViewThemeVars(dark, fontSize, "", deepViewThemeAliases()...)
 	themeTokenMapsJSON := safeEmbedJSON(map[string]map[string]string{
-		"light": deepViewThemeTokenMap(false),
-		"dark":  deepViewThemeTokenMap(true),
+		"light": webViewThemeColorTokenMap(false),
+		"dark":  webViewThemeColorTokenMap(true),
 	})
 
 	projJSON := safeEmbedJSON(proj)

@@ -50,7 +50,7 @@ const deepViewSideAppScriptTemplate = `(function() {
     var mode = p.dark ? "dark" : "light";
     root.setAttribute("data-theme", mode);
     if (p.font_size && p.font_size > 0) {
-      root.style.setProperty("--dv-font-size", p.font_size + "px");
+      root.style.setProperty("--doro-font-size", p.font_size + "px");
     }
     var vars = themeTokens && themeTokens[mode];
     if (vars) {

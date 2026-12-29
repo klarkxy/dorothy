@@ -99,34 +99,41 @@ func buildWebViewThemeVars(dark bool, fontSize int, fontFamily string, extra ...
 	return b.String()
 }
 
-// deepViewThemeTokenList returns the ordered --dv-* CSS custom properties
-// derived from paletteFor(dark) for DeepUI side WebViews.
-func deepViewThemeTokenList(dark bool) []webViewCSSVar {
-	p := paletteFor(dark)
+// deepViewThemeAliases returns the ordered --dv-* CSS custom property aliases
+// referencing the shared --doro-* tokens. Because --dv-* resolves through
+// --doro-*, runtime theme switches only need to update the single --doro-*
+// token map on :root.
+func deepViewThemeAliases() []webViewCSSVar {
 	return []webViewCSSVar{
-		{"--dv-bg", colorToCSS(p.Canvas)},
-		{"--dv-surface", colorToCSS(p.Surface)},
-		{"--dv-surface2", colorToCSS(p.Surface2)},
-		{"--dv-fg", colorToCSS(p.Text)},
-		{"--dv-muted", colorToCSS(p.Text2)},
-		{"--dv-line", colorToCSS(p.Line)},
-		{"--dv-control-border", colorToCSS(p.ControlBorder)},
-		{"--dv-accent", colorToCSS(p.Accent)},
-		{"--dv-on-accent", colorToCSS(p.OnAccent)},
-		{"--dv-accent-soft", colorToCSS(p.AccentSoft)},
-		{"--dv-on-accent-soft", colorToCSS(p.OnAccentSoft)},
-		{"--dv-focus", colorToCSS(p.Accent)},
-		{"--dv-warn-bg", colorToCSS(p.WarningSoft)},
-		{"--dv-warn-fg", colorToCSS(p.Warning)},
+		{"--dv-bg", "var(--doro-canvas)"},
+		{"--dv-surface", "var(--doro-surface)"},
+		{"--dv-surface2", "var(--doro-surface-alt)"},
+		{"--dv-fg", "var(--doro-text)"},
+		{"--dv-muted", "var(--doro-text-muted)"},
+		{"--dv-line", "var(--doro-line)"},
+		{"--dv-control-border", "var(--doro-control-border)"},
+		{"--dv-accent", "var(--doro-primary)"},
+		{"--dv-on-accent", "var(--doro-on-primary)"},
+		{"--dv-accent-soft", "var(--doro-soft-accent)"},
+		{"--dv-on-accent-soft", "var(--doro-on-soft-accent)"},
+		{"--dv-focus", "var(--doro-focus)"},
+		{"--dv-warn-bg", "var(--doro-warning-soft)"},
+		{"--dv-warn-fg", "var(--doro-warning)"},
+		{"--dv-font-size", "var(--doro-font-size)"},
 	}
 }
 
-// deepViewThemeTokenMap returns a JSON-serializable map of --dv-* tokens for
-// runtime theme switches in DeepUI side WebViews.
-func deepViewThemeTokenMap(dark bool) map[string]string {
-	list := deepViewThemeTokenList(dark)
+// webViewThemeColorTokenMap returns a JSON-serializable map of the shared
+// --doro-* color tokens for runtime theme switches in embedded WebViews.
+// Font variables (--doro-font-*) are excluded so theme toggles do not overwrite
+// user font preferences.
+func webViewThemeColorTokenMap(dark bool) map[string]string {
+	list := webViewThemeVars(dark, 0, "")
 	out := make(map[string]string, len(list))
 	for _, v := range list {
+		if strings.HasPrefix(v.name, "--doro-font-") {
+			continue
+		}
 		out[v.name] = v.value
 	}
 	return out

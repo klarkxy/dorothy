@@ -1429,14 +1429,74 @@ func TestDesktopWorkbenchReferenceScreensStaticA11y(t *testing.T) {
 	}
 }
 
-var rootCSSVarRe = regexp.MustCompile(`(--[a-z0-9-]+)\s*:\s*(#[0-9a-fA-F]{6})\s*;`)
+var (
+	rootCSSBlockRe = regexp.MustCompile(`(?s):root\s*\{([^}]*)\}`)
+	rootCSSDeclRe  = regexp.MustCompile(`(--[a-z0-9-]+)\s*:\s*([^;]+);`)
+	cssVarRefRe    = regexp.MustCompile(`^var\(\s*(--[a-z0-9-]+)\s*\)$`)
+)
 
 func parseRenderedCSSHexVars(htmlDoc string) map[string]ui.Color {
+	block := rootCSSBlockRe.FindStringSubmatch(htmlDoc)
+	if len(block) < 2 {
+		return map[string]ui.Color{}
+	}
+	raw := make(map[string]string)
+	for _, m := range rootCSSDeclRe.FindAllStringSubmatch(block[1], -1) {
+		raw[m[1]] = strings.TrimSpace(m[2])
+	}
 	vars := make(map[string]ui.Color)
-	for _, m := range rootCSSVarRe.FindAllStringSubmatch(htmlDoc, -1) {
-		vars[m[1]] = ui.Hex(m[2])
+	for name := range raw {
+		if hex, ok := resolveCSSHexVar(name, raw, 0); ok {
+			vars[name] = ui.Hex(hex)
+		}
 	}
 	return vars
+}
+
+func resolveCSSHexVar(name string, raw map[string]string, depth int) (string, bool) {
+	if depth > 8 {
+		return "", false
+	}
+	val, ok := raw[name]
+	if !ok {
+		return "", false
+	}
+	if len(val) == 7 && val[0] == '#' {
+		isHex := true
+		for i := 1; i < 7; i++ {
+			c := val[i]
+			if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')) {
+				isHex = false
+				break
+			}
+		}
+		if isHex {
+			return val, true
+		}
+	}
+	if m := cssVarRefRe.FindStringSubmatch(val); len(m) == 2 {
+		return resolveCSSHexVar(m[1], raw, depth+1)
+	}
+	return "", false
+}
+
+func TestParseRenderedCSSHexVars_ScopedToFirstRootBlock(t *testing.T) {
+	doc := `<style>
+:root {
+  --doro-canvas: #FAF6F7;
+  --dv-bg: var(--doro-canvas);
+}
+.nested { --doro-canvas: #000000; }
+</style>
+<script>const decoy = "--doro-canvas: #111111;";</script>`
+	vars := parseRenderedCSSHexVars(doc)
+	want := ui.Hex("#FAF6F7")
+	if vars["--doro-canvas"] != want {
+		t.Fatalf("--doro-canvas = %v, want %v (must ignore overrides outside first :root)", vars["--doro-canvas"], want)
+	}
+	if vars["--dv-bg"] != want {
+		t.Fatalf("--dv-bg = %v, want %v (must resolve var(--doro-canvas) alias)", vars["--dv-bg"], want)
+	}
 }
 
 // TestWebViewTemplatesWCAGContrastAndTokens verifies all embedded WebView HTML
@@ -1662,10 +1722,13 @@ func TestWebViewTemplatesWCAGContrastAndTokens(t *testing.T) {
 							t.Errorf("%s/%s --dv-focus on %s = %.2f:1, want >= 3.0:1", r.name, mode, bg.name, ratio)
 						}
 					}
-					if !strings.Contains(doc, `"--dv-on-accent":"#3F001C"`) || !strings.Contains(doc, `"--dv-control-border":"#827385"`) {
+					if !strings.Contains(doc, `--dv-on-accent: var(--doro-on-primary);`) || !strings.Contains(doc, `--dv-control-border: var(--doro-control-border);`) {
+						t.Errorf("%s/%s expected --dv-* tokens to alias --doro-* tokens in :root", r.name, mode)
+					}
+					if !strings.Contains(doc, `"--doro-on-primary":"#3F001C"`) || !strings.Contains(doc, `"--doro-control-border":"#827385"`) {
 						t.Errorf("%s/%s missing synchronized Go dark theme token map in script", r.name, mode)
 					}
-					if !strings.Contains(doc, `"--dv-on-accent":"#FFFFFF"`) || !strings.Contains(doc, `"--dv-control-border":"#8F7D87"`) {
+					if !strings.Contains(doc, `"--doro-on-primary":"#FFFFFF"`) || !strings.Contains(doc, `"--doro-control-border":"#8F7D87"`) {
 						t.Errorf("%s/%s missing synchronized Go light theme token map in script", r.name, mode)
 					}
 				}
