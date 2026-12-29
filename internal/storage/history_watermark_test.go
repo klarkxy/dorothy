@@ -244,6 +244,127 @@ func TestHistoryLogWatermarkConcurrentLazyInit(t *testing.T) {
 	wg.Wait()
 }
 
+func TestHistoryLogWatermarkCorruptOlderFileDoesNotBlockStartup(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "history")
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		t.Fatalf("MkdirAll: %v", err)
+	}
+	// Latest historical day file has a corrupt timestamp; today has no file yet.
+	corrupt := "## [msg:2026-12-19#001] invalid-time master\ncorrupt entry\n\n"
+	if err := os.WriteFile(filepath.Join(dir, "2026-12-19.md"), []byte(corrupt), 0o644); err != nil {
+		t.Fatalf("write corrupt older file: %v", err)
+	}
+
+	today := time.Date(2026, 12, 20, 9, 0, 0, 0, time.UTC)
+	h, err := NewHistoryLogWithNow(dir, func() time.Time { return today })
+	if err != nil {
+		t.Fatalf("NewHistoryLogWithNow failed on corrupt older file: %v", err)
+	}
+
+	// Watermark remains unloaded until a query or newer day resolves it.
+	if _, err := h.HasMessagesSince(""); err == nil {
+		t.Fatal("HasMessagesSince(\"\") succeeded with corrupt latest file, want error")
+	}
+
+	// Since for a cursor on today (newer than the corrupt older file) still
+	// succeeds by falling through to the standard disk scan.
+	msgs, err := h.Since("2026-12-20#001", 10)
+	if err != nil || len(msgs) != 0 {
+		t.Fatalf("Since(\"2026-12-20#001\", 10) = (%d msgs, %v), want (0, nil)", len(msgs), err)
+	}
+	// Since across the corrupt file still surfaces the parse error.
+	if _, err := h.Since("", 10); err == nil {
+		t.Fatal("Since(\"\", 10) succeeded with corrupt older file, want error")
+	}
+
+	// Appending a new message today allows subsequent queries to see it cleanly.
+	m1, err := h.Append(model.SpeakerMaster, "fresh today message", "seg-001", "")
+	if err != nil {
+		t.Fatalf("Append today: %v", err)
+	}
+	if has, err := h.HasMessagesSince("2026-12-19#001"); err != nil || !has {
+		t.Fatalf("HasMessagesSince after today append = (%v, %v), want (true, nil)", has, err)
+	}
+	if has, err := h.HasMessagesSince(m1.ID); err != nil || has {
+		t.Fatalf("HasMessagesSince(%q) = (%v, %v), want (false, nil)", m1.ID, has, err)
+	}
+}
+
+func TestHistoryLogWatermarkInvalidatesCacheOnWriteFailure(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "history")
+	cur := time.Date(2026, 12, 20, 10, 0, 0, 0, time.UTC)
+	h, err := NewHistoryLogWithNow(dir, func() time.Time { return cur })
+	if err != nil {
+		t.Fatalf("NewHistoryLogWithNow: %v", err)
+	}
+
+	m1, err := h.Append(model.SpeakerMaster, "first message", "seg-001", "")
+	if err != nil {
+		t.Fatalf("Append m1: %v", err)
+	}
+
+	dayPath := filepath.Join(dir, "2026-12-20.md")
+	origRaw, err := os.ReadFile(dayPath)
+	if err != nil {
+		t.Fatalf("ReadFile dayPath: %v", err)
+	}
+
+	// On systems with /dev/full, trigger a real WriteString failure inside AppendMessage.
+	if _, statErr := os.Stat("/dev/full"); statErr == nil {
+		if err := os.Remove(dayPath); err != nil {
+			t.Fatalf("Remove dayPath: %v", err)
+		}
+		if err := os.Symlink("/dev/full", dayPath); err != nil {
+			t.Fatalf("Symlink /dev/full: %v", err)
+		}
+		if _, err := h.Append(model.SpeakerDot, "fails with ENOSPC", "seg-001", ""); err == nil {
+			t.Fatal("Append to /dev/full succeeded, want error")
+		}
+		h.mu.RLock()
+		loaded := h.latestLoaded
+		_, hasSeq := h.seqByDate["2026-12-20"]
+		h.mu.RUnlock()
+		if loaded {
+			t.Fatal("latestLoaded = true after write failure, want false")
+		}
+		if hasSeq {
+			t.Fatal("seqByDate[2026-12-20] still cached after write failure, want invalidated")
+		}
+		if err := os.Remove(dayPath); err != nil {
+			t.Fatalf("Remove symlink: %v", err)
+		}
+	} else {
+		// Platform fallback (e.g. Windows without /dev/full): invoke invalidation directly.
+		h.mu.Lock()
+		h.invalidateCacheLocked("2026-12-20")
+		h.mu.Unlock()
+	}
+
+	// Simulate a partial write that left a parseable message header (#002) on disk.
+	partial := string(origRaw) + fmt.Sprintf("## [msg:2026-12-20#002] %s dot\ntruncated body\n\n", cur.Add(time.Minute).Format(time.RFC3339))
+	if err := os.WriteFile(dayPath, []byte(partial), 0o644); err != nil {
+		t.Fatalf("WriteFile partial: %v", err)
+	}
+
+	// Runtime queries must immediately observe #002 instead of hiding it behind a stale watermark.
+	if has, err := h.HasMessagesSince(m1.ID); err != nil || !has {
+		t.Fatalf("HasMessagesSince(%q) after write failure = (%v, %v), want (true, nil)", m1.ID, has, err)
+	}
+	msgs, err := h.Since(m1.ID, 10)
+	if err != nil || len(msgs) != 1 || msgs[0].ID != "2026-12-20#002" {
+		t.Fatalf("Since(%q, 10) after write failure = (%+v, %v), want [2026-12-20#002]", m1.ID, msgs, err)
+	}
+
+	// Next Append must rescan seqByDate and assign #003 rather than colliding with #002.
+	m3, err := h.Append(model.SpeakerMaster, "third message", "seg-001", "")
+	if err != nil {
+		t.Fatalf("Append m3: %v", err)
+	}
+	if m3.ID != "2026-12-20#003" {
+		t.Fatalf("next appended ID = %q, want 2026-12-20#003", m3.ID)
+	}
+}
+
 func seedBenchmarkHistory(b *testing.B, dir string, days, lastDayMsgs int) (*HistoryLog, string) {
 	b.Helper()
 	if err := os.MkdirAll(dir, 0o755); err != nil {

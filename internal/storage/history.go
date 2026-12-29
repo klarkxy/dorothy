@@ -57,6 +57,12 @@ func (m historyMeta) isEmpty() bool {
 
 // HistoryLog manages daily append-only Markdown conversation files under historyDir
 // as well as D162 per-segment Markdown archives under historyDir/segments/.
+//
+// HistoryLog assumes single-writer ownership of historyDir: all appends to daily
+// files must go through this HistoryLog instance's Append/AppendMessage methods so
+// the in-memory seqByDate and latest-message watermark caches remain consistent
+// with disk. External or multi-process writes to daily files are not observed until
+// restart or cache invalidation.
 type HistoryLog struct {
 	dir          string
 	mu           sync.RWMutex
@@ -110,9 +116,11 @@ func NewHistoryLogWithNow(historyDir string, nowFn func() time.Time) (*HistoryLo
 		return nil, err
 	}
 	h.seqByDate[today] = maxSeq
-	if err := h.loadLatestWatermarkLocked(); err != nil {
-		return nil, err
-	}
+	// Best-effort watermark warm-up: preserve pre-existing startup semantics
+	// where only today's file can fail construction. If an older day file is
+	// unreadable or corrupt, latestLoaded stays false and errors are deferred
+	// to subsequent HasMessagesSince/Since queries.
+	_ = h.loadLatestWatermarkLocked()
 	return h, nil
 }
 
@@ -230,9 +238,11 @@ func (h *HistoryLog) AppendMessage(msg model.HistoryMessage) (model.HistoryMessa
 	_, writeErr := f.WriteString(b.String())
 	closeErr := f.Close()
 	if writeErr != nil {
+		h.invalidateCacheLocked(dateStr)
 		return model.HistoryMessage{}, fmt.Errorf("storage: append history file %q: %w", filePath, writeErr)
 	}
 	if closeErr != nil {
+		h.invalidateCacheLocked(dateStr)
 		return model.HistoryMessage{}, fmt.Errorf("storage: close history file %q: %w", filePath, closeErr)
 	}
 
@@ -423,9 +433,10 @@ func (h *HistoryLog) Since(afterMsgID string, limit int) ([]model.HistoryMessage
 	h.mu.RLock()
 	if !h.latestLoaded {
 		h.mu.RUnlock()
-		if err := h.ensureLatestWatermark(); err != nil {
-			return nil, err
-		}
+		// Best-effort lazy load: if loading fails (e.g. an unrelated older
+		// day file is corrupt), fall through to the standard disk scan so
+		// Since preserves its exact per-file error semantics for afterDate.
+		_ = h.loadLatestWatermark()
 		h.mu.RLock()
 	}
 	defer h.mu.RUnlock()
@@ -517,20 +528,20 @@ func (h *HistoryLog) Search(query string, limit int) ([]model.HistorySearchHit, 
 	return hits, nil
 }
 
-func (h *HistoryLog) ensureLatestWatermark() error {
-	h.mu.RLock()
-	loaded := h.latestLoaded
-	h.mu.RUnlock()
-	if loaded {
-		return nil
-	}
-
+func (h *HistoryLog) loadLatestWatermark() error {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	if h.latestLoaded {
 		return nil
 	}
 	return h.loadLatestWatermarkLocked()
+}
+
+func (h *HistoryLog) invalidateCacheLocked(dateStr string) {
+	delete(h.seqByDate, dateStr)
+	h.latestLoaded = false
+	h.latestDate = ""
+	h.latestSeq = 0
 }
 
 func (h *HistoryLog) loadLatestWatermarkLocked() error {
