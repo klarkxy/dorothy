@@ -67,9 +67,11 @@ type Manager struct {
 	stderr         io.Writer
 
 	// Hooks for deterministic testing.
-	connectFn  func(ctx context.Context) (mcpSession, error)
-	findChrome func() string
-	nowFn      func() time.Time
+	connectFn    func(ctx context.Context) (mcpSession, error)
+	connectCmdFn func(ctx context.Context, cmd *exec.Cmd) (mcpSession, error)
+	lookPath     func(file string) (string, error)
+	findChrome   func() string
+	nowFn        func() time.Time
 
 	opMu        sync.Mutex
 	session     mcpSession
@@ -109,11 +111,20 @@ func NewManager(opts ManagerOptions) *Manager {
 		cfg:            opts.Config,
 		wrapExternal:   wrap,
 		stderr:         opts.Stderr,
+		lookPath:       exec.LookPath,
 		findChrome:     FindSystemChrome,
 		nowFn:          nowFn,
 		boundary:       newBrowserBoundaryState(nowFn()),
 	}
 	m.connectFn = m.defaultConnect
+	m.connectCmdFn = func(ctx context.Context, cmd *exec.Cmd) (mcpSession, error) {
+		client := mcp.NewClient(&mcp.Implementation{Name: "dorothy-browser", Version: "1.0.0"}, nil)
+		sess, err := client.Connect(ctx, &mcp.CommandTransport{Command: cmd}, nil)
+		if err != nil {
+			return nil, fmt.Errorf("connect playwright mcp: %w", err)
+		}
+		return sess, nil
+	}
 	return m
 }
 
@@ -410,7 +421,11 @@ func (m *Manager) defaultConnect(ctx context.Context) (mcpSession, error) {
 	if err != nil {
 		return nil, err
 	}
-	nodeBin, err := exec.LookPath("node")
+	lookPath := m.lookPath
+	if lookPath == nil {
+		lookPath = exec.LookPath
+	}
+	nodeBin, err := lookPath("node")
 	if err != nil {
 		return nil, fmt.Errorf("node executable not found in PATH: %w", err)
 	}
@@ -432,12 +447,7 @@ func (m *Manager) defaultConnect(ctx context.Context) (mcpSession, error) {
 		cmd.Stderr = m.stderr
 	}
 
-	client := mcp.NewClient(&mcp.Implementation{Name: "dorothy-browser", Version: "1.0.0"}, nil)
-	sess, err := client.Connect(ctx, &mcp.CommandTransport{Command: cmd}, nil)
-	if err != nil {
-		return nil, fmt.Errorf("connect playwright mcp: %w", err)
-	}
-	return sess, nil
+	return m.connectCmdFn(ctx, cmd)
 }
 
 // BuildLaunchArgs constructs the CLI arguments passed to `node <playwright-mcp-cli.js>`.

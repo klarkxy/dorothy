@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"reflect"
 	"regexp"
@@ -583,19 +584,32 @@ func TestNavigateURLSchemeAllowlist(t *testing.T) {
 }
 
 func TestFirstNonScreenshotActionCreatesScreenshotsDirBeforeConnect(t *testing.T) {
-	dataDir := filepath.Join(t.TempDir(), "fresh-data")
+	tmp := t.TempDir()
+	dataDir := filepath.Join(tmp, "fresh-data")
 	screenshotsDir := filepath.Join(dataDir, "screenshots")
+	fakeCLI := filepath.Join(tmp, "playwright-mcp-cli.js")
+	if err := os.WriteFile(fakeCLI, []byte("// mock cli"), 0o644); err != nil {
+		t.Fatal(err)
+	}
 
 	if _, err := os.Stat(screenshotsDir); !os.IsNotExist(err) {
 		t.Fatalf("expected screenshotsDir %q not to exist before first action, err=%v", screenshotsDir, err)
 	}
 
-	mgr := NewManager(ManagerOptions{DataDir: dataDir})
-	dirExistedAtConnect := false
-	mgr.connectFn = func(ctx context.Context) (mcpSession, error) {
-		info, err := os.Stat(screenshotsDir)
-		if err == nil && info.IsDir() {
-			dirExistedAtConnect = true
+	mgr := NewManager(ManagerOptions{
+		DataDir: dataDir,
+		Config:  model.BrowserConfig{PlaywrightMCPJS: fakeCLI},
+	})
+	mgr.lookPath = func(file string) (string, error) {
+		return "/usr/bin/node", nil
+	}
+
+	var gotCmdDir string
+	dirExistedAtLaunch := false
+	mgr.connectCmdFn = func(ctx context.Context, cmd *exec.Cmd) (mcpSession, error) {
+		gotCmdDir = cmd.Dir
+		if info, err := os.Stat(screenshotsDir); err == nil && info.IsDir() {
+			dirExistedAtLaunch = true
 		}
 		sess, _ := startInMemoryMCPServer(t, false, nil)
 		return sess, nil
@@ -608,8 +622,91 @@ func TestFirstNonScreenshotActionCreatesScreenshotsDirBeforeConnect(t *testing.T
 	if err != nil || !resp.OK {
 		t.Fatalf("first navigate failed: resp=%+v err=%v", resp, err)
 	}
-	if !dirExistedAtConnect {
-		t.Fatalf("expected screenshotsDir %q to exist before connectFn starts child process", screenshotsDir)
+	if !dirExistedAtLaunch {
+		t.Fatalf("expected screenshotsDir %q to exist before child process launch", screenshotsDir)
+	}
+	if gotCmdDir != screenshotsDir {
+		t.Fatalf("cmd.Dir = %q, want %q", gotCmdDir, screenshotsDir)
+	}
+}
+
+func TestDefaultConnectCreatesScreenshotsDirAndSetsCmdDir(t *testing.T) {
+	tmp := t.TempDir()
+	fakeCLI := filepath.Join(tmp, "playwright-mcp-cli.js")
+	if err := os.WriteFile(fakeCLI, []byte("// mock cli"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// Direct defaultConnect call (bypassing ensureConnectedLocked) must create screenshotsDir before launching cmd.
+	dataDir := filepath.Join(tmp, "direct-default-connect")
+	screenshotsDir := filepath.Join(dataDir, "screenshots")
+	if _, err := os.Stat(screenshotsDir); !os.IsNotExist(err) {
+		t.Fatalf("expected screenshotsDir %q not to exist before defaultConnect, err=%v", screenshotsDir, err)
+	}
+
+	mgr := NewManager(ManagerOptions{
+		DataDir: dataDir,
+		Config:  model.BrowserConfig{PlaywrightMCPJS: fakeCLI},
+	})
+	mgr.lookPath = func(file string) (string, error) {
+		return "/usr/bin/node", nil
+	}
+
+	var gotCmd *exec.Cmd
+	dirExistedAtLaunch := false
+	mgr.connectCmdFn = func(ctx context.Context, cmd *exec.Cmd) (mcpSession, error) {
+		gotCmd = cmd
+		if info, err := os.Stat(screenshotsDir); err == nil && info.IsDir() {
+			dirExistedAtLaunch = true
+		}
+		sess, _ := startInMemoryMCPServer(t, false, nil)
+		return sess, nil
+	}
+
+	sess, err := mgr.defaultConnect(context.Background())
+	if err != nil || sess == nil {
+		t.Fatalf("defaultConnect failed: sess=%v err=%v", sess, err)
+	}
+	if !dirExistedAtLaunch {
+		t.Fatalf("expected defaultConnect to create screenshotsDir %q before launching child process", screenshotsDir)
+	}
+	if gotCmd == nil || gotCmd.Dir != screenshotsDir {
+		t.Fatalf("expected cmd.Dir=%q, got %+v", screenshotsDir, gotCmd)
+	}
+	for _, arg := range gotCmd.Args {
+		if arg == "--allow-unrestricted-file-access" {
+			t.Fatalf("defaultConnect cmd.Args unexpectedly contained --allow-unrestricted-file-access: %v", gotCmd.Args)
+		}
+	}
+
+	// Error branch: if screenshotsDir path is occupied by a regular file, defaultConnect fails without launching cmd.
+	blockedDataDir := filepath.Join(tmp, "blocked-data")
+	if err := os.MkdirAll(blockedDataDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	blockedScreenshots := filepath.Join(blockedDataDir, "screenshots")
+	if err := os.WriteFile(blockedScreenshots, []byte("not-a-dir"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	blockedMgr := NewManager(ManagerOptions{
+		DataDir: blockedDataDir,
+		Config:  model.BrowserConfig{PlaywrightMCPJS: fakeCLI},
+	})
+	blockedMgr.lookPath = func(file string) (string, error) {
+		return "/usr/bin/node", nil
+	}
+	launched := false
+	blockedMgr.connectCmdFn = func(ctx context.Context, cmd *exec.Cmd) (mcpSession, error) {
+		launched = true
+		return nil, nil
+	}
+
+	if _, err := blockedMgr.defaultConnect(context.Background()); err == nil || !strings.Contains(err.Error(), "create screenshots dir") {
+		t.Fatalf("expected create screenshots dir error, got err=%v", err)
+	}
+	if launched {
+		t.Fatal("connectCmdFn must not be called when creating screenshotsDir fails")
 	}
 }
 
