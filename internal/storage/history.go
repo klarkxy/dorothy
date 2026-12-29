@@ -72,6 +72,7 @@ type HistoryLog struct {
 	latestSeq    int
 	nowFunc      func() time.Time
 	segDocs      *SegmentDocStore
+	appendFileFn func(filePath, entry string) (writeErr, closeErr error)
 }
 
 type dayFile struct {
@@ -231,12 +232,17 @@ func (h *HistoryLog) AppendMessage(msg model.HistoryMessage) (model.HistoryMessa
 	b.WriteString("\n\n")
 
 	filePath := filepath.Join(h.dir, dateStr+".md")
-	f, err := os.OpenFile(filePath, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o644)
-	if err != nil {
-		return model.HistoryMessage{}, fmt.Errorf("storage: open history file %q: %w", filePath, err)
+	var writeErr, closeErr error
+	if h.appendFileFn != nil {
+		writeErr, closeErr = h.appendFileFn(filePath, b.String())
+	} else {
+		f, err := os.OpenFile(filePath, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o644)
+		if err != nil {
+			return model.HistoryMessage{}, fmt.Errorf("storage: open history file %q: %w", filePath, err)
+		}
+		_, writeErr = f.WriteString(b.String())
+		closeErr = f.Close()
 	}
-	_, writeErr := f.WriteString(b.String())
-	closeErr := f.Close()
 	if writeErr != nil {
 		h.invalidateCacheLocked(dateStr)
 		return model.HistoryMessage{}, fmt.Errorf("storage: append history file %q: %w", filePath, writeErr)
