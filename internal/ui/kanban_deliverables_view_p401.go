@@ -379,6 +379,7 @@ func RenderKanbanDeliverablesDocument(
 </head>
 <body data-offline="true" data-theme="%s" data-view-id="%s" data-nav-epoch="%d" data-origin="%s">
 <div id="doro-dlv-feedback" class="sr-only" role="status" aria-live="polite" aria-atomic="true"></div>
+<div id="doro-dlv-alert" class="sr-only" role="alert" aria-live="assertive" aria-atomic="true"></div>
 <div id="doro-app-root">%s</div>
 <script>
 (function(){
@@ -435,28 +436,24 @@ func RenderKanbanDeliverablesDocument(
     var selEnd = activeEl && typeof activeEl.selectionEnd === 'number' ? activeEl.selectionEnd : null;
     root.innerHTML = nextBodyHTML;
     var nextNotice = collectLiveNotice(root);
-    var feedback = document.getElementById('doro-dlv-feedback');
-    if (feedback) {
-      var targetRole = 'status';
-      var targetLive = 'polite';
-      var targetText = '';
-      if (nextNotice.alertText) {
-        targetRole = 'alert';
-        targetLive = 'assertive';
-        targetText = nextNotice.alertText;
-      } else if (nextNotice.statusText) {
-        targetRole = 'status';
-        targetLive = 'polite';
-        targetText = nextNotice.statusText;
+    var statusLive = document.getElementById('doro-dlv-feedback');
+    if (statusLive) {
+      if (nextNotice.statusText !== prevNotice.statusText) {
+        if ((statusLive.textContent || '') !== nextNotice.statusText) {
+          statusLive.textContent = nextNotice.statusText;
+        }
+      } else if (!nextNotice.statusText && statusLive.textContent) {
+        statusLive.textContent = '';
       }
-      var noticeChanged = nextNotice.alertText !== prevNotice.alertText || nextNotice.statusText !== prevNotice.statusText;
-      var curRole = feedback.getAttribute ? (feedback.getAttribute('role') || '') : '';
-      var curLive = feedback.getAttribute ? (feedback.getAttribute('aria-live') || '') : '';
-      var curText = feedback.textContent || '';
-      if (noticeChanged || (curRole === 'alert' && !nextNotice.alertText)) {
-        if (curRole !== targetRole) feedback.setAttribute('role', targetRole);
-        if (curLive !== targetLive) feedback.setAttribute('aria-live', targetLive);
-        if (curText !== targetText) feedback.textContent = targetText;
+    }
+    var alertLive = document.getElementById('doro-dlv-alert');
+    if (alertLive) {
+      if (nextNotice.alertText !== prevNotice.alertText) {
+        if ((alertLive.textContent || '') !== nextNotice.alertText) {
+          alertLive.textContent = nextNotice.alertText;
+        }
+      } else if (!nextNotice.alertText && alertLive.textContent) {
+        alertLive.textContent = '';
       }
     }
     if (nextBoot && typeof nextBoot === 'object') {

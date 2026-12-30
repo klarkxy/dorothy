@@ -194,7 +194,7 @@ func TestA11y_KanbanDeliverablesLiveRegionsAndPersistentFeedback(t *testing.T) {
 		t.Fatalf("parse deliverables HTML: %v", err)
 	}
 
-	var feedbackNode, appRootNode, conflictNode *html.Node
+	var feedbackNode, alertNode, appRootNode, conflictNode *html.Node
 	var statusBannerCount int
 	htmlWalk(doc, func(n *html.Node) {
 		if n.Type != html.ElementNode {
@@ -205,6 +205,8 @@ func TestA11y_KanbanDeliverablesLiveRegionsAndPersistentFeedback(t *testing.T) {
 		switch id {
 		case "doro-dlv-feedback":
 			feedbackNode = n
+		case "doro-dlv-alert":
+			alertNode = n
 		case "doro-app-root":
 			appRootNode = n
 		}
@@ -236,11 +238,14 @@ func TestA11y_KanbanDeliverablesLiveRegionsAndPersistentFeedback(t *testing.T) {
 	if strings.Contains(liveAlertSummary, "old_secret_diff_line") || strings.Contains(liveAlertSummary, "重新定位到最新版本") {
 		t.Fatalf("data-live-alert must not include diff code or action button text: %q", liveAlertSummary)
 	}
-	if feedbackNode == nil || appRootNode == nil {
-		t.Fatalf("expected both #doro-dlv-feedback and #doro-app-root in deliverables HTML")
+	if feedbackNode == nil || alertNode == nil || appRootNode == nil {
+		t.Fatalf("expected #doro-dlv-feedback, #doro-dlv-alert, and #doro-app-root in deliverables HTML")
 	}
 	if htmlHasAncestor(feedbackNode, func(p *html.Node) bool { return p == appRootNode }) {
 		t.Fatalf("#doro-dlv-feedback must sit outside #doro-app-root so innerHTML patching preserves live announcements")
+	}
+	if htmlHasAncestor(alertNode, func(p *html.Node) bool { return p == appRootNode }) {
+		t.Fatalf("#doro-dlv-alert must sit outside #doro-app-root so innerHTML patching preserves live announcements")
 	}
 	if role, _ := htmlAttr(feedbackNode, "role"); role != "status" {
 		t.Fatalf("#doro-dlv-feedback role = %q, want \"status\"", role)
@@ -248,11 +253,19 @@ func TestA11y_KanbanDeliverablesLiveRegionsAndPersistentFeedback(t *testing.T) {
 	if live, _ := htmlAttr(feedbackNode, "aria-live"); live != "polite" {
 		t.Fatalf("#doro-dlv-feedback aria-live = %q, want \"polite\"", live)
 	}
+	if role, _ := htmlAttr(alertNode, "role"); role != "alert" {
+		t.Fatalf("#doro-dlv-alert role = %q, want \"alert\"", role)
+	}
+	if live, _ := htmlAttr(alertNode, "aria-live"); live != "assertive" {
+		t.Fatalf("#doro-dlv-alert aria-live = %q, want \"assertive\"", live)
+	}
 
 	// Execute the real inline script in Node against a minimal DOM stub covering:
-	// 1. Add conflict -> assertive alert with concise summary only (no <pre>, <details>, or button text)
-	// 2. Resolve conflict while status banners stay unchanged -> falls back to role="status"/aria-live="polite" with status text
-	// 3. Clear all banners -> role="status"/aria-live="polite" and empty textContent
+	// 1. Add conflict while status banners unchanged -> #doro-dlv-alert gets concise summary (no <pre>/<details>/button), #doro-dlv-feedback stays untouched
+	// 2. Resolve conflict while status banners stay unchanged -> #doro-dlv-alert clears immediately, #doro-dlv-feedback stays untouched
+	// 3. Change status banners (clear all) -> #doro-dlv-feedback clears, #doro-dlv-alert stays empty
+	// 4. Add status banner back -> #doro-dlv-feedback announces new status text, #doro-dlv-alert stays empty
+	// Neither live-region node ever mutates role or aria-live.
 	nodePath, err := exec.LookPath("node")
 	if err != nil || nodePath == "" {
 		t.Skip("node not installed; skipping JS live-region state transition execution")
@@ -287,6 +300,7 @@ class MiniNode {
     this.parentNode = null;
     this._text = '';
     this.id = this.attrs.id || '';
+    this.attrMutations = 0;
   }
   appendChild(child) {
     child.parentNode = this;
@@ -305,6 +319,7 @@ class MiniNode {
     return Object.prototype.hasOwnProperty.call(this.attrs, name) ? this.attrs[name] : null;
   }
   setAttribute(name, val) {
+    this.attrMutations++;
     this.attrs[name] = String(val);
     if (name === 'id') this.id = String(val);
   }
@@ -390,6 +405,7 @@ function parseHTMLInto(root, html) {
 }
 
 const feedback = new MiniNode('div', { id: 'doro-dlv-feedback', role: 'status', 'aria-live': 'polite', 'aria-atomic': 'true' });
+const alertLive = new MiniNode('div', { id: 'doro-dlv-alert', role: 'alert', 'aria-live': 'assertive', 'aria-atomic': 'true' });
 const root = new MiniNode('div', { id: 'doro-app-root' });
 const bodyEl = new MiniNode('body', { 'data-view-id': 'view-dlv-1', 'data-nav-epoch': '3', 'data-origin': 'dorothy://kanban' });
 root.innerHTML = ` + string(statusJSON) + `;
@@ -402,24 +418,43 @@ global.document = {
   getElementById: function(id) {
     if (id === 'doro-app-root') return root;
     if (id === 'doro-dlv-feedback') return feedback;
+    if (id === 'doro-dlv-alert') return alertLive;
     return null;
   }
 };
 
 ` + scriptBody + `
 
+function snapState(step) {
+  return {
+    step: step,
+    statusRole: feedback.getAttribute('role'),
+    statusLive: feedback.getAttribute('aria-live'),
+    statusText: feedback.textContent,
+    statusAttrMutations: feedback.attrMutations,
+    alertRole: alertLive.getAttribute('role'),
+    alertLive: alertLive.getAttribute('aria-live'),
+    alertText: alertLive.textContent,
+    alertAttrMutations: alertLive.attrMutations
+  };
+}
+
 const results = [];
-// Step 1: Add write-back conflict while status banners are present.
+// Step 1: Add write-back conflict while status banners are unchanged.
 window.__dorothySystemApplyUpdate(` + string(conflictJSON) + `, { view_id: 'view-dlv-1', nav_epoch: 3 });
-results.push({ step: 'conflict_added', role: feedback.getAttribute('role'), live: feedback.getAttribute('aria-live'), text: feedback.textContent });
+results.push(snapState('conflict_added'));
 
 // Step 2: Conflict resolved while status banners remain unchanged.
 window.__dorothySystemApplyUpdate(` + string(statusJSON) + `, { view_id: 'view-dlv-1', nav_epoch: 3 });
-results.push({ step: 'conflict_cleared_status_unchanged', role: feedback.getAttribute('role'), live: feedback.getAttribute('aria-live'), text: feedback.textContent });
+results.push(snapState('conflict_cleared_status_unchanged'));
 
 // Step 3: All warnings and conflicts cleared.
 window.__dorothySystemApplyUpdate(` + string(cleanJSON) + `, { view_id: 'view-dlv-1', nav_epoch: 4 });
-results.push({ step: 'all_cleared', role: feedback.getAttribute('role'), live: feedback.getAttribute('aria-live'), text: feedback.textContent });
+results.push(snapState('all_cleared'));
+
+// Step 4: Status warnings appear anew.
+window.__dorothySystemApplyUpdate(` + string(statusJSON) + `, { view_id: 'view-dlv-1', nav_epoch: 5 });
+results.push(snapState('status_added'));
 
 console.log(JSON.stringify(results));
 `
@@ -435,46 +470,66 @@ console.log(JSON.stringify(results));
 	}
 
 	var states []struct {
-		Step string `json:"step"`
-		Role string `json:"role"`
-		Live string `json:"live"`
-		Text string `json:"text"`
+		Step                string `json:"step"`
+		StatusRole          string `json:"statusRole"`
+		StatusLive          string `json:"statusLive"`
+		StatusText          string `json:"statusText"`
+		StatusAttrMutations int    `json:"statusAttrMutations"`
+		AlertRole           string `json:"alertRole"`
+		AlertLive           string `json:"alertLive"`
+		AlertText           string `json:"alertText"`
+		AlertAttrMutations  int    `json:"alertAttrMutations"`
 	}
 	if err := json.Unmarshal(out, &states); err != nil {
 		t.Fatalf("parse live-region harness output: %v\nraw:\n%s", err, string(out))
 	}
-	if len(states) != 3 {
-		t.Fatalf("expected 3 transition states, got %d: %+v", len(states), states)
+	if len(states) != 4 {
+		t.Fatalf("expected 4 transition states, got %d: %+v", len(states), states)
 	}
 
-	// Step 1: Conflict added -> assertive alert with concise summary only (no diff code or button text).
+	for _, st := range states {
+		if st.StatusRole != "status" || st.StatusLive != "polite" || st.StatusAttrMutations != 0 {
+			t.Fatalf("%s: #doro-dlv-feedback must keep fixed role=status aria-live=polite without attribute mutations, got %+v", st.Step, st)
+		}
+		if st.AlertRole != "alert" || st.AlertLive != "assertive" || st.AlertAttrMutations != 0 {
+			t.Fatalf("%s: #doro-dlv-alert must keep fixed role=alert aria-live=assertive without attribute mutations, got %+v", st.Step, st)
+		}
+	}
+
+	// Step 1: Conflict added -> #doro-dlv-alert gets concise summary only (no diff code or button text), #doro-dlv-feedback unchanged.
 	s1 := states[0]
-	if s1.Role != "alert" || s1.Live != "assertive" {
-		t.Fatalf("step 1 (conflict added): got role=%q aria-live=%q, want alert/assertive", s1.Role, s1.Live)
+	if !strings.Contains(s1.AlertText, "写入冲突") || !strings.Contains(s1.AlertText, "internal/ui/views.go") {
+		t.Fatalf("step 1 (conflict added): missing concise conflict summary in %q", s1.AlertText)
 	}
-	if !strings.Contains(s1.Text, "写入冲突") || !strings.Contains(s1.Text, "internal/ui/views.go") {
-		t.Fatalf("step 1 (conflict added): missing concise conflict summary in %q", s1.Text)
+	if strings.Contains(s1.AlertText, "old_secret_diff_line") || strings.Contains(s1.AlertText, "current_diff_line") || strings.Contains(s1.AlertText, "重新定位到最新版本") {
+		t.Fatalf("step 1 (conflict added): alert live region must exclude <pre>, <details>, and buttons, got %q", s1.AlertText)
 	}
-	if strings.Contains(s1.Text, "old_secret_diff_line") || strings.Contains(s1.Text, "current_diff_line") || strings.Contains(s1.Text, "重新定位到最新版本") {
-		t.Fatalf("step 1 (conflict added): feedback must exclude <pre>, <details>, and buttons, got %q", s1.Text)
+	if s1.StatusText != "" {
+		t.Fatalf("step 1 (conflict added): unchanged status banners must not spuriously write to #doro-dlv-feedback, got %q", s1.StatusText)
 	}
 
-	// Step 2: Conflict cleared while status banners unchanged -> must fall back to polite status without stale conflict text.
+	// Step 2: Conflict cleared while status banners unchanged -> #doro-dlv-alert clears immediately without stale conflict text or spurious status re-announcement.
 	s2 := states[1]
-	if s2.Role != "status" || s2.Live != "polite" {
-		t.Fatalf("step 2 (conflict cleared, status unchanged): got role=%q aria-live=%q, want status/polite", s2.Role, s2.Live)
+	if s2.AlertText != "" {
+		t.Fatalf("step 2 (conflict cleared, status unchanged): stale conflict text remained in #doro-dlv-alert: %q", s2.AlertText)
 	}
-	if strings.Contains(s2.Text, "写入冲突") {
-		t.Fatalf("step 2 (conflict cleared, status unchanged): stale conflict text remained in feedback: %q", s2.Text)
-	}
-	if !strings.Contains(s2.Text, "源仓库主分支 HEAD 已向前移动") {
-		t.Fatalf("step 2 (conflict cleared, status unchanged): expected fallback to active status text, got %q", s2.Text)
+	if s2.StatusText != "" {
+		t.Fatalf("step 2 (conflict cleared, status unchanged): unchanged status banners must not re-announce in #doro-dlv-feedback, got %q", s2.StatusText)
 	}
 
-	// Step 3: All cleared -> polite status with empty text.
+	// Step 3: All cleared -> both live regions empty.
 	s3 := states[2]
-	if s3.Role != "status" || s3.Live != "polite" || s3.Text != "" {
-		t.Fatalf("step 3 (all cleared): got role=%q aria-live=%q text=%q, want status/polite/empty", s3.Role, s3.Live, s3.Text)
+	if s3.StatusText != "" || s3.AlertText != "" {
+		t.Fatalf("step 3 (all cleared): expected both live regions empty, got status=%q alert=%q", s3.StatusText, s3.AlertText)
+	}
+
+	// Step 4: Status warnings appear -> #doro-dlv-feedback announces status text, #doro-dlv-alert remains empty.
+	s4 := states[3]
+	if !strings.Contains(s4.StatusText, "源仓库主分支 HEAD 已向前移动") {
+		t.Fatalf("step 4 (status added): expected status announcement in #doro-dlv-feedback, got %q", s4.StatusText)
+	}
+	if s4.AlertText != "" {
+		t.Fatalf("step 4 (status added): #doro-dlv-alert should remain empty, got %q", s4.AlertText)
 	}
 }
 
