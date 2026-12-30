@@ -181,7 +181,19 @@ const deepViewSideAppScriptTemplate = `(function() {
       }
     }
     var hasNow = !Boolean(node && node.unknown) && nowVal !== null && Number.isFinite(nowVal);
-    var pct = (node && node.percent && node.percent.display) ? node.percent.display + "%%" : ((node && node.value_label) || (hasNow ? String(nowVal) + "%%" : ""));
+    if (hasNow) {
+      if (nowVal < minVal) nowVal = minVal;
+      else if (nowVal > maxVal) nowVal = maxVal;
+    }
+    var pct = "";
+    if (node && node.value_label) {
+      pct = String(node.value_label);
+    } else if (hasNow) {
+      var pctNum = maxVal > 0 ? Math.round((nowVal / maxVal) * 100) : 0;
+      pct = String(pctNum) + "%%";
+    } else if (!Boolean(node && node.unknown) && node && node.percent && node.percent.display) {
+      pct = String(node.percent.display) + "%%";
+    }
     var label = (node && node.label) ? String(node.label) : "进度";
     var text = ((node && node.label) ? String(node.label) : "") + (pct ? " " + pct : "");
     return { min: minVal, max: maxVal, now: nowVal, hasNow: hasNow, label: label, text: text.trim() };
@@ -486,14 +498,19 @@ const deepViewSideAppScriptTemplate = `(function() {
           bar.appendChild(btn);
         });
         wrap.appendChild(bar);
-        if (children[activeIdx]) {
+        children.forEach(function(ch, idx) {
+          var isActive = idx === activeIdx;
           var panel = el("div", "dv-tabpanel");
-          panel.id = domPrefix + "-panel-" + activeIdx;
+          panel.id = domPrefix + "-panel-" + idx;
           panel.setAttribute("role", "tabpanel");
-          panel.setAttribute("aria-labelledby", domPrefix + "-tab-" + activeIdx);
-          panel.appendChild(renderNode(children[activeIdx], p, relPath + "/t" + activeIdx));
+          panel.setAttribute("aria-labelledby", domPrefix + "-tab-" + idx);
+          if (isActive) {
+            panel.appendChild(renderNode(ch, p, relPath + "/t" + idx));
+          } else {
+            panel.hidden = true;
+          }
           wrap.appendChild(panel);
-        }
+        });
         return wrap;
       }
       case "text": {

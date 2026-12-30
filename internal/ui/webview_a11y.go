@@ -15,7 +15,7 @@ func buildWebViewFocusVisibleCSS(outlineColor string) string {
 		color = "#A83862"
 	}
 	return fmt.Sprintf(
-		`button:focus-visible, input:focus-visible, select:focus-visible, textarea:focus-visible, [role="tab"]:focus-visible, [role="switch"]:focus-visible, tr[tabindex]:focus-visible { outline: 2px solid %s; outline-offset: 2px; }`,
+		`a:focus-visible, button:focus-visible, input:focus-visible, select:focus-visible, textarea:focus-visible, [role="tab"]:focus-visible, [role="switch"]:focus-visible, [tabindex]:focus-visible { outline: 2px solid %s; outline-offset: 2px; }`,
 		color,
 	)
 }
