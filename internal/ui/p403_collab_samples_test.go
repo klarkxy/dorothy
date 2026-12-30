@@ -1962,14 +1962,10 @@ func encodeSyntheticFixturePNG(w, h int, fill color.NRGBA) ([]byte, error) {
 	if h > 2400 {
 		h = 2400
 	}
-	img := image.NewNRGBA(image.Rect(0, 0, w, h))
-	for y := 0; y < h; y++ {
-		for x := 0; x < w; x++ {
-			img.SetNRGBA(x, y, fill)
-		}
-	}
+	img := image.NewPaletted(image.Rect(0, 0, w, h), color.Palette{fill})
 	var buf bytes.Buffer
-	if err := png.Encode(&buf, img); err != nil {
+	enc := png.Encoder{CompressionLevel: png.BestSpeed}
+	if err := enc.Encode(&buf, img); err != nil {
 		return nil, err
 	}
 	return buf.Bytes(), nil

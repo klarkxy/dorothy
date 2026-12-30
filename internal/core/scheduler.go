@@ -416,8 +416,8 @@ func (e *Engine) checkPeriodicDream(now time.Time) {
 		return
 	}
 
-	newMsgs, err := e.history.Since(dreamState.LastDreamHistoryMsgID, 1)
-	if err != nil || len(newMsgs) == 0 {
+	hasNewMsgs, err := e.history.HasMessagesSince(dreamState.LastDreamHistoryMsgID)
+	if err != nil || !hasNewMsgs {
 		return
 	}
 

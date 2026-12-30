@@ -2659,7 +2659,8 @@ func TestP216_MargoIntegrationRegressions(t *testing.T) {
 	drawerHTML := boardInst.HTML()
 	if !strings.Contains(drawerHTML, fmt.Sprintf(`data-view-id="%s"`, drawerSnap.ViewID)) ||
 		!strings.Contains(drawerHTML, fmt.Sprintf(`data-nav-epoch="%d"`, drawerSnap.NavEpoch)) ||
-		!strings.Contains(drawerHTML, `background: #161317`) ||
+		!strings.Contains(drawerHTML, `--doro-canvas: #161317;`) ||
+		!strings.Contains(drawerHTML, `background: var(--doro-canvas)`) ||
 		!strings.Contains(drawerHTML, `<div id="doro-app-root">`) ||
 		!strings.Contains(drawerHTML, `window.__dorothySystemApplyUpdate`) {
 		t.Fatalf("drawer open HTML missing live view_id/nav_epoch, dark theme, or in-place update root")
@@ -2679,7 +2680,7 @@ func TestP216_MargoIntegrationRegressions(t *testing.T) {
 	if _, err := st.Kanban().SelectCard(task.ID); err != nil {
 		t.Fatalf("SelectCard: %v", err)
 	}
-	if !strings.Contains(boardInst.HTML(), `background: #161317`) {
+	if !strings.Contains(boardInst.HTML(), `--doro-canvas: #161317;`) {
 		t.Fatalf("SelectCard flipped dark theme back to light")
 	}
 
