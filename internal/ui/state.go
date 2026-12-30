@@ -97,7 +97,6 @@ type State struct {
 	selectedWorkspaceID string
 	selectedTaskID      string
 	localSelection      string
-	conflictBanner      string
 	coreOffline         bool
 
 	// Live streaming turn buffer
@@ -2881,13 +2880,6 @@ func parseReminderSchedule(raw string, now time.Time) (*time.Time, string, error
 	}
 
 	return nil, "", fmt.Errorf("无法识别时间 %q（支持 +30m、明天 09:00 或 5 段 Cron）", text)
-}
-
-func formatLocalTime(t time.Time) string {
-	if t.IsZero() {
-		return "—"
-	}
-	return t.Local().Format("01-02 15:04")
 }
 
 func formatMonthDayTime(t time.Time) string {

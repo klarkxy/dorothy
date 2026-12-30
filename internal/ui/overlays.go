@@ -168,47 +168,54 @@ func (s *State) renderAgentPickerPopover(c *ui.Context, colors palette, enqueue 
 	if len(efforts) > 0 {
 		colsH -= 108
 	}
-	ui.Overlay(c, func() {
-		scrim := ui.Column(c.Key("picker-scrim")).
-			Absolute().Left(0).Top(0).Right(0).Bottom(0).
-			Background(colors.Scrim).Center().Padding(12).Modal()
-		scrim.Children(func() {
-			panel := ui.Column(c.Key("picker-panel")).
-				FillWidth().MaxWidth(580).
-				Background(colors.Surface).Border(1, colors.Line).
-				Radius(16).Clip().Role(ui.RoleDialog).Label("Agent 与模型").
-				Shadow(0, 12, 32, 0, colors.ShadowPop)
-
-			panel.Children(func() {
-				if s.pickerShowAddCustom {
-					s.renderAddCustomAgentForm(c, colors, enqueue)
-					return
-				}
-				ui.Row(c).FillWidth().Height(48).Shrink(0).Padding(0, 10, 0, 14).
-					BorderWidth(0, 0, 1, 0).BorderColor(colors.Line).
-					AlignItems(ui.Center).Gap(8).Children(func() {
-					ui.Icon(c, iconCPU).FontSize(17).TextColor(colors.Accent)
-					ui.Text(c, "Agent 与模型").FontSize(14).FontWeight(600).TextColor(colors.Text)
-					ui.Spacer(c)
-					if uiButton(c, "picker-done", "完成", nil, btnQuiet, colors, false).Clicked() {
-						s.closePickerLocked()
-					}
-				})
-				s.renderAgentPickerColumns(c, installed, uninstalled, activeID, selectedAgent, hasSelected, currentModel, currentEffort, colsH, colors, enqueue)
-				if len(efforts) > 0 {
-					s.renderEffortSliderFooter(c, selectedAgent, efforts, currentEffort, colors, enqueue)
-				}
-			})
-
-			if panel.PressedOutside() || scrim.OverlayShortcut(0, ui.KeyEscape) {
-				if s.pickerShowAddCustom {
-					s.pickerShowAddCustom = false
-				} else {
+	uiModalOverlay(
+		c,
+		colors,
+		"picker-panel",
+		ui.RoleDialog,
+		"Agent 与模型",
+		func() {
+			if s.pickerShowAddCustom {
+				s.pickerShowAddCustom = false
+			} else {
+				s.closePickerLocked()
+			}
+		},
+		modalOverlayOptions{
+			ScrimKey:              "picker-scrim",
+			Placement:             modalPlacementCenter,
+			DismissOnOutsideClick: true,
+			StylePanel: func(panel ui.Element) {
+				panel.FillWidth().
+					MaxWidth(580).
+					Background(colors.Surface).
+					Border(1, colors.Line).
+					Radius(16).
+					Clip().
+					Shadow(0, 12, 32, 0, colors.ShadowPop)
+			},
+		},
+		func() {
+			if s.pickerShowAddCustom {
+				s.renderAddCustomAgentForm(c, colors, enqueue)
+				return
+			}
+			ui.Row(c).FillWidth().Height(48).Shrink(0).Padding(0, 10, 0, 14).
+				BorderWidth(0, 0, 1, 0).BorderColor(colors.Line).
+				AlignItems(ui.Center).Gap(8).Children(func() {
+				ui.Icon(c, iconCPU).FontSize(17).TextColor(colors.Accent)
+				ui.Text(c, "Agent 与模型").FontSize(14).FontWeight(600).TextColor(colors.Text)
+				ui.Spacer(c)
+				if uiButton(c, "picker-done", "完成", nil, btnQuiet, colors, false).Clicked() {
 					s.closePickerLocked()
 				}
+			})
+			s.renderAgentPickerColumns(c, installed, uninstalled, activeID, selectedAgent, hasSelected, currentModel, currentEffort, colsH, colors, enqueue)
+			if len(efforts) > 0 {
+				s.renderEffortSliderFooter(c, selectedAgent, efforts, currentEffort, colors, enqueue)
 			}
-		})
-	})
+		},
+	)
 }
 
 func (s *State) renderEffortSliderFooter(
@@ -1365,7 +1372,7 @@ func (s *State) renderSettingsPage(c *ui.Context, colors palette, enqueue func(m
 									Background(colors.Canvas).
 									Radius(9).
 									Transition(uiColorTransition)
-								border := colors.LineStrong
+								border := colors.ControlBorder
 								wasFocused := s.addressFocused
 								nowFocused := false
 								box.Children(func() {
@@ -1473,7 +1480,7 @@ func (s *State) renderSettingsPage(c *ui.Context, colors palette, enqueue func(m
 									Background(colors.Canvas).
 									Radius(9).
 									Transition(uiColorTransition)
-								border := colors.LineStrong
+								border := colors.ControlBorder
 								box.Children(func() {
 									ta := ui.TextAreaBase(c.Key("settings-persona-input"), &s.personaInput).
 										FillWidth().

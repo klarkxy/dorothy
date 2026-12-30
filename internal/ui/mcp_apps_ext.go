@@ -46,7 +46,6 @@ const (
 	mcpExtErrInvalidRequest  = -32600
 	mcpExtErrMethodNotFound  = -32601
 	mcpExtErrInvalidParams   = -32602
-	mcpExtErrInternal        = -32603
 	mcpExtErrChannelRevoked  = -32000
 	mcpExtErrForbidden       = -32001
 	mcpExtErrPayloadTooLarge = -32002
@@ -363,7 +362,7 @@ func BuildMCPExtAppHostStyles(app MCPAppHostAppearance) *MCPExtAppHostStyles {
 	selTok := selectionAccentTokensForPalette(p)
 	offTok := offlineResilienceTokensForPalette(p)
 	swOffTrack, swKnob := uiSwitchPillColors(false, false, p)
-	swOnTrack, _ := uiSwitchPillColors(true, false, p)
+	swOnTrack, swOnKnob := uiSwitchPillColors(true, false, p)
 
 	fs := model.ClampFontSize(app.FontSize)
 	sm := fs - 2
@@ -389,6 +388,7 @@ func BuildMCPExtAppHostStyles(app MCPAppHostAppearance) *MCPExtAppHostStyles {
 			"--color-text-tertiary":        colorToCSS(p.Text3),
 			"--color-border-primary":       colorToCSS(p.Line),
 			"--color-border-secondary":     colorToCSS(p.LineStrong),
+			"--color-control-border":       colorToCSS(p.ControlBorder),
 			"--color-accent-primary":       colorToCSS(p.Accent),
 			"--color-accent-hover":         colorToCSS(p.AccentHover),
 			"--color-accent-secondary":     colorToCSS(p.AccentSoft),
@@ -429,6 +429,7 @@ func BuildMCPExtAppHostStyles(app MCPAppHostAppearance) *MCPExtAppHostStyles {
 			"--dorothy-switch-track-on":     colorToCSS(swOnTrack),
 			"--dorothy-switch-track-off":    colorToCSS(swOffTrack),
 			"--dorothy-switch-knob":         colorToCSS(swKnob),
+			"--dorothy-switch-knob-on":      colorToCSS(swOnKnob),
 			"--dorothy-topbar-height":       strconv.Itoa(TopBarHeight) + "px",
 
 			// Typography & appearance preferences
