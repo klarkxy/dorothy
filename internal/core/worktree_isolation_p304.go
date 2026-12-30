@@ -1402,6 +1402,15 @@ func (e *Engine) DelegateTaskWithIsolatedWorkCopy(
 	}
 
 	delReq := req.Delegation
+
+	// Serialize concurrent delegations targeting the same TaskID so branch refs,
+	// work-copy leases, and attempt transitions cannot race or seal a newly created
+	// active attempt segment (aligned with DelegateTaskFork).
+	if tid := strings.TrimSpace(delReq.TaskID); tid != "" {
+		unlock := lockP301TaskDelegation(e.getConfig().DataDir, tid)
+		defer unlock()
+	}
+
 	parentRefOrID := strings.TrimSpace(delReq.ParentSegmentID)
 	if parentRefOrID == "" {
 		if caller.Kind == model.CallerSegmentAttempt && caller.SegmentID != "" {
