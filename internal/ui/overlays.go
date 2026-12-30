@@ -1372,7 +1372,7 @@ func (s *State) renderSettingsPage(c *ui.Context, colors palette, enqueue func(m
 									Background(colors.Canvas).
 									Radius(9).
 									Transition(uiColorTransition)
-								border := colors.LineStrong
+								border := colors.ControlBorder
 								wasFocused := s.addressFocused
 								nowFocused := false
 								box.Children(func() {
@@ -1480,7 +1480,7 @@ func (s *State) renderSettingsPage(c *ui.Context, colors palette, enqueue func(m
 									Background(colors.Canvas).
 									Radius(9).
 									Transition(uiColorTransition)
-								border := colors.LineStrong
+								border := colors.ControlBorder
 								box.Children(func() {
 									ta := ui.TextAreaBase(c.Key("settings-persona-input"), &s.personaInput).
 										FillWidth().
