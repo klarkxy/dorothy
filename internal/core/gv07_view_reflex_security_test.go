@@ -505,7 +505,11 @@ func TestGV07_2_IndependentLifecycleFromPinUnpinAndCardRetention(t *testing.T) {
 	// Advance to 08:00 after unpinning -> rule STILL fires cleanly!
 	clk.Set(time.Date(2026, 12, 18, 8, 0, 5, 0, shanghai))
 	eng.runSchedulerTick(context.Background())
-	runs, _ := eng.store.ListReflexRuleRuns(en.Rule.ID)
+	var runs []model.ReflexRuleRun
+	waitForCondition(t, 2*time.Second, "unpinned scheduled reflex run succeeded", func() bool {
+		runs, _ = eng.store.ListReflexRuleRuns(en.Rule.ID)
+		return len(runs) == 1 && runs[0].Status == model.ReflexRuleRunSucceeded
+	})
 	if len(runs) != 1 || runs[0].Status != model.ReflexRuleRunSucceeded {
 		t.Fatalf("unpinning must NOT stop enabled rule; expected 1 succeeded run, got %+v", runs)
 	}

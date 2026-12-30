@@ -348,7 +348,11 @@ func TestGV07_1_UnpinnedDryRunRejectAndTwoDayRollingWindowDedup(t *testing.T) {
 	// Duplicate tick at same logical timepoint must NOT re-fire!
 	eng.runSchedulerTick(context.Background())
 
-	day1Runs, _ := eng.store.ListReflexRuleRuns(ruleID)
+	var day1Runs []model.ReflexRuleRun
+	waitForCondition(t, 2*time.Second, "Day 1 scheduled reflex run succeeded", func() bool {
+		day1Runs, _ = eng.store.ListReflexRuleRuns(ruleID)
+		return len(day1Runs) == 1 && day1Runs[0].Status == model.ReflexRuleRunSucceeded && day1Runs[0].NotificationSent
+	})
 	if len(day1Runs) != 1 || day1Runs[0].Status != model.ReflexRuleRunSucceeded || !day1Runs[0].NotificationSent || day1Runs[0].ModelCalls != 0 {
 		t.Fatalf("expected 1 succeeded Day 1 run with notification & 0 model calls, got %+v", day1Runs)
 	}
@@ -356,6 +360,9 @@ func TestGV07_1_UnpinnedDryRunRejectAndTwoDayRollingWindowDedup(t *testing.T) {
 	if day1Sum.TotalMatched != 3 || day1Sum.Groups["test_failed"] != 2 || day1Sum.Groups["未知"] != 1 {
 		t.Fatalf("expected Day 1 summary 3 matched (test_failed=2, 未知=1), got %+v", day1Sum)
 	}
+	waitForCondition(t, 2*time.Second, "Day 1 notification event received", func() bool {
+		return len(getNotifs1()) >= 1
+	})
 	stopCollect1()
 	if len(getNotifs1()) != 1 {
 		t.Fatalf("expected exactly 1 notification event on Day 1, got %d", len(getNotifs1()))
@@ -377,7 +384,11 @@ func TestGV07_1_UnpinnedDryRunRejectAndTwoDayRollingWindowDedup(t *testing.T) {
 	eng2.runSchedulerTick(context.Background())
 	eng2.runSchedulerTick(context.Background())
 
-	day2Runs, _ := eng2.store.ListReflexRuleRuns(ruleID)
+	var day2Runs []model.ReflexRuleRun
+	waitForCondition(t, 2*time.Second, "Day 2 scheduled reflex run succeeded", func() bool {
+		day2Runs, _ = eng2.store.ListReflexRuleRuns(ruleID)
+		return len(day2Runs) == 2 && day2Runs[1].Status == model.ReflexRuleRunSucceeded && day2Runs[1].NotificationSent
+	})
 	if len(day2Runs) != 2 {
 		t.Fatalf("expected 2 total runs across Day 1 & Day 2, got %d (%+v)", len(day2Runs), day2Runs)
 	}
@@ -385,6 +396,9 @@ func TestGV07_1_UnpinnedDryRunRejectAndTwoDayRollingWindowDedup(t *testing.T) {
 	if day2Sum.TotalMatched != 2 || day2Sum.Groups["test_failed"] != 1 || day2Sum.Groups["未知"] != 1 {
 		t.Fatalf("expected Day 2 rolling window 2 matched (test_failed=1, 未知=1), got %+v", day2Sum)
 	}
+	waitForCondition(t, 2*time.Second, "Day 2 notification event received", func() bool {
+		return len(getNotifs2()) >= 1
+	})
 	stopCollect2()
 	if len(getNotifs2()) != 1 {
 		t.Fatalf("expected exactly 1 notification event on Day 2, got %d", len(getNotifs2()))

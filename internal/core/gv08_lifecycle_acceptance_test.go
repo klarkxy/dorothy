@@ -649,7 +649,11 @@ func TestGV08_1_EndToEndJourneyACPToModelFreeTwoDayReflexAndRevocation(t *testin
 	clk.Set(day1Fire.Add(10 * time.Second))
 	eng2.runSchedulerTick(ctx)
 	eng2.runSchedulerTick(ctx)
-	day1Runs, _ := eng2.store.ListReflexRuleRuns(ruleID)
+	var day1Runs []model.ReflexRuleRun
+	waitForCondition(t, 2*time.Second, "Day 1 scheduled reflex run succeeded", func() bool {
+		day1Runs, _ = eng2.store.ListReflexRuleRuns(ruleID)
+		return len(day1Runs) == 1 && day1Runs[0].Status == model.ReflexRuleRunSucceeded && day1Runs[0].NotificationSent
+	})
 	if len(day1Runs) != 1 || day1Runs[0].Status != model.ReflexRuleRunSucceeded || !day1Runs[0].NotificationSent || day1Runs[0].ModelCalls != 0 {
 		t.Fatalf("Day 1 expected 1 succeeded notification run with 0 model calls, got %+v", day1Runs)
 	}
@@ -657,6 +661,9 @@ func TestGV08_1_EndToEndJourneyACPToModelFreeTwoDayReflexAndRevocation(t *testin
 	if day1Sum.TotalMatched != 3 || day1Sum.Groups["测试失败"] != 2 || day1Sum.Groups["未知"] != 1 {
 		t.Fatalf("Day 1 summary mismatch: %+v", day1Sum)
 	}
+	waitForCondition(t, 2*time.Second, "Day 1 notification event received", func() bool {
+		return len(getNotifs2()) >= 1
+	})
 	stopCollect2()
 	if len(getNotifs2()) != 1 {
 		t.Fatalf("Day 1 expected exactly 1 notification event, got %d", len(getNotifs2()))
@@ -686,7 +693,11 @@ func TestGV08_1_EndToEndJourneyACPToModelFreeTwoDayReflexAndRevocation(t *testin
 	clk.Set(day2Fire.Add(10 * time.Second))
 	eng3.runSchedulerTick(ctx)
 	eng3.runSchedulerTick(ctx)
-	day2Runs, _ := eng3.store.ListReflexRuleRuns(ruleID)
+	var day2Runs []model.ReflexRuleRun
+	waitForCondition(t, 2*time.Second, "Day 2 scheduled reflex run succeeded", func() bool {
+		day2Runs, _ = eng3.store.ListReflexRuleRuns(ruleID)
+		return len(day2Runs) == 2 && day2Runs[1].Status == model.ReflexRuleRunSucceeded && day2Runs[1].NotificationSent
+	})
 	if len(day2Runs) != 2 {
 		t.Fatalf("Day 2 expected 2 total runs, got %d (%+v)", len(day2Runs), day2Runs)
 	}
@@ -694,6 +705,9 @@ func TestGV08_1_EndToEndJourneyACPToModelFreeTwoDayReflexAndRevocation(t *testin
 	if day2Sum.TotalMatched != 2 || day2Sum.Groups["测试失败"] != 1 || day2Sum.Groups["未知"] != 1 {
 		t.Fatalf("Day 2 rolling window expected 2 matched (测试失败=1, 未知=1), got %+v", day2Sum)
 	}
+	waitForCondition(t, 2*time.Second, "Day 2 notification event received", func() bool {
+		return len(getNotifs3()) >= 1
+	})
 	stopCollect3()
 	if len(getNotifs3()) != 1 {
 		t.Fatalf("Day 2 expected exactly 1 notification event, got %d", len(getNotifs3()))
