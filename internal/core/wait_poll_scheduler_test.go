@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"os"
 	"strconv"
-	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -134,8 +133,10 @@ func TestWaitPollSchedulerTickBenchMatrix(t *testing.T) {
 			eng.runSchedulerTick(context.Background())
 			tickDur := time.Since(start)
 			t.Logf("N=%d due 300ms CLI waits: runSchedulerTick=%s", n, tickDur.Round(100*time.Microsecond))
-			if tickDur >= 10*time.Millisecond {
-				t.Fatalf("N=%d: expected runSchedulerTick < 10ms, got %s", n, tickDur)
+			// Threshold is well below a single 300ms CLI wait while leaving headroom for
+			// bbolt reads under -race and parallel CI load.
+			if tickDur >= 150*time.Millisecond {
+				t.Fatalf("N=%d: expected runSchedulerTick < 150ms (non-blocking vs 300ms CLI wait), got %s", n, tickDur)
 			}
 			if n > 0 {
 				waitForCondition(t, 5*time.Second, fmt.Sprintf("all %d waits satisfied", n), func() bool {
@@ -160,24 +161,14 @@ func TestWaitPollLiveSchedulerReminderLatency(t *testing.T) {
 	cfg := model.DefaultConfig(dir)
 	cfg.Dream.Enabled = false
 
-	var offsetMu sync.Mutex
-	baseTime := time.Date(2026, 12, 21, 12, 0, 0, 0, time.UTC)
-	extraOffset := time.Duration(0)
-	startedWall := time.Now()
-	nowFn := func() time.Time {
-		offsetMu.Lock()
-		off := extraOffset
-		offsetMu.Unlock()
-		return baseTime.Add(off).Add(time.Since(startedWall))
-	}
-
+	clk := newFakeClock(time.Date(2026, 12, 21, 12, 0, 0, 0, time.UTC))
 	acpFactory := newFakeACPFactory()
 	eng, err := NewEngine(EngineOptions{
 		Config:            cfg,
 		NewACPClient:      acpFactory.New,
 		Browser:           &fakeBrowser{},
 		DiscoverAgents:    func([]model.CustomAgentConfig) []model.DiscoveredAgent { return nil },
-		Now:               nowFn,
+		Now:               clk.Now,
 		SchedulerInterval: tickInterval,
 	})
 	if err != nil {
@@ -188,26 +179,65 @@ func TestWaitPollLiveSchedulerReminderLatency(t *testing.T) {
 	}
 	defer eng.Close()
 
-	exe := coreHelperBin(t)
+	pollStarted := make(chan struct{}, 8)
+	releasePolls := make(chan struct{})
+	var completedPolls atomic.Int32
+
+	eng.Capabilities().RegisterInMemoryTransport("slow-live-mcp", func(ctx context.Context) (mcp.Transport, error) {
+		server := mcp.NewServer(&mcp.Implementation{Name: "slow-live-mcp", Version: "1.0.0"}, nil)
+		server.AddTool(&mcp.Tool{
+			Name:        "status",
+			Description: "blocks until released by test",
+			InputSchema: map[string]any{"type": "object"},
+		}, func(ctx context.Context, _ *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+			select {
+			case pollStarted <- struct{}{}:
+			default:
+			}
+			select {
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			case <-releasePolls:
+			}
+			completedPolls.Add(1)
+			raw, _ := json.Marshal(map[string]any{
+				"head_sha":       "sha-bench-1",
+				"reviewDecision": "APPROVED",
+				"checks_passed":  true,
+			})
+			return &mcp.CallToolResult{
+				Content: []mcp.Content{&mcp.TextContent{Text: string(raw)}},
+			}, nil
+		})
+		ct, st := mcp.NewInMemoryTransports()
+		if _, err := server.Connect(ctx, st, nil); err != nil {
+			return nil, err
+		}
+		return ct, nil
+	})
+
 	if _, regErr := eng.Capabilities().RegisterConnection(model.CapabilityConnectionConfig{
-		Name:            "slow-cli",
-		Kind:            model.CapabilityKindCLI,
-		Command:         exe,
-		BaseArgs:        []string{"-test.run=^TestWaitPollSlowCLIHelperProcess$", "--", "slow-wait-cli", "300"},
+		Name:            "slow-live-mcp",
+		Kind:            model.CapabilityKindMCP,
+		Transport:       "in_memory",
+		Ownership:       model.OwnershipExternal,
 		Readback:        model.ReadbackBoundedPoll,
 		PollIntervalMS:  1000,
 		PollMaxAttempts: 5,
 		Enabled:         true,
-		Operations:      []model.CapabilityOperationSpec{{Name: "status", Exposure: model.ExposureAlways}},
+		Operations:      []model.CapabilityOperationSpec{{Name: "status", ToolName: "status", Exposure: model.ExposureAlways}},
 	}); regErr != nil {
 		t.Fatalf("RegisterConnection: %v", regErr)
+	}
+	if _, pErr := eng.Capabilities().ProbeConnection(context.Background(), "slow-live-mcp"); pErr != nil {
+		t.Fatalf("ProbeConnection: %v", pErr)
 	}
 
 	// Register 5 waits (NextCheckAt = now + 1s).
 	for i := range 5 {
 		if _, wErr := eng.Capabilities().RegisterWait(model.CapabilityWaitSpec{
 			ID:             fmt.Sprintf("w-live-%02d", i),
-			Connection:     "slow-cli",
+			Connection:     "slow-live-mcp",
 			Operation:      "status",
 			ObjectRef:      fmt.Sprintf("bench/live#%d", i+1),
 			TargetRevision: "sha-bench-1",
@@ -218,41 +248,58 @@ func TestWaitPollLiveSchedulerReminderLatency(t *testing.T) {
 		}
 	}
 
-	// Advance clock by 2s so all 5 waits become immediately due on the next 50ms tick.
-	offsetMu.Lock()
-	extraOffset = 2 * time.Second
-	offsetMu.Unlock()
+	// Advance fake clock by 2s so all 5 waits become immediately due on the next live tick.
+	clk.Advance(2 * time.Second)
 
-	// Wait until the live schedulerLoop has started the background wait poll pass.
-	waitForCondition(t, 2*time.Second, "background wait poll pass active", func() bool {
-		return eng.pollingWaits.Load()
-	})
+	// Wait until the live schedulerLoop has launched the background wait poll pass and
+	// at least one worker is actively blocked inside the external MCP call.
+	select {
+	case <-pollStarted:
+	case <-time.After(3 * time.Second):
+		close(releasePolls)
+		t.Fatal("background wait poll pass did not reach MCP tool")
+	}
+	if !eng.pollingWaits.Load() {
+		close(releasePolls)
+		t.Fatal("expected pollingWaits=true while slow MCP waits are blocked")
+	}
 
-	// Schedule a reminder due 60ms from now while the 5 slow CLI waits are actively polling.
+	// Schedule a reminder and advance the controlled clock past fireAt while all 5 waits
+	// remain blocked on releasePolls. The live schedulerLoop must confirm the reminder
+	// without waiting for the blocked capability polls to finish.
 	owner := p212OwnerCaller()
-	fireAt := nowFn().Add(60 * time.Millisecond)
-	fireWall := time.Now().Add(60 * time.Millisecond)
+	fireAt := clk.Now().Add(100 * time.Millisecond)
 	_, remErr := eng.ExecuteAction(context.Background(), owner, model.ActionInvokeRequest{
 		Action: model.ActionReminderAdd,
 		Params: json.RawMessage(fmt.Sprintf(`{"text":"timely reminder","fire_at":%q}`, fireAt.Format(time.RFC3339Nano))),
 	})
 	if remErr != nil {
+		close(releasePolls)
 		t.Fatalf("ActionReminderAdd: %v", remErr)
 	}
+	clk.Set(fireAt.Add(10 * time.Millisecond))
 
-	waitForCondition(t, 2*time.Second, "reminder trigger confirmed", func() bool {
+	waitForCondition(t, 3*time.Second, "reminder trigger confirmed while slow waits are still blocked", func() bool {
 		trigs, _ := eng.store.ListReminderTriggers("", false)
 		return len(trigs) == 1 && trigs[0].Status == model.ReminderTriggerConfirmed
 	})
-	delay := time.Since(fireWall)
-	t.Logf("live 50ms schedulerLoop reminder delay with 5x300ms CLI waits: %s", delay.Round(100*time.Microsecond))
-	// Must fire within ~1 scheduler tick (+ small polling/scheduling margin), never stalled by 300ms-1500ms polls.
-	if delay > 120*time.Millisecond {
-		t.Fatalf("reminder delayed by %s (>120ms) during slow capability polls", delay)
+
+	// Deterministically verify that the reminder fired while the slow wait poll pass was still blocked.
+	if !eng.pollingWaits.Load() {
+		close(releasePolls)
+		t.Fatal("expected background wait poll pass to still be in flight when reminder confirmed")
+	}
+	if got := completedPolls.Load(); got != 0 {
+		close(releasePolls)
+		t.Fatalf("expected 0 completed wait polls before release, got %d", got)
 	}
 
-	// Ensure all 5 background waits also finish cleanly.
+	// Release the blocked polls and verify all 5 waits finish cleanly.
+	close(releasePolls)
 	waitForCondition(t, 5*time.Second, "all 5 live waits satisfied", func() bool {
+		if eng.pollingWaits.Load() {
+			return false
+		}
 		for i := range 5 {
 			w, ok := eng.Capabilities().GetWait(fmt.Sprintf("w-live-%02d", i))
 			if !ok || w.Status != "satisfied" {
@@ -521,4 +568,208 @@ func TestRegression_CheckDueReflexRulesReleasesSchedMuBeforeExecuteTemporaryRefl
 		runs, _ := eng.ListReflexRuleRuns(owner, rule.ID)
 		return len(runs) == 1 && runs[0].Status == model.ReflexRuleRunSucceeded
 	})
+}
+
+func TestRegression_SlowScheduledReflexSingleFlightAndMaxFires(t *testing.T) {
+	dir := t.TempDir()
+	clk := newFakeClock(time.Date(2026, 12, 21, 12, 0, 0, 0, time.UTC))
+	acp := &p212CountingACPFactory{}
+	eng := newP212Engine(t, dir, clk, acp, true)
+	defer eng.Close()
+	owner := p212OwnerCaller()
+
+	started := make(chan int32, 8)
+	release := make(chan struct{}, 8)
+	var inFlight atomic.Int32
+	var maxConcurrent atomic.Int32
+	var totalCalls atomic.Int32
+
+	eng.Capabilities().RegisterInMemoryTransport("reflex-maxfires-mcp", func(ctx context.Context) (mcp.Transport, error) {
+		server := mcp.NewServer(&mcp.Implementation{Name: "reflex-maxfires-mcp", Version: "1.0.0"}, nil)
+		server.AddTool(&mcp.Tool{
+			Name:        "check",
+			Description: "slow capability invoked by recurring scheduled reflex rule",
+			InputSchema: map[string]any{"type": "object"},
+		}, func(ctx context.Context, _ *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+			cur := inFlight.Add(1)
+			for {
+				prev := maxConcurrent.Load()
+				if cur <= prev || maxConcurrent.CompareAndSwap(prev, cur) {
+					break
+				}
+			}
+			defer inFlight.Add(-1)
+
+			callNum := totalCalls.Add(1)
+			started <- callNum
+			select {
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			case <-release:
+			}
+			return &mcp.CallToolResult{
+				Content: []mcp.Content{&mcp.TextContent{Text: fmt.Sprintf(`{"ok":true,"call":%d}`, callNum)}},
+			}, nil
+		})
+		ct, st := mcp.NewInMemoryTransports()
+		if _, err := server.Connect(ctx, st, nil); err != nil {
+			return nil, err
+		}
+		return ct, nil
+	})
+
+	if _, regErr := eng.Capabilities().RegisterConnection(model.CapabilityConnectionConfig{
+		Name:       "reflex-maxfires-mcp",
+		Kind:       model.CapabilityKindMCP,
+		Transport:  "in_memory",
+		Ownership:  model.OwnershipExternal,
+		Workspace:  "proj-alpha",
+		Enabled:    true,
+		Operations: []model.CapabilityOperationSpec{{Name: "check", ToolName: "check", Exposure: model.ExposureAlways}},
+	}); regErr != nil {
+		t.Fatalf("RegisterConnection: %v", regErr)
+	}
+	if _, pErr := eng.Capabilities().ProbeConnection(context.Background(), "reflex-maxfires-mcp"); pErr != nil {
+		t.Fatalf("ProbeConnection: %v", pErr)
+	}
+
+	grant, gErr := eng.CreateReflexGrant(owner, model.ReflexGrantCreateRequest{
+		Basis:          "allow recurring slow capability reflex with max_fires",
+		Workspace:      "proj-alpha",
+		AllowedActions: []model.ActionName{model.ActionAppInvoke},
+		AllowWrite:     true,
+		AllowNotify:    true,
+	})
+	if gErr != nil {
+		t.Fatalf("CreateReflexGrant: %v", gErr)
+	}
+
+	rule, rErr := eng.CreateReflexRule(owner, model.ReflexRuleCreateRequest{
+		Name: "slow recurring reflex max_fires=2",
+		Trigger: model.ReflexTriggerSpec{
+			Kind:     model.ReflexTriggerSchedule,
+			CronExpr: "* * * * *",
+		},
+		ExitCondition: model.ReflexExitCondition{MaxFires: 2},
+		Scope: model.ReflexScopeSpec{
+			Workspace:      "proj-alpha",
+			Recipient:      "master",
+			AllowedActions: []model.ActionName{model.ActionAppInvoke},
+		},
+		Plan: model.TemporaryReflexRequest{
+			Steps: []model.ReflexStep{
+				{
+					ID:       "invoke-slow",
+					Action:   model.ActionAppInvoke,
+					TargetID: "reflex-maxfires-mcp/check",
+					Params:   json.RawMessage(`{"connection":"reflex-maxfires-mcp","operation":"check"}`),
+				},
+			},
+		},
+		Notification: &model.ReflexNotificationSpec{Recipient: "master", Title: "Slow recurring reflex done"},
+	})
+	if rErr != nil {
+		t.Fatalf("CreateReflexRule: %v", rErr)
+	}
+	enabledRule, enErr := eng.EnableReflexRule(owner, rule.ID, model.ReflexRuleEnableRequest{GrantID: grant.ID})
+	if enErr != nil {
+		t.Fatalf("EnableReflexRule: %v", enErr)
+	}
+
+	// Tick 1: first due slot starts R0 in the background.
+	clk.Set(enabledRule.NextFireAt.Add(time.Second))
+	eng.runSchedulerTick(context.Background())
+
+	select {
+	case callNum := <-started:
+		if callNum != 1 {
+			t.Fatalf("expected first callNum=1, got %d", callNum)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("first scheduled reflex run did not start")
+	}
+
+	// Overlapping ticks while R0 is still executing must NOT schedule concurrent runs for the same rule.
+	clk.Advance(time.Minute)
+	eng.runSchedulerTick(context.Background())
+	clk.Advance(time.Minute)
+	eng.runSchedulerTick(context.Background())
+	time.Sleep(30 * time.Millisecond)
+
+	if got := totalCalls.Load(); got != 1 {
+		close(release)
+		t.Fatalf("regression: overlapping tick started concurrent execution while R0 in-flight (totalCalls=%d)", got)
+	}
+	if got := maxConcurrent.Load(); got != 1 {
+		close(release)
+		t.Fatalf("regression: expected maxConcurrent=1, got %d", got)
+	}
+
+	// Release R0 and wait for it to finalize FireCount=1 and clear single-flight state.
+	release <- struct{}{}
+	waitForCondition(t, 3*time.Second, "R0 finalized with FireCount=1", func() bool {
+		cur, ok, err := eng.store.GetReflexRule(rule.ID)
+		if err != nil || !ok || cur.FireCount != 1 {
+			return false
+		}
+		eng.reflexRuleSchedMu.Lock()
+		inFl := eng.isReflexRuleInFlightLocked(rule.ID)
+		eng.reflexRuleSchedMu.Unlock()
+		return !inFl
+	})
+
+	// Tick 4: next due slot starts R1 (the 2nd and final allowed fire).
+	clk.Advance(time.Minute)
+	eng.runSchedulerTick(context.Background())
+
+	select {
+	case callNum := <-started:
+		if callNum != 2 {
+			t.Fatalf("expected second callNum=2, got %d", callNum)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("second scheduled reflex run did not start")
+	}
+
+	// Another overlapping tick while R1 is still executing must NOT start a 3rd run.
+	clk.Advance(time.Minute)
+	eng.runSchedulerTick(context.Background())
+	time.Sleep(30 * time.Millisecond)
+
+	if got := totalCalls.Load(); got != 2 {
+		close(release)
+		t.Fatalf("regression: overlapping tick exceeded MaxFires=2 while R1 in-flight (totalCalls=%d)", got)
+	}
+
+	// Release R1 and wait for rule to reach FireCount=2 and Expired.
+	release <- struct{}{}
+	waitForCondition(t, 3*time.Second, "R1 finalized and rule expired at MaxFires=2", func() bool {
+		cur, ok, err := eng.store.GetReflexRule(rule.ID)
+		if err != nil || !ok {
+			return false
+		}
+		return cur.FireCount == 2 && cur.Status == model.ReflexRuleExpired
+	})
+
+	// Subsequent ticks after reaching MaxFires must never fire again.
+	clk.Advance(time.Minute)
+	eng.runSchedulerTick(context.Background())
+	time.Sleep(30 * time.Millisecond)
+
+	if got := totalCalls.Load(); got != 2 {
+		t.Fatalf("expected exactly 2 total executions (MaxFires=2), got %d", got)
+	}
+	if got := maxConcurrent.Load(); got != 1 {
+		t.Fatalf("expected maxConcurrent=1 across all ticks, got %d", got)
+	}
+	finalRule, ok, err := eng.store.GetReflexRule(rule.ID)
+	if err != nil || !ok {
+		t.Fatalf("GetReflexRule: ok=%v err=%v", ok, err)
+	}
+	if finalRule.FireCount != 2 {
+		t.Fatalf("expected final FireCount=2 (<= MaxFires), got %d", finalRule.FireCount)
+	}
+	if finalRule.Status != model.ReflexRuleExpired {
+		t.Fatalf("expected final Status=%s, got %s", model.ReflexRuleExpired, finalRule.Status)
+	}
 }

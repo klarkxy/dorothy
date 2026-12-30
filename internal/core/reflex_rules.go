@@ -1704,7 +1704,11 @@ type scheduledReflexRun struct {
 	run  model.ReflexRuleRun
 }
 
-func (e *Engine) markReflexRunInFlightLocked(runID string) bool {
+func (e *Engine) isReflexRuleInFlightLocked(ruleID string) bool {
+	return e.reflexRulesInFlight != nil && e.reflexRulesInFlight[ruleID] > 0
+}
+
+func (e *Engine) markReflexRunInFlightLocked(ruleID, runID string) bool {
 	if e.reflexRunsInFlight == nil {
 		e.reflexRunsInFlight = make(map[string]bool)
 	}
@@ -1712,7 +1716,29 @@ func (e *Engine) markReflexRunInFlightLocked(runID string) bool {
 		return false
 	}
 	e.reflexRunsInFlight[runID] = true
+	if e.reflexRulesInFlight == nil {
+		e.reflexRulesInFlight = make(map[string]int)
+	}
+	e.reflexRulesInFlight[ruleID]++
 	return true
+}
+
+func (e *Engine) clearReflexRunInFlightLocked(item scheduledReflexRun) {
+	if !e.reflexRunsInFlight[item.run.ID] {
+		return
+	}
+	delete(e.reflexRunsInFlight, item.run.ID)
+	if n := e.reflexRulesInFlight[item.rule.ID]; n <= 1 {
+		delete(e.reflexRulesInFlight, item.rule.ID)
+	} else {
+		e.reflexRulesInFlight[item.rule.ID] = n - 1
+	}
+}
+
+func (e *Engine) clearReflexRunInFlight(item scheduledReflexRun) {
+	e.reflexRuleSchedMu.Lock()
+	e.clearReflexRunInFlightLocked(item)
+	e.reflexRuleSchedMu.Unlock()
 }
 
 func (e *Engine) clearReflexRunsInFlight(runs []scheduledReflexRun) {
@@ -1721,7 +1747,7 @@ func (e *Engine) clearReflexRunsInFlight(runs []scheduledReflexRun) {
 	}
 	e.reflexRuleSchedMu.Lock()
 	for _, item := range runs {
-		delete(e.reflexRunsInFlight, item.run.ID)
+		e.clearReflexRunInFlightLocked(item)
 	}
 	e.reflexRuleSchedMu.Unlock()
 }
@@ -1749,6 +1775,12 @@ func (e *Engine) checkDueReflexRules(ctx context.Context, now time.Time, startup
 		for _, rule := range due {
 			if ctx.Err() != nil {
 				break
+			}
+			// Single-flight per rule: skip planning/committing a new fire while an
+			// earlier run for the same rule is still executing so concurrent ticks
+			// never overlap execution or exceed MaxFires with stale FireCount.
+			if e.isReflexRuleInFlightLocked(rule.ID) {
+				continue
 			}
 			// Check exit conditions before firing.
 			if rule.ExitCondition.ExpiresAt != nil && !rule.ExitCondition.ExpiresAt.IsZero() && !now.Before(*rule.ExitCondition.ExpiresAt) {
@@ -1788,7 +1820,7 @@ func (e *Engine) checkDueReflexRules(ctx context.Context, now time.Time, startup
 				if run.Status == model.ReflexRuleRunSkipped {
 					continue
 				}
-				if e.markReflexRunInFlightLocked(run.ID) {
+				if e.markReflexRunInFlightLocked(updatedRule.ID, run.ID) {
 					toRun = append(toRun, scheduledReflexRun{rule: updatedRule, run: run})
 				}
 			}
@@ -1811,6 +1843,7 @@ func (e *Engine) checkDueReflexRules(ctx context.Context, now time.Time, startup
 				return
 			}
 			e.finalizeScheduledReflexRuleRun(ctx, item.rule, item.run, now)
+			e.clearReflexRunInFlight(item)
 		}
 		return
 	}
@@ -1836,6 +1869,7 @@ func (e *Engine) checkDueReflexRules(ctx context.Context, now time.Time, startup
 				return
 			}
 			e.finalizeScheduledReflexRuleRun(runCtx, item.rule, item.run, now)
+			e.clearReflexRunInFlight(item)
 		}
 	}()
 }
@@ -1921,11 +1955,15 @@ func (e *Engine) collectPendingReflexRuleRunsLocked(ctx context.Context) []sched
 		return nil
 	}
 	var ready []scheduledReflexRun
+	claimedRules := make(map[string]bool)
 	for _, run := range pending {
 		if ctx != nil && ctx.Err() != nil {
 			return ready
 		}
 		if e.reflexRunsInFlight != nil && e.reflexRunsInFlight[run.ID] {
+			continue
+		}
+		if e.isReflexRuleInFlightLocked(run.RuleID) && !claimedRules[run.RuleID] {
 			continue
 		}
 		rule, found, rErr := e.store.GetReflexRule(run.RuleID)
@@ -1938,7 +1976,8 @@ func (e *Engine) collectPendingReflexRuleRunsLocked(ctx context.Context) []sched
 			_, _ = e.store.UpdateReflexRuleRun(run)
 			continue
 		}
-		if e.markReflexRunInFlightLocked(run.ID) {
+		if e.markReflexRunInFlightLocked(rule.ID, run.ID) {
+			claimedRules[rule.ID] = true
 			ready = append(ready, scheduledReflexRun{rule: rule, run: run})
 		}
 	}
@@ -2667,21 +2706,42 @@ func (e *Engine) finalizeReflexRuleRun(
 		}
 	}
 
-	run.Status = model.ReflexRuleRunSucceeded
-	run.ModelCalls = 0
-	if updated, uErr := e.store.UpdateReflexRuleRun(run); uErr == nil {
-		run = updated
-	} else if errors.Is(uErr, storage.ErrReflexRuleRunCancelled) {
-		return run, nil
-	}
-
-	// Update rule fire count, wait state completion, and exit conditions.
+	// Atomically finalize run status and update rule fire count, wait state completion,
+	// and exit conditions under reflexRuleSchedMu so FireCount never exceeds MaxFires.
 	if !schedLockHeld {
 		e.reflexRuleSchedMu.Lock()
 		if cur, ok, err := e.store.GetReflexRule(rule.ID); err == nil && ok {
 			rule = cur
 		}
 	}
+	if rule.ExitCondition.MaxFires > 0 && rule.FireCount >= rule.ExitCondition.MaxFires {
+		if rule.Status != model.ReflexRuleExpired {
+			rule.Status = model.ReflexRuleExpired
+			rule.NextFireAt = time.Time{}
+			_ = e.store.SaveReflexRule(rule)
+		}
+		if !schedLockHeld {
+			e.reflexRuleSchedMu.Unlock()
+		}
+		run.Status = model.ReflexRuleRunCancelled
+		run.Reason = "max_fires_reached"
+		if updated, uErr := e.store.UpdateReflexRuleRun(run); uErr == nil {
+			run = updated
+		}
+		return run, nil
+	}
+
+	run.Status = model.ReflexRuleRunSucceeded
+	run.ModelCalls = 0
+	if updated, uErr := e.store.UpdateReflexRuleRun(run); uErr == nil {
+		run = updated
+	} else if errors.Is(uErr, storage.ErrReflexRuleRunCancelled) {
+		if !schedLockHeld {
+			e.reflexRuleSchedMu.Unlock()
+		}
+		return run, nil
+	}
+
 	rule.FireCount++
 	rule.LastFiredAt = now.UTC()
 	if rule.Condition != nil && rule.Condition.Kind == model.ReflexConditionPRReady && rule.WaitState != nil {
