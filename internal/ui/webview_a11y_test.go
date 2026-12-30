@@ -49,10 +49,8 @@ func TestWebViewA11y_SharedHelpers(t *testing.T) {
 
 func TestWebViewA11y_KanbanFocusStyles(t *testing.T) {
 	for _, dark := range []bool{false, true} {
-		p := paletteFor(dark)
-		accent := colorToCSS(p.Accent)
 		htmlDoc := RenderKanbanDocument(nil, "", "", "v1", 1, "local", dark)
-		wantCSS := buildWebViewFocusVisibleCSS(accent)
+		wantCSS := buildWebViewFocusVisibleCSS("var(--doro-focus)")
 		if !strings.Contains(htmlDoc, wantCSS) {
 			t.Errorf("dark=%v: Kanban HTML missing shared :focus-visible CSS %q", dark, wantCSS)
 		}
@@ -105,7 +103,7 @@ func TestWebViewA11y_DeepUISideAppMarkupAndWiring(t *testing.T) {
 	for _, dark := range []bool{false, true} {
 		htmlDoc := RenderDeepViewSideAppHTML(proj, boot, dark)
 		for _, want := range []string{
-			buildWebViewFocusVisibleCSS("var(--dv-accent)"),
+			buildWebViewFocusVisibleCSS("var(--dv-focus)"),
 			"window.__dorothyBindTablistKeyboard",
 			`window.__dorothyBindTablistKeyboard(document, '[role="tab"][data-dv-key^="tab:"]'`,
 			// SSR sortable headers & keyboard-focusable rows
@@ -166,7 +164,7 @@ func TestWebViewA11y_KanbanDeliverablesTablistAndFocus(t *testing.T) {
 
 	for _, tc := range cases {
 		htmlDoc := RenderKanbanDeliverablesDocument(snap, nil, nil, DeliverablesNavigationState{ActiveTab: tc.tab}, "v1", 1, "local", false)
-		if !strings.Contains(htmlDoc, buildWebViewFocusVisibleCSS("#A83862")) {
+		if !strings.Contains(htmlDoc, buildWebViewFocusVisibleCSS("var(--doro-focus)")) {
 			t.Errorf("tab=%s: missing shared :focus-visible CSS", tc.tab)
 		}
 		if !strings.Contains(htmlDoc, tc.wantFilesLbl) {
@@ -214,7 +212,7 @@ func TestWebViewA11y_SystemSettingsAppearancePressedAndSharedA11y(t *testing.T) 
 			},
 		}
 		htmlDoc := RenderSystemAppHTML(SystemAppSettingsID, proj, tc.theme == "dark")
-		if !strings.Contains(htmlDoc, buildWebViewFocusVisibleCSS("var(--doro-primary)")) {
+		if !strings.Contains(htmlDoc, buildWebViewFocusVisibleCSS("var(--doro-focus)")) {
 			t.Errorf("theme=%s: missing shared :focus-visible CSS", tc.theme)
 		}
 		if !strings.Contains(htmlDoc, `window.__dorothyBindTablistKeyboard(document, '[role="tab"][data-doro-tab-target]', activateTab)`) {
