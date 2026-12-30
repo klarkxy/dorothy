@@ -141,9 +141,11 @@ func NormalizeHarnessID(id string) string {
 // CloneHarnessPolicy returns a deep copy of p.
 func CloneHarnessPolicy(p HarnessPolicy) HarnessPolicy {
 	out := p
+	out.AllowedDataScopes = nil
 	if len(p.AllowedDataScopes) > 0 {
 		out.AllowedDataScopes = slices.Clone(p.AllowedDataScopes)
 	}
+	out.SharedLoginWith = nil
 	if len(p.SharedLoginWith) > 0 {
 		out.SharedLoginWith = slices.Clone(p.SharedLoginWith)
 	}
@@ -151,7 +153,8 @@ func CloneHarnessPolicy(p HarnessPolicy) HarnessPolicy {
 		v := *p.AllowPaid
 		out.AllowPaid = &v
 	}
-	if len(p.Models) > 0 {
+	out.Models = nil
+	if p.Models != nil {
 		out.Models = make(map[string]ModelPermissionRule, len(p.Models))
 		for k, r := range p.Models {
 			rc := r
@@ -163,6 +166,7 @@ func CloneHarnessPolicy(p HarnessPolicy) HarnessPolicy {
 				v := *r.AllowAutonomous
 				rc.AllowAutonomous = &v
 			}
+			rc.AllowedDataScopes = nil
 			if len(r.AllowedDataScopes) > 0 {
 				rc.AllowedDataScopes = slices.Clone(r.AllowedDataScopes)
 			}

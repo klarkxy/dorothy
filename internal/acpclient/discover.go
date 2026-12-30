@@ -8,7 +8,6 @@ import (
 	"path/filepath"
 	"regexp"
 	"runtime"
-	"slices"
 	"strings"
 
 	"dorothy/internal/model"
@@ -876,16 +875,6 @@ func mergeLoopbackNoProxy(raw string) string {
 		add(entry)
 	}
 	return strings.Join(values, ",")
-}
-
-// SortedKeys helper kept for deterministic diagnostics.
-func sortedMapKeys(m map[string]string) []string {
-	keys := make([]string, 0, len(m))
-	for k := range m {
-		keys = append(keys, k)
-	}
-	slices.Sort(keys)
-	return keys
 }
 
 // DescribeCommand formats command + args for diagnostics and UI hints.

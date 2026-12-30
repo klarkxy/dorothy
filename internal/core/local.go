@@ -8,9 +8,11 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"time"
 
 	bbolterrors "go.etcd.io/bbolt/errors"
 
+	"dorothy/internal/acpclient"
 	"dorothy/internal/model"
 	"dorothy/internal/storage"
 )
@@ -23,6 +25,8 @@ type LocalOptions struct {
 	Standalone    bool
 	OwnerToken    string // out-of-band, must never go into Core discovery
 	PrepareConfig func() (model.AppConfig, error)
+	Now           func() time.Time
+	NewACPClient  func() acpclient.SessionRunner
 }
 
 // StartLocal acquires the same lifetime database lock used by Engine.Start
@@ -64,7 +68,13 @@ func StartLocal(ctx context.Context, opts LocalOptions) (*Engine, model.AppConfi
 		return nil, model.AppConfig{}, err
 	}
 	cfg.DataDir = dataDir
-	engine, err := NewEngine(EngineOptions{Config: cfg, ConfigPath: path, DoroBinDir: opts.DoroBinDir})
+	engine, err := NewEngine(EngineOptions{
+		Config:       cfg,
+		ConfigPath:   path,
+		DoroBinDir:   opts.DoroBinDir,
+		Now:          opts.Now,
+		NewACPClient: opts.NewACPClient,
+	})
 	if err != nil {
 		return nil, model.AppConfig{}, err
 	}

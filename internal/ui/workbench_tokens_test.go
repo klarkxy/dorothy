@@ -60,6 +60,7 @@ func TestThemeDualPaletteExactHexFidelity(t *testing.T) {
 	assertColorHex(t, "light.OnBubble", light.OnBubble, "#2B2127")
 	assertColorHex(t, "light.Line", light.Line, "#E6DCE0")
 	assertColorHex(t, "light.LineStrong", light.LineStrong, "#D4C4CB")
+	assertColorHex(t, "light.ControlBorder", light.ControlBorder, "#8F7D87")
 	assertColorHex(t, "light.Text", light.Text, "#2B2127")
 	assertColorHex(t, "light.Text2", light.Text2, "#5D4E57")
 	assertColorHex(t, "light.Text3", light.Text3, "#74636E")
@@ -93,6 +94,7 @@ func TestThemeDualPaletteExactHexFidelity(t *testing.T) {
 	assertColorHex(t, "dark.OnBubble", dark.OnBubble, "#F1E9ED")
 	assertColorHex(t, "dark.Line", dark.Line, "#312832")
 	assertColorHex(t, "dark.LineStrong", dark.LineStrong, "#443846")
+	assertColorHex(t, "dark.ControlBorder", dark.ControlBorder, "#827385")
 	assertColorHex(t, "dark.Text", dark.Text, "#F1E9ED")
 	assertColorHex(t, "dark.Text2", dark.Text2, "#C2B3BC")
 	assertColorHex(t, "dark.Text3", dark.Text3, "#AB99A5")
@@ -152,6 +154,45 @@ func TestThemeDualPaletteWCAGContrast(t *testing.T) {
 				ratio := wcagContrastRatio(pair.fg, pair.bg)
 				if ratio < 4.5 {
 					t.Errorf("%s/%s contrast = %.2f:1 (fg=%s bg=%s), want >= 4.5:1",
+						tc.name, pair.label, ratio, colorToCSS(pair.fg), colorToCSS(pair.bg))
+				}
+			}
+
+			// WCAG 2.2 SC 1.4.11 Non-text contrast (>= 3:1) for focus rings,
+			// interactive control borders, and switch knobs across all states.
+			theme := buildDorothyTheme(p.Dark, 14, "")
+			if theme.Focus != p.Accent || theme.Focus.A != 255 {
+				t.Errorf("%s/buildDorothyTheme Focus = %+v, want opaque Accent %+v", tc.name, theme.Focus, p.Accent)
+			}
+			if theme.FocusRingWidth < 2 {
+				t.Errorf("%s/buildDorothyTheme FocusRingWidth = %v, want >= 2", tc.name, theme.FocusRingWidth)
+			}
+
+			swOffTrack, swOffKnob := uiSwitchPillColors(false, false, p)
+			swOffHotTrack, swOffHotKnob := uiSwitchPillColors(false, true, p)
+			swOnTrack, swOnKnob := uiSwitchPillColors(true, false, p)
+			swOnHotTrack, swOnHotKnob := uiSwitchPillColors(true, true, p)
+
+			nonTextPairs := []struct {
+				label string
+				fg    ui.Color
+				bg    ui.Color
+			}{
+				{"Focus on Canvas", theme.Focus, p.Canvas},
+				{"Focus on Surface", theme.Focus, p.Surface},
+				{"Focus on Surface2", theme.Focus, p.Surface2},
+				{"ControlBorder on Canvas", p.ControlBorder, p.Canvas},
+				{"ControlBorder on Surface", p.ControlBorder, p.Surface},
+				{"ControlBorder on Surface2", p.ControlBorder, p.Surface2},
+				{"SwitchKnob off on off-track", swOffKnob, swOffTrack},
+				{"SwitchKnob off-hot on off-hot-track", swOffHotKnob, swOffHotTrack},
+				{"SwitchKnob on on on-track", swOnKnob, swOnTrack},
+				{"SwitchKnob on-hot on on-hot-track", swOnHotKnob, swOnHotTrack},
+			}
+			for _, pair := range nonTextPairs {
+				ratio := wcagContrastRatio(pair.fg, pair.bg)
+				if ratio < 3.0 {
+					t.Errorf("%s/%s non-text contrast = %.2f:1 (fg=%s bg=%s), want >= 3.0:1",
 						tc.name, pair.label, ratio, colorToCSS(pair.fg), colorToCSS(pair.bg))
 				}
 			}
@@ -308,7 +349,7 @@ func TestWorkbenchSelectionAndOfflineTokens(t *testing.T) {
 	assertColorHex(t, "dark offline chip", darkOff.ChipBg, "#2D2314")
 }
 
-// TestWorkbenchSwitchPillStateAndRendering verifies the unified white-dot
+// TestWorkbenchSwitchPillStateAndRendering verifies the unified high-contrast
 // uiSwitchPill across both light and dark themes and interactive toggle state.
 func TestWorkbenchSwitchPillStateAndRendering(t *testing.T) {
 	for _, tc := range []struct {
@@ -318,26 +359,29 @@ func TestWorkbenchSwitchPillStateAndRendering(t *testing.T) {
 		wantOnHotTrack string
 		wantOffTrack   string
 		wantOffHot     string
+		wantOffKnob    string
+		wantOffHotKnob string
+		wantOnKnob     string
 	}{
-		{"light", paletteFor(false), "#A83862", "#8C2B4F", "#8F7D87", "#74636E"},
-		{"dark", paletteFor(true), "#E58AAA", "#F0A3BE", "#827385", "#AB99A5"},
+		{"light", paletteFor(false), "#A83862", "#8C2B4F", "#8F7D87", "#74636E", "#FFFFFF", "#FFFFFF", "#FFFFFF"},
+		{"dark", paletteFor(true), "#E58AAA", "#F0A3BE", "#827385", "#AB99A5", "#FFFFFF", "#161317", "#3F001C"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			tr, knob := uiSwitchPillColors(false, false, tc.p)
 			assertColorHex(t, "off track", tr, tc.wantOffTrack)
-			assertColorHex(t, "off knob", knob, "#FFFFFF")
+			assertColorHex(t, "off knob", knob, tc.wantOffKnob)
 
 			tr, knob = uiSwitchPillColors(false, true, tc.p)
 			assertColorHex(t, "off-hot track", tr, tc.wantOffHot)
-			assertColorHex(t, "off-hot knob", knob, "#FFFFFF")
+			assertColorHex(t, "off-hot knob", knob, tc.wantOffHotKnob)
 
 			tr, knob = uiSwitchPillColors(true, false, tc.p)
 			assertColorHex(t, "on track", tr, tc.wantOnTrack)
-			assertColorHex(t, "on knob", knob, "#FFFFFF")
+			assertColorHex(t, "on knob", knob, tc.wantOnKnob)
 
 			tr, knob = uiSwitchPillColors(true, true, tc.p)
 			assertColorHex(t, "on-hot track", tr, tc.wantOnHotTrack)
-			assertColorHex(t, "on-hot knob", knob, "#FFFFFF")
+			assertColorHex(t, "on-hot knob", knob, tc.wantOnKnob)
 
 			// Render & toggle standalone uiSwitch through mygo Tester.
 			enabled := false
@@ -1382,5 +1426,359 @@ func TestDesktopWorkbenchReferenceScreensStaticA11y(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+var (
+	rootCSSBlockRe = regexp.MustCompile(`(?s):root\s*\{([^}]*)\}`)
+	rootCSSDeclRe  = regexp.MustCompile(`(--[a-z0-9-]+)\s*:\s*([^;]+);`)
+	cssVarRefRe    = regexp.MustCompile(`^var\(\s*(--[a-z0-9-]+)\s*\)$`)
+)
+
+func parseRenderedCSSHexVars(htmlDoc string) map[string]ui.Color {
+	block := rootCSSBlockRe.FindStringSubmatch(htmlDoc)
+	if len(block) < 2 {
+		return map[string]ui.Color{}
+	}
+	raw := make(map[string]string)
+	for _, m := range rootCSSDeclRe.FindAllStringSubmatch(block[1], -1) {
+		raw[m[1]] = strings.TrimSpace(m[2])
+	}
+	vars := make(map[string]ui.Color)
+	for name := range raw {
+		if hex, ok := resolveCSSHexVar(name, raw, 0); ok {
+			vars[name] = ui.Hex(hex)
+		}
+	}
+	return vars
+}
+
+func resolveCSSHexVar(name string, raw map[string]string, depth int) (string, bool) {
+	if depth > 8 {
+		return "", false
+	}
+	val, ok := raw[name]
+	if !ok {
+		return "", false
+	}
+	if len(val) == 7 && val[0] == '#' {
+		isHex := true
+		for i := 1; i < 7; i++ {
+			c := val[i]
+			if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')) {
+				isHex = false
+				break
+			}
+		}
+		if isHex {
+			return val, true
+		}
+	}
+	if m := cssVarRefRe.FindStringSubmatch(val); len(m) == 2 {
+		return resolveCSSHexVar(m[1], raw, depth+1)
+	}
+	return "", false
+}
+
+func TestParseRenderedCSSHexVars_ScopedToFirstRootBlock(t *testing.T) {
+	doc := `<style>
+:root {
+  --doro-canvas: #FAF6F7;
+  --dv-bg: var(--doro-canvas);
+}
+.nested { --doro-canvas: #000000; }
+</style>
+<script>const decoy = "--doro-canvas: #111111;";</script>`
+	vars := parseRenderedCSSHexVars(doc)
+	want := ui.Hex("#FAF6F7")
+	if vars["--doro-canvas"] != want {
+		t.Fatalf("--doro-canvas = %v, want %v (must ignore overrides outside first :root)", vars["--doro-canvas"], want)
+	}
+	if vars["--dv-bg"] != want {
+		t.Fatalf("--dv-bg = %v, want %v (must resolve var(--doro-canvas) alias)", vars["--dv-bg"], want)
+	}
+}
+
+// TestWebViewTemplatesWCAGContrastAndTokens verifies all embedded WebView HTML
+// renderers emit shared CSS custom properties from paletteFor(dark), eliminate
+// hardcoded #fff text on accent badges/primary buttons, include :focus-visible
+// 2px outlines, retain offline CSP headers, and meet WCAG 2.2 AA contrast.
+func TestWebViewTemplatesWCAGContrastAndTokens(t *testing.T) {
+	sampleCards := []KanbanCard{
+		{
+			TaskID:       "task-a11y-1",
+			Title:        "Contrast Verification Task",
+			DisplayPhase: KanbanPhaseInProgress,
+		},
+	}
+	sampleSnap := TaskDeliverableSnapshot{
+		TaskID:        "task-a11y-1",
+		TaskVersion:   1,
+		Title:         "Deliverables Contrast Check",
+		Status:        "running",
+		StatusLabelZH: "进行中",
+	}
+	sampleDeepProj := DeepViewComputedProjection{
+		GeneratedViewID: "dv-a11y-1",
+		SnapshotID:      "snap-1",
+		PresentationRev: 1,
+		Title:           "DeepView Contrast Check",
+		Theme:           "dark",
+		FontSize:        14,
+	}
+	sampleDeepBoot := DeepViewSideBootstrap{
+		ViewID:          "view-a11y-1",
+		Generation:      1,
+		Origin:          "dorothy-app://deepview",
+		GeneratedViewID: "dv-a11y-1",
+		SnapshotID:      "snap-1",
+	}
+	sampleSideProj := ViewSnapshotProjection{
+		Theme:    "dark",
+		FontSize: 14,
+		Tasks: []ViewTaskProjection{
+			{ID: "task-1", Title: "Side App Badge", Status: "running"},
+		},
+	}
+
+	renderers := []struct {
+		name              string
+		render            func(dark bool) string
+		requireFocusRules []string
+		requireBorderVars []string
+		checkSwitch       bool
+		checkDeepViewVars bool
+	}{
+		{
+			name: "system_app_settings",
+			render: func(dark bool) string {
+				return RenderSystemAppHTML(SystemAppSettingsID, SystemAppProjection{Base: sampleSideProj}, dark)
+			},
+			requireFocusRules: []string{":focus-visible", "outline: 2px solid var(--doro-focus)"},
+			requireBorderVars: []string{"border: 1px solid var(--doro-control-border)"},
+			checkSwitch:       true,
+		},
+		{
+			name: "kanban_view",
+			render: func(dark bool) string {
+				return RenderKanbanHTML(sampleCards, "task-a11y-1", "", dark)
+			},
+			requireFocusRules: []string{":focus-visible", "outline: 2px solid var(--doro-focus)"},
+			requireBorderVars: []string{"border: 1px solid var(--doro-control-border)"},
+		},
+		{
+			name: "kanban_deliverables",
+			render: func(dark bool) string {
+				return RenderKanbanDeliverablesHTML(sampleSnap, nil, nil, DeliverablesNavigationState{}, dark)
+			},
+			requireFocusRules: []string{":focus-visible", "outline: 2px solid var(--doro-focus)"},
+			requireBorderVars: []string{"border: 1px solid var(--doro-control-border)"},
+		},
+		{
+			name: "deepui_side_app",
+			render: func(dark bool) string {
+				proj := sampleDeepProj
+				if dark {
+					proj.Theme = "dark"
+				} else {
+					proj.Theme = "light"
+				}
+				return RenderDeepViewSideAppHTML(proj, sampleDeepBoot, dark)
+			},
+			requireFocusRules: []string{":focus-visible", "outline: 2px solid var(--dv-focus)"},
+			requireBorderVars: []string{"border: 1px solid var(--dv-control-border)"},
+			checkDeepViewVars: true,
+		},
+		{
+			name: "webview_side_app",
+			render: func(dark bool) string {
+				return RenderSideAppHTML(SideAppDescriptor{AppID: SampleAppBoardID, Title: "Board"}, sampleSideProj, dark)
+			},
+			requireFocusRules: []string{":focus-visible", "outline: 2px solid var(--doro-focus)"},
+		},
+	}
+
+	for _, r := range renderers {
+		for _, dark := range []bool{false, true} {
+			mode := "light"
+			if dark {
+				mode = "dark"
+			}
+			t.Run(r.name+"/"+mode, func(t *testing.T) {
+				doc := r.render(dark)
+				if !strings.Contains(doc, `http-equiv="Content-Security-Policy"`) || !strings.Contains(doc, `default-src 'none'`) {
+					t.Errorf("%s/%s missing strict offline Content-Security-Policy meta tag", r.name, mode)
+				}
+				if strings.Contains(strings.ToLower(doc), "color: #fff") || strings.Contains(strings.ToLower(doc), "color:#fff") {
+					t.Errorf("%s/%s still contains hardcoded color: #fff", r.name, mode)
+				}
+				for _, want := range r.requireFocusRules {
+					if !strings.Contains(doc, want) {
+						t.Errorf("%s/%s missing focus rule %q", r.name, mode, want)
+					}
+				}
+				for _, want := range r.requireBorderVars {
+					if !strings.Contains(doc, want) {
+						t.Errorf("%s/%s missing control border rule %q", r.name, mode, want)
+					}
+				}
+
+				vars := parseRenderedCSSHexVars(doc)
+				requireVar := func(name string) ui.Color {
+					t.Helper()
+					c, ok := vars[name]
+					if !ok {
+						t.Fatalf("%s/%s missing CSS custom property %s", r.name, mode, name)
+					}
+					return c
+				}
+
+				canvas := requireVar("--doro-canvas")
+				surface := requireVar("--doro-surface")
+				surfaceAlt := requireVar("--doro-surface-alt")
+				text := requireVar("--doro-text")
+				textMuted := requireVar("--doro-text-muted")
+				primary := requireVar("--doro-primary")
+				onPrimary := requireVar("--doro-on-primary")
+				controlBorder := requireVar("--doro-control-border")
+				focus := requireVar("--doro-focus")
+
+				textPairs := []struct {
+					label  string
+					fg, bg ui.Color
+				}{
+					{"text on canvas", text, canvas},
+					{"text on surface", text, surface},
+					{"text-muted on surface", textMuted, surface},
+					{"on-primary on primary", onPrimary, primary},
+				}
+				for _, pair := range textPairs {
+					if ratio := wcagContrastRatio(pair.fg, pair.bg); ratio < 4.5 {
+						t.Errorf("%s/%s %s contrast = %.2f:1, want >= 4.5:1", r.name, mode, pair.label, ratio)
+					}
+				}
+
+				nonTextPairs := []struct {
+					label  string
+					fg, bg ui.Color
+				}{
+					{"focus on canvas", focus, canvas},
+					{"focus on surface", focus, surface},
+					{"focus on surface-alt", focus, surfaceAlt},
+					{"control-border on canvas", controlBorder, canvas},
+					{"control-border on surface", controlBorder, surface},
+					{"control-border on surface-alt", controlBorder, surfaceAlt},
+				}
+				if r.checkSwitch {
+					swOn := requireVar("--doro-switch-on")
+					swOff := requireVar("--doro-switch-off")
+					swKnob := requireVar("--doro-switch-knob")
+					swKnobOn := requireVar("--doro-switch-knob-on")
+					nonTextPairs = append(nonTextPairs,
+						struct {
+							label  string
+							fg, bg ui.Color
+						}{"switch-knob on switch-off", swKnob, swOff},
+						struct {
+							label  string
+							fg, bg ui.Color
+						}{"switch-knob-on on switch-on", swKnobOn, swOn},
+					)
+					if !strings.Contains(doc, `.doro-switch[aria-checked="true"] .doro-switch-thumb`) {
+						t.Errorf("%s/%s missing checked switch thumb rule", r.name, mode)
+					}
+				}
+				for _, pair := range nonTextPairs {
+					if ratio := wcagContrastRatio(pair.fg, pair.bg); ratio < 3.0 {
+						t.Errorf("%s/%s %s non-text contrast = %.2f:1, want >= 3.0:1", r.name, mode, pair.label, ratio)
+					}
+				}
+
+				if r.checkDeepViewVars {
+					dvAccent := requireVar("--dv-accent")
+					dvOnAccent := requireVar("--dv-on-accent")
+					dvAccentSoft := requireVar("--dv-accent-soft")
+					dvOnAccentSoft := requireVar("--dv-on-accent-soft")
+					dvControlBorder := requireVar("--dv-control-border")
+					dvFocus := requireVar("--dv-focus")
+					dvBg := requireVar("--dv-bg")
+					dvSurface := requireVar("--dv-surface")
+					dvSurface2 := requireVar("--dv-surface2")
+
+					if ratio := wcagContrastRatio(dvOnAccent, dvAccent); ratio < 4.5 {
+						t.Errorf("%s/%s --dv-on-accent on --dv-accent = %.2f:1, want >= 4.5:1", r.name, mode, ratio)
+					}
+					if ratio := wcagContrastRatio(dvOnAccentSoft, dvAccentSoft); ratio < 4.5 {
+						t.Errorf("%s/%s --dv-on-accent-soft on --dv-accent-soft = %.2f:1, want >= 4.5:1", r.name, mode, ratio)
+					}
+					for _, bg := range []struct {
+						name string
+						col  ui.Color
+					}{{"bg", dvBg}, {"surface", dvSurface}, {"surface2", dvSurface2}} {
+						if ratio := wcagContrastRatio(dvControlBorder, bg.col); ratio < 3.0 {
+							t.Errorf("%s/%s --dv-control-border on %s = %.2f:1, want >= 3.0:1", r.name, mode, bg.name, ratio)
+						}
+						if ratio := wcagContrastRatio(dvFocus, bg.col); ratio < 3.0 {
+							t.Errorf("%s/%s --dv-focus on %s = %.2f:1, want >= 3.0:1", r.name, mode, bg.name, ratio)
+						}
+					}
+					if !strings.Contains(doc, `--dv-on-accent: var(--doro-on-primary);`) || !strings.Contains(doc, `--dv-control-border: var(--doro-control-border);`) {
+						t.Errorf("%s/%s expected --dv-* tokens to alias --doro-* tokens in :root", r.name, mode)
+					}
+					if !strings.Contains(doc, `"--doro-on-primary":"#3F001C"`) || !strings.Contains(doc, `"--doro-control-border":"#827385"`) {
+						t.Errorf("%s/%s missing synchronized Go dark theme token map in script", r.name, mode)
+					}
+					if !strings.Contains(doc, `"--doro-on-primary":"#FFFFFF"`) || !strings.Contains(doc, `"--doro-control-border":"#8F7D87"`) {
+						t.Errorf("%s/%s missing synchronized Go light theme token map in script", r.name, mode)
+					}
+				}
+			})
+		}
+	}
+}
+
+func TestComposerCardBorderColorContrast(t *testing.T) {
+	themes := []struct {
+		name   string
+		colors palette
+	}{
+		{"light", lightPalette},
+		{"dark", darkPalette},
+	}
+	states := []struct {
+		name     string
+		focused  bool
+		dragOver bool
+		want     func(palette) ui.Color
+	}{
+		{"default", false, false, func(p palette) ui.Color { return p.ControlBorder }},
+		{"focused", true, false, func(p palette) ui.Color { return p.Accent }},
+		{"drag_over", false, true, func(p palette) ui.Color { return p.Accent }},
+		{"focused_and_drag_over", true, true, func(p palette) ui.Color { return p.Accent }},
+	}
+
+	for _, th := range themes {
+		for _, st := range states {
+			got := composerCardBorderColor(st.focused, st.dragOver, th.colors)
+			want := st.want(th.colors)
+			if got != want {
+				t.Errorf("%s/%s composerCardBorderColor = %v, want %v", th.name, st.name, got, want)
+			}
+			if got.A != 255 {
+				t.Errorf("%s/%s composerCardBorderColor alpha = %d, want opaque 255", th.name, st.name, got.A)
+			}
+			for _, bg := range []struct {
+				name string
+				col  ui.Color
+			}{
+				{"canvas", th.colors.Canvas},
+				{"surface", th.colors.Surface},
+				{"surface2", th.colors.Surface2},
+			} {
+				if ratio := wcagContrastRatio(got, bg.col); ratio < 3.0 {
+					t.Errorf("%s/%s composer border on %s contrast = %.2f:1, want >= 3.0:1", th.name, st.name, bg.name, ratio)
+				}
+			}
+		}
 	}
 }
