@@ -40,16 +40,20 @@ func TestWebViewA11y_SharedHelpers(t *testing.T) {
 		"window.__dorothyBindTablistKeyboard",
 		"ev.ctrlKey || ev.metaKey || ev.altKey",
 		`target.tagName === "INPUT" || target.tagName === "TEXTAREA"`,
+		`"Enter"`,
+		`"Spacebar"`,
 		`"ArrowRight"`,
 		`"ArrowLeft"`,
 		`"Home"`,
 		`"End"`,
-		`setAttribute("aria-selected"`,
 		`setAttribute("tabindex"`,
 	} {
 		if !strings.Contains(js, want) {
 			t.Errorf("buildWebViewTablistControllerJS missing %q", want)
 		}
+	}
+	if strings.Contains(js, `setAttribute("aria-selected"`) {
+		t.Errorf("buildWebViewTablistControllerJS must use manual activation and not optimistically mutate aria-selected")
 	}
 }
 
@@ -189,6 +193,9 @@ func TestWebViewA11y_KanbanDeliverablesTablistAndFocus(t *testing.T) {
 		}
 		if !strings.Contains(htmlDoc, `window.__dorothyBindTablistKeyboard(document, '[role="tab"][data-dlv-action="switch_tab"]'`) {
 			t.Errorf("tab=%s: missing shared tablist keyboard binding", tc.tab)
+		}
+		if strings.Contains(htmlDoc, `panelFiles.setAttribute('aria-labelledby'`) {
+			t.Errorf("tab=%s: Deliverables tablist handler must not optimistically mutate panel-files aria-labelledby", tc.tab)
 		}
 		if !strings.Contains(htmlDoc, `if (ev.key === 'Escape')`) {
 			t.Errorf("tab=%s: Escape key handler must be preserved", tc.tab)
@@ -345,6 +352,26 @@ func TestWebViewA11y_DeepUISideAppRuntimeDOM(t *testing.T) {
 							{NodeID: "tab_a", Type: model.ProjectedNodeText, Label: "概览", Text: "概览内容"},
 							{NodeID: "tab_b", Type: model.ProjectedNodeText, Label: "明细", Text: "明细内容"},
 							{NodeID: "tab_c", Type: model.ProjectedNodeText, Label: "日志", Text: "日志内容"},
+						},
+					},
+					{
+						NodeID:   "标签一",
+						StableID: true,
+						Type:     model.ProjectedNodeTabs,
+						Label:    "非ASCII标签组1",
+						Children: []model.ProjectedNode{
+							{NodeID: "c1_a", Type: model.ProjectedNodeText, Label: "甲", Text: "甲内容"},
+							{NodeID: "c1_b", Type: model.ProjectedNodeText, Label: "乙", Text: "乙内容"},
+						},
+					},
+					{
+						NodeID:   "标签二",
+						StableID: true,
+						Type:     model.ProjectedNodeTabs,
+						Label:    "非ASCII标签组2",
+						Children: []model.ProjectedNode{
+							{NodeID: "c2_a", Type: model.ProjectedNodeText, Label: "丙", Text: "丙内容"},
+							{NodeID: "c2_b", Type: model.ProjectedNodeText, Label: "丁", Text: "丁内容"},
 						},
 					},
 					{
@@ -505,6 +532,7 @@ global.document = {
   createElement: (tag) => new MockNode(tag),
   createDocumentFragment: () => new MockNode("#fragment"),
 };
+let rejectSetTab = false;
 global.window = {
   scrollY: 0,
   scrollTo: () => {},
@@ -513,6 +541,9 @@ global.window = {
       const msg = JSON.parse(raw);
       dispatched.push(msg);
       if (msg.kind === "set_tab") {
+        if (rejectSetTab) {
+          return JSON.stringify({ ok: false, kind: "set_tab", error: "rejected" });
+        }
         const next = JSON.parse(JSON.stringify(window.__dorothyDeepViewState));
         next.tab_selected = Object.assign({}, next.tab_selected || {}, { ["decl:" + msg.tabs_id]: msg.tab_index });
         return JSON.stringify({ ok: true, kind: "set_tab", projection: next });
@@ -559,24 +590,47 @@ const pUnknown = byKey("progress:root/s5");
 assert.strictEqual(pUnknown.getAttribute("aria-valuenow"), null);
 assert.strictEqual(pUnknown.querySelector("[data-dv-progress-text]").textContent, "同步中");
 
-// 2. Verify all tabs have valid aria-controls pointing to existing role="tabpanel" nodes
-function assertTablistInvariants(expectedActiveIdx) {
-  const tabs = rootEl.querySelectorAll('[role="tab"]');
-  assert.strictEqual(tabs.length, 3, "expected 3 tabs");
+// 2. Verify all tabs have valid unique IDs (including non-ASCII tabsKeys) and aria-controls pointing to existing role="tabpanel" nodes
+const allTabs = rootEl.querySelectorAll('[role="tab"]');
+assert.strictEqual(allTabs.length, 7, "expected 7 total tabs across 3 tablists");
+const seenIDs = new Set();
+for (const tab of allTabs) {
+  assert(tab.id, "tab missing id");
+  assert(!seenIDs.has(tab.id), "duplicate tab id detected: " + tab.id);
+  seenIDs.add(tab.id);
+  const ctrlID = tab.getAttribute("aria-controls");
+  assert(ctrlID, "tab missing aria-controls");
+  assert(!seenIDs.has(ctrlID), "duplicate panel id detected: " + ctrlID);
+  seenIDs.add(ctrlID);
+  const panel = document.getElementById(ctrlID);
+  assert(panel, "aria-controls target does not exist in DOM: " + ctrlID);
+  assert.strictEqual(panel.getAttribute("role"), "tabpanel");
+  assert.strictEqual(panel.getAttribute("aria-labelledby"), tab.id);
+}
+
+function getMainTabs() {
+  return rootEl.querySelectorAll('[role="tab"]').filter(t => (t.getAttribute("data-dv-key") || "").startsWith("tab:decl:main_tabs:"));
+}
+
+function assertTablistInvariants(expectedSelectedIdx, expectedFocusedIdx) {
+  const focusIdx = expectedFocusedIdx === undefined ? expectedSelectedIdx : expectedFocusedIdx;
+  const tabs = getMainTabs();
+  assert.strictEqual(tabs.length, 3, "expected 3 main tabs");
   tabs.forEach((tab, idx) => {
-    const isActive = idx === expectedActiveIdx;
-    assert.strictEqual(tab.getAttribute("aria-selected"), isActive ? "true" : "false");
-    assert.strictEqual(tab.getAttribute("tabindex"), isActive ? "0" : "-1");
+    const isSelected = idx === expectedSelectedIdx;
+    const isFocusable = idx === focusIdx;
+    assert.strictEqual(tab.getAttribute("aria-selected"), isSelected ? "true" : "false");
+    assert.strictEqual(tab.getAttribute("tabindex"), isFocusable ? "0" : "-1");
     const ctrlID = tab.getAttribute("aria-controls");
     assert(ctrlID, "tab missing aria-controls");
     const panel = document.getElementById(ctrlID);
     assert(panel, "aria-controls target does not exist in DOM: " + ctrlID);
     assert.strictEqual(panel.getAttribute("role"), "tabpanel");
     assert.strictEqual(panel.getAttribute("aria-labelledby"), tab.id);
-    assert.strictEqual(panel.hidden, !isActive, "panel hidden mismatch for tab " + idx);
+    assert.strictEqual(panel.hidden, !isSelected, "panel hidden mismatch for tab " + idx);
   });
 }
-assertTablistInvariants(0);
+assertTablistInvariants(0, 0);
 
 // 3. Verify table row Enter/Space activation & focus preservation across patchMountedInPlace
 const row2 = byKey("table-row:t1:row-2");
@@ -597,37 +651,57 @@ assert.strictEqual(row2After.getAttribute("aria-selected"), "true");
 assert.strictEqual(pValMax.getAttribute("aria-valuenow"), "7");
 assert.strictEqual(pValMax.querySelector("[data-dv-progress-text]").textContent, "完成 70%");
 
-// 4. Verify tablist keyboard navigation (ArrowRight, End, Home, ArrowLeft, and ctrlKey guard)
+// 4. Verify manual-activation tablist keyboard navigation (ArrowRight, End, Home, ArrowLeft, Enter/Space, ctrlKey guard, and host rejection)
 (async () => {
-  const getTabs = () => rootEl.querySelectorAll('[role="tab"]');
-  getTabs()[0].focus();
+  const countSetTab = () => dispatched.filter(m => m.kind === "set_tab").length;
+  getMainTabs()[0].focus();
   // ctrlKey must be ignored
-  getTabs()[0].dispatchEvent({ type: "keydown", key: "ArrowRight", ctrlKey: true, target: getTabs()[0], preventDefault: () => {} });
+  getMainTabs()[0].dispatchEvent({ type: "keydown", key: "ArrowRight", ctrlKey: true, target: getMainTabs()[0], preventDefault: () => {} });
   await new Promise(r => setTimeout(r, 5));
-  assertTablistInvariants(0);
+  assertTablistInvariants(0, 0);
+  assert.strictEqual(countSetTab(), 0);
 
-  // ArrowRight: 0 -> 1
+  // ArrowRight: moves focus & roving tabindex 0 -> 1 without mutating aria-selected or dispatching set_tab
   let rightPrevented = false;
-  getTabs()[0].dispatchEvent({ type: "keydown", key: "ArrowRight", target: getTabs()[0], preventDefault: () => { rightPrevented = true; } });
+  getMainTabs()[0].dispatchEvent({ type: "keydown", key: "ArrowRight", target: getMainTabs()[0], preventDefault: () => { rightPrevented = true; } });
   assert.strictEqual(rightPrevented, true);
-  await new Promise(r => setTimeout(r, 10));
-  assertTablistInvariants(1);
-  assert.strictEqual(document.activeElement, getTabs()[1]);
+  assertTablistInvariants(0, 1);
+  assert.strictEqual(document.activeElement, getMainTabs()[1]);
+  assert.strictEqual(countSetTab(), 0, "ArrowRight must not dispatch set_tab in manual-activation mode");
 
-  // End: 1 -> 2
-  getTabs()[1].dispatchEvent({ type: "keydown", key: "End", target: getTabs()[1], preventDefault: () => {} });
+  // Enter activates focused tab 1
+  let enterPrevented = false;
+  getMainTabs()[1].dispatchEvent({ type: "keydown", key: "Enter", target: getMainTabs()[1], preventDefault: () => { enterPrevented = true; } });
+  assert.strictEqual(enterPrevented, true);
   await new Promise(r => setTimeout(r, 10));
-  assertTablistInvariants(2);
+  assertTablistInvariants(1, 1);
+  assert.strictEqual(document.activeElement, getMainTabs()[1]);
+  assert.strictEqual(countSetTab(), 1);
 
-  // ArrowLeft: 2 -> 1
-  getTabs()[2].dispatchEvent({ type: "keydown", key: "ArrowLeft", target: getTabs()[2], preventDefault: () => {} });
+  // End moves focus 1 -> 2 without changing aria-selected; Space activates tab 2
+  getMainTabs()[1].dispatchEvent({ type: "keydown", key: "End", target: getMainTabs()[1], preventDefault: () => {} });
+  assertTablistInvariants(1, 2);
+  let spaceTabPrevented = false;
+  getMainTabs()[2].dispatchEvent({ type: "keydown", key: " ", target: getMainTabs()[2], preventDefault: () => { spaceTabPrevented = true; } });
+  assert.strictEqual(spaceTabPrevented, true);
   await new Promise(r => setTimeout(r, 10));
-  assertTablistInvariants(1);
+  assertTablistInvariants(2, 2);
 
-  // Home: 1 -> 0
-  getTabs()[1].dispatchEvent({ type: "keydown", key: "Home", target: getTabs()[1], preventDefault: () => {} });
+  // ArrowLeft moves focus 2 -> 1 without changing aria-selected; Home moves focus 1 -> 0; Enter activates 0
+  getMainTabs()[2].dispatchEvent({ type: "keydown", key: "ArrowLeft", target: getMainTabs()[2], preventDefault: () => {} });
+  assertTablistInvariants(2, 1);
+  getMainTabs()[1].dispatchEvent({ type: "keydown", key: "Home", target: getMainTabs()[1], preventDefault: () => {} });
+  assertTablistInvariants(2, 0);
+  getMainTabs()[0].dispatchEvent({ type: "keydown", key: "Enter", target: getMainTabs()[0], preventDefault: () => {} });
   await new Promise(r => setTimeout(r, 10));
-  assertTablistInvariants(0);
+  assertTablistInvariants(0, 0);
+
+  // Host rejection: ArrowRight -> tab 1 + Enter when host returns ok:false must keep aria-selected & visible panel on tab 0
+  rejectSetTab = true;
+  getMainTabs()[0].dispatchEvent({ type: "keydown", key: "ArrowRight", target: getMainTabs()[0], preventDefault: () => {} });
+  getMainTabs()[1].dispatchEvent({ type: "keydown", key: "Enter", target: getMainTabs()[1], preventDefault: () => {} });
+  await new Promise(r => setTimeout(r, 10));
+  assertTablistInvariants(0, 1);
 })().catch(e => { console.error(e); process.exit(1); });
 `
 
@@ -638,5 +712,138 @@ assert.strictEqual(pValMax.querySelector("[data-dv-progress-text]").textContent,
 	cmd := exec.Command(nodePath, scriptPath)
 	if out, err := cmd.CombinedOutput(); err != nil {
 		t.Fatalf("node WebView a11y runtime verification failed: %v\noutput:\n%s", err, string(out))
+	}
+}
+
+func TestWebViewA11y_KanbanDeliverablesRuntimeTablist(t *testing.T) {
+	nodePath, err := exec.LookPath("node")
+	if err != nil || nodePath == "" {
+		t.Skip("node not available in PATH; skipping JS runtime DOM verification")
+	}
+
+	snap := TaskDeliverableSnapshot{
+		TaskID:      "task-a11y-rt",
+		TaskVersion: 1,
+		Title:       "Deliverables Runtime A11y",
+		Status:      "completed",
+	}
+	htmlDoc := RenderKanbanDeliverablesDocument(snap, nil, nil, DeliverablesNavigationState{ActiveTab: "summary"}, "v1", 1, "local", false)
+	inlineJS := extractInlineScriptFromHTML(t, htmlDoc)
+
+	harness := `
+const assert = require("assert");
+const dispatched = [];
+
+function matchesSimpleSelector(node, sel) {
+  if (!node || !sel) return false;
+  sel = sel.trim();
+  if (sel === '[role="tablist"]') return node.getAttribute("role") === "tablist";
+  if (sel === '[role="tab"]') return node.getAttribute("role") === "tab";
+  if (sel === '[role="tab"][data-dlv-action="switch_tab"]') {
+    return node.getAttribute("role") === "tab" && node.getAttribute("data-dlv-action") === "switch_tab";
+  }
+  return false;
+}
+
+class MockNode {
+  constructor(tag, attrs) {
+    this.tagName = String(tag || "DIV").toUpperCase();
+    this.attrs = Object.assign(Object.create(null), attrs || {});
+    this.children = [];
+    this.parentElement = null;
+    this.disabled = false;
+    this.isContentEditable = false;
+  }
+  get id() { return this.getAttribute("id") || ""; }
+  setAttribute(k, v) { this.attrs[k] = String(v); }
+  getAttribute(k) { return Object.prototype.hasOwnProperty.call(this.attrs, k) ? this.attrs[k] : null; }
+  appendChild(ch) { ch.parentElement = this; this.children.push(ch); return ch; }
+  focus() { document.activeElement = this; }
+  closest(sel) {
+    let cur = this;
+    while (cur) {
+      if (matchesSimpleSelector(cur, sel)) return cur;
+      cur = cur.parentElement;
+    }
+    return null;
+  }
+  querySelectorAll(sel) {
+    const out = [];
+    const walk = (n) => {
+      for (const c of n.children) {
+        if (matchesSimpleSelector(c, sel)) out.push(c);
+        walk(c);
+      }
+    };
+    walk(this);
+    return out;
+  }
+}
+
+const root = new MockNode("div", { id: "doro-app-root" });
+const tablist = new MockNode("div", { role: "tablist" });
+const tabSummary = new MockNode("button", { id: "tab-summary", role: "tab", "aria-selected": "true", tabindex: "0", "data-dlv-action": "switch_tab", "data-tab": "summary" });
+const tabDiff = new MockNode("button", { id: "tab-diff", role: "tab", "aria-selected": "false", tabindex: "-1", "data-dlv-action": "switch_tab", "data-tab": "diff" });
+const panelFiles = new MockNode("section", { id: "panel-files", role: "tabpanel", "aria-labelledby": "tab-summary" });
+tablist.appendChild(tabSummary);
+tablist.appendChild(tabDiff);
+root.appendChild(tablist);
+root.appendChild(panelFiles);
+
+const listeners = Object.create(null);
+global.document = {
+  body: new MockNode("body", { "data-view-id": "v1", "data-nav-epoch": "1", "data-origin": "local" }),
+  activeElement: null,
+  addEventListener(ev, fn) { (listeners[ev] = listeners[ev] || []).push(fn); },
+  getElementById(id) {
+    const map = { "doro-app-root": root, "tab-summary": tabSummary, "tab-diff": tabDiff, "panel-files": panelFiles };
+    return map[id] || null;
+  },
+  querySelectorAll(sel) { return root.querySelectorAll(sel); },
+};
+global.window = {
+  scrollY: 0,
+  scrollTo: () => {},
+  dorothyKanbanHost: {
+    postCommand: (cmd) => { dispatched.push(cmd); return false; }
+  }
+};
+` + inlineJS + `
+function fireKey(target, key) {
+  let prevented = false;
+  for (const fn of (listeners.keydown || [])) {
+    fn({ key, target, preventDefault: () => { prevented = true; } });
+  }
+  return prevented;
+}
+
+tabSummary.focus();
+// ArrowRight moves focus and roving tabindex to tab-diff without mutating aria-selected, panel-files aria-labelledby, or dispatching switch_tab
+assert.strictEqual(fireKey(tabSummary, "ArrowRight"), true);
+assert.strictEqual(document.activeElement, tabDiff);
+assert.strictEqual(tabSummary.getAttribute("tabindex"), "-1");
+assert.strictEqual(tabDiff.getAttribute("tabindex"), "0");
+assert.strictEqual(tabSummary.getAttribute("aria-selected"), "true");
+assert.strictEqual(tabDiff.getAttribute("aria-selected"), "false");
+assert.strictEqual(panelFiles.getAttribute("aria-labelledby"), "tab-summary");
+assert.strictEqual(dispatched.length, 0);
+
+// Enter dispatches switch_tab; when host rejects (does not push new DOM), ARIA remains consistent with displayed summary panel
+assert.strictEqual(fireKey(tabDiff, "Enter"), true);
+assert.strictEqual(dispatched.length, 1);
+assert.strictEqual(dispatched[0].action, "switch_tab");
+assert.strictEqual(dispatched[0].tab, "diff");
+assert.strictEqual(tabSummary.getAttribute("aria-selected"), "true");
+assert.strictEqual(tabDiff.getAttribute("aria-selected"), "false");
+assert.strictEqual(panelFiles.getAttribute("aria-labelledby"), "tab-summary");
+`
+
+	scriptPath := filepath.Join(t.TempDir(), "deliverables_a11y_runtime.js")
+	if err := os.WriteFile(scriptPath, []byte(harness), 0o600); err != nil {
+		t.Fatalf("write deliverables JS harness: %v", err)
+	}
+	cmd := exec.Command(nodePath, scriptPath)
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("node Deliverables a11y runtime verification failed: %v\noutput:\n%s", err, string(out))
 	}
 }

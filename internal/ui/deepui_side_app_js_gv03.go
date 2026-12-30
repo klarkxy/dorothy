@@ -162,7 +162,15 @@ const deepViewSideAppScriptTemplate = `(function() {
   }
 
   function safeDomID(raw) {
-    return String(raw || "").replace(/[^a-zA-Z0-9_-]/g, "-");
+    var s = String(raw || "");
+    var h = 2166136261;
+    for (var i = 0; i < s.length; i++) {
+      h ^= s.charCodeAt(i);
+      h = Math.imul ? Math.imul(h, 16777619) : ((h * 16777619) | 0);
+    }
+    var suffix = (h >>> 0).toString(36);
+    var base = s.replace(/[^a-zA-Z0-9_-]/g, "-").replace(/-+/g, "-").replace(/^-|-$/g, "");
+    return (base || "id") + "-" + suffix;
   }
 
   function computeProgressMeta(node) {

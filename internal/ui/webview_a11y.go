@@ -22,8 +22,10 @@ func buildWebViewFocusVisibleCSS(outlineColor string) string {
 
 // buildWebViewTablistControllerJS returns a self-contained inline JavaScript
 // helper that registers window.__dorothyBindTablistKeyboard(root, tabSelector, onActivate)
-// for WAI-ARIA tablists using roving tabindex and ArrowLeft, ArrowRight, Home,
-// and End keyboard navigation (WCAG 2.2 SC 2.1.1, Techniques G202 and G90).
+// for WAI-ARIA tablists using manual activation: ArrowLeft, ArrowRight, Home,
+// and End move roving tabindex and focus without mutating aria-selected, while
+// Enter and Space invoke onActivate (or tab.click()) so selection state stays in
+// sync with host/local panel activation (WCAG 2.2 SC 2.1.1, Techniques G202 and G90).
 func buildWebViewTablistControllerJS() string {
 	return `(function() {
   if (typeof window.__dorothyBindTablistKeyboard === "function") return;
@@ -47,6 +49,15 @@ func buildWebViewTablistControllerJS() string {
       });
       var idx = tabs.indexOf(tab);
       if (idx < 0 || tabs.length === 0) return;
+      if (ev.key === "Enter" || ev.key === " " || ev.key === "Spacebar") {
+        ev.preventDefault();
+        if (typeof onActivate === "function") {
+          onActivate(tab, idx, tabs);
+        } else if (typeof tab.click === "function") {
+          tab.click();
+        }
+        return;
+      }
       var nextIdx = -1;
       if (ev.key === "ArrowRight") nextIdx = (idx + 1) % tabs.length;
       else if (ev.key === "ArrowLeft") nextIdx = (idx - 1 + tabs.length) % tabs.length;
@@ -55,17 +66,10 @@ func buildWebViewTablistControllerJS() string {
       if (nextIdx < 0) return;
       ev.preventDefault();
       for (var i = 0; i < tabs.length; i++) {
-        var active = i === nextIdx;
-        tabs[i].setAttribute("aria-selected", active ? "true" : "false");
-        tabs[i].setAttribute("tabindex", active ? "0" : "-1");
+        tabs[i].setAttribute("tabindex", i === nextIdx ? "0" : "-1");
       }
       var nextTab = tabs[nextIdx];
       if (typeof nextTab.focus === "function") nextTab.focus();
-      if (typeof onActivate === "function") {
-        onActivate(nextTab, nextIdx, tabs);
-      } else if (typeof nextTab.click === "function") {
-        nextTab.click();
-      }
     });
   };
 })();`

@@ -464,13 +464,9 @@ func RenderKanbanDeliverablesDocument(
     window.__dorothyDeliverablesDispatch(payload);
   });
   if (typeof window.__dorothyBindTablistKeyboard === 'function') {
-    window.__dorothyBindTablistKeyboard(document, '[role="tab"][data-dlv-action="switch_tab"]', function(nextTab) {
-      if (!nextTab) return;
-      var nextName = nextTab.getAttribute('data-tab') || '';
-      var panelFiles = document.getElementById('panel-files');
-      if (panelFiles) {
-        panelFiles.setAttribute('aria-labelledby', nextName === 'summary' ? 'tab-summary' : 'tab-diff');
-      }
+    window.__dorothyBindTablistKeyboard(document, '[role="tab"][data-dlv-action="switch_tab"]', function(activeTab) {
+      if (!activeTab) return;
+      var nextName = activeTab.getAttribute('data-tab') || '';
       window.__dorothyDeliverablesDispatch({ action: 'switch_tab', tab: nextName || undefined });
     });
   }
