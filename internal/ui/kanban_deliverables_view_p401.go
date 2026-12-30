@@ -42,18 +42,11 @@ func RenderKanbanDeliverablesDocument(
 	origin string,
 	dark bool,
 ) string {
-	bg, fg, cardBg, muted, accent, border := "#FAF7F4", "#2B2127", "#FFFFFF", "#5D4E57", "#A83862", "rgba(43,33,39,0.14)"
-	warnBg, warnFg := "#FFF4E5", "#9A5B00"
-	dangerBg, dangerFg := "#FDECEC", "#B42318"
-	okBg, okFg := "#ECFDF3", "#067647"
-	codeBg := "#F6F1EE"
+	themeAttr := "light"
 	if dark {
-		bg, fg, cardBg, muted, accent, border = "#161317", "#F1E9ED", "#1F1A20", "#C2B3BC", "#E58AAA", "rgba(241,233,237,0.16)"
-		warnBg, warnFg = "#332613", "#F5B84B"
-		dangerBg, dangerFg = "#351A1D", "#F97066"
-		okBg, okFg = "#12291E", "#6CE9A6"
-		codeBg = "#272129"
+		themeAttr = "dark"
 	}
+	themeVars := buildWebViewThemeVars(dark, 0, "")
 
 	var body strings.Builder
 
@@ -340,37 +333,38 @@ func RenderKanbanDeliverablesDocument(
 <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'">
 <title>Dorothy 任务交付物与差异</title>
 <style>
-  body { margin: 0; padding: 12px; background: %s; color: %s; font: 13px/1.55 system-ui, -apple-system, sans-serif; }
+%s
+  body { margin: 0; padding: 12px; background: var(--doro-canvas); color: var(--doro-text); font: 13px/1.55 system-ui, -apple-system, sans-serif; }
   h1 { font-size: 15.5px; margin: 0; }
   h2 { font-size: 13px; margin: 0 0 8px 0; }
   .dlv-nav { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; margin-bottom: 10px; }
-  .nav-hint { font-size: 11px; color: %s; margin-left: auto; }
-  .card { background: %s; border: 1px solid %s; border-radius: 10px; padding: 10px 12px; margin-bottom: 10px; }
-  .card.conflict { border-color: %s; }
+  .nav-hint { font-size: 11px; color: var(--doro-text-muted); margin-left: auto; }
+  .card { background: var(--doro-surface); border: 1px solid var(--doro-line); border-radius: 10px; padding: 10px 12px; margin-bottom: 10px; }
+  .card.conflict { border-color: var(--doro-danger); }
   .row { display: flex; justify-content: space-between; align-items: center; gap: 8px; flex-wrap: wrap; }
-  .badge { display: inline-block; padding: 1px 8px; border-radius: 99px; font-size: 11px; font-weight: 600; background: %s; color: #fff; }
-  .pill { display: inline-block; padding: 1px 6px; border-radius: 6px; font-size: 11px; border: 1px solid %s; }
-  .meta, .muted { font-size: 11.5px; color: %s; margin-top: 4px; }
+  .badge { display: inline-block; padding: 1px 8px; border-radius: 99px; font-size: 11px; font-weight: 600; background: var(--doro-primary); color: var(--doro-on-primary); }
+  .pill { display: inline-block; padding: 1px 6px; border-radius: 6px; font-size: 11px; border: 1px solid var(--doro-line); }
+  .meta, .muted { font-size: 11.5px; color: var(--doro-text-muted); margin-top: 4px; }
   .summary { margin: 6px 0; }
   .banner { margin-top: 8px; padding: 7px 9px; border-radius: 7px; font-size: 12px; }
-  .banner.warn { background: %s; color: %s; }
+  .banner.warn { background: var(--doro-warning-soft); color: var(--doro-warning); }
   .tabs { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 10px; }
-  .tab { font: inherit; font-size: 12px; padding: 4px 10px; border-radius: 7px; border: 1px solid %s; background: transparent; color: inherit; cursor: pointer; }
-  .tab.active { border-color: %s; color: %s; font-weight: 600; }
+  .tab { font: inherit; font-size: 12px; padding: 4px 10px; border-radius: 7px; border: 1px solid var(--doro-control-border); background: transparent; color: inherit; cursor: pointer; }
+  .tab.active { border-color: var(--doro-primary); color: var(--doro-primary); font-weight: 600; }
   .file-list, .loc-list { list-style: none; padding: 0; margin: 0; }
   .file-item { margin-bottom: 5px; }
-  .file-btn { width: 100%%; display: flex; justify-content: space-between; align-items: center; text-align: left; font: inherit; padding: 6px 8px; border-radius: 7px; border: 1px solid %s; background: transparent; color: inherit; cursor: pointer; }
-  .file-item.active .file-btn { border-color: %s; }
-  .diff-pane { margin-top: 10px; padding-top: 10px; border-top: 1px solid %s; }
-  .diff-code { background: %s; padding: 8px 10px; border-radius: 7px; overflow-x: auto; font: 12px/1.45 ui-monospace, SFMono-Regular, Consolas, monospace; white-space: pre; }
-  .check-row { padding: 7px 9px; border-radius: 7px; margin-bottom: 6px; border: 1px solid %s; }
-  .check-row.ok { background: %s; color: %s; }
-  .check-row.fail { background: %s; color: %s; }
+  .file-btn { width: 100%%; display: flex; justify-content: space-between; align-items: center; text-align: left; font: inherit; padding: 6px 8px; border-radius: 7px; border: 1px solid var(--doro-control-border); background: transparent; color: inherit; cursor: pointer; }
+  .file-item.active .file-btn { border-color: var(--doro-primary); }
+  .diff-pane { margin-top: 10px; padding-top: 10px; border-top: 1px solid var(--doro-line); }
+  .diff-code { background: var(--doro-surface-alt); padding: 8px 10px; border-radius: 7px; overflow-x: auto; font: 12px/1.45 ui-monospace, SFMono-Regular, Consolas, monospace; white-space: pre; }
+  .check-row { padding: 7px 9px; border-radius: 7px; margin-bottom: 6px; border: 1px solid var(--doro-line); }
+  .check-row.ok { background: var(--doro-success-soft); color: var(--doro-success); }
+  .check-row.fail { background: var(--doro-danger-soft); color: var(--doro-danger); }
   .actions { display: flex; flex-wrap: wrap; gap: 6px; margin: 8px 0; }
   .followup-box { display: flex; gap: 6px; margin-top: 8px; }
-  .kb-input { flex: 1; min-width: 0; padding: 5px 8px; font: inherit; font-size: 12px; border-radius: 6px; border: 1px solid %s; background: transparent; color: inherit; }
-  button.act { font: inherit; font-size: 11.5px; padding: 4px 9px; border-radius: 6px; border: 1px solid %s; background: transparent; color: inherit; cursor: pointer; }
-  button:focus-visible, input:focus-visible { outline: 2px solid %s; outline-offset: 2px; }
+  .kb-input { flex: 1; min-width: 0; padding: 5px 8px; font: inherit; font-size: 12px; border-radius: 6px; border: 1px solid var(--doro-control-border); background: transparent; color: inherit; }
+  button.act { font: inherit; font-size: 11.5px; padding: 4px 9px; border-radius: 6px; border: 1px solid var(--doro-control-border); background: transparent; color: inherit; cursor: pointer; }
+  button:focus-visible, input:focus-visible, select:focus-visible, textarea:focus-visible, a:focus-visible, [tabindex]:focus-visible { outline: 2px solid var(--doro-focus); outline-offset: 2px; }
   [hidden] { display: none !important; }
   @media (max-width: 560px) {
     body { padding: 8px; font-size: 12.5px; }
@@ -379,7 +373,7 @@ func RenderKanbanDeliverablesDocument(
   }
 </style>
 </head>
-<body data-offline="true" data-view-id="%s" data-nav-epoch="%d" data-origin="%s">
+<body data-offline="true" data-theme="%s" data-view-id="%s" data-nav-epoch="%d" data-origin="%s">
 <div id="doro-app-root">%s</div>
 <script>
 (function(){
@@ -475,26 +469,8 @@ func RenderKanbanDeliverablesDocument(
 </script>
 </body>
 </html>`,
-		bg, fg,
-		muted,
-		cardBg, border,
-		dangerFg,
-		accent,
-		border,
-		muted,
-		warnBg, warnFg,
-		border,
-		accent, accent,
-		border,
-		accent,
-		border,
-		codeBg,
-		border,
-		okBg, okFg,
-		dangerBg, dangerFg,
-		border,
-		border,
-		accent,
+		themeVars,
+		themeAttr,
 		html.EscapeString(viewID),
 		navEpoch,
 		html.EscapeString(origin),

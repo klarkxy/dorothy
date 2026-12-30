@@ -416,8 +416,8 @@ func (e *Engine) checkPeriodicDream(now time.Time) {
 		return
 	}
 
-	newMsgs, err := e.history.Since(dreamState.LastDreamHistoryMsgID, 1)
-	if err != nil || len(newMsgs) == 0 {
+	hasNewMsgs, err := e.history.HasMessagesSince(dreamState.LastDreamHistoryMsgID)
+	if err != nil || !hasNewMsgs {
 		return
 	}
 
@@ -449,11 +449,6 @@ func isPeriodicDreamEligible(cfg model.DreamConfig, dreamState model.DreamState,
 		}
 	}
 	return true, ""
-}
-
-func (e *Engine) resolveReminderSchedule(fireAt *time.Time, when, cronExpr string) (time.Time, error) {
-	t, _, _, err := e.resolveReminderScheduleWithOptions(fireAt, when, cronExpr, "", "")
-	return t, err
 }
 
 func (e *Engine) resolveReminderScheduleWithOptions(

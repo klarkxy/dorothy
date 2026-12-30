@@ -20,7 +20,6 @@ func mustIcon(name string) *ui.SVG {
 }
 
 var (
-	iconBookOpen     = mustIcon("book-open")
 	iconBell         = mustIcon("bell")
 	iconBellRing     = mustIcon("bell-ring")
 	iconSettings     = mustIcon("settings")
