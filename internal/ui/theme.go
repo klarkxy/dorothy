@@ -275,10 +275,6 @@ var (
 		Colors:    true,
 		Animation: &ui.Snappy,
 	}
-	uiPopTransition = ui.ElementTransition{
-		Animation: &ui.Snappy,
-		Enter:     &ui.Motion{Scale: 0.98, Y: 4, Opacity: 0},
-	}
 )
 
 // --- Shared primitives ---
