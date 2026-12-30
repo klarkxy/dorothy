@@ -39,3 +39,8 @@ jobs:
         with:
           version: v2.16.0
           args: ./...
+
+      - name: Run golangci-lint (GOOS=windows)
+        env:
+          GOOS: windows
+        run: golangci-lint run ./...

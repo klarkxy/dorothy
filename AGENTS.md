@@ -31,8 +31,9 @@ gofmt -l .
 # Run go vet across all packages
 go vet ./...
 
-# Run golangci-lint using .golangci.yml
+# Run golangci-lint using .golangci.yml (host OS and Windows build tags)
 golangci-lint run ./...
+GOOS=windows golangci-lint run ./...
 ```
 
 ## Local CI Verification

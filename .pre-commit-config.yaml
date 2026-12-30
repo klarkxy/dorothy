@@ -8,7 +8,7 @@ repos:
         types: [go]
       - id: golangci-lint
         name: golangci-lint
-        entry: golangci-lint run ./...
+        entry: sh -c 'golangci-lint run ./... && GOOS=windows golangci-lint run ./...'
         language: system
         types: [go]
         pass_filenames: false

@@ -103,7 +103,7 @@ func attachProcessTree(cmd *exec.Cmd) (*processTree, error) {
 		_ = syscall.CloseHandle(job)
 		return pt, fmt.Errorf("OpenProcess(%d) failed: %w", pid, err)
 	}
-	defer syscall.CloseHandle(procHandle)
+	defer func() { _ = syscall.CloseHandle(procHandle) }()
 
 	r1, _, err = procAssignProcessToJobObj.Call(uintptr(job), uintptr(procHandle))
 	if r1 == 0 {
