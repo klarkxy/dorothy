@@ -799,8 +799,16 @@ func stripRootsFromDiffPath(p string, normRoots []string) string {
 			if len(clean) > len(prefix) && strings.EqualFold(clean[:len(prefix)], prefix) {
 				return strings.TrimPrefix(clean[len(prefix):], "./")
 			}
-		} else if strings.HasPrefix(clean, prefix) {
-			return strings.TrimPrefix(clean[len(prefix):], "./")
+		} else {
+			if strings.HasPrefix(clean, prefix) {
+				return strings.TrimPrefix(clean[len(prefix):], "./")
+			}
+			if trimmed := strings.TrimPrefix(root, "/"); trimmed != root {
+				relPrefix := trimmed + "/"
+				if strings.HasPrefix(clean, relPrefix) {
+					return strings.TrimPrefix(clean[len(relPrefix):], "./")
+				}
+			}
 		}
 	}
 	return strings.TrimPrefix(clean, "./")
