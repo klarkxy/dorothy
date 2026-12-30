@@ -1,6 +1,8 @@
 package ui
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"html"
 	"strings"
 )
@@ -90,4 +92,12 @@ func renderFormLabel(forID, text string, srOnly bool) string {
 // element for compact inline form rows.
 func renderSROnlyLabel(forID, text string) string {
 	return renderFormLabel(forID, text, true)
+}
+
+// uniqueDOMID builds a deterministic, collision-resistant HTML element ID from
+// a prefix and arbitrary identifier by combining the sanitized slug with a short
+// stable SHA-256 hex digest of the raw value.
+func uniqueDOMID(prefix, raw string) string {
+	sum := sha256.Sum256([]byte(raw))
+	return prefix + "-" + sanitizeDOMID(raw) + "-" + hex.EncodeToString(sum[:4])
 }

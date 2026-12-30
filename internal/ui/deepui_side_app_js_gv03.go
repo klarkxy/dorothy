@@ -69,15 +69,31 @@ const deepViewSideAppScriptTemplate = `(function() {
     return n;
   }
 
-  function sanitizeDomId(raw) {
-    var cleaned = String(raw || "").replace(/[^A-Za-z0-9_-]+/g, "-").replace(/^-+|-+$/g, "");
-    return cleaned || "ctrl";
+  function stableDomHash(raw) {
+    var s = String(raw || "");
+    var h = 2166136261;
+    for (var i = 0; i < s.length; i++) {
+      h ^= s.charCodeAt(i);
+      h = Math.imul ? Math.imul(h, 16777619) : ((h * 16777619) >>> 0);
+    }
+    var hex = (h >>> 0).toString(16);
+    while (hex.length < 8) hex = "0" + hex;
+    return hex;
   }
 
-  function bindControlLabel(labelEl, controlEl, idBase) {
+  function sanitizeDomId(raw, fallbackPath) {
+    var rawStr = String(raw || "");
+    var pathStr = String(fallbackPath || "");
+    var cleaned = (rawStr || pathStr).replace(/[^A-Za-z0-9_-]+/g, "-").replace(/^-+|-+$/g, "");
+    var seed = rawStr + "\u001f" + pathStr;
+    return (cleaned || "ctrl") + "-" + stableDomHash(seed);
+  }
+
+  function bindControlLabel(labelEl, controlEl, idBase, relPath) {
     if (!labelEl || !controlEl) return;
-    var ctrlId = "dv-ctrl-" + sanitizeDomId(idBase);
-    var labelId = ctrlId + "-label";
+    var suffix = sanitizeDomId(idBase, relPath);
+    var ctrlId = "dv-ctrl-" + suffix;
+    var labelId = "dv-lbl-" + suffix;
     controlEl.setAttribute("id", ctrlId);
     labelEl.setAttribute("id", labelId);
     if (labelEl.tagName === "LABEL") {
@@ -489,7 +505,7 @@ const deepViewSideAppScriptTemplate = `(function() {
         var inp = document.createElement("input");
         inp.type = node.type === "slider" ? "range" : "number";
         inp.setAttribute("data-dv-key", numKey);
-        bindControlLabel(headLabel, inp, node.node_id || relPath);
+        bindControlLabel(headLabel, inp, node.node_id, relPath);
         inp.value = liveDrafts[numKey] !== undefined ? liveDrafts[numKey] : String(curVal);
         if (node.control && node.control.constraint) {
           if (node.control.constraint.min !== undefined) inp.min = String(node.control.constraint.min);
@@ -572,7 +588,7 @@ const deepViewSideAppScriptTemplate = `(function() {
         var txt = el("input", "dv-input");
         txt.type = "text";
         txt.setAttribute("data-dv-key", iKey);
-        bindControlLabel(iLabel, txt, node.node_id || relPath);
+        bindControlLabel(iLabel, txt, node.node_id, relPath);
         txt.value = liveDrafts[iKey] !== undefined ? liveDrafts[iKey] : ((iValObj && iValObj.str) ? iValObj.str : "");
         txt.addEventListener("input", function() { liveDrafts[iKey] = txt.value; });
         txt.addEventListener("change", function() {

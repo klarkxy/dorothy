@@ -161,10 +161,29 @@ func RenderKanbanDocument(cards []KanbanCard, selectedTaskID string, filterDraft
     feedbackEl.textContent = text || '';
     feedbackEl.className = text ? (isErr ? 'kb-feedback visible err' : 'kb-feedback visible') : 'kb-feedback';
   }
+  function findInputErrorEl(inp) {
+    if (!inp || !inp.getAttribute) return null;
+    var errId = inp.getAttribute('data-kanban-error-id') || '';
+    return errId ? document.getElementById(errId) : null;
+  }
+  function setInputError(inp, msg) {
+    if (!inp) return;
+    inp.setAttribute('aria-invalid', 'true');
+    var errEl = findInputErrorEl(inp);
+    if (errEl) {
+      errEl.textContent = msg || '';
+      var errId = errEl.getAttribute('id') || inp.getAttribute('data-kanban-error-id') || '';
+      if (errId) inp.setAttribute('aria-describedby', errId);
+    }
+  }
   function clearInputError(inp) {
     if (!inp) return;
     inp.removeAttribute('aria-invalid');
     inp.removeAttribute('aria-describedby');
+    var errEl = findInputErrorEl(inp);
+    if (errEl) {
+      errEl.textContent = '';
+    }
   }
   function formatDetail(action, data) {
     if (!data || typeof data !== 'object') return '';
@@ -257,7 +276,7 @@ func RenderKanbanDocument(cards []KanbanCard, selectedTaskID string, filterDraft
   document.addEventListener('input', function(ev) {
     var target = ev.target;
     if (!target || !target.hasAttribute || !target.hasAttribute('data-kanban-input')) return;
-    if (target.getAttribute('aria-invalid') === 'true' || target.getAttribute('aria-describedby') === 'kb-feedback') {
+    if (target.getAttribute('aria-invalid') === 'true' || target.hasAttribute('aria-describedby')) {
       clearInputError(target);
     }
   });
@@ -272,12 +291,12 @@ func RenderKanbanDocument(cards []KanbanCard, selectedTaskID string, filterDraft
     var input = card ? card.querySelector('input[data-kanban-input]') : null;
     var text = input ? (input.value || '').trim() : '';
     if (textRequired[action] && !text) {
+      var errMsg = '请先在卡片输入框中填写内容。';
       if (input) {
-        input.setAttribute('aria-invalid', 'true');
-        input.setAttribute('aria-describedby', 'kb-feedback');
+        setInputError(input, errMsg);
         input.focus();
       }
-      showFeedback('请先在卡片输入框中填写内容。', true);
+      showFeedback(errMsg, true);
       return;
     }
     if (input) {
@@ -462,14 +481,18 @@ func renderKanbanSection(b *strings.Builder, heading, sectionKey string, cards [
 
 		allActions := append(append([]string{"select", "open_deliverables"}, c.AvailableActions...), c.SegmentActions...)
 		if cardNeedsTextInput(allActions) {
-			inputID := "kb-input-" + sanitizeDOMID(c.TaskID)
+			inputID := uniqueDOMID("kb-input", c.TaskID)
+			errID := uniqueDOMID("kb-err", c.TaskID)
 			labelText := fmt.Sprintf("任务 %s 引导内容、直接留言或进展说明", c.TaskID)
 			if title := strings.TrimSpace(c.Title); title != "" {
 				labelText = fmt.Sprintf("任务 %s（%s）引导内容、直接留言或进展说明", c.TaskID, title)
 			}
-			fmt.Fprintf(b, `%s<input id="%s" type="text" class="kb-input" data-kanban-input="%s" placeholder="输入引导内容、直接留言或进展说明…">`,
+			fmt.Fprintf(b, `%s<input id="%s" type="text" class="kb-input" data-kanban-input="%s" data-kanban-error-id="%s" placeholder="输入引导内容、直接留言或进展说明…"><span id="%s" class="sr-only" data-kanban-input-error="%s"></span>`,
 				renderSROnlyLabel(inputID, labelText),
 				html.EscapeString(inputID),
+				html.EscapeString(c.TaskID),
+				html.EscapeString(errID),
+				html.EscapeString(errID),
 				html.EscapeString(c.TaskID),
 			)
 		}

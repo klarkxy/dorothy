@@ -308,11 +308,69 @@ func TestWebViewA11y_AllSixProductionShellsLandmarksAndFormLabels(t *testing.T) 
 		})
 	}
 
-	// Verify contextual labels on Kanban card input and Deliverables follow-up input.
-	kbHTML := RenderKanbanHTML(kanbanCards, "task-steer-1", "", false)
+	// Verify contextual labels on Kanban card input and Deliverables follow-up input,
+	// including colliding TaskIDs (task/1 vs task-1 and Chinese TaskIDs).
+	collidingKanbanCards := []KanbanCard{
+		kanbanCards[0],
+		{
+			TaskID:           "task/1",
+			Title:            "斜杠任务",
+			StatusLabelZH:    "执行中",
+			DisplayPhase:     KanbanPhaseInProgress,
+			Version:          1,
+			ControlVersion:   1,
+			AvailableActions: []string{"steer_soft"},
+		},
+		{
+			TaskID:           "task-1",
+			Title:            "连字符任务",
+			StatusLabelZH:    "执行中",
+			DisplayPhase:     KanbanPhaseInProgress,
+			Version:          1,
+			ControlVersion:   1,
+			AvailableActions: []string{"steer_soft"},
+		},
+		{
+			TaskID:           "任务一",
+			Title:            "中文任务一",
+			StatusLabelZH:    "执行中",
+			DisplayPhase:     KanbanPhaseInProgress,
+			Version:          1,
+			ControlVersion:   1,
+			AvailableActions: []string{"steer_soft"},
+		},
+		{
+			TaskID:           "任务二",
+			Title:            "中文任务二",
+			StatusLabelZH:    "执行中",
+			DisplayPhase:     KanbanPhaseInProgress,
+			Version:          1,
+			ControlVersion:   1,
+			AvailableActions: []string{"steer_soft"},
+		},
+	}
+	kbHTML := RenderKanbanHTML(collidingKanbanCards, "task-steer-1", "", false)
 	kbRep := auditHTMLAccessibility(t, "KanbanContextLabel", kbHTML)
-	if lbl := kbRep.LabelsByFor["kb-input-task-steer-1"]; !strings.Contains(lbl, "task-steer-1") || !strings.Contains(lbl, "修复表单无障碍标签") {
-		t.Fatalf("expected Kanban input label to include task context, got %q", lbl)
+	if len(kbRep.DuplicateIDs) > 0 {
+		t.Fatalf("expected zero duplicate DOM IDs for colliding Kanban TaskIDs, got %v", kbRep.DuplicateIDs)
+	}
+	if len(kbRep.UnlabeledErrors) > 0 {
+		t.Fatalf("expected all colliding Kanban inputs to be labeled, got %v", kbRep.UnlabeledErrors)
+	}
+	for _, want := range []struct {
+		taskID string
+		title  string
+	}{
+		{"task-steer-1", "修复表单无障碍标签"},
+		{"task/1", "斜杠任务"},
+		{"task-1", "连字符任务"},
+		{"任务一", "中文任务一"},
+		{"任务二", "中文任务二"},
+	} {
+		inputID := uniqueDOMID("kb-input", want.taskID)
+		if lbl := kbRep.LabelsByFor[inputID]; !strings.Contains(lbl, want.taskID) || !strings.Contains(lbl, want.title) {
+			t.Fatalf("expected Kanban input %q label to include task %q and title %q, got %q", inputID, want.taskID, want.title, lbl)
+		}
 	}
 
 	dlvHTML := RenderKanbanDeliverablesHTML(deliverablesSnap, activeDiff, nil, DeliverablesNavigationState{ActiveTab: "diff"}, false)
@@ -400,16 +458,31 @@ const root = new MockEl('main');
 root.setAttribute('id', 'doro-app-root');
 const card = new MockEl('article');
 const input = new MockEl('input');
-input.setAttribute('id', 'kb-input-task-val-1');
+const errIdA = 'kb-err-task-val-1-aaaa1111';
+input.setAttribute('id', 'kb-input-task-val-1-aaaa1111');
 input.setAttribute('data-kanban-input', 'task-val-1');
+input.setAttribute('data-kanban-error-id', errIdA);
+const errSpanA = new MockEl('span');
+errSpanA.setAttribute('id', errIdA);
+errSpanA.setAttribute('data-kanban-input-error', 'task-val-1');
 const btn = new MockEl('button');
 btn.setAttribute('data-kanban-action', 'steer_soft');
 btn.setAttribute('data-task-id', 'task-val-1');
 btn.setAttribute('data-task-version', '1');
 btn.setAttribute('data-control-version', '1');
 card.appendChild(input);
+card.appendChild(errSpanA);
 card.appendChild(btn);
 root.appendChild(card);
+
+const cardB = new MockEl('article');
+const btnSelectB = new MockEl('button');
+btnSelectB.setAttribute('data-kanban-action', 'select');
+btnSelectB.setAttribute('data-task-id', 'task-other-2');
+btnSelectB.setAttribute('data-task-version', '1');
+btnSelectB.setAttribute('data-control-version', '1');
+cardB.appendChild(btnSelectB);
+root.appendChild(cardB);
 
 const feedback = new MockEl('div');
 feedback.setAttribute('id', 'kb-feedback');
@@ -424,6 +497,7 @@ global.document = {
     if (id === 'doro-app-root') return root;
     if (id === 'kb-feedback') return feedback;
     if (id === 'kb-detail') return detail;
+    if (id === errIdA) return errSpanA;
     return null;
   },
   addEventListener(ev, fn) { (listeners[ev] = listeners[ev] || []).push(fn); }
@@ -443,31 +517,45 @@ function fire(ev, target) {
   for (const fn of (listeners[ev] || [])) fn({ target });
 }
 
-// 1. Empty submit sets aria-invalid="true" and aria-describedby="kb-feedback" and focuses input.
-fire('click', btn);
-if (input.getAttribute('aria-invalid') !== 'true') throw new Error('expected aria-invalid="true"');
-if (input.getAttribute('aria-describedby') !== 'kb-feedback') throw new Error('expected aria-describedby="kb-feedback"');
-if (!input.focused) throw new Error('expected input to be focused on empty validation failure');
-if (dispatched.length !== 0) throw new Error('empty submit should not dispatch');
+(async () => {
+  // 1. Empty submit sets aria-invalid="true" and aria-describedby to the card's dedicated error node.
+  fire('click', btn);
+  if (input.getAttribute('aria-invalid') !== 'true') throw new Error('expected aria-invalid="true"');
+  if (input.getAttribute('aria-describedby') !== errIdA) throw new Error('expected aria-describedby=' + errIdA + ', got ' + input.getAttribute('aria-describedby'));
+  if (!errSpanA.textContent.includes('请先在卡片输入框中填写内容')) throw new Error('expected dedicated error text, got ' + errSpanA.textContent);
+  if (!input.focused) throw new Error('expected input to be focused on empty validation failure');
+  if (dispatched.length !== 0) throw new Error('empty submit should not dispatch');
 
-// 2. Typing clears both aria-invalid and aria-describedby.
-input.value = '继续处理';
-fire('input', input);
-if (input.getAttribute('aria-invalid') !== null) throw new Error('typing should clear aria-invalid');
-if (input.getAttribute('aria-describedby') !== null) throw new Error('typing should clear aria-describedby');
+  // 2. Another card's action updates shared #kb-feedback without polluting Card A's aria-describedby target.
+  fire('click', btnSelectB);
+  await Promise.resolve();
+  await Promise.resolve();
+  if (!feedback.textContent.includes('select (task-other-2)')) throw new Error('expected shared feedback to update for card B, got ' + feedback.textContent);
+  if (input.getAttribute('aria-describedby') !== errIdA) throw new Error('card A aria-describedby should still point to its dedicated error node');
+  if (!errSpanA.textContent.includes('请先在卡片输入框中填写内容')) throw new Error('card A dedicated error node should remain unpolluted, got ' + errSpanA.textContent);
 
-// 3. Re-trigger error then submit valid text directly (without input event) -> also clears both attributes.
-input.value = '';
-fire('click', btn);
-if (input.getAttribute('aria-describedby') !== 'kb-feedback') throw new Error('expected aria-describedby on second empty submit');
-input.value = '直接提交';
-fire('click', btn);
-Promise.resolve().then(() => {
-  if (dispatched.length !== 1) throw new Error('expected 1 valid dispatch, got ' + dispatched.length);
+  // 3. Typing clears aria-invalid, aria-describedby, and dedicated error node text.
+  input.value = '继续处理';
+  fire('input', input);
+  if (input.getAttribute('aria-invalid') !== null) throw new Error('typing should clear aria-invalid');
+  if (input.getAttribute('aria-describedby') !== null) throw new Error('typing should clear aria-describedby');
+  if (errSpanA.textContent !== '') throw new Error('typing should clear dedicated error text');
+
+  // 4. Re-trigger error then submit valid text directly (without input event) -> also clears attributes and error text.
+  input.value = '';
+  fire('click', btn);
+  if (input.getAttribute('aria-describedby') !== errIdA) throw new Error('expected aria-describedby on second empty submit');
+  if (errSpanA.textContent === '') throw new Error('expected error text on second empty submit');
+  input.value = '直接提交';
+  fire('click', btn);
+  await Promise.resolve();
+  await Promise.resolve();
+  if (dispatched.length !== 2) throw new Error('expected 2 valid dispatches (select + steer_soft), got ' + dispatched.length);
   if (input.getAttribute('aria-invalid') !== null) throw new Error('valid submit should clear aria-invalid');
   if (input.getAttribute('aria-describedby') !== null) throw new Error('valid submit should clear aria-describedby');
+  if (errSpanA.textContent !== '') throw new Error('valid submit should clear dedicated error text');
   console.log('KANBAN_A11Y_OK');
-});
+})().catch(err => { console.error(err); process.exit(1); });
 `
 	cmd := exec.Command(nodeBin, "-e", harness)
 	out, err := cmd.CombinedOutput()
@@ -496,6 +584,10 @@ func TestWebViewA11y_DeepUIGeneratedControlLabels(t *testing.T) {
 			"rate_slider": model.ProjectedNumber(50, "50"),
 			"retry_num":   model.ProjectedNumber(3, "3"),
 			"note_input":  model.ProjectedString("draft"),
+			"并发速率":        model.ProjectedNumber(8, "8"),
+			"重试次数":        model.ProjectedNumber(2, "2"),
+			"rate.slider": model.ProjectedNumber(10, "10"),
+			"rate-slider": model.ProjectedNumber(20, "20"),
 		},
 		Tables: map[string]DeepViewComputedTable{
 			"metrics_tbl": {
@@ -515,6 +607,10 @@ func TestWebViewA11y_DeepUIGeneratedControlLabels(t *testing.T) {
 					{Type: "slider", NodeID: "rate_slider", Label: "并发速率"},
 					{Type: "number", NodeID: "retry_num", Label: "重试次数"},
 					{Type: "input", NodeID: "note_input", Label: "备注说明"},
+					{Type: "slider", NodeID: "并发速率", Label: "中文并发速率"},
+					{Type: "slider", NodeID: "重试次数", Label: "中文重试次数"},
+					{Type: "number", NodeID: "rate.slider", Label: "点号速率"},
+					{Type: "number", NodeID: "rate-slider", Label: "横线速率"},
 					{Type: "table", NodeID: "metrics_tbl", Label: "指标明细"},
 				},
 			},
@@ -591,19 +687,28 @@ function byKey(k) {
   return rootEl.querySelectorAll("[data-dv-key]").find(n => n.getAttribute("data-dv-key") === k);
 }
 const labels = rootEl.querySelectorAll("label");
+const seenIds = new Set();
 function assertLinkedControl(key, expectedLabelText) {
   const ctrl = byKey(key);
   if (!ctrl) throw new Error("missing control " + key);
   const ctrlId = ctrl.getAttribute("id");
   const labelledBy = ctrl.getAttribute("aria-labelledby");
   if (!ctrlId || !labelledBy) throw new Error(key + " missing id or aria-labelledby");
-  const lbl = labels.find(l => l.getAttribute("id") === labelledBy && l.getAttribute("for") === ctrlId);
-  if (!lbl) throw new Error(key + " missing matching <label for=" + ctrlId + " id=" + labelledBy + ">");
-  if (lbl.textContent !== expectedLabelText) throw new Error(key + " label text mismatch: " + lbl.textContent);
+  if (seenIds.has(ctrlId)) throw new Error("duplicate control id: " + ctrlId);
+  seenIds.add(ctrlId);
+  if (seenIds.has(labelledBy)) throw new Error("duplicate label id: " + labelledBy);
+  seenIds.add(labelledBy);
+  const matchingLabels = labels.filter(l => l.getAttribute("id") === labelledBy && l.getAttribute("for") === ctrlId);
+  if (matchingLabels.length !== 1) throw new Error(key + " expected 1 matching <label for=" + ctrlId + " id=" + labelledBy + ">, got " + matchingLabels.length);
+  if (matchingLabels[0].textContent !== expectedLabelText) throw new Error(key + " label text mismatch: " + matchingLabels[0].textContent);
 }
 assertLinkedControl("ctrl:rate_slider", "并发速率");
 assertLinkedControl("ctrl:retry_num", "重试次数");
 assertLinkedControl("ctrl:note_input", "备注说明");
+assertLinkedControl("ctrl:并发速率", "中文并发速率");
+assertLinkedControl("ctrl:重试次数", "中文重试次数");
+assertLinkedControl("ctrl:rate.slider", "点号速率");
+assertLinkedControl("ctrl:rate-slider", "横线速率");
 
 const colSel = byKey("table-col:metrics_tbl");
 if (!colSel || !colSel.getAttribute("aria-label") || !colSel.getAttribute("aria-label").includes("指标明细")) {
