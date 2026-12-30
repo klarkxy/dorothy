@@ -28,11 +28,17 @@ func TestA11y_InlineBannersLiveRegionRolesAndFocusPreservation(t *testing.T) {
 	_ = tt.Announcements()
 	_ = tt.Alerts()
 
-	// Focus the chat composer first; showing status/alert banners must not steal focus.
-	if err := tt.Click("输入消息"); err != nil {
-		// Fall back to focusing composer by Tab if placeholder label differs.
-		tt.Key(0, ui.KeyTab)
+	const composerLabel = "给 Dorothy 的消息"
+
+	// Ensure the chat composer actually holds keyboard focus before mounting banners.
+	if !tt.Focused(composerLabel) {
+		if err := tt.Click(composerLabel); err != nil {
+			t.Fatalf("click chat composer %q: %v; access=%+v", composerLabel, err, tt.AccessAll())
+		}
 		tt.Frame()
+	}
+	if !tt.Focused(composerLabel) {
+		t.Fatalf("expected chat composer %q to be focused before banners mount; access=%+v", composerLabel, tt.AccessAll())
 	}
 
 	st.mu.Lock()
@@ -90,9 +96,13 @@ func TestA11y_InlineBannersLiveRegionRolesAndFocusPreservation(t *testing.T) {
 		t.Fatalf("expected error RoleAlert announcement %q, got %v", wantErrMsg, alerts)
 	}
 
-	// Neither banner should receive keyboard focus automatically on mount.
-	if tt.Focused(wantReminder) || tt.Focused(wantErrMsg) {
-		t.Fatalf("inline status/alert banner must not steal keyboard focus")
+	// Composer must keep keyboard focus; neither banners nor their action buttons may steal focus.
+	if !tt.Focused(composerLabel) {
+		t.Fatalf("chat composer %q lost keyboard focus when inline banners mounted", composerLabel)
+	}
+	if tt.Focused(wantReminder) || tt.Focused(wantErrMsg) ||
+		tt.Focused("知道了") || tt.Focused("10 分钟后再提醒") || tt.Focused("关闭") {
+		t.Fatalf("inline status/alert banner or its action buttons must not steal keyboard focus")
 	}
 
 	// Updating reminder text on the keyed RoleStatus container keeps the same role and announces the update cleanly.
@@ -100,6 +110,9 @@ func TestA11y_InlineBannersLiveRegionRolesAndFocusPreservation(t *testing.T) {
 	st.reminderBanner = "晚上 8 点提交周报"
 	st.mu.Unlock()
 	tt.Frame()
+	if !tt.Focused(composerLabel) {
+		t.Fatalf("chat composer %q lost keyboard focus when reminder banner updated", composerLabel)
+	}
 	wantUpdatedReminder := "提醒 · 15:00 晚上 8 点提交周报"
 	if _, ok := tt.AccessByRole(ui.RoleStatus, wantUpdatedReminder); !ok {
 		t.Fatalf("expected updated reminder banner with RoleStatus; access=%+v", tt.AccessAll())
