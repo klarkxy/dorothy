@@ -400,9 +400,10 @@ func (e *Engine) RefreshGeneratedView(
 			resp.FailureReason = firstNonEmpty(st.Error, "caller capability revoked during refresh")
 			return finishFlight(resp, &ActionExecError{Status: http.StatusForbidden, Code: resp.FailureCode, Message: resp.FailureReason})
 		}
-		if st.ID == "fetch_tasks" {
+		switch st.ID {
+		case "fetch_tasks":
 			fetchStep = st
-		} else if st.ID == "summarize_tasks" {
+		case "summarize_tasks":
 			summaryStep = st
 		}
 	}

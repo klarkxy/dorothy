@@ -34,7 +34,7 @@ func TestSegmentCLI_EndToEndAndV270RestrictedShell(t *testing.T) {
 	if err := eng.Start(context.Background()); err != nil {
 		t.Fatalf("Start: %v", err)
 	}
-	defer eng.Close()
+	defer func() { _ = eng.Close() }()
 
 	info := eng.IPCInfo()
 	runCLI := func(args ...string) (int, string, string) {
@@ -132,7 +132,7 @@ func TestSegmentCLI_EndToEndAndV270RestrictedShell(t *testing.T) {
 	t.Setenv("DORO_ADDR", info.Addr)
 	t.Setenv("DORO_TOKEN", "")
 	t.Setenv("DORO_HOME", dir)
-	code, stdout, stderr = runCLI("--data-dir", dir, "history", "read", "--segment", segID)
+	code, stdout, _ = runCLI("--data-dir", dir, "history", "read", "--segment", segID)
 	if code == 0 {
 		t.Fatalf("restricted CLI without token unexpectedly succeeded: %s", stdout)
 	}

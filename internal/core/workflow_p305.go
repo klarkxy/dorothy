@@ -999,9 +999,7 @@ func (e *Engine) ValidateChildDelegation(
 	// and verify the new edge creates NO cycle.
 	adj := make(map[string][]string, len(wf.Steps)+2)
 	for _, s := range wf.Steps {
-		for _, dep := range s.DependsOn {
-			adj[s.StepID] = append(adj[s.StepID], dep)
-		}
+		adj[s.StepID] = append(adj[s.StepID], s.DependsOn...)
 	}
 	for _, edge := range wf.SubDelegationEdges {
 		adj[edge.FromStepID] = append(adj[edge.FromStepID], edge.ToStepID)

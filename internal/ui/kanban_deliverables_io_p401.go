@@ -65,7 +65,7 @@ func (d *KanbanDeliverablesController) ReadFileSlice(diffSessionID string, offse
 		}
 		return FileSliceResult{}, err
 	}
-	defer f.Close()
+	defer func() { _ = f.Close() }()
 
 	info, err := f.Stat()
 	if err != nil {
@@ -616,7 +616,7 @@ func readBoundedFile(path string, maxBytes int64) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	defer f.Close()
+	defer func() { _ = f.Close() }()
 	return io.ReadAll(io.LimitReader(f, maxBytes))
 }
 
@@ -625,7 +625,7 @@ func sha256FileP401(path string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	defer f.Close()
+	defer func() { _ = f.Close() }()
 	h := sha256.New()
 	if _, err := io.Copy(h, f); err != nil {
 		return "", err

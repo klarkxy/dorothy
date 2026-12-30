@@ -14,7 +14,7 @@ import (
 	"testing"
 	"time"
 
-	"go.etcd.io/bbolt"
+	bbolterrors "go.etcd.io/bbolt/errors"
 
 	"dorothy/internal/acpclient"
 	"dorothy/internal/model"
@@ -35,7 +35,7 @@ func TestV245HeadlessCoreTwoCLIsAndDetachVsStop(t *testing.T) {
 	if err != nil {
 		t.Fatalf("StartLocal: %v", err)
 	}
-	defer eng.Close()
+	defer func() { _ = eng.Close() }()
 
 	// Concurrent second StartLocal must fail on bbolt lock without overwriting ipc.json.
 	second, _, err := StartLocal(t.Context(), LocalOptions{
@@ -46,7 +46,7 @@ func TestV245HeadlessCoreTwoCLIsAndDetachVsStop(t *testing.T) {
 	if second != nil {
 		_ = second.Close()
 	}
-	if !errors.Is(err, bbolt.ErrTimeout) {
+	if !errors.Is(err, bbolterrors.ErrTimeout) {
 		t.Fatalf("expected bbolt.ErrTimeout for competing Core, got %v", err)
 	}
 
@@ -142,7 +142,7 @@ func TestV246ZeroClientsDueReminderPendingViewAndLaterReconnect(t *testing.T) {
 	if err := eng.Start(context.Background()); err != nil {
 		t.Fatal(err)
 	}
-	defer eng.Close()
+	defer func() { _ = eng.Close() }()
 
 	info := eng.IPCInfo()
 
@@ -238,7 +238,7 @@ func TestV247IdempotentRetryConcurrentRaceVersionConflictAndCursorCatchUp(t *tes
 	if err := eng.Start(context.Background()); err != nil {
 		t.Fatal(err)
 	}
-	defer eng.Close()
+	defer func() { _ = eng.Close() }()
 
 	info := eng.IPCInfo()
 
@@ -420,7 +420,7 @@ func TestV247IdempotentRetryConcurrentRaceVersionConflictAndCursorCatchUp(t *tes
 	if err != nil {
 		t.Fatalf("open SSE stream: %v", err)
 	}
-	defer sseResp.Body.Close()
+	defer func() { _ = sseResp.Body.Close() }()
 
 	scanner := bufio.NewScanner(sseResp.Body)
 	var firstEv model.Event
@@ -440,10 +440,10 @@ func TestV247IdempotentRetryConcurrentRaceVersionConflictAndCursorCatchUp(t *tes
 }
 
 // TestV248WorkspacesSameNameProjectsAndScopeIsolation covers V2-48 and P2-03/P2-06 auth boundaries:
-// - Task creation with root_path automatically resolves/creates stable workspace IDs without manual setup
-// - Two same-name directories get distinct workspace IDs and branches
-// - Restricted task segment cannot read foreign workspaces, foreign tasks, untagged private messages,
-//   or access local master client routes (/v1/snapshot, /v1/commands, /v1/events, /v1/clients).
+//   - Task creation with root_path automatically resolves/creates stable workspace IDs without manual setup
+//   - Two same-name directories get distinct workspace IDs and branches
+//   - Restricted task segment cannot read foreign workspaces, foreign tasks, untagged private messages,
+//     or access local master client routes (/v1/snapshot, /v1/commands, /v1/events, /v1/clients).
 func TestV248WorkspacesSameNameProjectsAndScopeIsolation(t *testing.T) {
 	dir := t.TempDir()
 	cfg := model.DefaultConfig(dir)
@@ -460,7 +460,7 @@ func TestV248WorkspacesSameNameProjectsAndScopeIsolation(t *testing.T) {
 	if err := eng.Start(context.Background()); err != nil {
 		t.Fatal(err)
 	}
-	defer eng.Close()
+	defer func() { _ = eng.Close() }()
 
 	base := t.TempDir()
 	projA := filepath.Join(base, "client-a", "portal")
@@ -625,7 +625,7 @@ func TestV249FaultIsolationClientDisconnectExecutorExitAndCoreRestart(t *testing
 	if err != nil {
 		t.Fatalf("Restart StartLocal: %v", err)
 	}
-	defer restarted.Close()
+	defer func() { _ = restarted.Close() }()
 
 	if restarted.InstanceID() == firstInstID {
 		t.Fatalf("restarted Core must publish a fresh InstanceID (still %q)", firstInstID)
@@ -689,7 +689,7 @@ func TestP206VerifierRegressions(t *testing.T) {
 	if err := eng.Start(context.Background()); err != nil {
 		t.Fatal(err)
 	}
-	defer eng.Close()
+	defer func() { _ = eng.Close() }()
 
 	info := eng.IPCInfo()
 	wsDirA := filepath.Join(t.TempDir(), "ws-a")
@@ -808,7 +808,7 @@ func TestP206VerifierRegressions(t *testing.T) {
 	crashResp, err := http.DefaultClient.Do(crashReq)
 	if err != nil {
 		bgCancel()
-		bgResp.Body.Close()
+		_ = bgResp.Body.Close()
 		crashCancel()
 		t.Fatal(err)
 	}
@@ -835,7 +835,7 @@ func TestP206VerifierRegressions(t *testing.T) {
 	due := now.Add(time.Minute)
 	if _, err := eng.store.AddReminder("Unreachable reminder check", due, ""); err != nil {
 		bgCancel()
-		bgResp.Body.Close()
+		_ = bgResp.Body.Close()
 		t.Fatal(err)
 	}
 	nowMu.Lock()
@@ -971,7 +971,7 @@ func TestP206GeminiReviewRegressions(t *testing.T) {
 		if err := restarted.Start(context.Background()); err != nil {
 			t.Fatal(err)
 		}
-		defer restarted.Close()
+		defer func() { _ = restarted.Close() }()
 
 		brRecovered, _, _ := restarted.store.GetBranch("main")
 		if brRecovered.HeadSegmentID != seg2.SegmentID {
@@ -1006,7 +1006,7 @@ func TestP206GeminiReviewRegressions(t *testing.T) {
 		if err := eng.Start(context.Background()); err != nil {
 			t.Fatal(err)
 		}
-		defer eng.Close()
+		defer func() { _ = eng.Close() }()
 
 		info := eng.IPCInfo()
 		// Client attaches with Notifiable: true but NEVER opens /v1/events/stream.
@@ -1048,7 +1048,7 @@ func TestP206GeminiReviewRegressions(t *testing.T) {
 		if err := eng.Start(context.Background()); err != nil {
 			t.Fatal(err)
 		}
-		defer eng.Close()
+		defer func() { _ = eng.Close() }()
 
 		info := eng.IPCInfo()
 		wsDirA := filepath.Join(t.TempDir(), "ws-alpha")

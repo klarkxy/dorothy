@@ -32,9 +32,9 @@ type SegmentAttemptGrant struct {
 }
 
 type ScopedGrant struct {
-	Token          string
-	Identity       model.CallerIdentity
-	Revoked        bool
+	Token    string
+	Identity model.CallerIdentity
+	Revoked  bool
 }
 
 // AuthRegistry is the single authority mapping bearer tokens and internal principals

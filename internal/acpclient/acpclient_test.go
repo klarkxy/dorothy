@@ -765,7 +765,7 @@ func readAudit(t *testing.T, path string) mockAgentAudit {
 func TestClientMockACPSubprocess(t *testing.T) {
 	t.Run("ResumePreferredAndPromptStreaming", func(t *testing.T) {
 		client, auditFile, binDir := startMockClient(t, model.HarnessClaude, true, true)
-		defer client.Close()
+		defer func() { _ = client.Close() }()
 
 		if !client.Alive() {
 			t.Fatalf("expected client.Alive() == true after Start")
@@ -896,7 +896,7 @@ func TestClientMockACPSubprocess(t *testing.T) {
 
 	t.Run("LoadFallbackWithSuppressReplay", func(t *testing.T) {
 		client, auditFile, _ := startMockClient(t, model.HarnessCustom, false, true)
-		defer client.Close()
+		defer func() { _ = client.Close() }()
 
 		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		defer cancel()
@@ -942,7 +942,7 @@ func TestClientMockACPSubprocess(t *testing.T) {
 
 	t.Run("RestoreUnsupported", func(t *testing.T) {
 		client, _, _ := startMockClient(t, model.HarnessCustom, false, false)
-		defer client.Close()
+		defer func() { _ = client.Close() }()
 
 		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		defer cancel()

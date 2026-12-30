@@ -187,7 +187,7 @@ func helperBin(t *testing.T) string {
 // over stdio without custom SDKs or upstream changes, plus D41 untrusted fencing of tool descriptions.
 func TestV203_CLIAndStdioMCPReadOnly(t *testing.T) {
 	mgr := capability.NewManager(capability.ManagerOptions{})
-	defer mgr.Close()
+	defer func() { _ = mgr.Close() }()
 
 	exe := helperBin(t)
 
@@ -326,7 +326,7 @@ func TestV203_CLIAndStdioMCPReadOnly(t *testing.T) {
 // TestV204_NameConflictsArgsQuotingFourStateAndEnvHygiene covers V2-04 & V2-71 env boundaries.
 func TestV204_NameConflictsArgsQuotingFourStateAndEnvHygiene(t *testing.T) {
 	mgr := capability.NewManager(capability.ManagerOptions{})
-	defer mgr.Close()
+	defer func() { _ = mgr.Close() }()
 
 	exe := helperBin(t)
 
@@ -485,7 +485,7 @@ func TestV204_NameConflictsArgsQuotingFourStateAndEnvHygiene(t *testing.T) {
 // HTTP server NEVER kills the external server process.
 func TestV205_ToolUpdateSingleOpRevokeAndExternalProcessUntouched(t *testing.T) {
 	mgr := capability.NewManager(capability.ManagerOptions{})
-	defer mgr.Close()
+	defer func() { _ = mgr.Close() }()
 
 	// 1. Start a real external HTTP MCP server (user-owned service, OwnershipExternal).
 	extSrv := mcp.NewServer(&mcp.Implementation{Name: "user-existing-mcp", Version: "1.0.0"}, nil)
@@ -580,7 +580,7 @@ func TestV205_ToolUpdateSingleOpRevokeAndExternalProcessUntouched(t *testing.T) 
 	if cErr != nil {
 		t.Fatalf("external user service was killed or unreachable after Dorothy disconnect: %v", cErr)
 	}
-	defer indSess.Close()
+	defer func() { _ = indSess.Close() }()
 	indRes, indErr := indSess.CallTool(context.Background(), &mcp.CallToolParams{Name: "ping_service"})
 	if indErr != nil || indRes.IsError {
 		t.Fatalf("independent call to user service failed: %v", indErr)
@@ -687,7 +687,7 @@ func TestV211_StaleReviewIrrelevantAndDuplicateCompletion(t *testing.T) {
 			notifyMu.Unlock()
 		},
 	})
-	defer mgr.Close()
+	defer func() { _ = mgr.Close() }()
 
 	// Dynamic in-memory MCP PR server whose state transitions over time.
 	var stateMu sync.Mutex
@@ -842,7 +842,7 @@ func TestV211_StaleReviewIrrelevantAndDuplicateCompletion(t *testing.T) {
 // TestV219_ReadbackConvergenceBoundedPollFileWatchAndUnobservablePage covers every branch of V2-19.
 func TestV219_ReadbackConvergenceBoundedPollFileWatchAndUnobservablePage(t *testing.T) {
 	mgr := capability.NewManager(capability.ManagerOptions{})
-	defer mgr.Close()
+	defer func() { _ = mgr.Close() }()
 
 	exe := helperBin(t)
 	tmpDir := t.TempDir()
@@ -1154,7 +1154,7 @@ func TestP213VerifierRegressions(t *testing.T) {
 			},
 		},
 	})
-	defer mgr.Close()
+	defer func() { _ = mgr.Close() }()
 
 	// MCP server that returns APPROVED without head_sha/revision.
 	noRevSrv := mcp.NewServer(&mcp.Implementation{Name: "norev-mcp", Version: "1.0.0"}, nil)
@@ -1274,7 +1274,7 @@ func TestP213VerifierRegressions(t *testing.T) {
 			},
 		},
 	})
-	defer mgr2.Close()
+	defer func() { _ = mgr2.Close() }()
 
 	// Finding #4: Restore advances nextWaitSeq past wait-0005 and rejects duplicate explicit wait IDs.
 	mgr2.Restore(
@@ -1376,7 +1376,7 @@ func TestP213GeminiReviewRegressions(t *testing.T) {
 			notifiedMu.Unlock()
 		},
 	})
-	defer mgr.Close()
+	defer func() { _ = mgr.Close() }()
 
 	// Item #6: CLI and stdio MCP MUST reject ownership=external.
 	if _, err := mgr.RegisterConnection(model.CapabilityConnectionConfig{

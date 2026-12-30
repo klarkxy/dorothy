@@ -258,7 +258,7 @@ func TestDesktopAttachFirstLeavesExistingCoreRunning(t *testing.T) {
 	if err != nil {
 		t.Fatalf("StartLocal: %v", err)
 	}
-	defer eng.Close()
+	defer func() { _ = eng.Close() }()
 
 	// Launching dorothy --headless against the same data-dir must attach to the
 	// already-running Core instead of failing on bbolt lock or starting a second Core (V2-45).

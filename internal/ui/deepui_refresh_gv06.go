@@ -104,11 +104,11 @@ func NewDeepViewRefreshController(
 		caller = model.CallerIdentity{Kind: model.CallerOwnerClient, ID: "ui"}
 	}
 	return &DeepViewRefreshController{
-		state:          st,
-		sideHost:       sideHost,
-		bridge:         bridge,
-		caller:         caller,
-		clientID:       strings.TrimSpace(clientID),
+		state:         st,
+		sideHost:      sideHost,
+		bridge:        bridge,
+		caller:        caller,
+		clientID:      strings.TrimSpace(clientID),
 		genByCard:     make(map[string]uint64),
 		inFlightByReq: make(map[string]*uiInFlightRefresh),
 	}

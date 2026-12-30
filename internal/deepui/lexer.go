@@ -423,9 +423,10 @@ func unclosed(text string) bool {
 		case esc:
 			esc = false
 		case quote != 0:
-			if c == '\\' {
+			switch c {
+			case '\\':
 				esc = true
-			} else if c == quote {
+			case quote:
 				quote = 0
 			}
 		case c == '"' || c == '\'':

@@ -218,9 +218,9 @@ set "SCRIPT_DIR=%~dp0"
 	}
 	existing := map[string]bool{
 		`C:\Users\me\AppData\Roaming\npm\node_modules\@agentclientprotocol\claude-agent-acp\dist\index.js`: true,
-		`C:\pnpm\node.exe`:                        true,
+		`C:\pnpm\node.exe`: true,
 		`C:\pnpm\global\5\node_modules\opencode\cli.js`: true,
-		`C:\native\bin\native-agent.exe`:          true,
+		`C:\native\bin\native-agent.exe`:                true,
 	}
 
 	readFile := func(p string) ([]byte, error) {

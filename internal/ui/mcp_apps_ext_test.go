@@ -219,11 +219,11 @@ func (g *simulatedExtAppsGuest) callServerTool(ctx context.Context, name string,
 
 // TestMCPAppExt_HandshakeInitialResultAndThemeFontSizeSync verifies:
 // 1. An unmodified @modelcontextprotocol/ext-apps ui:// page completes ui/initialize
-//    + ui/notifications/initialized and receives tool-input & tool-result without re-running the tool.
-// 2. Host Theme (light/dark/system) & FontSize are synced on handshake AND pushed live via
-//    ui/notifications/host-context-changed on State config/system-dark changes WITHOUT
-//    calling RefreshApp, rotating NavEpoch/ChannelToken, or waking the Agent.
-// 3. Sanitized HTML keeps host CSP first in <head>, strips comments, and leaks zero credentials.
+//   - ui/notifications/initialized and receives tool-input & tool-result without re-running the tool.
+//     2. Host Theme (light/dark/system) & FontSize are synced on handshake AND pushed live via
+//     ui/notifications/host-context-changed on State config/system-dark changes WITHOUT
+//     calling RefreshApp, rotating NavEpoch/ChannelToken, or waking the Agent.
+//     3. Sanitized HTML keeps host CSP first in <head>, strips comments, and leaks zero credentials.
 func TestMCPAppExt_HandshakeInitialResultAndThemeFontSizeSync(t *testing.T) {
 	ctx := context.Background()
 	eng, invoker, coreGrants := startTestCoreEngineForP217(t)
@@ -506,12 +506,12 @@ func TestMCPAppExt_HandshakeInitialResultAndThemeFontSizeSync(t *testing.T) {
 }
 
 // TestMCPAppExt_DisplayModeMappingAndOutOfBoundsRejection verifies:
-// - Display modes map accurately to apps.md §3 right-side single active panel (wide)
-//   and narrow-screen overlay (narrow).
-// - Out-of-bounds modes (fullscreen, pip, popup, window, standalone, modal, detached)
-//   are explicitly rejected and fall back cleanly to "inline" with audit records.
-// - Live wide <-> narrow window transitions push host-context-changed without reload.
-// - UI renders single active panel / narrow overlay with NO persistent left nav rail.
+//   - Display modes map accurately to apps.md §3 right-side single active panel (wide)
+//     and narrow-screen overlay (narrow).
+//   - Out-of-bounds modes (fullscreen, pip, popup, window, standalone, modal, detached)
+//     are explicitly rejected and fall back cleanly to "inline" with audit records.
+//   - Live wide <-> narrow window transitions push host-context-changed without reload.
+//   - UI renders single active panel / narrow overlay with NO persistent left nav rail.
 func TestMCPAppExt_DisplayModeMappingAndOutOfBoundsRejection(t *testing.T) {
 	ctx := context.Background()
 	eng, invoker, coreGrants := startTestCoreEngineForP217(t)
@@ -633,11 +633,11 @@ func TestMCPAppExt_DisplayModeMappingAndOutOfBoundsRejection(t *testing.T) {
 }
 
 // TestMCPAppExt_ManagedToolsCallAuthChainAndHistoryNonReplay verifies:
-// - Standard `tools/call` routes strictly through HandleMCPAppToolCall -> CoreViewGrant
-//   -> core.Engine.ExecuteAction (P2-03) -> P2-13 capability validation.
-// - Unauthorized tools, read-only writes, ungranted objects, cross-connection tools,
-//   and revoked CoreViewGrants are rejected fail-closed with zero server calls.
-// - History cards complete handshake & deliver stored result with zero write replay.
+//   - Standard `tools/call` routes strictly through HandleMCPAppToolCall -> CoreViewGrant
+//     -> core.Engine.ExecuteAction (P2-03) -> P2-13 capability validation.
+//   - Unauthorized tools, read-only writes, ungranted objects, cross-connection tools,
+//     and revoked CoreViewGrants are rejected fail-closed with zero server calls.
+//   - History cards complete handshake & deliver stored result with zero write replay.
 func TestMCPAppExt_ManagedToolsCallAuthChainAndHistoryNonReplay(t *testing.T) {
 	ctx := context.Background()
 	eng, invoker, coreGrants := startTestCoreEngineForP217(t)

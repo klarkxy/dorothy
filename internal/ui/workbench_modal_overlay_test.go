@@ -149,9 +149,9 @@ func TestWorkbenchModalOverlay_CloseDraftConfirm(t *testing.T) {
 
 	// 2. Focus trap (Tab and Shift+Tab stay inside the 3 dialog buttons).
 	allowed := map[string]bool{
-		"继续编辑":          true,
-		"保留草稿缓存并关闭视图":   true,
-		"放弃未保存草稿并关闭":    true,
+		"继续编辑":        true,
+		"保留草稿缓存并关闭视图": true,
+		"放弃未保存草稿并关闭":  true,
 	}
 	assertFocusTrappedInModal(t, tt, allowed, bgControls)
 

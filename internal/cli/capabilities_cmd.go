@@ -134,7 +134,7 @@ func handleApp(ctx context.Context, args []string, global ClientConfig, stdin io
 
 	case "open", "close", "focus", "snapshot", "screenshot":
 		// Reserved desktop WebView shell/observation verbs (operations.md §2, V2-02, V2-04).
-		fmt.Fprintf(stderr, "doro: webview_unavailable: `doro app %s` is a reserved desktop WebView shell command and requires an active desktop WebView host\n", sub)
+		_, _ = fmt.Fprintf(stderr, "doro: webview_unavailable: `doro app %s` is a reserved desktop WebView shell command and requires an active desktop WebView host\n", sub)
 		return 1
 
 	default:

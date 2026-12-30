@@ -197,7 +197,7 @@ func TestP207_V248_SegmentDAGBootstrapRestartAndSameNameWorkspaceSwitch(t *testi
 	if err := eng2.Start(context.Background()); err != nil {
 		t.Fatalf("Start #2: %v", err)
 	}
-	defer eng2.Close()
+	defer func() { _ = eng2.Close() }()
 
 	mainAfter, ok, err := eng2.store.GetBranch("main")
 	if err != nil || !ok || mainAfter.HeadSegmentID != mainHeadID {
@@ -273,7 +273,7 @@ func TestP207_V260_FourSegmentTypesConcurrentIsolationAndDreamSealedCursor(t *te
 	if err := eng.Start(context.Background()); err != nil {
 		t.Fatalf("Start: %v", err)
 	}
-	defer eng.Close()
+	defer func() { _ = eng.Close() }()
 
 	owner := model.CallerIdentity{Kind: model.CallerOwnerClient, ID: "owner"}
 	mainBr, _, _ := eng.store.GetBranch("main")
@@ -508,7 +508,7 @@ func TestP207_V261_ViewTakeoverReleaseSteerAndPassivePreemption(t *testing.T) {
 	if err := eng.Start(context.Background()); err != nil {
 		t.Fatalf("Start: %v", err)
 	}
-	defer eng.Close()
+	defer func() { _ = eng.Close() }()
 
 	owner := model.CallerIdentity{Kind: model.CallerOwnerClient, ID: "owner-cli"}
 	info := eng.IPCInfo()
@@ -622,7 +622,9 @@ func TestP207_V261_ViewTakeoverReleaseSteerAndPassivePreemption(t *testing.T) {
 	case <-time.After(3 * time.Second):
 		t.Fatal("in-flight ACP turn was not cancelled by --interrupt steer")
 	}
-	<-turnDone
+	if err := <-turnDone; err != nil {
+		t.Logf("in-flight turn ended: %v", err)
+	}
 	// Verify B1 is still background and main head did not change.
 	mainCheck, _, _ := eng.store.GetBranch("main")
 	if mainCheck.HeadSegmentID != mainSegID {
@@ -852,7 +854,7 @@ func TestP207_V269_MonotonicScopeNarrowingAndCrossProjectIsolation(t *testing.T)
 	if err := eng.Start(context.Background()); err != nil {
 		t.Fatalf("Start: %v", err)
 	}
-	defer eng.Close()
+	defer func() { _ = eng.Close() }()
 
 	owner := model.CallerIdentity{Kind: model.CallerOwnerClient, ID: "owner"}
 	info := eng.IPCInfo()
@@ -984,10 +986,10 @@ func TestP207_V269_MonotonicScopeNarrowingAndCrossProjectIsolation(t *testing.T)
 
 // TestP207_V270_RestrictedCLIAuthSpoofAndPostSealRevocation verifies V2-70:
 //   - Task segment calling `doro` via Shell with DORO_RESTRICTED=1:
-//     * missing token fails without falling back to ipc.json or DORO_OWNER_TOKEN,
-//     * spoofing --as-caller owner_client or --as-segment main is rejected with 403 identity_spoof_rejected,
-//     * sealing the segment or completing its bound task immediately invalidates the attempt token,
-//     * same-OS-account file readability boundary is explicitly inspected & reported.
+//   - missing token fails without falling back to ipc.json or DORO_OWNER_TOKEN,
+//   - spoofing --as-caller owner_client or --as-segment main is rejected with 403 identity_spoof_rejected,
+//   - sealing the segment or completing its bound task immediately invalidates the attempt token,
+//   - same-OS-account file readability boundary is explicitly inspected & reported.
 func TestP207_V270_RestrictedCLIAuthSpoofAndPostSealRevocation(t *testing.T) {
 	dir := t.TempDir()
 	cfg := model.DefaultConfig(dir)
@@ -1005,7 +1007,7 @@ func TestP207_V270_RestrictedCLIAuthSpoofAndPostSealRevocation(t *testing.T) {
 	if err := eng.Start(context.Background()); err != nil {
 		t.Fatalf("Start: %v", err)
 	}
-	defer eng.Close()
+	defer func() { _ = eng.Close() }()
 
 	owner := model.CallerIdentity{Kind: model.CallerOwnerClient, ID: "owner"}
 	info := eng.IPCInfo()
@@ -1158,7 +1160,7 @@ func TestP207_Verifier2Regressions(t *testing.T) {
 	if err := eng.Start(context.Background()); err != nil {
 		t.Fatalf("Start: %v", err)
 	}
-	defer eng.Close()
+	defer func() { _ = eng.Close() }()
 
 	owner := model.CallerIdentity{Kind: model.CallerOwnerClient, ID: "owner"}
 	info := eng.IPCInfo()

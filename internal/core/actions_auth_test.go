@@ -55,7 +55,7 @@ func ipcDoWithToken(
 	if err != nil {
 		t.Fatalf("do request %s %s: %v", method, path, err)
 	}
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 	var out []byte
 	buf := make([]byte, 4096)
 	for {
@@ -92,7 +92,7 @@ func TestV269FourSegmentScopesAndAttenuation(t *testing.T) {
 	if err := eng.Start(context.Background()); err != nil {
 		t.Fatalf("Start: %v", err)
 	}
-	defer eng.Close()
+	defer func() { _ = eng.Close() }()
 
 	// Seed history across two projects and two managed tasks.
 	msgProjA, err := eng.history.Append(model.SpeakerMaster, "Dorothy 项目统一使用 bbolt 索引", "seg-0001", "")
@@ -145,10 +145,10 @@ func TestV269FourSegmentScopesAndAttenuation(t *testing.T) {
 
 	// 1. Discovery filtering & secret redaction.
 	for _, tc := range []struct {
-		name      string
-		token     string
-		mustHave  []model.ActionName
-		mustOmit  []model.ActionName
+		name     string
+		token    string
+		mustHave []model.ActionName
+		mustOmit []model.ActionName
 	}{
 		{
 			name:     "main",
@@ -297,7 +297,7 @@ func TestV270AntiSpoofRotationSealAndBoundaryReport(t *testing.T) {
 	if err := eng.Start(context.Background()); err != nil {
 		t.Fatalf("Start: %v", err)
 	}
-	defer eng.Close()
+	defer func() { _ = eng.Close() }()
 
 	evCh, unsub := eng.Subscribe()
 	defer unsub()
@@ -424,7 +424,7 @@ func TestV272EquivalentExecutionAcrossCLIViewBatchPTCReflex(t *testing.T) {
 			if err := eng.Start(context.Background()); err != nil {
 				t.Fatalf("Start: %v", err)
 			}
-			defer eng.Close()
+			defer func() { _ = eng.Close() }()
 
 			if _, err := eng.history.Append(model.SpeakerMaster, "明天八点提醒我复盘接口", "seg-0001", ""); err != nil {
 				t.Fatalf("seed history: %v", err)
@@ -587,7 +587,7 @@ func TestV272EquivalentExecutionAcrossCLIViewBatchPTCReflex(t *testing.T) {
 			DiscoverAgents: func([]model.CustomAgentConfig) []model.DiscoveredAgent { return nil },
 		})
 		_ = eng.Start(context.Background())
-		defer eng.Close()
+		defer func() { _ = eng.Close() }()
 
 		rem, _ := eng.store.AddReminder("保持活跃", time.Now().Add(time.Hour), "")
 		evCh, unsub := eng.Subscribe()
@@ -675,7 +675,7 @@ func TestPR45ReviewBoundaryRegressions(t *testing.T) {
 	if err := eng.Start(context.Background()); err != nil {
 		t.Fatalf("Start: %v", err)
 	}
-	defer eng.Close()
+	defer func() { _ = eng.Close() }()
 
 	// Seed an untagged private main message plus a tagged proj-dorothy message and tasks in proj-other & unbound.
 	msgPrivate, err := eng.history.Append(model.SpeakerMaster, "私人主线日记内容", "seg-0001", "")

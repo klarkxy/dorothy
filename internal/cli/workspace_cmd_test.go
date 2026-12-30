@@ -30,7 +30,7 @@ func TestCLIWorkspaceTaskIdempotencyVersionConflictAndEvents(t *testing.T) {
 	if err != nil {
 		t.Fatalf("StartLocal: %v", err)
 	}
-	defer eng.Close()
+	defer func() { _ = eng.Close() }()
 
 	base := t.TempDir()
 	projA := filepath.Join(base, "dir-a", "service")

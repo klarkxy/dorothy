@@ -107,11 +107,11 @@ func handleAppImportPlugin(
 		var valErr *capability.PluginImportValidationError
 		if errors.As(err, &valErr) {
 			for _, issue := range valErr.Issues {
-				fmt.Fprintf(stderr, "doro: plugin validation error (%s): %s\n", issue.Code, issue.String())
+				_, _ = fmt.Fprintf(stderr, "doro: plugin validation error (%s): %s\n", issue.Code, issue.String())
 			}
 			return 2
 		}
-		fmt.Fprintf(stderr, "doro: import-plugin failed: %v\n", err)
+		_, _ = fmt.Fprintf(stderr, "doro: import-plugin failed: %v\n", err)
 		return 2
 	}
 
@@ -137,28 +137,28 @@ func handleAppImportPlugin(
 
 	if !autoYes {
 		writePluginImportPreview(stdout, plan, false)
-		fmt.Fprintf(stderr, "Import %d managed MCP connection(s) into Dorothy? [y/N]: ", len(plan.Connections))
+		_, _ = fmt.Fprintf(stderr, "Import %d managed MCP connection(s) into Dorothy? [y/N]: ", len(plan.Connections))
 		confirmed, readErr := readYesNoConfirmation(stdin)
 		if readErr != nil {
-			fmt.Fprintf(stderr, "doro: read confirmation: %v\n", readErr)
+			_, _ = fmt.Fprintf(stderr, "doro: read confirmation: %v\n", readErr)
 			return 1
 		}
 		if !confirmed {
-			fmt.Fprintln(stderr, "doro: import cancelled; no connections were registered (pass --yes to confirm non-interactively or --dry-run to preview)")
+			_, _ = fmt.Fprintln(stderr, "doro: import cancelled; no connections were registered (pass --yes to confirm non-interactively or --dry-run to preview)")
 			return 1
 		}
 	}
 
 	client, err := DiscoverIPCClient(global)
 	if err != nil {
-		fmt.Fprintf(stderr, "doro: %v\n", err)
+		_, _ = fmt.Fprintf(stderr, "doro: %v\n", err)
 		return 1
 	}
 
 	// Pre-flight check against existing managed catalog so conflicts abort before any write.
 	var catalog model.CapabilityCatalogResponse
 	if err := client.DoJSON(ctx, http.MethodGet, "/v1/apps?all=true", nil, &catalog); err != nil {
-		fmt.Fprintf(stderr, "doro: %v\n", err)
+		_, _ = fmt.Fprintf(stderr, "doro: %v\n", err)
 		return 1
 	}
 	existing := make(map[string]bool, len(catalog.Connections))
@@ -174,7 +174,7 @@ func handleAppImportPlugin(
 	}
 	if len(conflicts) > 0 && !overwrite {
 		sort.Strings(conflicts)
-		fmt.Fprintf(stderr, "doro: connection name conflict: %s already registered (pass --overwrite to replace or --rename <server>=<alias> to choose another alias)\n", strings.Join(conflicts, ", "))
+		_, _ = fmt.Fprintf(stderr, "doro: connection name conflict: %s already registered (pass --overwrite to replace or --rename <server>=<alias> to choose another alias)\n", strings.Join(conflicts, ", "))
 		return 1
 	}
 
@@ -186,9 +186,9 @@ func handleAppImportPlugin(
 		if err := client.DoJSON(ctx, http.MethodPost, "/v1/apps/register", planned.Config, &health); err != nil {
 			rollbackNote := rollbackImportedConnections(ctx, client, newlyCreated)
 			if rollbackNote != "" {
-				fmt.Fprintf(stderr, "doro: register %q failed: %v (%s)\n", planned.Config.Name, err, rollbackNote)
+				_, _ = fmt.Fprintf(stderr, "doro: register %q failed: %v (%s)\n", planned.Config.Name, err, rollbackNote)
 			} else {
-				fmt.Fprintf(stderr, "doro: register %q failed: %v\n", planned.Config.Name, err)
+				_, _ = fmt.Fprintf(stderr, "doro: register %q failed: %v\n", planned.Config.Name, err)
 			}
 			return 1
 		}
@@ -295,11 +295,11 @@ func rollbackImportedConnections(ctx context.Context, client *IPCClient, newlyCr
 func writePluginImportJSON(stdout, stderr io.Writer, payload pluginImportOutput) int {
 	raw, err := json.Marshal(payload)
 	if err != nil {
-		fmt.Fprintf(stderr, "doro: encode json output: %v\n", err)
+		_, _ = fmt.Fprintf(stderr, "doro: encode json output: %v\n", err)
 		return 1
 	}
 	if err := writeFormattedJSON(stdout, raw); err != nil {
-		fmt.Fprintf(stderr, "doro: write output: %v\n", err)
+		_, _ = fmt.Fprintf(stderr, "doro: write output: %v\n", err)
 		return 1
 	}
 	return 0
@@ -310,8 +310,8 @@ func writePluginImportPreview(w io.Writer, plan *capability.PluginImportPlan, dr
 	if dryRun {
 		header = "Plugin Import Preview (dry-run; no changes written)"
 	}
-	fmt.Fprintf(w, "%s\n", header)
-	fmt.Fprintf(w, "  Source:  %s\n", plan.SourceDir)
+	_, _ = fmt.Fprintf(w, "%s\n", header)
+	_, _ = fmt.Fprintf(w, "  Source:  %s\n", plan.SourceDir)
 	pluginLine := plan.Plugin.Name
 	if plan.Plugin.Version != "" {
 		pluginLine += " @" + plan.Plugin.Version
@@ -319,61 +319,61 @@ func writePluginImportPreview(w io.Writer, plan *capability.PluginImportPlan, dr
 	if plan.Plugin.DisplayName != "" {
 		pluginLine += fmt.Sprintf(" (%s)", plan.Plugin.DisplayName)
 	}
-	fmt.Fprintf(w, "  Plugin:  %s\n", pluginLine)
+	_, _ = fmt.Fprintf(w, "  Plugin:  %s\n", pluginLine)
 	if plan.Plugin.Description != "" {
-		fmt.Fprintf(w, "  Desc:    %s\n", plan.Plugin.Description)
+		_, _ = fmt.Fprintf(w, "  Desc:    %s\n", plan.Plugin.Description)
 	}
 
 	if dm := plan.DorothyDisplay; dm != nil {
-		fmt.Fprintln(w, "\nDisplay Metadata (extensions[\"ai.dorothy\"], preview-only):")
+		_, _ = fmt.Fprintln(w, "\nDisplay Metadata (extensions[\"ai.dorothy\"], preview-only):")
 		if dm.DisplayName != "" {
-			fmt.Fprintf(w, "  Display Name: %s\n", dm.DisplayName)
+			_, _ = fmt.Fprintf(w, "  Display Name: %s\n", dm.DisplayName)
 		}
 		if dm.Category != "" {
-			fmt.Fprintf(w, "  Category:     %s\n", dm.Category)
+			_, _ = fmt.Fprintf(w, "  Category:     %s\n", dm.Category)
 		}
 		if dm.Icon != "" {
-			fmt.Fprintf(w, "  Icon:         %s\n", dm.Icon)
+			_, _ = fmt.Fprintf(w, "  Icon:         %s\n", dm.Icon)
 		}
 		if dm.Summary != "" {
-			fmt.Fprintf(w, "  Summary:      %s\n", dm.Summary)
+			_, _ = fmt.Fprintf(w, "  Summary:      %s\n", dm.Summary)
 		}
 		if dm.Description != "" {
-			fmt.Fprintf(w, "  Description:  %s\n", dm.Description)
+			_, _ = fmt.Fprintf(w, "  Description:  %s\n", dm.Description)
 		}
 	}
 
-	fmt.Fprintf(w, "\nPlanned Managed MCP Connections (%d):\n", len(plan.Connections))
+	_, _ = fmt.Fprintf(w, "\nPlanned Managed MCP Connections (%d):\n", len(plan.Connections))
 	for _, p := range plan.Connections {
 		cfg := p.Config
 		aliasNote := ""
 		if p.SourceServer != cfg.Name {
 			aliasNote = fmt.Sprintf(" (from mcpServers.%s)", p.SourceServer)
 		}
-		fmt.Fprintf(w, "  - %s%s\n", cfg.Name, aliasNote)
-		fmt.Fprintf(w, "      kind=%s transport=%s ownership=%s enabled=%t\n", cfg.Kind, cfg.Transport, cfg.Ownership, cfg.Enabled)
+		_, _ = fmt.Fprintf(w, "  - %s%s\n", cfg.Name, aliasNote)
+		_, _ = fmt.Fprintf(w, "      kind=%s transport=%s ownership=%s enabled=%t\n", cfg.Kind, cfg.Transport, cfg.Ownership, cfg.Enabled)
 		if cfg.Command != "" {
-			fmt.Fprintf(w, "      command=%q", cfg.Command)
+			_, _ = fmt.Fprintf(w, "      command=%q", cfg.Command)
 			if len(cfg.BaseArgs) > 0 {
-				fmt.Fprintf(w, " args=%q", cfg.BaseArgs)
+				_, _ = fmt.Fprintf(w, " args=%q", cfg.BaseArgs)
 			}
-			fmt.Fprintln(w)
+			_, _ = fmt.Fprintln(w)
 		}
 		if cfg.WorkDir != "" {
-			fmt.Fprintf(w, "      work_dir=%q\n", cfg.WorkDir)
+			_, _ = fmt.Fprintf(w, "      work_dir=%q\n", cfg.WorkDir)
 		}
 		if cfg.Endpoint != "" {
-			fmt.Fprintf(w, "      endpoint=%s\n", cfg.Endpoint)
+			_, _ = fmt.Fprintf(w, "      endpoint=%s\n", cfg.Endpoint)
 		}
 		if cfg.Workspace != "" {
-			fmt.Fprintf(w, "      workspace=%s\n", cfg.Workspace)
+			_, _ = fmt.Fprintf(w, "      workspace=%s\n", cfg.Workspace)
 		}
 		if len(cfg.CredentialRefs) > 0 {
 			envNames := make([]string, len(cfg.CredentialRefs))
 			for i, ref := range cfg.CredentialRefs {
 				envNames[i] = ref.EnvVar
 			}
-			fmt.Fprintf(w, "      credential_refs (host env only, no plaintext stored): %s\n", strings.Join(envNames, ", "))
+			_, _ = fmt.Fprintf(w, "      credential_refs (host env only, no plaintext stored): %s\n", strings.Join(envNames, ", "))
 		}
 	}
 
@@ -381,34 +381,34 @@ func writePluginImportPreview(w io.Writer, plan *capability.PluginImportPlan, dr
 }
 
 func writePluginImportResult(w io.Writer, plan *capability.PluginImportPlan, registered []model.CapabilityHealth) {
-	fmt.Fprintf(w, "Imported %d managed MCP connection(s) from plugin %q:\n", len(registered), plan.Plugin.Name)
+	_, _ = fmt.Fprintf(w, "Imported %d managed MCP connection(s) from plugin %q:\n", len(registered), plan.Plugin.Name)
 	for _, h := range registered {
-		fmt.Fprintf(w, "  - %s (kind=%s ownership=%s state=%s) -> next: `doro app probe %s`\n",
+		_, _ = fmt.Fprintf(w, "  - %s (kind=%s ownership=%s state=%s) -> next: `doro app probe %s`\n",
 			h.Connection, h.Kind, h.Ownership, h.State, h.Connection)
 	}
 	if dm := plan.DorothyDisplay; dm != nil && dm.DisplayName != "" {
-		fmt.Fprintf(w, "  Display label (preview metadata): %s\n", dm.DisplayName)
+		_, _ = fmt.Fprintf(w, "  Display label (preview metadata): %s\n", dm.DisplayName)
 	}
 	writePluginImportNotices(w, plan)
 }
 
 func writePluginImportNotices(w io.Writer, plan *capability.PluginImportPlan) {
 	if plan.HooksIgnored {
-		fmt.Fprintf(w, "\nNotice [hooks.json]: %s\n", plan.HooksIgnoreNotice)
+		_, _ = fmt.Fprintf(w, "\nNotice [hooks.json]: %s\n", plan.HooksIgnoreNotice)
 	}
 	if len(plan.SkillHints) > 0 {
-		fmt.Fprintf(w, "\nSkill Path Hints (optional, not scanned or injected by Dorothy Core):\n")
+		_, _ = fmt.Fprintf(w, "\nSkill Path Hints (optional, not scanned or injected by Dorothy Core):\n")
 		for _, hint := range plan.SkillHints {
-			fmt.Fprintf(w, "  - %s: %s\n", hint.Name, hint.Path)
+			_, _ = fmt.Fprintf(w, "  - %s: %s\n", hint.Name, hint.Path)
 		}
 		if plan.SkillsHintNotice != "" {
-			fmt.Fprintf(w, "  Note: %s\n", plan.SkillsHintNotice)
+			_, _ = fmt.Fprintf(w, "  Note: %s\n", plan.SkillsHintNotice)
 		}
 	}
 	if len(plan.Warnings) > 0 {
-		fmt.Fprintln(w, "\nWarnings:")
+		_, _ = fmt.Fprintln(w, "\nWarnings:")
 		for _, warn := range plan.Warnings {
-			fmt.Fprintf(w, "  - %s\n", warn)
+			_, _ = fmt.Fprintf(w, "  - %s\n", warn)
 		}
 	}
 }
