@@ -382,13 +382,10 @@ func (s *State) renderCatalogOpenGroup(c *ui.Context, colors palette, cat Workbe
 					Cursor(ui.CursorPointer).
 					Transition(uiColorTransition).
 					Shrink(0)
-				xFg := colors.Text3.Alpha(0.55)
-				if entry.IsActive || rowHovered {
-					xFg = colors.Text3
-				}
-				if closeBtn.Hovered() || closeBtn.Focused() {
+				btnHot := closeBtn.Hovered() || closeBtn.Focused()
+				xFg := catalogOpenCloseIconColor(entry.IsActive, rowHovered, btnHot, colors)
+				if btnHot {
 					closeBtn.Background(colors.Surface)
-					xFg = colors.Danger
 				}
 				closeBtn.Children(func() {
 					ui.Icon(c, iconX).FontSize(11).TextColor(xFg)
@@ -407,6 +404,19 @@ func (s *State) renderCatalogOpenGroup(c *ui.Context, colors palette, cat Workbe
 			})
 		}
 	})
+}
+
+// catalogOpenCloseIconColor returns the foreground icon color for the always-mounted
+// 24x24px open-app close button across idle, active/row-hovered, and button-hot states.
+// Every state uses an opaque token meeting WCAG 2.2 SC 1.4.11 (>= 3:1) in both themes.
+func catalogOpenCloseIconColor(isActive, rowHovered, btnHot bool, colors palette) ui.Color {
+	if btnHot {
+		return colors.Danger
+	}
+	if isActive || rowHovered {
+		return colors.Text2
+	}
+	return colors.Text3
 }
 
 func (s *State) renderCatalogPinnedGroup(c *ui.Context, colors palette, items []WorkbenchCatalogEntry, openEntry func(string)) {

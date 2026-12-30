@@ -178,10 +178,28 @@ const (
 	inlineBannerAlert
 )
 
-// uiInlineBanner renders a keyed live-region banner container using ui.RoleStatus
-// for advisory notices (WCAG 2.2 SC 4.1.3 / ARIA22) and ui.RoleAlert for errors
-// (WCAG 2.2 SC 4.1.3 / ARIA19). It never moves keyboard focus into the banner.
-func uiInlineBanner(c *ui.Context, key string, tone inlineBannerTone, label string, colors palette, content func()) ui.Element {
+// uiLiveStatusRegion mounts a persistent zero-size keyed ui.RoleStatus live region
+// at a stable tree position so mygo announces polite status updates on first
+// appearance as well as subsequent changes (WCAG 2.2 SC 4.1.3 / ARIA22).
+func uiLiveStatusRegion(c *ui.Context, key, label string) ui.Element {
+	box := ui.Box(c.Key(key + "-live")).
+		Size(0, 0).
+		Shrink(0).
+		Role(ui.RoleStatus)
+	if trimmed := strings.TrimSpace(label); trimmed != "" {
+		box.Label(trimmed)
+	}
+	return box
+}
+
+// uiInlineBanner renders a keyed inline banner container. For alert banners
+// (inlineBannerAlert), only messageContent is placed inside the ui.RoleAlert
+// live region (WCAG 2.2 SC 4.1.3 / ARIA19) while actions stay outside so button
+// labels never pollute screen-reader announcements. For status banners
+// (inlineBannerStatus), callers pair it with a persistently mounted
+// uiLiveStatusRegion so first-appearance announcements work without mixing
+// interactive buttons into the live region. It never moves keyboard focus.
+func uiInlineBanner(c *ui.Context, key string, tone inlineBannerTone, label string, colors palette, messageContent func(), actions func()) ui.Element {
 	row := ui.Row(c.Key(key)).
 		FillWidth().
 		Gap(10)
@@ -191,21 +209,32 @@ func uiInlineBanner(c *ui.Context, key string, tone inlineBannerTone, label stri
 			Padding(8, 12).
 			Radius(10).
 			Background(colors.DangerSoft).
-			Border(1, colors.Danger.Alpha(0.18)).
-			Role(ui.RoleAlert)
+			Border(1, colors.Danger.Alpha(0.18))
 	} else {
 		row.AlignItems(ui.Start).
 			Padding(10, 12).
 			Radius(12).
-			Background(colors.AccentSoft).
-			Role(ui.RoleStatus)
+			Background(colors.AccentSoft)
 	}
-	if trimmed := strings.TrimSpace(label); trimmed != "" {
-		row.Label(trimmed)
-	}
-	if content != nil {
-		row.Children(content)
-	}
+	row.Children(func() {
+		if tone == inlineBannerAlert {
+			msg := ui.Box(c.Key(key + "-live")).
+				Grow(1).
+				MinWidth(0).
+				Role(ui.RoleAlert)
+			if trimmed := strings.TrimSpace(label); trimmed != "" {
+				msg.Label(trimmed)
+			}
+			if messageContent != nil {
+				msg.Children(messageContent)
+			}
+		} else if messageContent != nil {
+			messageContent()
+		}
+		if actions != nil {
+			actions()
+		}
+	})
 	return row
 }
 

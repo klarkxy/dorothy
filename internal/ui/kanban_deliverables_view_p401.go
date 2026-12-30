@@ -170,7 +170,10 @@ func RenderKanbanDeliverablesDocument(
 
 	// Conflict banner if stale write-back or concurrent disk mutation occurred.
 	if activeConflict != nil {
-		fmt.Fprintf(&body, `<section class="card conflict" role="alert" data-conflict-id="%s" data-draft-preserved="true">`, html.EscapeString(activeConflict.ConflictID))
+		conflictAlertSummary := fmt.Sprintf("写入冲突：已保留当前现稿（%s）。文件 %s 在打开 v%d 差异后发生变化（最新产物 v%d）。",
+			activeConflict.Reason, activeConflict.FilePath, activeConflict.OpenedArtifactVersion, activeConflict.LatestArtifactVersion)
+		fmt.Fprintf(&body, `<section class="card conflict" role="alert" data-live-alert="%s" data-conflict-id="%s" data-draft-preserved="true">`,
+			html.EscapeString(conflictAlertSummary), html.EscapeString(activeConflict.ConflictID))
 		fmt.Fprintf(&body, `<h2>写入冲突：已保留当前现稿（%s）</h2>`, html.EscapeString(activeConflict.Reason))
 		fmt.Fprintf(&body, `<p class="muted">文件 %s 在打开 v%d 差异后发生变化（最新产物 v%d）。以下为新旧版本差异：</p>`,
 			html.EscapeString(activeConflict.FilePath), activeConflict.OpenedArtifactVersion, activeConflict.LatestArtifactVersion)
@@ -379,18 +382,34 @@ func RenderKanbanDeliverablesDocument(
 <div id="doro-app-root">%s</div>
 <script>
 (function(){
+  function extractLiveText(node, attrName) {
+    if (!node) return '';
+    var explicit = attrName && node.getAttribute ? (node.getAttribute(attrName) || '') : '';
+    if (explicit) return explicit.replace(/\s+/g, ' ').trim();
+    if (node.cloneNode) {
+      var clone = node.cloneNode(true);
+      if (clone && clone.querySelectorAll) {
+        var ignored = clone.querySelectorAll('pre, details, button, script, style');
+        for (var k = 0; k < ignored.length; k++) {
+          if (ignored[k].parentNode) ignored[k].parentNode.removeChild(ignored[k]);
+        }
+      }
+      return ((clone && clone.textContent) || '').replace(/\s+/g, ' ').trim();
+    }
+    return (node.textContent || '').replace(/\s+/g, ' ').trim();
+  }
   function collectLiveNotice(container) {
     var alerts = [];
     var statuses = [];
     if (container && container.querySelectorAll) {
       var alertNodes = container.querySelectorAll('[role="alert"]');
       for (var i = 0; i < alertNodes.length; i++) {
-        var at = (alertNodes[i].textContent || '').replace(/\s+/g, ' ').trim();
+        var at = extractLiveText(alertNodes[i], 'data-live-alert');
         if (at) alerts.push(at);
       }
       var statusNodes = container.querySelectorAll('[role="status"]');
       for (var j = 0; j < statusNodes.length; j++) {
-        var st = (statusNodes[j].textContent || '').replace(/\s+/g, ' ').trim();
+        var st = extractLiveText(statusNodes[j], 'data-live-status');
         if (st) statuses.push(st);
       }
     }
@@ -417,19 +436,27 @@ func RenderKanbanDeliverablesDocument(
     root.innerHTML = nextBodyHTML;
     var nextNotice = collectLiveNotice(root);
     var feedback = document.getElementById('doro-dlv-feedback');
-    if (feedback && (nextNotice.alertText !== prevNotice.alertText || nextNotice.statusText !== prevNotice.statusText)) {
-      if (nextNotice.alertText && nextNotice.alertText !== prevNotice.alertText) {
-        feedback.setAttribute('role', 'alert');
-        feedback.setAttribute('aria-live', 'assertive');
-        feedback.textContent = nextNotice.alertText;
-      } else if (nextNotice.statusText && nextNotice.statusText !== prevNotice.statusText) {
-        feedback.setAttribute('role', 'status');
-        feedback.setAttribute('aria-live', 'polite');
-        feedback.textContent = nextNotice.statusText;
-      } else if (!nextNotice.alertText && !nextNotice.statusText) {
-        feedback.setAttribute('role', 'status');
-        feedback.setAttribute('aria-live', 'polite');
-        feedback.textContent = '';
+    if (feedback) {
+      var targetRole = 'status';
+      var targetLive = 'polite';
+      var targetText = '';
+      if (nextNotice.alertText) {
+        targetRole = 'alert';
+        targetLive = 'assertive';
+        targetText = nextNotice.alertText;
+      } else if (nextNotice.statusText) {
+        targetRole = 'status';
+        targetLive = 'polite';
+        targetText = nextNotice.statusText;
+      }
+      var noticeChanged = nextNotice.alertText !== prevNotice.alertText || nextNotice.statusText !== prevNotice.statusText;
+      var curRole = feedback.getAttribute ? (feedback.getAttribute('role') || '') : '';
+      var curLive = feedback.getAttribute ? (feedback.getAttribute('aria-live') || '') : '';
+      var curText = feedback.textContent || '';
+      if (noticeChanged || (curRole === 'alert' && !nextNotice.alertText)) {
+        if (curRole !== targetRole) feedback.setAttribute('role', targetRole);
+        if (curLive !== targetLive) feedback.setAttribute('aria-live', targetLive);
+        if (curText !== targetText) feedback.textContent = targetText;
       }
     }
     if (nextBoot && typeof nextBoot === 'object') {

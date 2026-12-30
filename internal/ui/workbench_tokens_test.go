@@ -27,7 +27,34 @@ func relativeLuminance(c ui.Color) float64 {
 		0.0722*srgbChannelLinear(c.B)
 }
 
+func compositeOver(fg, bg ui.Color) ui.Color {
+	a := float64(fg.A) / 255.0
+	if a >= 1 {
+		return ui.Color{R: fg.R, G: fg.G, B: fg.B, A: 255}
+	}
+	if a <= 0 {
+		return ui.Color{R: bg.R, G: bg.G, B: bg.B, A: 255}
+	}
+	blend := func(f, b uint8) uint8 {
+		v := math.Round(float64(f)*a + float64(b)*(1-a))
+		if v < 0 {
+			return 0
+		}
+		if v > 255 {
+			return 255
+		}
+		return uint8(v)
+	}
+	return ui.Color{
+		R: blend(fg.R, bg.R),
+		G: blend(fg.G, bg.G),
+		B: blend(fg.B, bg.B),
+		A: 255,
+	}
+}
+
 func wcagContrastRatio(fg, bg ui.Color) float64 {
+	fg = compositeOver(fg, bg)
 	l1 := relativeLuminance(fg)
 	l2 := relativeLuminance(bg)
 	if l1 < l2 {
@@ -188,6 +215,11 @@ func TestThemeDualPaletteWCAGContrast(t *testing.T) {
 				{"SwitchKnob off-hot on off-hot-track", swOffHotKnob, swOffHotTrack},
 				{"SwitchKnob on on on-track", swOnKnob, swOnTrack},
 				{"SwitchKnob on-hot on on-hot-track", swOnHotKnob, swOnHotTrack},
+				{"CatalogClose idle on Surface", catalogOpenCloseIconColor(false, false, false, p), p.Surface},
+				{"CatalogClose idle on Canvas", catalogOpenCloseIconColor(false, false, false, p), p.Canvas},
+				{"CatalogClose active on AccentSoft", catalogOpenCloseIconColor(true, false, false, p), p.AccentSoft},
+				{"CatalogClose row-hover on Surface2", catalogOpenCloseIconColor(false, true, false, p), p.Surface2},
+				{"CatalogClose hot on Surface", catalogOpenCloseIconColor(false, false, true, p), p.Surface},
 			}
 			for _, pair := range nonTextPairs {
 				ratio := wcagContrastRatio(pair.fg, pair.bg)

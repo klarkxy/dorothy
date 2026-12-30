@@ -224,16 +224,24 @@ func (s *State) Render(c *ui.Context) {
 }
 
 func (s *State) renderInlineBanners(c *ui.Context, colors palette, enqueue func(model.Command)) {
+	whenLabel := "提醒"
+	reminderLabel := ""
 	if s.reminderBanner != "" {
-		whenLabel := "提醒"
 		if !s.reminderBannerAt.IsZero() {
 			whenLabel = "提醒 · " + s.reminderBannerAt.Local().Format("15:04")
 		}
+		reminderLabel = whenLabel
+		if trimmed := strings.TrimSpace(s.reminderBanner); trimmed != "" {
+			reminderLabel = whenLabel + " " + trimmed
+		}
+	}
+	// Keep the keyed RoleStatus live region persistently mounted at a stable tree
+	// position so mygo announces reminders on first appearance without mixing
+	// action buttons ("知道了", "10 分钟后再提醒") into the announcement.
+	uiLiveStatusRegion(c, "inline-reminder-banner", reminderLabel)
+
+	if s.reminderBanner != "" {
 		ui.Box(c).FillWidth().Padding(10, 18, 0, 18).Shrink(0).Children(func() {
-			reminderLabel := whenLabel
-			if trimmed := strings.TrimSpace(s.reminderBanner); trimmed != "" {
-				reminderLabel = whenLabel + " " + trimmed
-			}
 			uiInlineBanner(c, "inline-reminder-banner", inlineBannerStatus, reminderLabel, colors, func() {
 				ui.Box(c).Margin(2, 0, 0, 0).Shrink(0).Children(func() {
 					ui.Icon(c, iconBellRing).FontSize(16).TextColor(colors.Accent)
@@ -295,7 +303,7 @@ func (s *State) renderInlineBanners(c *ui.Context, colors palette, enqueue func(
 						}
 					})
 				})
-			})
+			}, nil)
 		})
 	}
 	if s.errorBanner != "" {
@@ -305,9 +313,10 @@ func (s *State) renderInlineBanners(c *ui.Context, colors palette, enqueue func(
 		}
 		ui.Box(c).FillWidth().Padding(8, 16, 0, 16).Shrink(0).Children(func() {
 			uiInlineBanner(c, "inline-error-banner", inlineBannerAlert, message, colors, func() {
-				ui.Scroll(c.Key("error-body")).Grow(1).MinWidth(0).MaxHeight(56).Children(func() {
+				ui.Scroll(c.Key("error-body")).FillWidth().MaxHeight(56).Children(func() {
 					ui.Text(c, message).FontSize(12.5).LineHeight(1.45).TextColor(colors.Danger).Selectable()
 				})
+			}, func() {
 				if uiButton(c, "dismiss-error", "关闭", nil, btnGhost, colors, false).Clicked() {
 					s.errorBanner = ""
 				}
