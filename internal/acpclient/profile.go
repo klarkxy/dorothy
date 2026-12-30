@@ -244,13 +244,14 @@ func ResolveCommand(profile HarnessProfile) (string, []string, error) {
 	}
 
 	dirs := searchDirsFn()
+	winExts := windowsExecutableExtsForOS(runtime.GOOS)
 	var tried []string
 	for _, argv := range candidates {
 		if len(argv) == 0 || strings.TrimSpace(argv[0]) == "" {
 			continue
 		}
 		tried = append(tried, argv[0])
-		if exe, ok := findExecutableInDirs(argv[0], dirs); ok {
+		if exe, ok := findExecutableInDirsForOS(runtime.GOOS, argv[0], dirs, winExts, lookPathFn); ok {
 			return exe, cloneStrings(argv[1:]), nil
 		}
 	}
@@ -258,13 +259,25 @@ func ResolveCommand(profile HarnessProfile) (string, []string, error) {
 	return "", nil, fmt.Errorf("acp command not found for harness %q (tried %s)", profile.Kind, strings.Join(tried, ", "))
 }
 
-func lookInDir(dir, name string) (string, bool) {
-	return lookInDirForOS(runtime.GOOS, dir, name)
+var windowsExecutableExtsFn = windowsExecutableExts
+
+func windowsExecutableExtsForOS(goos string) []string {
+	if goos != "windows" {
+		return nil
+	}
+	return windowsExecutableExtsFn(os.Getenv("PATHEXT"))
 }
 
-func lookInDirForOS(goos, dir, name string) (string, bool) {
+func lookInDir(dir, name string) (string, bool) {
+	return lookInDirForOS(runtime.GOOS, dir, name, nil)
+}
+
+func lookInDirForOS(goos, dir, name string, winExts []string) (string, bool) {
 	if goos == "windows" {
-		return lookInDirWindows(dir, name, os.Getenv("PATHEXT"))
+		if winExts == nil {
+			winExts = windowsExecutableExtsFn(os.Getenv("PATHEXT"))
+		}
+		return lookInDirWindowsWithExts(dir, name, winExts)
 	}
 
 	p := filepath.Join(dir, name)
@@ -275,6 +288,10 @@ func lookInDirForOS(goos, dir, name string) (string, bool) {
 }
 
 func lookInDirWindows(dir, name, pathExt string) (string, bool) {
+	return lookInDirWindowsWithExts(dir, name, windowsExecutableExts(pathExt))
+}
+
+func lookInDirWindowsWithExts(dir, name string, exts []string) (string, bool) {
 	// Prefer .exe / .cmd / .bat / .com, then any custom PATHEXT extensions; never select .ps1 shims.
 	if ext := filepath.Ext(name); ext != "" {
 		if strings.EqualFold(ext, ".ps1") {
@@ -285,7 +302,7 @@ func lookInDirWindows(dir, name, pathExt string) (string, bool) {
 			return p, true
 		}
 	}
-	for _, ext := range windowsExecutableExts(pathExt) {
+	for _, ext := range exts {
 		p := filepath.Join(dir, name+ext)
 		if st, err := os.Stat(p); err == nil && !st.IsDir() {
 			return p, true

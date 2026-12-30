@@ -63,8 +63,9 @@ func DiscoverAgents(custom []model.CustomAgentConfig) []model.DiscoveredAgent {
 // isolated and returned in errs without affecting other agents.
 func DiscoverAgentsInDir(agentsDir string, custom []model.CustomAgentConfig) ([]model.DiscoveredAgent, []RegistryError) {
 	dirs := searchDirsFn()
+	winExts := windowsExecutableExtsForOS(runtime.GOOS)
 	return discoverAgentsInDirWithFinder(agentsDir, custom, func(name string) (string, bool) {
-		return findExecutableInDirs(name, dirs)
+		return findExecutableInDirsForOS(runtime.GOOS, name, dirs, winExts, lookPathFn)
 	})
 }
 
@@ -325,16 +326,16 @@ func findExecutable(name string) (string, bool) {
 		return "", false
 	}
 	if strings.ContainsAny(name, `/\`) {
-		return findExecutableInDirs(name, nil)
+		return findExecutableInDirsForOS(runtime.GOOS, name, nil, nil, lookPathFn)
 	}
 	return findExecutableInDirs(name, searchDirsFn())
 }
 
 func findExecutableInDirs(name string, dirs []string) (string, bool) {
-	return findExecutableInDirsForOS(runtime.GOOS, name, dirs, lookPathFn)
+	return findExecutableInDirsForOS(runtime.GOOS, name, dirs, windowsExecutableExtsForOS(runtime.GOOS), lookPathFn)
 }
 
-func findExecutableInDirsForOS(goos, name string, dirs []string, lookPath func(string) (string, error)) (string, bool) {
+func findExecutableInDirsForOS(goos, name string, dirs, winExts []string, lookPath func(string) (string, error)) (string, bool) {
 	name = strings.TrimSpace(name)
 	if name == "" {
 		return "", false
@@ -348,8 +349,12 @@ func findExecutableInDirsForOS(goos, name string, dirs []string, lookPath func(s
 		return "", false
 	}
 
+	if goos == "windows" && winExts == nil {
+		winExts = windowsExecutableExtsFn(os.Getenv("PATHEXT"))
+	}
+
 	for _, dir := range dirs {
-		if exe, ok := lookInDirForOS(goos, dir, name); ok {
+		if exe, ok := lookInDirForOS(goos, dir, name, winExts); ok {
 			return exe, true
 		}
 	}

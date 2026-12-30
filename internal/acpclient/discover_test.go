@@ -101,6 +101,23 @@ func TestDiscoverAgentsInDirResolutionParity(t *testing.T) {
 	sep := string(os.PathListSeparator)
 	t.Setenv("PATH", sep+pathDir1+sep+""+sep+pathDir2)
 
+	// Isolate searchDirs from fixed host directories (e.g. /opt/homebrew/bin,
+	// /usr/local/bin, %APPDATA%, %LOCALAPPDATA%, %ProgramFiles%) so host-installed
+	// binaries like goose or claude-agent-acp cannot interfere with assertions.
+	origSearchDirs := searchDirsFn
+	t.Cleanup(func() { searchDirsFn = origSearchDirs })
+	cleanRoot := filepath.Clean(root)
+	searchDirsFn = func() []string {
+		var isolated []string
+		for _, d := range origSearchDirs() {
+			rel, err := filepath.Rel(cleanRoot, d)
+			if err == nil && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+				isolated = append(isolated, d)
+			}
+		}
+		return isolated
+	}
+
 	tildeCmd := "~/my-tools/" + filepath.Base(customTilde)
 	customs := []model.CustomAgentConfig{
 		{ID: "custom-bare", Name: "Bare", Command: "my-bare-agent", Args: []string{"--acp"}},
@@ -347,7 +364,7 @@ func TestWindowsExecutableExtsAndLookInDirWindows(t *testing.T) {
 		}
 
 		// Path separator hits directly without calling LookPath.
-		if got, ok := findExecutableInDirsForOS("windows", exeFile, []string{dir}, stubLookPath); !ok || got != exeFile {
+		if got, ok := findExecutableInDirsForOS("windows", exeFile, []string{dir}, nil, stubLookPath); !ok || got != exeFile {
 			t.Fatalf("windows slash path = (%q, %v), want (%q, true)", got, ok, exeFile)
 		}
 		if lookPathCalls != 0 {
@@ -355,7 +372,7 @@ func TestWindowsExecutableExtsAndLookInDirWindows(t *testing.T) {
 		}
 
 		// Path separator pointing to .PS1 is rejected without calling LookPath.
-		if got, ok := findExecutableInDirsForOS("windows", ps1File, []string{dir}, stubLookPath); ok || got != "" {
+		if got, ok := findExecutableInDirsForOS("windows", ps1File, []string{dir}, nil, stubLookPath); ok || got != "" {
 			t.Fatalf("expected windows .PS1 slash path to be rejected, got (%q, %v)", got, ok)
 		}
 		if lookPathCalls != 0 {
@@ -363,7 +380,7 @@ func TestWindowsExecutableExtsAndLookInDirWindows(t *testing.T) {
 		}
 
 		// Precomputed dirs hit avoids LookPath fallback.
-		if got, ok := findExecutableInDirsForOS("windows", "direct", []string{dir}, stubLookPath); !ok || got != exeFile {
+		if got, ok := findExecutableInDirsForOS("windows", "direct", []string{dir}, nil, stubLookPath); !ok || got != exeFile {
 			t.Fatalf("windows precomputed dir hit = (%q, %v), want (%q, true)", got, ok, exeFile)
 		}
 		if lookPathCalls != 0 {
@@ -371,7 +388,7 @@ func TestWindowsExecutableExtsAndLookInDirWindows(t *testing.T) {
 		}
 
 		// Drive-relative / system fallback resolves via LookPath on Windows.
-		if got, ok := findExecutableInDirsForOS("windows", "C:sysutil", []string{dir}, stubLookPath); !ok || got != `C:\Windows\System32\sysutil.exe` {
+		if got, ok := findExecutableInDirsForOS("windows", "C:sysutil", []string{dir}, nil, stubLookPath); !ok || got != `C:\Windows\System32\sysutil.exe` {
 			t.Fatalf("windows LookPath fallback = (%q, %v), want (C:\\Windows\\System32\\sysutil.exe, true)", got, ok)
 		}
 		if lookPathCalls != 1 {
@@ -379,13 +396,13 @@ func TestWindowsExecutableExtsAndLookInDirWindows(t *testing.T) {
 		}
 
 		// LookPath fallback still rejects .ps1/.PS1 shims on Windows.
-		if got, ok := findExecutableInDirsForOS("windows", "ps1-via-lookpath", []string{dir}, stubLookPath); ok || got != "" {
+		if got, ok := findExecutableInDirsForOS("windows", "ps1-via-lookpath", []string{dir}, nil, stubLookPath); ok || got != "" {
 			t.Fatalf("expected LookPath .PS1 fallback to be rejected, got (%q, %v)", got, ok)
 		}
 
 		// POSIX misses never invoke LookPath fallback.
 		posixLookPathCalls := 0
-		if got, ok := findExecutableInDirsForOS("linux", "missing-on-linux", []string{dir}, func(string) (string, error) {
+		if got, ok := findExecutableInDirsForOS("linux", "missing-on-linux", []string{dir}, nil, func(string) (string, error) {
 			posixLookPathCalls++
 			return "/usr/bin/should-not-be-called", nil
 		}); ok || got != "" {
@@ -393,6 +410,67 @@ func TestWindowsExecutableExtsAndLookInDirWindows(t *testing.T) {
 		}
 		if posixLookPathCalls != 0 {
 			t.Fatalf("expected LookPath not to be called on linux, got %d calls", posixLookPathCalls)
+		}
+	})
+
+	t.Run("windows_precomputed_pathext_avoids_per_dir_recomputation", func(t *testing.T) {
+		root := t.TempDir()
+		dir1 := filepath.Join(root, "d1")
+		dir2 := filepath.Join(root, "d2")
+		dir3 := filepath.Join(root, "d3")
+		for _, d := range []string{dir1, dir2, dir3} {
+			if err := os.MkdirAll(d, 0o755); err != nil {
+				t.Fatalf("mkdir %s: %v", d, err)
+			}
+		}
+		target := filepath.Join(dir3, "wincli.py")
+		if err := os.WriteFile(target, []byte("stub"), 0o644); err != nil {
+			t.Fatalf("write wincli.py: %v", err)
+		}
+
+		t.Setenv("PATHEXT", ".COM;.EXE;.BAT;.CMD;.PY")
+
+		origExtsFn := windowsExecutableExtsFn
+		t.Cleanup(func() { windowsExecutableExtsFn = origExtsFn })
+
+		calls := 0
+		windowsExecutableExtsFn = func(pathExt string) []string {
+			calls++
+			return origExtsFn(pathExt)
+		}
+
+		// Precomputing winExts once per pass avoids recomputing PATHEXT across multiple lookups and directories.
+		winExts := windowsExecutableExtsForOS("windows")
+		if calls != 1 {
+			t.Fatalf("windowsExecutableExtsForOS called windowsExecutableExts %d times, want 1", calls)
+		}
+		dirs := []string{dir1, dir2, dir3}
+		if got, ok := findExecutableInDirsForOS("windows", "missing-cmd", dirs, winExts, nil); ok || got != "" {
+			t.Fatalf("expected missing-cmd to miss, got (%q, %v)", got, ok)
+		}
+		if got, ok := findExecutableInDirsForOS("windows", "wincli", dirs, winExts, nil); !ok || got != target {
+			t.Fatalf("findExecutableInDirsForOS(wincli) = (%q, %v), want (%q, true)", got, ok, target)
+		}
+		if calls != 1 {
+			t.Fatalf("expected precomputed winExts to avoid extra PATHEXT parses, got %d calls", calls)
+		}
+
+		// Even when winExts is nil, scanning multiple directories computes PATHEXT once per lookup.
+		calls = 0
+		if got, ok := findExecutableInDirsForOS("windows", "wincli", dirs, nil, nil); !ok || got != target {
+			t.Fatalf("findExecutableInDirsForOS(wincli, nil) = (%q, %v), want (%q, true)", got, ok, target)
+		}
+		if calls != 1 {
+			t.Fatalf("expected nil winExts to parse PATHEXT once across all dirs, got %d calls", calls)
+		}
+
+		// POSIX never parses PATHEXT.
+		calls = 0
+		if got := windowsExecutableExtsForOS("linux"); got != nil {
+			t.Fatalf("expected nil winExts on linux, got %v", got)
+		}
+		if calls != 0 {
+			t.Fatalf("expected 0 PATHEXT parses on linux, got %d", calls)
 		}
 	})
 }
