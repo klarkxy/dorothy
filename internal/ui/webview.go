@@ -1220,10 +1220,11 @@ func RenderSideAppHTML(desc SideAppDescriptor, proj ViewSnapshotProjection, dark
 		return RenderSystemAppHTML(desc.AppID, SystemAppProjection{Base: proj}, dark)
 	}
 	appID := desc.AppID
-	bg, fg, card, muted, accent := "#FAF7F4", "#2B2127", "#FFFFFF", "#5D4E57", "#A83862"
+	themeAttr := "light"
 	if dark {
-		bg, fg, card, muted, accent = "#161317", "#F1E9ED", "#1F1A20", "#C2B3BC", "#E58AAA"
+		themeAttr = "dark"
 	}
+	themeVars := buildWebViewThemeVars(dark, proj.FontSize, proj.FontFamily)
 
 	pageTitle := strings.TrimSpace(desc.Title)
 	if pageTitle == "" {
@@ -1287,23 +1288,26 @@ func RenderSideAppHTML(desc SideAppDescriptor, proj ViewSnapshotProjection, dark
 	}
 
 	return fmt.Sprintf(`<!DOCTYPE html>
-<html lang="zh-CN">
+<html lang="zh-CN" data-theme="%s">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'">
 <title>Dorothy Side App - %s</title>
 <style>
-  body { margin: 0; padding: 16px; background: %s; color: %s; font: 14px/1.6 system-ui, -apple-system, sans-serif; }
+%s
+  body { margin: 0; padding: 16px; background: var(--doro-canvas); color: var(--doro-text); font: 14px/1.6 system-ui, -apple-system, sans-serif; }
   h1 { font-size: 16px; margin: 0 0 8px 0; }
-  .muted { color: %s; font-size: 12.5px; margin: 0 0 12px 0; }
-  .card { background: %s; border: 1px solid rgba(128,128,128,0.2); border-radius: 10px; padding: 12px; margin-bottom: 10px; }
-  .badge { display: inline-block; padding: 1px 8px; border-radius: 99px; background: %s; color: #fff; font-size: 11px; margin-left: 6px; }
+  .muted { color: var(--doro-text-muted); font-size: 12.5px; margin: 0 0 12px 0; }
+  .card { background: var(--doro-surface); border: 1px solid var(--doro-line); border-radius: 10px; padding: 12px; margin-bottom: 10px; }
+  .badge { display: inline-block; padding: 1px 8px; border-radius: 99px; background: var(--doro-primary); color: var(--doro-on-primary); font-size: 11px; font-weight: 600; margin-left: 6px; }
+  button:focus-visible, input:focus-visible, select:focus-visible, textarea:focus-visible, a:focus-visible, [tabindex]:focus-visible { outline: 2px solid var(--doro-focus); outline-offset: 2px; }
 %s
 </style>
 </head>
-<body>%s</body>
+<body data-offline="true" data-theme="%s">%s</body>
 </html>`,
-		html.EscapeString(pageTitle), bg, fg, muted, card, accent, webviewSROnlyCSS(), renderWebViewMainRoot(body.String()),
+		themeAttr, html.EscapeString(pageTitle), themeVars, webviewSROnlyCSS(), themeAttr, renderWebViewMainRoot(body.String()),
 	)
 }
 
