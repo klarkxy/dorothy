@@ -1147,6 +1147,7 @@ func TestMCPAppExt_HostStylesDualThemeAndTrustDomainSync(t *testing.T) {
 		"--color-text-tertiary":        "#74636E",
 		"--color-border-primary":       "#E6DCE0",
 		"--color-border-secondary":     "#D4C4CB",
+		"--color-control-border":       "#8F7D87",
 		"--color-accent-primary":       "#A83862",
 		"--color-accent-secondary":     "#F7EAEF",
 		"--font-text-md-size":          "14px",
@@ -1182,6 +1183,7 @@ func TestMCPAppExt_HostStylesDualThemeAndTrustDomainSync(t *testing.T) {
 		"--dorothy-switch-track-on":      "#A83862",
 		"--dorothy-switch-track-off":     "#8F7D87",
 		"--dorothy-switch-knob":          "#FFFFFF",
+		"--dorothy-switch-knob-on":       "#FFFFFF",
 		"--dorothy-topbar-height":        "48px",
 	})
 
@@ -1194,6 +1196,7 @@ func TestMCPAppExt_HostStylesDualThemeAndTrustDomainSync(t *testing.T) {
 		"--color-text-tertiary":          "#AB99A5",
 		"--color-border-primary":         "#312832",
 		"--color-border-secondary":       "#443846",
+		"--color-control-border":         "#827385",
 		"--color-accent-primary":         "#E58AAA",
 		"--color-accent-secondary":       "#2D1F28",
 		"--color-on-accent":              "#3F001C",
@@ -1225,6 +1228,7 @@ func TestMCPAppExt_HostStylesDualThemeAndTrustDomainSync(t *testing.T) {
 		"--dorothy-switch-track-on":      "#E58AAA",
 		"--dorothy-switch-track-off":     "#827385",
 		"--dorothy-switch-knob":          "#FFFFFF",
+		"--dorothy-switch-knob-on":       "#3F001C",
 		"--dorothy-topbar-height":        "48px",
 		"--font-text-md-size":            "16px",
 		"--dorothy-theme-preference":     "dark",

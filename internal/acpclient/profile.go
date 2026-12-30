@@ -114,10 +114,6 @@ func prepareClaudeWorkspace(cwd string, baseEnv map[string]string, cfg model.Har
 	return out, nil
 }
 
-func prepareCodexWorkspace(baseEnv map[string]string, cfg model.HarnessConfig) (map[string]string, error) {
-	return prepareCodexWorkspaceWithAutoMode(baseEnv, cfg, codexAutoModeID)
-}
-
 func prepareCodexWorkspaceWithAutoMode(baseEnv map[string]string, cfg model.HarnessConfig, autoModeID string) (map[string]string, error) {
 	out := cloneStringMap(cfg.ExtraEnv)
 	if out == nil {
