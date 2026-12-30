@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"regexp"
 	"runtime"
@@ -313,7 +314,10 @@ func searchDirs() []string {
 	return out
 }
 
-var searchDirsFn = searchDirs
+var (
+	searchDirsFn = searchDirs
+	lookPathFn   = exec.LookPath
+)
 
 func findExecutable(name string) (string, bool) {
 	name = strings.TrimSpace(name)
@@ -327,6 +331,10 @@ func findExecutable(name string) (string, bool) {
 }
 
 func findExecutableInDirs(name string, dirs []string) (string, bool) {
+	return findExecutableInDirsForOS(runtime.GOOS, name, dirs, lookPathFn)
+}
+
+func findExecutableInDirsForOS(goos, name string, dirs []string, lookPath func(string) (string, error)) (string, bool) {
 	name = strings.TrimSpace(name)
 	if name == "" {
 		return "", false
@@ -334,14 +342,26 @@ func findExecutableInDirs(name string, dirs []string) (string, bool) {
 
 	if strings.ContainsAny(name, `/\`) {
 		p := expandTilde(name)
-		if isExecutableFile(p) {
+		if isExecutableFileForOS(goos, p) {
 			return p, true
 		}
 		return "", false
 	}
 
 	for _, dir := range dirs {
-		if exe, ok := lookInDir(dir, name); ok {
+		if exe, ok := lookInDirForOS(goos, dir, name); ok {
+			return exe, true
+		}
+	}
+
+	// Keep exec.LookPath as a final fallback on Windows to preserve exact PATHEXT,
+	// drive-relative path (e.g. C:tool), and system lookup semantics without ever
+	// returning .ps1 shims.
+	if goos == "windows" && lookPath != nil {
+		if exe, err := lookPath(name); err == nil {
+			if strings.EqualFold(filepath.Ext(exe), ".ps1") {
+				return "", false
+			}
 			return exe, true
 		}
 	}
@@ -358,11 +378,15 @@ func expandTilde(p string) string {
 }
 
 func isExecutableFile(p string) bool {
+	return isExecutableFileForOS(runtime.GOOS, p)
+}
+
+func isExecutableFileForOS(goos, p string) bool {
 	st, err := os.Stat(p)
 	if err != nil || st.IsDir() {
 		return false
 	}
-	if runtime.GOOS == "windows" {
+	if goos == "windows" {
 		ext := strings.ToLower(filepath.Ext(p))
 		return ext != ".ps1"
 	}

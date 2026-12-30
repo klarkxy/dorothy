@@ -259,7 +259,11 @@ func ResolveCommand(profile HarnessProfile) (string, []string, error) {
 }
 
 func lookInDir(dir, name string) (string, bool) {
-	if runtime.GOOS == "windows" {
+	return lookInDirForOS(runtime.GOOS, dir, name)
+}
+
+func lookInDirForOS(goos, dir, name string) (string, bool) {
+	if goos == "windows" {
 		return lookInDirWindows(dir, name, os.Getenv("PATHEXT"))
 	}
 
@@ -272,16 +276,16 @@ func lookInDir(dir, name string) (string, bool) {
 
 func lookInDirWindows(dir, name, pathExt string) (string, bool) {
 	// Prefer .exe / .cmd / .bat / .com, then any custom PATHEXT extensions; never select .ps1 shims.
-	var exts []string
 	if ext := filepath.Ext(name); ext != "" {
 		if strings.EqualFold(ext, ".ps1") {
 			return "", false
 		}
-		exts = []string{""}
-	} else {
-		exts = windowsExecutableExts(pathExt)
+		p := filepath.Join(dir, name)
+		if st, err := os.Stat(p); err == nil && !st.IsDir() {
+			return p, true
+		}
 	}
-	for _, ext := range exts {
+	for _, ext := range windowsExecutableExts(pathExt) {
 		p := filepath.Join(dir, name+ext)
 		if st, err := os.Stat(p); err == nil && !st.IsDir() {
 			return p, true
