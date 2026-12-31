@@ -2479,6 +2479,13 @@ func (e *Engine) finalizeScheduledReflexRuleRun(
 	return e.finalizeReflexRuleRun(ctx, rule, run, nil, now, false)
 }
 
+func isReflexRuleNonCommitStatus(status model.ReflexRuleStatus) bool {
+	return status == model.ReflexRulePaused ||
+		status == model.ReflexRuleRevoked ||
+		status == model.ReflexRuleDraft ||
+		status == model.ReflexRuleSuperseded
+}
+
 func (e *Engine) finalizeReflexRuleRun(
 	ctx context.Context,
 	rule model.ReflexRule,
@@ -2489,7 +2496,7 @@ func (e *Engine) finalizeReflexRuleRun(
 ) (model.ReflexRuleRun, *model.ReflexEvent) {
 	// 1. Re-load latest live rule state to guard against concurrent pause/revoke/version change/max_fires.
 	latestRule, found, rErr := e.store.GetReflexRule(rule.ID)
-	if rErr != nil || !found || latestRule.Status == model.ReflexRulePaused || latestRule.Status == model.ReflexRuleRevoked || latestRule.Status == model.ReflexRuleDraft || latestRule.Status == model.ReflexRuleSuperseded {
+	if rErr != nil || !found || isReflexRuleNonCommitStatus(latestRule.Status) {
 		run.Status = model.ReflexRuleRunCancelled
 		run.Reason = "rule_paused_or_revoked"
 		if updated, uErr := e.store.UpdateReflexRuleRun(run); uErr == nil {
@@ -2502,14 +2509,19 @@ func (e *Engine) finalizeReflexRuleRun(
 		run.Reason = "max_fires_reached"
 		if updated, uErr := e.store.UpdateReflexRuleRun(run); uErr == nil {
 			run = updated
+		} else if errors.Is(uErr, storage.ErrReflexRuleRunCancelled) {
+			return updated, nil
 		}
+		shouldSave := true
 		if !schedLockHeld {
 			e.reflexRuleSchedMu.Lock()
 			if cur, ok, err := e.store.GetReflexRule(rule.ID); err == nil && ok {
 				latestRule = cur
+			} else {
+				shouldSave = false
 			}
 		}
-		if latestRule.Status != model.ReflexRuleExpired {
+		if shouldSave && !isReflexRuleNonCommitStatus(latestRule.Status) && latestRule.Status != model.ReflexRuleExpired {
 			latestRule.Status = model.ReflexRuleExpired
 			latestRule.NextFireAt = time.Time{}
 			_ = e.store.SaveReflexRule(latestRule)
@@ -2529,20 +2541,30 @@ func (e *Engine) finalizeReflexRuleRun(
 		run.NextStep = "restore or attach a valid owner grant to resume execution"
 		if updated, uErr := e.store.UpdateReflexRuleRun(run); uErr == nil {
 			run = updated
+		} else if errors.Is(uErr, storage.ErrReflexRuleRunCancelled) {
+			return updated, nil
 		}
+		shouldSave := true
 		if !schedLockHeld {
 			e.reflexRuleSchedMu.Lock()
 			if cur, ok, err := e.store.GetReflexRule(rule.ID); err == nil && ok {
 				rule = cur
+			} else {
+				shouldSave = false
 			}
 		}
-		rule.BlockedReason = authErr.Code
-		rule.BlockedNextStep = run.NextStep
-		_ = e.store.SaveReflexRule(rule)
+		saveAllowed := shouldSave && !isReflexRuleNonCommitStatus(rule.Status)
+		if saveAllowed {
+			rule.BlockedReason = authErr.Code
+			rule.BlockedNextStep = run.NextStep
+			_ = e.store.SaveReflexRule(rule)
+		}
 		if !schedLockHeld {
 			e.reflexRuleSchedMu.Unlock()
 		}
-		e.emitReflexRuleChanged(&rule, &run)
+		if saveAllowed {
+			e.emitReflexRuleChanged(&rule, &run)
+		}
 		return run, nil
 	}
 
@@ -2650,6 +2672,23 @@ func (e *Engine) finalizeReflexRuleRun(
 	}
 
 	// 4. Deterministic notification delivery (idempotent history write + EventReflexNotification, ZERO model calls).
+	// When running off the scheduler lock, avoid appending notification history if the rule
+	// was already paused/revoked or the run was cancelled during plan execution.
+	if !schedLockHeld {
+		if curRun, runFound, gErr := e.store.GetReflexRuleRun(run.ID); gErr == nil && runFound && curRun.Status == model.ReflexRuleRunCancelled {
+			return curRun, nil
+		}
+		if curRule, ok, rErr := e.store.GetReflexRule(rule.ID); rErr != nil || !ok || isReflexRuleNonCommitStatus(curRule.Status) {
+			run.Status = model.ReflexRuleRunCancelled
+			run.Reason = "rule_paused_or_revoked"
+			if updated, uErr := e.store.UpdateReflexRuleRun(run); uErr == nil {
+				run = updated
+			} else if errors.Is(uErr, storage.ErrReflexRuleRunCancelled) {
+				return updated, nil
+			}
+			return run, nil
+		}
+	}
 	var emittedFollowUp *model.ReflexEvent
 	if rule.Notification != nil {
 		if !grant.AllowNotify {
@@ -2707,14 +2746,60 @@ func (e *Engine) finalizeReflexRuleRun(
 	}
 
 	// Atomically finalize run status and update rule fire count, wait state completion,
-	// and exit conditions under reflexRuleSchedMu so FireCount never exceeds MaxFires.
+	// and exit conditions under reflexRuleSchedMu so FireCount never exceeds MaxFires
+	// and concurrent pause/revoke/status changes are never clobbered.
 	if !schedLockHeld {
 		e.reflexRuleSchedMu.Lock()
-		if cur, ok, err := e.store.GetReflexRule(rule.ID); err == nil && ok {
-			rule = cur
+		cur, ok, err := e.store.GetReflexRule(rule.ID)
+		if err != nil || !ok {
+			e.reflexRuleSchedMu.Unlock()
+			if curRun, runFound, gErr := e.store.GetReflexRuleRun(run.ID); gErr == nil && runFound && curRun.Status == model.ReflexRuleRunCancelled {
+				return curRun, nil
+			}
+			run.Status = model.ReflexRuleRunCancelled
+			run.Reason = "rule_paused_or_revoked"
+			if updated, uErr := e.store.UpdateReflexRuleRun(run); uErr == nil {
+				run = updated
+			} else if errors.Is(uErr, storage.ErrReflexRuleRunCancelled) {
+				return updated, nil
+			}
+			return run, nil
 		}
+		rule = cur
+	}
+	if isReflexRuleNonCommitStatus(rule.Status) {
+		if !schedLockHeld {
+			e.reflexRuleSchedMu.Unlock()
+		}
+		if curRun, runFound, gErr := e.store.GetReflexRuleRun(run.ID); gErr == nil && runFound && curRun.Status == model.ReflexRuleRunCancelled {
+			return curRun, nil
+		}
+		run.Status = model.ReflexRuleRunCancelled
+		run.Reason = "rule_paused_or_revoked"
+		if updated, uErr := e.store.UpdateReflexRuleRun(run); uErr == nil {
+			run = updated
+		} else if errors.Is(uErr, storage.ErrReflexRuleRunCancelled) {
+			return updated, nil
+		}
+		return run, nil
 	}
 	if rule.ExitCondition.MaxFires > 0 && rule.FireCount >= rule.ExitCondition.MaxFires {
+		if curRun, runFound, gErr := e.store.GetReflexRuleRun(run.ID); gErr == nil && runFound && curRun.Status == model.ReflexRuleRunCancelled {
+			if !schedLockHeld {
+				e.reflexRuleSchedMu.Unlock()
+			}
+			return curRun, nil
+		}
+		run.Status = model.ReflexRuleRunCancelled
+		run.Reason = "max_fires_reached"
+		if updated, uErr := e.store.UpdateReflexRuleRun(run); uErr == nil {
+			run = updated
+		} else if errors.Is(uErr, storage.ErrReflexRuleRunCancelled) {
+			if !schedLockHeld {
+				e.reflexRuleSchedMu.Unlock()
+			}
+			return updated, nil
+		}
 		if rule.Status != model.ReflexRuleExpired {
 			rule.Status = model.ReflexRuleExpired
 			rule.NextFireAt = time.Time{}
@@ -2722,11 +2807,6 @@ func (e *Engine) finalizeReflexRuleRun(
 		}
 		if !schedLockHeld {
 			e.reflexRuleSchedMu.Unlock()
-		}
-		run.Status = model.ReflexRuleRunCancelled
-		run.Reason = "max_fires_reached"
-		if updated, uErr := e.store.UpdateReflexRuleRun(run); uErr == nil {
-			run = updated
 		}
 		return run, nil
 	}
@@ -2739,7 +2819,7 @@ func (e *Engine) finalizeReflexRuleRun(
 		if !schedLockHeld {
 			e.reflexRuleSchedMu.Unlock()
 		}
-		return run, nil
+		return updated, nil
 	}
 
 	rule.FireCount++

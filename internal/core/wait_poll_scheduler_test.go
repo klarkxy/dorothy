@@ -773,3 +773,222 @@ func TestRegression_SlowScheduledReflexSingleFlightAndMaxFires(t *testing.T) {
 		t.Fatalf("expected final Status=%s, got %s", model.ReflexRuleExpired, finalRule.Status)
 	}
 }
+
+func TestRegression_ScheduledReflexPausedOrRevokedDuringExecution(t *testing.T) {
+	type scenario struct {
+		name           string
+		maxFires       int
+		midRunAction   func(t *testing.T, eng *Engine, owner model.CallerIdentity, ruleID string)
+		expectedStatus model.ReflexRuleStatus
+		expectedFires  int
+	}
+
+	scenarios := []scenario{
+		{
+			name:     "paused_during_execution",
+			maxFires: 2,
+			midRunAction: func(t *testing.T, eng *Engine, owner model.CallerIdentity, ruleID string) {
+				t.Helper()
+				if _, err := eng.PauseReflexRule(owner, ruleID, "paused_mid_run"); err != nil {
+					t.Fatalf("PauseReflexRule: %v", err)
+				}
+			},
+			expectedStatus: model.ReflexRulePaused,
+			expectedFires:  0,
+		},
+		{
+			name:     "revoked_during_execution",
+			maxFires: 2,
+			midRunAction: func(t *testing.T, eng *Engine, owner model.CallerIdentity, ruleID string) {
+				t.Helper()
+				if _, err := eng.RevokeReflexRule(owner, ruleID, "revoked_mid_run"); err != nil {
+					t.Fatalf("RevokeReflexRule: %v", err)
+				}
+			},
+			expectedStatus: model.ReflexRuleRevoked,
+			expectedFires:  0,
+		},
+		{
+			name:     "paused_then_resumed_during_execution_respects_cancelled_run",
+			maxFires: 2,
+			midRunAction: func(t *testing.T, eng *Engine, owner model.CallerIdentity, ruleID string) {
+				t.Helper()
+				paused, err := eng.PauseReflexRule(owner, ruleID, "paused_mid_run")
+				if err != nil {
+					t.Fatalf("PauseReflexRule: %v", err)
+				}
+				if _, err := eng.EnableReflexRule(owner, ruleID, model.ReflexRuleEnableRequest{GrantID: paused.GrantID}); err != nil {
+					t.Fatalf("EnableReflexRule: %v", err)
+				}
+			},
+			expectedStatus: model.ReflexRuleEnabled,
+			expectedFires:  0,
+		},
+		{
+			name:     "paused_with_max_fires_reached_never_overwritten_to_expired",
+			maxFires: 1,
+			midRunAction: func(t *testing.T, eng *Engine, _ model.CallerIdentity, ruleID string) {
+				t.Helper()
+				// Simulate a rule state transition to Paused with FireCount already at MaxFires
+				// while the in-flight run has not yet been marked cancelled in storage.
+				eng.reflexRuleSchedMu.Lock()
+				cur, ok, err := eng.store.GetReflexRule(ruleID)
+				if err != nil || !ok {
+					eng.reflexRuleSchedMu.Unlock()
+					t.Fatalf("GetReflexRule: ok=%v err=%v", ok, err)
+				}
+				cur.Status = model.ReflexRulePaused
+				cur.FireCount = 1
+				cur.NextFireAt = time.Time{}
+				if err := eng.store.SaveReflexRule(cur); err != nil {
+					eng.reflexRuleSchedMu.Unlock()
+					t.Fatalf("SaveReflexRule: %v", err)
+				}
+				eng.reflexRuleSchedMu.Unlock()
+			},
+			expectedStatus: model.ReflexRulePaused,
+			expectedFires:  1,
+		},
+	}
+
+	for _, sc := range scenarios {
+		t.Run(sc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			clk := newFakeClock(time.Date(2026, 12, 21, 12, 0, 0, 0, time.UTC))
+			acp := &p212CountingACPFactory{}
+			eng := newP212Engine(t, dir, clk, acp, true)
+			defer func() { _ = eng.Close() }()
+			owner := p212OwnerCaller()
+
+			started := make(chan struct{}, 1)
+			release := make(chan struct{})
+
+			eng.Capabilities().RegisterInMemoryTransport("reflex-control-mcp", func(ctx context.Context) (mcp.Transport, error) {
+				server := mcp.NewServer(&mcp.Implementation{Name: "reflex-control-mcp", Version: "1.0.0"}, nil)
+				server.AddTool(&mcp.Tool{
+					Name:        "check",
+					Description: "slow capability invoked by scheduled reflex rule",
+					InputSchema: map[string]any{"type": "object"},
+				}, func(ctx context.Context, _ *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+					select {
+					case started <- struct{}{}:
+					default:
+					}
+					select {
+					case <-ctx.Done():
+						return nil, ctx.Err()
+					case <-release:
+					}
+					return &mcp.CallToolResult{
+						Content: []mcp.Content{&mcp.TextContent{Text: `{"ok":true}`}},
+					}, nil
+				})
+				ct, st := mcp.NewInMemoryTransports()
+				if _, err := server.Connect(ctx, st, nil); err != nil {
+					return nil, err
+				}
+				return ct, nil
+			})
+
+			if _, regErr := eng.Capabilities().RegisterConnection(model.CapabilityConnectionConfig{
+				Name:       "reflex-control-mcp",
+				Kind:       model.CapabilityKindMCP,
+				Transport:  "in_memory",
+				Ownership:  model.OwnershipExternal,
+				Workspace:  "proj-alpha",
+				Enabled:    true,
+				Operations: []model.CapabilityOperationSpec{{Name: "check", ToolName: "check", Exposure: model.ExposureAlways}},
+			}); regErr != nil {
+				t.Fatalf("RegisterConnection: %v", regErr)
+			}
+			if _, pErr := eng.Capabilities().ProbeConnection(context.Background(), "reflex-control-mcp"); pErr != nil {
+				t.Fatalf("ProbeConnection: %v", pErr)
+			}
+
+			grant, gErr := eng.CreateReflexGrant(owner, model.ReflexGrantCreateRequest{
+				Basis:          "allow slow capability reflex",
+				Workspace:      "proj-alpha",
+				AllowedActions: []model.ActionName{model.ActionAppInvoke},
+				AllowWrite:     true,
+				AllowNotify:    true,
+			})
+			if gErr != nil {
+				t.Fatalf("CreateReflexGrant: %v", gErr)
+			}
+
+			rule, rErr := eng.CreateReflexRule(owner, model.ReflexRuleCreateRequest{
+				Name: "slow reflex mid-run control test",
+				Trigger: model.ReflexTriggerSpec{
+					Kind:     model.ReflexTriggerSchedule,
+					CronExpr: "* * * * *",
+				},
+				ExitCondition: model.ReflexExitCondition{MaxFires: sc.maxFires},
+				Scope: model.ReflexScopeSpec{
+					Workspace:      "proj-alpha",
+					Recipient:      "master",
+					AllowedActions: []model.ActionName{model.ActionAppInvoke},
+				},
+				Plan: model.TemporaryReflexRequest{
+					Steps: []model.ReflexStep{
+						{
+							ID:       "invoke-slow",
+							Action:   model.ActionAppInvoke,
+							TargetID: "reflex-control-mcp/check",
+							Params:   json.RawMessage(`{"connection":"reflex-control-mcp","operation":"check"}`),
+						},
+					},
+				},
+				Notification: &model.ReflexNotificationSpec{Recipient: "master", Title: "Slow reflex done"},
+			})
+			if rErr != nil {
+				t.Fatalf("CreateReflexRule: %v", rErr)
+			}
+			enabledRule, enErr := eng.EnableReflexRule(owner, rule.ID, model.ReflexRuleEnableRequest{GrantID: grant.ID})
+			if enErr != nil {
+				t.Fatalf("EnableReflexRule: %v", enErr)
+			}
+
+			clk.Set(enabledRule.NextFireAt.Add(time.Second))
+			eng.runSchedulerTick(context.Background())
+
+			select {
+			case <-started:
+			case <-time.After(3 * time.Second):
+				close(release)
+				t.Fatal("scheduled reflex step did not start executing")
+			}
+
+			sc.midRunAction(t, eng, owner, rule.ID)
+			close(release)
+
+			waitForCondition(t, 3*time.Second, "in-flight reflex run cleared", func() bool {
+				eng.reflexRuleSchedMu.Lock()
+				inFl := eng.isReflexRuleInFlightLocked(rule.ID)
+				eng.reflexRuleSchedMu.Unlock()
+				return !inFl
+			})
+
+			finalRule, ok, err := eng.store.GetReflexRule(rule.ID)
+			if err != nil || !ok {
+				t.Fatalf("GetReflexRule: ok=%v err=%v", ok, err)
+			}
+			if finalRule.Status != sc.expectedStatus {
+				t.Fatalf("expected final rule Status=%s, got %s", sc.expectedStatus, finalRule.Status)
+			}
+			if finalRule.FireCount != sc.expectedFires {
+				t.Fatalf("expected final rule FireCount=%d, got %d", sc.expectedFires, finalRule.FireCount)
+			}
+
+			runs, lErr := eng.ListReflexRuleRuns(owner, rule.ID)
+			if lErr != nil {
+				t.Fatalf("ListReflexRuleRuns: %v", lErr)
+			}
+			if len(runs) != 1 {
+				t.Fatalf("expected 1 run, got %d", len(runs))
+			}
+			if runs[0].Status != model.ReflexRuleRunCancelled {
+				t.Fatalf("expected run Status=%s, got %s (reason=%q)", model.ReflexRuleRunCancelled, runs[0].Status, runs[0].Reason)
+			}
+		})
+	}
+}
