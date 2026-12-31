@@ -112,6 +112,9 @@ const deepViewSideAppScriptTemplate = `(function() {
     if (!container || !snap || !snap.key) return;
     var target = findByAttr(container, "data-dv-key", snap.key);
     if (!target) return;
+    if (typeof window.__dorothySyncTablistRovingTabindex === "function") {
+      window.__dorothySyncTablistRovingTabindex(target);
+    }
     if (document.activeElement !== target && typeof target.focus === "function") {
       target.focus({ preventScroll: true });
     }

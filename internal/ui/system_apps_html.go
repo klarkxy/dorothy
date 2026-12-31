@@ -188,6 +188,9 @@ func RenderSystemAppHTML(appID string, proj SystemAppProjection, dark bool) stri
     }
     if (restored) {
       if (activeVal !== null && "value" in restored) restored.value = activeVal;
+      if (typeof window.__dorothySyncTablistRovingTabindex === "function") {
+        window.__dorothySyncTablistRovingTabindex(restored);
+      }
       if (typeof restored.focus === "function") restored.focus();
       if (selStart !== null && selEnd !== null && typeof restored.setSelectionRange === "function") {
         try { restored.setSelectionRange(selStart, selEnd); } catch (e) {}

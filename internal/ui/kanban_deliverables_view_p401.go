@@ -412,6 +412,9 @@ func RenderKanbanDeliverablesDocument(
     if (focusId) {
       var restored = document.getElementById(focusId);
       if (restored && typeof restored.focus === 'function') {
+        if (typeof window.__dorothySyncTablistRovingTabindex === 'function') {
+          window.__dorothySyncTablistRovingTabindex(restored);
+        }
         restored.focus();
         if (selStart !== null && selEnd !== null && typeof restored.setSelectionRange === 'function') {
           try { restored.setSelectionRange(selStart, selEnd); } catch (_) {}

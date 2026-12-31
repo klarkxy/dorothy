@@ -22,13 +22,25 @@ func buildWebViewFocusVisibleCSS(outlineColor string) string {
 
 // buildWebViewTablistControllerJS returns a self-contained inline JavaScript
 // helper that registers window.__dorothyBindTablistKeyboard(root, tabSelector, onActivate)
-// for WAI-ARIA tablists using manual activation: ArrowLeft, ArrowRight, Home,
-// and End move roving tabindex and focus without mutating aria-selected, while
-// Enter and Space invoke onActivate (or tab.click()) so selection state stays in
-// sync with host/local panel activation (WCAG 2.2 SC 2.1.1, Techniques G202 and G90).
+// and window.__dorothySyncTablistRovingTabindex(tab) for WAI-ARIA tablists using
+// manual activation: ArrowLeft, ArrowRight, Home, and End move roving tabindex
+// and focus without mutating aria-selected, while Enter and Space invoke
+// onActivate (or tab.click()) so selection state stays in sync with host/local
+// panel activation (WCAG 2.2 SC 2.1.1, Techniques G202 and G90).
 func buildWebViewTablistControllerJS() string {
 	return `(function() {
   if (typeof window.__dorothyBindTablistKeyboard === "function") return;
+  function syncTablistRovingTabindex(tab) {
+    if (!tab || !tab.getAttribute || tab.getAttribute("role") !== "tab") return;
+    if (tab.disabled || tab.getAttribute("aria-disabled") === "true") return;
+    var list = typeof tab.closest === "function" ? tab.closest('[role="tablist"]') : null;
+    if (!list || typeof list.querySelectorAll !== "function") return;
+    var rawTabs = list.querySelectorAll('[role="tab"]');
+    for (var i = 0; i < rawTabs.length; i++) {
+      rawTabs[i].setAttribute("tabindex", rawTabs[i] === tab ? "0" : "-1");
+    }
+  }
+  window.__dorothySyncTablistRovingTabindex = syncTablistRovingTabindex;
   window.__dorothyBindTablistKeyboard = function(root, tabSelector, onActivate) {
     var targetRoot = root || document;
     var selector = tabSelector || '[role="tab"]';
@@ -65,10 +77,8 @@ func buildWebViewTablistControllerJS() string {
       else if (ev.key === "End") nextIdx = tabs.length - 1;
       if (nextIdx < 0) return;
       ev.preventDefault();
-      for (var i = 0; i < tabs.length; i++) {
-        tabs[i].setAttribute("tabindex", i === nextIdx ? "0" : "-1");
-      }
       var nextTab = tabs[nextIdx];
+      syncTablistRovingTabindex(nextTab);
       if (typeof nextTab.focus === "function") nextTab.focus();
     });
   };

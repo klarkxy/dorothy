@@ -38,6 +38,7 @@ func TestWebViewA11y_SharedHelpers(t *testing.T) {
 	js := buildWebViewTablistControllerJS()
 	for _, want := range []string{
 		"window.__dorothyBindTablistKeyboard",
+		"window.__dorothySyncTablistRovingTabindex",
 		"ev.ctrlKey || ev.metaKey || ev.altKey",
 		`target.tagName === "INPUT" || target.tagName === "TEXTAREA"`,
 		`"Enter"`,
@@ -702,6 +703,13 @@ assert.strictEqual(pValMax.querySelector("[data-dv-progress-text]").textContent,
   getMainTabs()[1].dispatchEvent({ type: "keydown", key: "Enter", target: getMainTabs()[1], preventDefault: () => {} });
   await new Promise(r => setTimeout(r, 10));
   assertTablistInvariants(0, 1);
+
+  // Full re-render (presentation_rev bump) while focus is on unselected tab 1 must restore focus AND roving tabindex to tab 1
+  const rerenderProj = JSON.parse(JSON.stringify(window.__dorothyDeepViewState));
+  rerenderProj.presentation_rev = (rerenderProj.presentation_rev || 1) + 1;
+  window.__dorothyDeepViewApplyUpdate(rerenderProj);
+  assert.strictEqual(document.activeElement, getMainTabs()[1], "focus must stay on unselected tab 1 after full re-render");
+  assertTablistInvariants(0, 1);
 })().catch(e => { console.error(e); process.exit(1); });
 `
 
@@ -781,14 +789,23 @@ class MockNode {
 }
 
 const root = new MockNode("div", { id: "doro-app-root" });
-const tablist = new MockNode("div", { role: "tablist" });
-const tabSummary = new MockNode("button", { id: "tab-summary", role: "tab", "aria-selected": "true", tabindex: "0", "data-dlv-action": "switch_tab", "data-tab": "summary" });
-const tabDiff = new MockNode("button", { id: "tab-diff", role: "tab", "aria-selected": "false", tabindex: "-1", "data-dlv-action": "switch_tab", "data-tab": "diff" });
-const panelFiles = new MockNode("section", { id: "panel-files", role: "tabpanel", "aria-labelledby": "tab-summary" });
-tablist.appendChild(tabSummary);
-tablist.appendChild(tabDiff);
-root.appendChild(tablist);
-root.appendChild(panelFiles);
+let tablist, tabSummary, tabDiff, panelFiles;
+function mountDeliverablesBody() {
+  root.children = [];
+  tablist = new MockNode("div", { role: "tablist" });
+  tabSummary = new MockNode("button", { id: "tab-summary", role: "tab", "aria-selected": "true", tabindex: "0", "data-dlv-action": "switch_tab", "data-tab": "summary" });
+  tabDiff = new MockNode("button", { id: "tab-diff", role: "tab", "aria-selected": "false", tabindex: "-1", "data-dlv-action": "switch_tab", "data-tab": "diff" });
+  panelFiles = new MockNode("section", { id: "panel-files", role: "tabpanel", "aria-labelledby": "tab-summary" });
+  tablist.appendChild(tabSummary);
+  tablist.appendChild(tabDiff);
+  root.appendChild(tablist);
+  root.appendChild(panelFiles);
+}
+mountDeliverablesBody();
+Object.defineProperty(root, "innerHTML", {
+  set() { mountDeliverablesBody(); },
+  get() { return ""; }
+});
 
 const listeners = Object.create(null);
 global.document = {
@@ -836,6 +853,16 @@ assert.strictEqual(dispatched[0].tab, "diff");
 assert.strictEqual(tabSummary.getAttribute("aria-selected"), "true");
 assert.strictEqual(tabDiff.getAttribute("aria-selected"), "false");
 assert.strictEqual(panelFiles.getAttribute("aria-labelledby"), "tab-summary");
+
+// In-place refresh with stale server ActiveTab ("summary") while focus is on unselected tab-diff must restore focus AND roving tabindex
+const prevTabDiff = tabDiff;
+assert.strictEqual(window.__dorothySystemApplyUpdate("<div>refreshed</div>", { view_id: "v1", nav_epoch: 1, origin: "local" }), true);
+assert.notStrictEqual(tabDiff, prevTabDiff, "expected fresh DOM nodes after __dorothySystemApplyUpdate");
+assert.strictEqual(document.activeElement, tabDiff, "focus must restore to tab-diff after refresh");
+assert.strictEqual(tabDiff.getAttribute("tabindex"), "0", "restored focused tab must have tabindex=0");
+assert.strictEqual(tabSummary.getAttribute("tabindex"), "-1", "sibling tab must have tabindex=-1");
+assert.strictEqual(tabSummary.getAttribute("aria-selected"), "true", "selected tab aria-selected must remain unchanged");
+assert.strictEqual(tabDiff.getAttribute("aria-selected"), "false", "unselected focused tab aria-selected must remain false");
 `
 
 	scriptPath := filepath.Join(t.TempDir(), "deliverables_a11y_runtime.js")
@@ -845,5 +872,181 @@ assert.strictEqual(panelFiles.getAttribute("aria-labelledby"), "tab-summary");
 	cmd := exec.Command(nodePath, scriptPath)
 	if out, err := cmd.CombinedOutput(); err != nil {
 		t.Fatalf("node Deliverables a11y runtime verification failed: %v\noutput:\n%s", err, string(out))
+	}
+}
+
+func TestWebViewA11y_SystemAppRuntimeTablistFocusRestore(t *testing.T) {
+	nodePath, err := exec.LookPath("node")
+	if err != nil || nodePath == "" {
+		t.Skip("node not available in PATH; skipping JS runtime DOM verification")
+	}
+
+	proj := SystemAppProjection{
+		Base: ViewSnapshotProjection{Theme: "light"},
+		ConfigView: &model.ConfigView{
+			Version: 1,
+			Theme:   "light",
+		},
+	}
+	htmlDoc := RenderSystemAppHTML(SystemAppSettingsID, proj, false)
+	inlineJS := extractInlineScriptFromHTML(t, htmlDoc)
+
+	harness := `
+const assert = require("assert");
+
+function matchesSimpleSelector(node, sel) {
+  if (!node || !sel) return false;
+  sel = sel.trim();
+  if (sel === '[role="tablist"]') return node.getAttribute("role") === "tablist";
+  if (sel === '[role="tab"]') return node.getAttribute("role") === "tab";
+  if (sel === '[role="tab"][aria-selected="true"]') {
+    return node.getAttribute("role") === "tab" && node.getAttribute("aria-selected") === "true";
+  }
+  if (sel === '[role="tab"][data-doro-tab-target]') {
+    return node.getAttribute("role") === "tab" && node.getAttribute("data-doro-tab-target") !== null;
+  }
+  if (sel === '[data-doro-draft]') return node.getAttribute("data-doro-draft") !== null;
+  if (sel === '#doro-theme-sync') return node.id === "doro-theme-sync";
+  return false;
+}
+
+class MockNode {
+  constructor(tag, attrs) {
+    this.tagName = String(tag || "DIV").toUpperCase();
+    this.attrs = Object.assign(Object.create(null), attrs || {});
+    this.children = [];
+    this.parentElement = null;
+    this.disabled = false;
+    this.isContentEditable = false;
+    this.textContent = "";
+    this.className = "";
+  }
+  get id() { return this.getAttribute("id") || ""; }
+  setAttribute(k, v) { this.attrs[k] = String(v); }
+  getAttribute(k) { return Object.prototype.hasOwnProperty.call(this.attrs, k) ? this.attrs[k] : null; }
+  hasAttribute(k) { return Object.prototype.hasOwnProperty.call(this.attrs, k); }
+  appendChild(ch) { ch.parentElement = this; this.children.push(ch); return ch; }
+  contains(node) {
+    let cur = node;
+    while (cur) {
+      if (cur === this) return true;
+      cur = cur.parentElement;
+    }
+    return false;
+  }
+  focus() { document.activeElement = this; }
+  scrollIntoView() {}
+  closest(sel) {
+    let cur = this;
+    while (cur) {
+      if (matchesSimpleSelector(cur, sel)) return cur;
+      cur = cur.parentElement;
+    }
+    return null;
+  }
+  querySelectorAll(sel) {
+    const out = [];
+    const walk = (n) => {
+      for (const c of n.children) {
+        if (matchesSimpleSelector(c, sel)) out.push(c);
+        walk(c);
+      }
+    };
+    walk(this);
+    return out;
+  }
+  querySelector(sel) {
+    const all = this.querySelectorAll(sel);
+    return all.length > 0 ? all[0] : null;
+  }
+}
+
+const root = new MockNode("div", { id: "doro-app-root" });
+const feedback = new MockNode("div", { id: "doro-feedback" });
+let tablist, tabGen, tabModel, secGen, secModel;
+function mountSettingsBody() {
+  root.children = [];
+  tablist = new MockNode("div", { role: "tablist" });
+  tabGen = new MockNode("button", { id: "tab-settings-general", role: "tab", "aria-selected": "true", tabindex: "0", "aria-controls": "sec-general", "data-doro-tab-target": "general" });
+  tabModel = new MockNode("button", { id: "tab-settings-models", role: "tab", "aria-selected": "false", tabindex: "-1", "aria-controls": "sec-models", "data-doro-tab-target": "models" });
+  secGen = new MockNode("section", { id: "sec-general", "data-section": "general" });
+  secModel = new MockNode("section", { id: "sec-models", "data-section": "models" });
+  tablist.appendChild(tabGen);
+  tablist.appendChild(tabModel);
+  root.appendChild(tablist);
+  root.appendChild(secGen);
+  root.appendChild(secModel);
+}
+mountSettingsBody();
+Object.defineProperty(root, "innerHTML", {
+  set() { mountSettingsBody(); },
+  get() { return ""; }
+});
+
+const listeners = Object.create(null);
+global.document = {
+  body: new MockNode("body", { "data-theme": "light" }),
+  activeElement: null,
+  addEventListener(ev, fn) { (listeners[ev] = listeners[ev] || []).push(fn); },
+  getElementById(id) {
+    const map = {
+      "doro-app-root": root,
+      "doro-feedback": feedback,
+      "tab-settings-general": tabGen,
+      "tab-settings-models": tabModel,
+      "sec-general": secGen,
+      "sec-models": secModel
+    };
+    return map[id] || null;
+  },
+  querySelector(sel) { return root.querySelector(sel); },
+  querySelectorAll(sel) { return root.querySelectorAll(sel); },
+};
+global.window = {
+  scrollY: 0,
+  scrollTo: () => {},
+};
+` + inlineJS + `
+function fireKey(target, key) {
+  let prevented = false;
+  for (const fn of (listeners.keydown || [])) {
+    fn({ key, target, preventDefault: () => { prevented = true; } });
+  }
+  return prevented;
+}
+
+tabGen.focus();
+assert.strictEqual(fireKey(tabGen, "ArrowRight"), true);
+assert.strictEqual(document.activeElement, tabModel);
+assert.strictEqual(tabModel.getAttribute("tabindex"), "0");
+assert.strictEqual(tabGen.getAttribute("tabindex"), "-1");
+assert.strictEqual(tabGen.getAttribute("aria-selected"), "true");
+assert.strictEqual(tabModel.getAttribute("aria-selected"), "false");
+
+// In-place refresh while focus is on unselected tabModel must preserve focus AND roving tabindex
+const prevTabModel = tabModel;
+assert.strictEqual(window.__dorothySystemApplyUpdate("<div>refreshed</div>", null), true);
+assert.notStrictEqual(tabModel, prevTabModel);
+assert.strictEqual(document.activeElement, tabModel);
+assert.strictEqual(tabModel.getAttribute("tabindex"), "0");
+assert.strictEqual(tabGen.getAttribute("tabindex"), "-1");
+assert.strictEqual(tabGen.getAttribute("aria-selected"), "true");
+assert.strictEqual(tabModel.getAttribute("aria-selected"), "false");
+
+// Enter activates the focused tabModel
+assert.strictEqual(fireKey(tabModel, "Enter"), true);
+assert.strictEqual(tabModel.getAttribute("aria-selected"), "true");
+assert.strictEqual(tabModel.getAttribute("tabindex"), "0");
+assert.strictEqual(tabGen.getAttribute("aria-selected"), "false");
+assert.strictEqual(tabGen.getAttribute("tabindex"), "-1");
+`
+
+	scriptPath := filepath.Join(t.TempDir(), "system_app_a11y_runtime.js")
+	if err := os.WriteFile(scriptPath, []byte(harness), 0o600); err != nil {
+		t.Fatalf("write system app JS harness: %v", err)
+	}
+	cmd := exec.Command(nodePath, scriptPath)
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("node System App a11y runtime verification failed: %v\noutput:\n%s", err, string(out))
 	}
 }
