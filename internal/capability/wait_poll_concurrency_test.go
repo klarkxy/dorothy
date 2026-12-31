@@ -239,4 +239,141 @@ func TestProcessDueWaitPollsContextCancellation(t *testing.T) {
 	case <-time.After(2 * time.Second):
 		t.Fatal("ProcessDueWaitPolls did not exit promptly after context cancellation")
 	}
+
+	for i := range 6 {
+		id := fmt.Sprintf("w-cancel-%02d", i)
+		w, ok := mgr.GetWait(id)
+		if !ok {
+			t.Fatalf("wait %s not found", id)
+		}
+		if w.Status != "watching" || w.PollAttempts != 0 {
+			t.Fatalf("wait %s mutated on ctx cancellation: status=%q attempts=%d", id, w.Status, w.PollAttempts)
+		}
+	}
+}
+
+func TestProcessDueWaitPollsInFlightCancellationPreservesPollBudget(t *testing.T) {
+	var nowMu sync.Mutex
+	curNow := time.Date(2026, 12, 21, 12, 0, 0, 0, time.UTC)
+	nowFn := func() time.Time {
+		nowMu.Lock()
+		defer nowMu.Unlock()
+		return curNow
+	}
+
+	mgr := NewManager(ManagerOptions{Now: nowFn})
+	defer func() { _ = mgr.Close() }()
+
+	started := make(chan string, 8)
+	for i := range 6 {
+		waitID := fmt.Sprintf("w-budget-%02d", i)
+		connName := "cancel-budget-mcp-" + waitID
+		mgr.RegisterInMemoryTransport(connName, func(ctx context.Context) (mcp.Transport, error) {
+			server := mcp.NewServer(&mcp.Implementation{Name: connName, Version: "1.0.0"}, nil)
+			server.AddTool(&mcp.Tool{
+				Name:        "status",
+				Description: "blocks until ctx cancelled",
+				InputSchema: map[string]any{"type": "object"},
+			}, func(ctx context.Context, _ *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+				started <- waitID
+				<-ctx.Done()
+				return nil, ctx.Err()
+			})
+			ct, st := mcp.NewInMemoryTransports()
+			if _, err := server.Connect(ctx, st, nil); err != nil {
+				return nil, err
+			}
+			return ct, nil
+		})
+
+		if _, err := mgr.RegisterConnection(model.CapabilityConnectionConfig{
+			Name:            connName,
+			Kind:            model.CapabilityKindMCP,
+			Transport:       "in_memory",
+			Ownership:       model.OwnershipExternal,
+			Readback:        model.ReadbackBoundedPoll,
+			PollIntervalMS:  1000,
+			PollMaxAttempts: 1,
+			Enabled:         true,
+			Operations:      []model.CapabilityOperationSpec{{Name: "status", ToolName: "status", Exposure: model.ExposureAlways}},
+		}); err != nil {
+			t.Fatalf("RegisterConnection %s: %v", connName, err)
+		}
+		if _, err := mgr.ProbeConnection(context.Background(), connName); err != nil {
+			t.Fatalf("ProbeConnection %s: %v", connName, err)
+		}
+		if _, err := mgr.RegisterWait(model.CapabilityWaitSpec{
+			ID:              waitID,
+			Connection:      connName,
+			Operation:       "status",
+			ObjectRef:       "repo/budget#" + waitID,
+			PollIntervalMS:  1000,
+			PollMaxAttempts: 1,
+		}); err != nil {
+			t.Fatalf("RegisterWait %s: %v", waitID, err)
+		}
+	}
+
+	nowMu.Lock()
+	curNow = curNow.Add(2 * time.Second)
+	nowMu.Unlock()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	var outcomes []model.CapabilityEventOutcome
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		outcomes = mgr.ProcessDueWaitPolls(ctx, nowFn())
+	}()
+
+	// Wait until all defaultWaitPollConcurrency workers are actively in-flight.
+	for range defaultWaitPollConcurrency {
+		select {
+		case <-started:
+		case <-time.After(3 * time.Second):
+			cancel()
+			t.Fatalf("timed out waiting for %d concurrent workers to start", defaultWaitPollConcurrency)
+		}
+	}
+
+	// Cancel context while all 4 workers are mid-poll.
+	cancel()
+
+	select {
+	case <-done:
+	case <-time.After(3 * time.Second):
+		t.Fatal("ProcessDueWaitPolls did not exit promptly after context cancellation")
+	}
+
+	if len(outcomes) != 0 {
+		t.Fatalf("expected 0 outcomes when all in-flight polls were cancelled, got %+v", outcomes)
+	}
+
+	for i := range 6 {
+		waitID := fmt.Sprintf("w-budget-%02d", i)
+		w, ok := mgr.GetWait(waitID)
+		if !ok {
+			t.Fatalf("wait %s not found", waitID)
+		}
+		if w.Status != "watching" {
+			t.Fatalf("wait %s: expected status=watching after cancellation, got %q (blocked=%q)", waitID, w.Status, w.BlockedReason)
+		}
+		if w.PollAttempts != 0 {
+			t.Fatalf("wait %s: expected PollAttempts=0 after cancellation, got %d", waitID, w.PollAttempts)
+		}
+		if w.CurrentIntervalMS != 1000 {
+			t.Fatalf("wait %s: expected CurrentIntervalMS=1000 (no backoff), got %d", waitID, w.CurrentIntervalMS)
+		}
+		if w.NextCheckAt == nil {
+			t.Fatalf("wait %s: expected NextCheckAt to remain scheduled after cancellation", waitID)
+		}
+	}
+
+	// Direct EvaluateWaitPoll with an already-cancelled context must also preserve poll budget.
+	if _, err := mgr.EvaluateWaitPoll(ctx, "w-budget-00"); err == nil || err.Code != "poll_cancelled" {
+		t.Fatalf("expected poll_cancelled error for pre-cancelled ctx, got %v", err)
+	}
+	if w, ok := mgr.GetWait("w-budget-00"); !ok || w.Status != "watching" || w.PollAttempts != 0 {
+		t.Fatalf("expected wait w-budget-00 unchanged after pre-cancelled EvaluateWaitPoll, got %+v ok=%v", w, ok)
+	}
 }

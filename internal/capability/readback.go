@@ -751,6 +751,13 @@ func (m *Manager) EvaluateWaitPoll(ctx context.Context, waitID string) (model.Ca
 	if ctx == nil {
 		ctx = context.Background()
 	}
+	if ctx.Err() != nil {
+		return model.CapabilityEventOutcome{}, &Error{
+			Status:  http.StatusServiceUnavailable,
+			Code:    "poll_cancelled",
+			Message: fmt.Sprintf("wait poll %q cancelled: %v", waitID, ctx.Err()),
+		}
+	}
 	snap, ok := m.GetWait(waitID)
 	if !ok {
 		return model.CapabilityEventOutcome{}, &Error{
@@ -826,6 +833,13 @@ func (m *Manager) EvaluateWaitPoll(ctx context.Context, waitID string) (model.Ca
 		Input:      snap.Input,
 		ObjectRef:  snap.ObjectRef,
 	}, true)
+	if ctx.Err() != nil && (execErr != nil || res.State != model.CapabilityStateOK) {
+		return model.CapabilityEventOutcome{}, &Error{
+			Status:  http.StatusServiceUnavailable,
+			Code:    "poll_cancelled",
+			Message: fmt.Sprintf("wait poll %q cancelled: %v", snap.ID, ctx.Err()),
+		}
+	}
 	if execErr != nil {
 		now := m.nowFn().UTC()
 		m.mu.Lock()
