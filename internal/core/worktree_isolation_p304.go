@@ -1258,15 +1258,15 @@ func (e *Engine) CleanupOwnedWorkCopy(
 		// Fail closed on untracked/orphan worktree paths with no verified lease record.
 		target := strings.TrimSpace(req.TargetPath)
 		return model.WorkCopyCleanupResult{
-				WorkCopyPath: target,
-				Cleaned:      false,
-				RefusedCode:  "orphan_unverified_worktree",
-				Reason:       "refusing automatic cleanup of orphan/untracked directory without a verified Dorothy-owned lease record",
-			}, &ActionExecError{
-				Status:  http.StatusConflict,
-				Code:    "orphan_unverified_worktree",
-				Message: fmt.Sprintf("refusing cleanup of orphan/unverified path %q", target),
-			}
+			WorkCopyPath: target,
+			Cleaned:      false,
+			RefusedCode:  "orphan_unverified_worktree",
+			Reason:       "refusing automatic cleanup of orphan/untracked directory without a verified Dorothy-owned lease record",
+		}, &ActionExecError{
+			Status:  http.StatusConflict,
+			Code:    "orphan_unverified_worktree",
+			Message: fmt.Sprintf("refusing cleanup of orphan/unverified path %q", target),
+		}
 	}
 
 	lease, found, err := e.store.GetWorkCopyLease(leaseID)
