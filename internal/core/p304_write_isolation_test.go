@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -1252,5 +1253,265 @@ func TestP304_DelegateWithWorkCopy_NonWaitableLaunchErrorPropagatesAndRollsBack(
 				t.Fatalf("expected provisional isolated worktree %q to be cleaned up, statErr=%v", lease.WorkCopyPath, statErr)
 			}
 		}
+	}
+}
+
+func TestP304_DelegateWithWorkCopy_PersistsForkMethodAndSealsSupersededAttempt(t *testing.T) {
+	ctx := context.Background()
+	repoDir, _ := initP304TempGitRepo(t, map[string]string{
+		"main.go": "package main\n",
+	})
+	spec := &p301MockDriverSpec{
+		canFork:          true,
+		loginFingerprint: "fp-p304-shared-pipeline",
+	}
+	eng := startP304TestEngine(t, "", spec)
+	masterCaller := model.CallerIdentity{Kind: model.CallerOwnerClient, ID: "cli-master"}
+
+	first, err1 := eng.DelegateTaskWithIsolatedWorkCopy(ctx, masterCaller, DelegateWithWorkCopyRequest{
+		Delegation: TaskDelegationRequest{
+			Title:        "Isolated delegation parity check",
+			WorkspaceDir: repoDir,
+			Harness:      model.HarnessClaude,
+			Model:        "claude-sonnet-4",
+			Effort:       "high",
+		},
+	})
+	if err1 != nil || !first.Delegation.Delegated || first.Delegation.Segment == nil {
+		t.Fatalf("first isolated delegation failed: res=%+v err=%+v", first, err1)
+	}
+	firstSegID := first.Delegation.Segment.SegmentID
+	var savedMethod1 string
+	found1, mErr1 := eng.store.GetMetaJSON("p301:fork_method:"+firstSegID, &savedMethod1)
+	if mErr1 != nil || !found1 || savedMethod1 == "" {
+		t.Fatalf("expected persisted p301:fork_method for first isolated segment %q, got found=%v method=%q err=%v", firstSegID, found1, savedMethod1, mErr1)
+	}
+
+	second, err2 := eng.DelegateTaskWithIsolatedWorkCopy(ctx, masterCaller, DelegateWithWorkCopyRequest{
+		Delegation: TaskDelegationRequest{
+			TaskID:       first.Delegation.Task.ID,
+			Title:        "Isolated delegation parity check retry",
+			WorkspaceDir: repoDir,
+			Harness:      model.HarnessClaude,
+			Model:        "claude-sonnet-4",
+			Effort:       "high",
+		},
+	})
+	if err2 != nil || !second.Delegation.Delegated || second.Delegation.Segment == nil {
+		t.Fatalf("second isolated delegation failed: res=%+v err=%+v", second, err2)
+	}
+	secondSegID := second.Delegation.Segment.SegmentID
+	if secondSegID == firstSegID {
+		t.Fatalf("expected distinct segment ID for retry attempt, both were %q", firstSegID)
+	}
+	var savedMethod2 string
+	found2, mErr2 := eng.store.GetMetaJSON("p301:fork_method:"+secondSegID, &savedMethod2)
+	if mErr2 != nil || !found2 || savedMethod2 == "" {
+		t.Fatalf("expected persisted p301:fork_method for second isolated segment %q, got found=%v method=%q err=%v", secondSegID, found2, savedMethod2, mErr2)
+	}
+
+	firstSegNode, okSeg, segErr := eng.store.GetSegmentNode(firstSegID)
+	if segErr != nil || !okSeg {
+		t.Fatalf("GetSegmentNode(%q): ok=%v err=%v", firstSegID, okSeg, segErr)
+	}
+	if firstSegNode.Status != model.SegmentStatusSealed {
+		t.Fatalf("expected superseded isolated attempt segment %q to be sealed, got status=%q", firstSegID, firstSegNode.Status)
+	}
+}
+
+func TestP304_ExecuteDelegationPipeline_AfterAttemptCreatedFailureRollsBack(t *testing.T) {
+	ctx := context.Background()
+	repoDir, _ := initP304TempGitRepo(t, map[string]string{
+		"main.go": "package main\n",
+	})
+	spec := &p301MockDriverSpec{
+		canFork:          true,
+		loginFingerprint: "fp-p304-rebind-fail",
+	}
+	eng := startP304TestEngine(t, "", spec)
+	masterCaller := model.CallerIdentity{Kind: model.CallerOwnerClient, ID: "cli-master"}
+
+	parentNode, _, err := eng.store.ResolveSegmentOrRef("main")
+	if err != nil {
+		t.Fatalf("ResolveSegmentOrRef(main): %v", err)
+	}
+	prep, pErr := eng.PrepareWorkCopy(ctx, PrepareWorkCopyRequest{
+		SegmentID: "pending-delegate-rebind-test",
+		SourceDir: repoDir,
+		Reason:    "test_rebind_failure",
+	})
+	if pErr != nil {
+		t.Fatalf("PrepareWorkCopy: %+v", pErr)
+	}
+	delReq := TaskDelegationRequest{
+		Title:        "Fail closed on lease rebind",
+		WorkspaceDir: prep.Lease.WorkCopyPath,
+		Harness:      model.HarnessClaude,
+		Model:        "claude-sonnet-4",
+	}
+	task, tErr := eng.ensureDelegationTask(masterCaller, delReq, parentNode, prep.WorkspaceID, prep.Lease.WorkCopyPath, "", model.HarnessClaude, "claude-sonnet-4")
+	if tErr != nil {
+		t.Fatalf("ensureDelegationTask: %+v", tErr)
+	}
+
+	var rollbackOrder []string
+	var createdSegID string
+	_, delErr := eng.executeDelegationPipeline(ctx, masterCaller, delegationPipelineParams{
+		req:             delReq,
+		parentNode:      parentNode,
+		task:            task,
+		workspaceID:     prep.WorkspaceID,
+		workspaceDir:    prep.Lease.WorkCopyPath,
+		worktreeLeaseID: prep.Lease.LeaseID,
+		forkBrief:       "rebind failure test",
+		targetHarness:   model.HarnessClaude,
+		targetModel:     "claude-sonnet-4",
+		boundary:        eng.BuildVerificationBoundaryNote(),
+		onRollback: func() {
+			rollbackOrder = append(rollbackOrder, "onRollback")
+			_, _ = eng.ReleaseWorkCopyLease(prep.Lease.LeaseID, "pending-delegate-rebind-test", "test_rollback")
+			if prep.CreatedIsolatedCopy {
+				_, _ = eng.CleanupOwnedWorkCopy(ctx, CleanupWorkCopyRequest{
+					LeaseID:                prep.Lease.LeaseID,
+					AllowDiscardUnarchived: true,
+					ConfirmReason:          "test_rollback",
+				})
+			}
+		},
+		afterAttemptCreated: func(updatedTask model.ManagedTask, att model.TaskAttempt, childNode model.SegmentNode) (string, *ActionExecError) {
+			createdSegID = childNode.SegmentID
+			// Pass a mismatched expectedSegmentID so RebindWorkCopyLeaseIdentityAtomic fails.
+			_, uErr := eng.store.RebindWorkCopyLeaseIdentityAtomic(
+				prep.Lease.LeaseID,
+				"wrong-provisional-holder",
+				updatedTask.ID,
+				att.ID,
+				childNode.SegmentID,
+			)
+			if uErr != nil {
+				return "workcopy_lease_rebind_failed", translateWorkCopyError(uErr)
+			}
+			return "", nil
+		},
+	})
+	if delErr == nil || delErr.Status != http.StatusConflict {
+		t.Fatalf("expected 409 translated work copy error on rebind failure, got %+v", delErr)
+	}
+	if len(rollbackOrder) != 1 || rollbackOrder[0] != "onRollback" {
+		t.Fatalf("expected onRollback to be called once, got %v", rollbackOrder)
+	}
+	if createdSegID == "" {
+		t.Fatalf("expected afterAttemptCreated to receive created child segment ID")
+	}
+	var savedMethod string
+	if found, _ := eng.store.GetMetaJSON("p301:fork_method:"+createdSegID, &savedMethod); found {
+		t.Fatalf("did not expect p301:fork_method metadata to be persisted after rebind failure")
+	}
+	if slot, _ := eng.InspectDriverSlot(createdSegID); slot.Alive {
+		t.Fatalf("expected rolled-back child slot %q to be closed, got %+v", createdSegID, slot)
+	}
+}
+
+func TestP304_DelegateWithWorkCopy_ConcurrentSameTaskIDSerializes(t *testing.T) {
+	ctx := context.Background()
+	repoDir, _ := initP304TempGitRepo(t, map[string]string{
+		"main.go": "package main\n",
+	})
+	spec := &p301MockDriverSpec{
+		canFork:          true,
+		loginFingerprint: "fp-p304-concurrent-same-task",
+	}
+	eng := startP304TestEngine(t, "", spec)
+	masterCaller := model.CallerIdentity{Kind: model.CallerOwnerClient, ID: "cli-master"}
+
+	const sharedTaskID = "task-p304-concurrent-same-id"
+	const workers = 2
+
+	start := make(chan struct{})
+	var wg sync.WaitGroup
+	results := make([]DelegateWithWorkCopyResult, workers)
+	errs := make([]*ActionExecError, workers)
+	for i := 0; i < workers; i++ {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			<-start
+			results[idx], errs[idx] = eng.DelegateTaskWithIsolatedWorkCopy(ctx, masterCaller, DelegateWithWorkCopyRequest{
+				Delegation: TaskDelegationRequest{
+					TaskID:       sharedTaskID,
+					Title:        "Concurrent isolated delegation serialization test",
+					WorkspaceDir: repoDir,
+					Harness:      model.HarnessClaude,
+					Model:        "claude-sonnet-4",
+					Effort:       "high",
+				},
+			})
+		}(i)
+	}
+	close(start)
+	wg.Wait()
+
+	for i := 0; i < workers; i++ {
+		if errs[i] != nil || !results[i].Delegation.Delegated || results[i].Delegation.Segment == nil || results[i].Delegation.Grant == nil {
+			t.Fatalf("worker %d failed: err=%+v res=%+v", i, errs[i], results[i])
+		}
+	}
+
+	first, second := results[0], results[1]
+	if first.Delegation.Registration.AttemptEpoch == second.Delegation.Registration.AttemptEpoch {
+		t.Fatalf("expected distinct attempt epochs, both were %d", first.Delegation.Registration.AttemptEpoch)
+	}
+	if first.Delegation.Registration.AttemptEpoch > second.Delegation.Registration.AttemptEpoch {
+		first, second = second, first
+	}
+
+	if first.Delegation.Registration.BranchRef == second.Delegation.Registration.BranchRef ||
+		first.Delegation.Registration.SegmentID == second.Delegation.Registration.SegmentID ||
+		first.Delegation.Registration.AttemptID == second.Delegation.Registration.AttemptID ||
+		first.WorkCopy.Lease.LeaseID == second.WorkCopy.Lease.LeaseID {
+		t.Fatalf("concurrent isolated delegations collided: first=%+v second=%+v", first.Delegation.Registration, second.Delegation.Registration)
+	}
+
+	// Earlier attempt must be superseded: segment sealed and bearer token revoked.
+	firstSegNode, okFirst, segErr1 := eng.store.GetSegmentNode(first.Delegation.Registration.SegmentID)
+	if segErr1 != nil || !okFirst {
+		t.Fatalf("GetSegmentNode(first): ok=%v err=%v", okFirst, segErr1)
+	}
+	if firstSegNode.Status != model.SegmentStatusSealed {
+		t.Fatalf("expected superseded attempt segment %q to be sealed, got status=%q", firstSegNode.SegmentID, firstSegNode.Status)
+	}
+	if _, authErr := eng.auth.AuthenticateBearer("Bearer " + first.Delegation.Grant.Token); authErr == nil {
+		t.Fatalf("expected superseded attempt token to be revoked")
+	}
+
+	// Winning (latest epoch) attempt must remain active, with a valid token and bound work-copy lease.
+	secondSegNode, okSecond, segErr2 := eng.store.GetSegmentNode(second.Delegation.Registration.SegmentID)
+	if segErr2 != nil || !okSecond {
+		t.Fatalf("GetSegmentNode(second): ok=%v err=%v", okSecond, segErr2)
+	}
+	if secondSegNode.Status != model.SegmentStatusActive {
+		t.Fatalf("expected winning attempt segment %q to remain active, got status=%q", secondSegNode.SegmentID, secondSegNode.Status)
+	}
+	if _, authErr := eng.auth.AuthenticateBearer("Bearer " + second.Delegation.Grant.Token); authErr != nil {
+		t.Fatalf("expected winning attempt token to remain valid, got err=%v", authErr)
+	}
+
+	taskRec, okTask, taskErr := eng.store.GetTask(sharedTaskID)
+	if taskErr != nil || !okTask {
+		t.Fatalf("GetTask(%q): ok=%v err=%v", sharedTaskID, okTask, taskErr)
+	}
+	if taskRec.ActiveAttemptID != second.Delegation.Registration.AttemptID {
+		t.Fatalf("expected task ActiveAttemptID=%q, got %q", second.Delegation.Registration.AttemptID, taskRec.ActiveAttemptID)
+	}
+
+	winLease, okLease, leaseErr := eng.GetWorkCopyLease(second.WorkCopy.Lease.LeaseID)
+	if leaseErr != nil || !okLease {
+		t.Fatalf("GetWorkCopyLease(winning): ok=%v err=%v", okLease, leaseErr)
+	}
+	if winLease.Status != model.WorktreeLeaseActive ||
+		winLease.TaskID != sharedTaskID ||
+		winLease.AttemptID != second.Delegation.Registration.AttemptID ||
+		winLease.SegmentID != second.Delegation.Registration.SegmentID {
+		t.Fatalf("expected winning work-copy lease bound to active attempt, got %+v", winLease)
 	}
 }
