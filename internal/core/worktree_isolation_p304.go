@@ -956,7 +956,7 @@ func (e *Engine) DetectWorkCopyConflicts(
 	if err != nil {
 		return model.WorkCopyConflictReport{}, &ActionExecError{Status: http.StatusInternalServerError, Code: "conflict_check_failed", Message: err.Error()}
 	}
-	defer os.RemoveAll(tmpDir)
+	defer func() { _ = os.RemoveAll(tmpDir) }()
 
 	var conflicts []model.WorkCopyConflictEntry
 	var cleanAuto []string
@@ -2398,7 +2398,7 @@ func hashFile(path string) (int64, string, bool, error) {
 		}
 		return 0, "", false, err
 	}
-	defer f.Close()
+	defer func() { _ = f.Close() }()
 	info, err := f.Stat()
 	if err != nil {
 		return 0, "", false, err
@@ -2458,7 +2458,7 @@ func hashDirectoryTargets(rootDir string, targets []string) (map[string]string, 
 	slices.Sort(keys)
 	fpHash := sha256.New()
 	for _, k := range keys {
-		fmt.Fprintf(fpHash, "%s=%s\n", k, hashes[k])
+		_, _ = fmt.Fprintf(fpHash, "%s=%s\n", k, hashes[k])
 	}
 	return hashes, hex.EncodeToString(fpHash.Sum(nil)), nil
 }
@@ -2530,7 +2530,7 @@ func copyNonGitDirectorySafe(srcRoot, dstRoot string) error {
 			if oErr != nil {
 				return oErr
 			}
-			defer in.Close()
+			defer func() { _ = in.Close() }()
 			out, cErr := os.Create(target)
 			if cErr != nil {
 				return cErr
@@ -2555,7 +2555,7 @@ func copyNonGitDirectorySafe(srcRoot, dstRoot string) error {
 		if err != nil {
 			return err
 		}
-		defer in.Close()
+		defer func() { _ = in.Close() }()
 		out, err := os.Create(target)
 		if err != nil {
 			return err
@@ -2694,8 +2694,10 @@ func translateWorkCopyError(err error) *ActionExecError {
 	}
 	var wcErr *storage.WorkCopyConflictError
 	if errors.As(err, &wcErr) {
-		var details any = wcErr.BlockingLease
-		if details == nil {
+		var details any
+		if wcErr.BlockingLease != nil {
+			details = wcErr.BlockingLease
+		} else if wcErr.BlockingWorkspaceLease != nil {
 			details = wcErr.BlockingWorkspaceLease
 		}
 		return &ActionExecError{

@@ -433,7 +433,7 @@ func (e *Engine) registerClientAndSyncRoutes(mux *http.ServeMux) {
 			return true
 		}
 
-		var sentSeq uint64 = afterSeq
+		sentSeq := afterSeq
 		if snapshotRequired {
 			snap := e.Snapshot()
 			snapEv := model.Event{

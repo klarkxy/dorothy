@@ -147,7 +147,7 @@ func computeDeepTableView(st *deepViewCardState, node *deepui.Node, env deepui.E
 				s := strings.TrimSpace(v.Str)
 				if s != "" {
 					res.colHasVal[ci] = true
-					if !(strings.HasPrefix(s, "¥") || strings.HasPrefix(s, "$") || strings.HasPrefix(s, "€") || strings.HasPrefix(s, "£")) {
+					if !strings.HasPrefix(s, "¥") && !strings.HasPrefix(s, "$") && !strings.HasPrefix(s, "€") && !strings.HasPrefix(s, "£") {
 						res.colAllNum[ci] = false
 					}
 				}

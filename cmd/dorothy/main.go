@@ -165,13 +165,13 @@ func run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	}
 
 	if err := validateOptions(opts); err != nil {
-		fmt.Fprintf(stderr, "dorothy: %v\n", err)
+		_, _ = fmt.Fprintf(stderr, "dorothy: %v\n", err)
 		return 2
 	}
 
 	dataDir, err := resolveDataDir(opts.dataDir)
 	if err != nil {
-		fmt.Fprintf(stderr, "dorothy: resolve data-dir: %v\n", err)
+		_, _ = fmt.Fprintf(stderr, "dorothy: resolve data-dir: %v\n", err)
 		return 1
 	}
 
@@ -185,7 +185,7 @@ func run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 
 	conn, err := connectOrStartCore(ctx, dataDir, doroBinDir, opts)
 	if err != nil {
-		fmt.Fprintf(stderr, "dorothy: start core engine: %v\n", err)
+		_, _ = fmt.Fprintf(stderr, "dorothy: start core engine: %v\n", err)
 		return 1
 	}
 	var closeOnce sync.Once
@@ -200,35 +200,35 @@ func run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	}
 	defer func() {
 		if closeErr := closeConn(); closeErr != nil {
-			fmt.Fprintf(stderr, "dorothy: close core connection: %v\n", closeErr)
+			_, _ = fmt.Fprintf(stderr, "dorothy: close core connection: %v\n", closeErr)
 		}
 	}()
 
 	switch {
 	case opts.renderDir != "":
 		if err := renderAllTabs(conn.bridge.Snapshot(), opts.renderDir, renderWidth, renderHeight); err != nil {
-			fmt.Fprintf(stderr, "dorothy: render tabs: %v\n", err)
+			_, _ = fmt.Fprintf(stderr, "dorothy: render tabs: %v\n", err)
 			return 1
 		}
 		return 0
 
 	case opts.headless:
 		if err := runHeadless(ctx, conn.bridge, closeConn, stdin, stdout, stderr); err != nil {
-			fmt.Fprintf(stderr, "dorothy: headless mode error: %v\n", err)
+			_, _ = fmt.Fprintf(stderr, "dorothy: headless mode error: %v\n", err)
 			return 1
 		}
 		return 0
 
 	case opts.smokeTrayDir != "":
 		if err := runSmokeTray(ctx, conn.bridge, conn.cfg, opts.smokeTrayDir, stdout, stderr); err != nil {
-			fmt.Fprintf(stderr, "dorothy: smoke-tray failed: %v\n", err)
+			_, _ = fmt.Fprintf(stderr, "dorothy: smoke-tray failed: %v\n", err)
 			return 1
 		}
 		return 0
 
 	default:
 		if err := runGUI(ctx, conn.bridge, conn.cfg); err != nil {
-			fmt.Fprintf(stderr, "dorothy: ui error: %v\n", err)
+			_, _ = fmt.Fprintf(stderr, "dorothy: ui error: %v\n", err)
 			return 1
 		}
 		return 0
@@ -257,7 +257,7 @@ func parseFlags(args []string, stderr io.Writer) (cliOptions, bool, error) {
 		return opts, false, err
 	}
 	if fs.NArg() > 0 {
-		fmt.Fprintf(stderr, "dorothy: unexpected positional arguments: %v\n", fs.Args())
+		_, _ = fmt.Fprintf(stderr, "dorothy: unexpected positional arguments: %v\n", fs.Args())
 		return opts, false, errors.New("unexpected positional arguments")
 	}
 
@@ -450,7 +450,7 @@ func runHeadless(ctx context.Context, bridge ui.CoreBridge, closeConn func() err
 				err = writeEvent(ev)
 			}
 			if err != nil {
-				fmt.Fprintf(stderr, "dorothy: write headless event: %v\n", err)
+				_, _ = fmt.Fprintf(stderr, "dorothy: write headless event: %v\n", err)
 				return
 			}
 		}
@@ -599,7 +599,7 @@ func executeSmokeTray(bridge ui.CoreBridge, dataDir, outDir string, win *mygo.Wi
 		if gotEval != "system-settings:true" {
 			return recordSmokeFailure(outDir, summary, fmt.Errorf("unexpected settings webview eval result: got %q want %q", gotEval, "system-settings:true"))
 		}
-		fmt.Fprintf(stdout, "settings_webview status=%s url=%s eval=%s\n", cur.Status, cur.CurrentURL, gotEval)
+		_, _ = fmt.Fprintf(stdout, "settings_webview status=%s url=%s eval=%s\n", cur.Status, cur.CurrentURL, gotEval)
 		st.Sidebar().CloseAll()
 		win.Invalidate()
 	}
@@ -626,7 +626,7 @@ func executeSmokeTray(bridge ui.CoreBridge, dataDir, outDir string, win *mygo.Wi
 		Visible:   win.IsVisible(),
 		Destroyed: win.IsDestroyed(),
 	}
-	fmt.Fprintf(stdout, "after_close visible=%t destroyed=%t\n", summary.AfterClose.Visible, summary.AfterClose.Destroyed)
+	_, _ = fmt.Fprintf(stdout, "after_close visible=%t destroyed=%t\n", summary.AfterClose.Visible, summary.AfterClose.Destroyed)
 
 	if summary.AfterClose.Destroyed {
 		// On platforms where mygo tray is unsupported (e.g. headless Linux), OnClose
@@ -650,7 +650,7 @@ func executeSmokeTray(bridge ui.CoreBridge, dataDir, outDir string, win *mygo.Wi
 		Visible:   win.IsVisible(),
 		Destroyed: win.IsDestroyed(),
 	}
-	fmt.Fprintf(stdout, "after_show visible=%t destroyed=%t\n", summary.AfterShow.Visible, summary.AfterShow.Destroyed)
+	_, _ = fmt.Fprintf(stdout, "after_show visible=%t destroyed=%t\n", summary.AfterShow.Visible, summary.AfterShow.Destroyed)
 
 	if !summary.AfterShow.Visible || summary.AfterShow.Destroyed {
 		return recordSmokeFailure(outDir, summary, fmt.Errorf("expected visible non-destroyed window after show, got visible=%t destroyed=%t", summary.AfterShow.Visible, summary.AfterShow.Destroyed))

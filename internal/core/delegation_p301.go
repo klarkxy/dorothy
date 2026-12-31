@@ -475,7 +475,7 @@ func (e *Engine) DelegateTaskFork(
 	}
 	isOwnUnboundTask := caller.Kind == model.CallerSegmentAttempt && caller.Scope.TaskID != "" && caller.Scope.TaskID == reqTaskID &&
 		existingTaskFound && strings.TrimSpace(existingTask.Workspace) == "" && strings.TrimSpace(parentNode.WorkspaceID) == ""
-	if !(isOwnUnboundTask && wsID == "") && !e.callerAllowsWorkspace(caller, wsID) {
+	if (!isOwnUnboundTask || wsID != "") && !e.callerAllowsWorkspace(caller, wsID) {
 		return TaskDelegationResult{}, &ActionExecError{
 			Status:  http.StatusForbidden,
 			Code:    "workspace_out_of_scope",
@@ -484,7 +484,7 @@ func (e *Engine) DelegateTaskFork(
 	}
 	isUnboundMasterFork := (isMaster || (caller.Kind == model.CallerSegmentAttempt && caller.Scope.Role == model.SegmentRoleMain && !caller.Scope.IsProjectRestricted())) &&
 		wsID == "" && strings.TrimSpace(parentNode.WorkspaceID) == "" && len(effectiveParentScope.AllowedProjects) == 0
-	if !((isOwnUnboundTask || isUnboundMasterFork) && wsID == "") && effectiveParentScope.IsProjectRestricted() && !effectiveParentScope.AllowsProject(wsID) {
+	if ((!isOwnUnboundTask && !isUnboundMasterFork) || wsID != "") && effectiveParentScope.IsProjectRestricted() && !effectiveParentScope.AllowsProject(wsID) {
 		return TaskDelegationResult{}, &ActionExecError{
 			Status:  http.StatusForbidden,
 			Code:    "workspace_out_of_scope",

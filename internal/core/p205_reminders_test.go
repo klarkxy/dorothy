@@ -219,7 +219,7 @@ func TestP205_V233_NoAgentLeaveMessageReminderSettingsAndRestart(t *testing.T) {
 	clock.Set(time.Date(2026, 12, 19, 0, 5, 0, 0, shanghai))
 
 	eng2 := newEng()
-	defer eng2.Close()
+	defer func() { _ = eng2.Close() }()
 	info2 := eng2.IPCInfo()
 
 	// Wait for non-standalone startup's auto-resume check on the parked master
@@ -374,7 +374,8 @@ func TestP205_V234_Weekday0800ThreeWayComparisonAndEarlyCancel(t *testing.T) {
 		evCh, unsub := eng.Subscribe()
 		defer unsub()
 
-		if mode == "connected" {
+		switch mode {
+		case "connected":
 			// Warm up and verify ACP is live before the reminder fires.
 			if err := eng.Send(model.Command{Kind: model.CmdSendMessage, Text: "早上好"}); err != nil {
 				t.Fatalf("[%s] warmup Send: %v", name, err)
@@ -382,7 +383,7 @@ func TestP205_V234_Weekday0800ThreeWayComparisonAndEarlyCancel(t *testing.T) {
 			waitForEvent(t, evCh, 3*time.Second, func(ev model.Event) bool {
 				return ev.Kind == model.EventMessageAdded && ev.Message != nil && ev.Message.Speaker == model.SpeakerDot
 			})
-		} else if mode == "busy" {
+		case "busy":
 			// Block turnWorkerLoop inside a long-running ACP prompt.
 			if err := eng.Send(model.Command{Kind: model.CmdSendMessage, Text: "运行耗时分析"}); err != nil {
 				t.Fatalf("[%s] busy Send: %v", name, err)
@@ -704,7 +705,7 @@ func TestP205_V235_MissedPoliciesAndCrashRecovery(t *testing.T) {
 		// Restart a second time 5 minutes later -> zero duplicate history or triggers!
 		clock.Advance(5 * time.Minute)
 		eng3 := boot()
-		defer eng3.Close()
+		defer func() { _ = eng3.Close() }()
 		if got := countHistory(eng3, rCoalesce.ID); got != 1 {
 			t.Fatalf("coalesce duplicated on restart: %d", got)
 		}
@@ -805,7 +806,7 @@ func TestP205_V235_MissedPoliciesAndCrashRecovery(t *testing.T) {
 		if err := eng.Start(context.Background()); err != nil {
 			t.Fatalf("Start: %v", err)
 		}
-		defer eng.Close()
+		defer func() { _ = eng.Close() }()
 
 		trA, okA, _ := eng.store.GetReminderTrigger(trigAID)
 		trB, okB, _ := eng.store.GetReminderTrigger(trigBID)
@@ -880,7 +881,7 @@ func TestP205_V235_MissedPoliciesAndCrashRecovery(t *testing.T) {
 
 		// Restart Core -> unverified external side effect must stay explicitly recorded and NOT replay.
 		eng2 := boot()
-		defer eng2.Close()
+		defer func() { _ = eng2.Close() }()
 		eng2.runSchedulerTick(context.Background())
 
 		if extCalls.Load() != 1 {
@@ -924,7 +925,7 @@ func TestP205_V246_AllClientsDisconnectFireAndReconnectOtherTerminal(t *testing.
 	if err := eng.Start(context.Background()); err != nil {
 		t.Fatalf("Start: %v", err)
 	}
-	defer eng.Close()
+	defer func() { _ = eng.Close() }()
 
 	// Client 1 connects, schedules reminder, then disconnects completely.
 	_, unsubClient1 := eng.Subscribe()
@@ -1134,7 +1135,7 @@ func TestP205_StandaloneHeadlessReminderFiresZeroInference(t *testing.T) {
 	if err != nil {
 		t.Fatalf("restart StartLocal: %v", err)
 	}
-	defer eng2.Close()
+	defer func() { _ = eng2.Close() }()
 
 	if st2 := eng2.runtimeStatus(); st2.PendingQueue != 0 || st2.PendingViewReminders != 0 {
 		t.Fatalf("unexpected standalone status after restart: %+v", st2)
@@ -1278,7 +1279,7 @@ func TestP205_RecurringExternalUnverifiedDoesNotBlockNextSlotOrDropFollowUp(t *t
 	// Restart -> Day 1 unverified external call must NOT replay, and Day 2 must succeed cleanly!
 	failFirst.Store(false)
 	eng2 := boot()
-	defer eng2.Close()
+	defer func() { _ = eng2.Close() }()
 
 	if extCalls.Load() != 1 || promptCalls.Load() != 1 {
 		t.Fatalf("restart must not replay day-1 external call or follow-up: ext=%d prompts=%d", extCalls.Load(), promptCalls.Load())
@@ -1324,7 +1325,7 @@ func TestP205_SnapshotAndActionTriggerResultLimits(t *testing.T) {
 	if err := eng.Start(context.Background()); err != nil {
 		t.Fatalf("Start: %v", err)
 	}
-	defer eng.Close()
+	defer func() { _ = eng.Close() }()
 
 	// Seed 230 confirmed pending_view triggers for one recurring reminder.
 	rem, err := eng.store.AddReminderWithOptions(model.Reminder{

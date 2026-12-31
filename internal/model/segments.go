@@ -341,15 +341,15 @@ func filterOutActions(in []ActionName, banned ...ActionName) []ActionName {
 
 // SegmentForkRequest forks a new segment from a parent segment (D159, D163).
 type SegmentForkRequest struct {
-	ParentSegmentID   string          `json:"parent_segment_id,omitempty"`
-	BranchRef         string          `json:"branch_ref,omitempty"`
-	Role              SegmentRole     `json:"role,omitempty"`
-	ForkFromMsgID     string          `json:"fork_from_msg,omitempty"`
-	AnchorMasterMsgID string          `json:"anchor_master_msg,omitempty"`
-	Brief             string          `json:"brief,omitempty"`
-	WorkspaceID       string          `json:"workspace_id,omitempty"`
-	WorkspaceDir      string          `json:"workspace_dir,omitempty"`
-	TaskID            string          `json:"task_id,omitempty"`
+	ParentSegmentID     string                      `json:"parent_segment_id,omitempty"`
+	BranchRef           string                      `json:"branch_ref,omitempty"`
+	Role                SegmentRole                 `json:"role,omitempty"`
+	ForkFromMsgID       string                      `json:"fork_from_msg,omitempty"`
+	AnchorMasterMsgID   string                      `json:"anchor_master_msg,omitempty"`
+	Brief               string                      `json:"brief,omitempty"`
+	WorkspaceID         string                      `json:"workspace_id,omitempty"`
+	WorkspaceDir        string                      `json:"workspace_dir,omitempty"`
+	TaskID              string                      `json:"task_id,omitempty"`
 	Harness             HarnessKind                 `json:"harness,omitempty"`
 	Model               string                      `json:"model,omitempty"`
 	ExplicitMasterGrant bool                        `json:"explicit_master_grant,omitempty"`

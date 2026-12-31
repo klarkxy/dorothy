@@ -1227,7 +1227,7 @@ func SelectPermissionOption(opts []acp.PermissionOption) *acp.PermissionOption {
 	for i, o := range opts {
 		kind := strings.ToLower(string(o.Kind))
 		id := strings.ToLower(string(o.OptionId))
-		score := 50
+		var score int
 		switch {
 		case kind == "allow_always" || strings.Contains(id, "allow_always") || strings.Contains(id, "allow-always"):
 			score = 0

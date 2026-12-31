@@ -263,7 +263,7 @@ func (c *IPCClient) DoRaw(ctx context.Context, method, path string, reqBody any)
 	if err != nil {
 		return nil, fmt.Errorf("http %s %s: %w", method, path, err)
 	}
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 
 	respBytes, err := io.ReadAll(io.LimitReader(resp.Body, 16<<20))
 	if err != nil {

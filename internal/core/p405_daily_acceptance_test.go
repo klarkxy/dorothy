@@ -147,7 +147,7 @@ func p405HTTPDo(t *testing.T, addr, token, method, path string, headers map[stri
 	if err != nil {
 		t.Fatalf("http %s %s: %v", method, path, err)
 	}
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 	raw, err := io.ReadAll(resp.Body)
 	if err != nil {
 		t.Fatalf("read response %s %s: %v", method, path, err)
@@ -423,7 +423,7 @@ func TestP405_V405_EmptyDirFirstBootSingleCoreModelFreeRemindersAndSettingsRepai
 	if err != nil {
 		t.Fatalf("StartLocal restart eng2: %v", err)
 	}
-	defer eng2.Close()
+	defer func() { _ = eng2.Close() }()
 
 	if eng2.InstanceID() == firstInstanceID {
 		t.Fatalf("expected fresh InstanceID after restart, still %q", firstInstanceID)
@@ -681,7 +681,7 @@ func TestP405_V405_DailyUseSimulatedHarnessTasksDeliverablesRestartAndExitBounda
 
 	clk.Advance(18 * time.Hour)
 	eng2 := startEng()
-	defer eng2.Close()
+	defer func() { _ = eng2.Close() }()
 	ipc2 := eng2.IPCInfo()
 
 	if eng2.InstanceID() == firstInstanceID {
@@ -744,7 +744,7 @@ func TestP405_V405_DailyUseSimulatedHarnessTasksDeliverablesRestartAndExitBounda
 	if err != nil {
 		t.Fatalf("open rebuild store: %v", err)
 	}
-	defer rebuildStore.Close()
+	defer func() { _ = rebuildStore.Close() }()
 	docStore, err := storage.NewSegmentDocStore(dataDir)
 	if err != nil {
 		t.Fatalf("NewSegmentDocStore: %v", err)

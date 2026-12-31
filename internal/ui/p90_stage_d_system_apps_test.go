@@ -751,7 +751,7 @@ func TestP90StageD_GeminiReviewRegressions(t *testing.T) {
 		i1 := strings.Index(doc, `data-spine-segment="seg-mid-1"`)
 		i2 := strings.Index(doc, `data-spine-segment="seg-mid-2"`)
 		i3 := strings.Index(doc, `data-spine-segment="seg-newest"`)
-		if i1 < 0 || i2 < 0 || i3 < 0 || !(i1 < i2 && i2 < i3) {
+		if i1 < 0 || i2 < 0 || i3 < 0 || i1 >= i2 || i2 >= i3 {
 			t.Fatalf("expected chronological spine order seg-mid-1 < seg-mid-2 < seg-newest, got indices %d, %d, %d", i1, i2, i3)
 		}
 	})

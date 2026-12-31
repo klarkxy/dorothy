@@ -14,7 +14,7 @@ func TestReminderTriggerLedgerAtomicAndIdempotent(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Open: %v", err)
 	}
-	defer s.Close()
+	defer func() { _ = s.Close() }()
 
 	now := time.Date(2026, 12, 18, 7, 55, 0, 0, time.UTC)
 	s.SetNowFunc(func() time.Time { return now })

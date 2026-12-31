@@ -229,7 +229,7 @@ func translateKanbanActionError(err error) error {
 	}
 	for cur := err; cur != nil; cur = errors.Unwrap(cur) {
 		rv := reflect.ValueOf(cur)
-		if rv.Kind() == reflect.Ptr && !rv.IsNil() {
+		if rv.Kind() == reflect.Pointer && !rv.IsNil() {
 			rv = rv.Elem()
 		}
 		if rv.Kind() != reflect.Struct {
@@ -1670,7 +1670,7 @@ func (k *KanbanApp) projectCardLocked(task model.ManagedTask, detail *model.Task
 
 	segActions := computeSegmentActions(task, segNode, hasSeg, takenOver)
 
-	var worktreePath string = task.WorktreePath
+	worktreePath := task.WorktreePath
 	if worktreePath == "" && hasSeg {
 		worktreePath = segNode.WorkspaceDir
 	}

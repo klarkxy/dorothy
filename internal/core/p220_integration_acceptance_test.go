@@ -36,14 +36,6 @@ func (f *p220ControllableACPFactory) New() acpclient.SessionRunner {
 	return &p220ControllableACPRunner{factory: f}
 }
 
-func (f *p220ControllableACPFactory) recordedPrompts() []string {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	out := make([]string, len(f.prompts))
-	copy(out, f.prompts)
-	return out
-}
-
 type p220ControllableACPRunner struct {
 	factory *p220ControllableACPFactory
 	mu      sync.Mutex
@@ -233,7 +225,7 @@ func TestP220_V201_P1RegressionAC1ThroughAC7OnIntegratedP2Build(t *testing.T) {
 
 	// Restart same build on same data directory.
 	eng2 := newIntegratedEngine(model.HarnessClaude, "claude-sonnet")
-	defer eng2.Close()
+	defer func() { _ = eng2.Close() }()
 
 	snap2 := eng2.Snapshot()
 	if len(snap2.Messages) < 2 || snap2.Status.SegmentID != segBeforeRestart {
@@ -621,7 +613,7 @@ func TestP220_V233_V245_V202_FreshBootModelFreeMultiClientAndCoreRestart(t *test
 	}
 
 	eng2 := startHeadless()
-	defer eng2.Close()
+	defer func() { _ = eng2.Close() }()
 
 	// Re-run scheduler scan after restart at the same timestamp -> MUST NOT fire duplicate reminder!
 	eng2.checkDueReminders(ctx, clk.Now())
@@ -653,7 +645,7 @@ func TestP220_V233_V245_V202_FreshBootModelFreeMultiClientAndCoreRestart(t *test
 	if err != nil {
 		t.Fatalf("open rebuilt-dag.db: %v", err)
 	}
-	defer rebuiltStore.Close()
+	defer func() { _ = rebuiltStore.Close() }()
 	restoredCount, err := rebuiltStore.RebuildSegmentIndexFromDocs(eng2.segDocs)
 	if err != nil || restoredCount < 1 {
 		t.Fatalf("D162/V2-09 RebuildSegmentIndexFromDocs failed: restored=%d err=%v", restoredCount, err)
@@ -864,7 +856,7 @@ func TestP220_V265_V266_V267_V268_SegmentDAGPassivePreemptionTakeoverAndCrashRes
 		o.ExternalWriteVerifier = verifier
 		o.DotTakeoverJudge = &p210MockJudge{}
 	})
-	defer eng2.Close()
+	defer func() { _ = eng2.Close() }()
 
 	// V2-68: Cancelled task MUST remain cancelled after restart.
 	cancelledTask, okCancel, _ := eng2.store.GetTask("task-cancel-p220")
@@ -1146,7 +1138,7 @@ func TestP220_V272_V275_V277_UnifiedReflexBatchPTCAndPersistentRuleAcrossRestart
 		t.Fatalf("close eng1: %v", err)
 	}
 	eng2 := startReflexEng()
-	defer eng2.Close()
+	defer func() { _ = eng2.Close() }()
 
 	runsAfterRestart, _ := eng2.ListReflexRuleRuns(owner, rule.ID)
 	succeededAfterRestart := 0

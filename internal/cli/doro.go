@@ -180,7 +180,7 @@ func Run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	var global ClientConfig
 	rest, helpRequested, err := consumeLeadingGlobals(args, &global)
 	if err != nil {
-		fmt.Fprintf(stderr, "doro: %v\n", err)
+		_, _ = fmt.Fprintf(stderr, "doro: %v\n", err)
 		return 2
 	}
 	if helpRequested {
@@ -203,7 +203,7 @@ func Run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 		var subHelp bool
 		subArgs, subHelp, err = consumeLeadingGlobals(subArgs, &global)
 		if err != nil {
-			fmt.Fprintf(stderr, "doro: %v\n", err)
+			_, _ = fmt.Fprintf(stderr, "doro: %v\n", err)
 			return 2
 		}
 		if subHelp {
@@ -446,7 +446,7 @@ func dispatch(ctx context.Context, cmd string, args []string, global ClientConfi
 	case "view":
 		return handleViewCmd(ctx, args, global, stdin, stdout, stderr)
 	default:
-		fmt.Fprintf(stderr, "doro: unknown command %q (run `doro --help` for usage)\n", cmd)
+		_, _ = fmt.Fprintf(stderr, "doro: unknown command %q (run `doro --help` for usage)\n", cmd)
 		return 2
 	}
 }
@@ -1326,16 +1326,16 @@ func parsePositiveInt(raw, name string) (int, error) {
 func callAndPrint(ctx context.Context, global ClientConfig, method, path string, reqBody any, stdout, stderr io.Writer) int {
 	client, err := DiscoverIPCClient(global)
 	if err != nil {
-		fmt.Fprintf(stderr, "doro: %v\n", err)
+		_, _ = fmt.Fprintf(stderr, "doro: %v\n", err)
 		return 1
 	}
 	raw, err := client.DoRaw(ctx, method, path, reqBody)
 	if err != nil {
-		fmt.Fprintf(stderr, "doro: %v\n", err)
+		_, _ = fmt.Fprintf(stderr, "doro: %v\n", err)
 		return 1
 	}
 	if err := writeFormattedJSON(stdout, raw); err != nil {
-		fmt.Fprintf(stderr, "doro: write output: %v\n", err)
+		_, _ = fmt.Fprintf(stderr, "doro: write output: %v\n", err)
 		return 1
 	}
 	return 0
@@ -1359,6 +1359,6 @@ func writeFormattedJSON(w io.Writer, raw []byte) error {
 }
 
 func usageErr(stderr io.Writer, err error) int {
-	fmt.Fprintf(stderr, "doro: %v\n", err)
+	_, _ = fmt.Fprintf(stderr, "doro: %v\n", err)
 	return 2
 }

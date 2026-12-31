@@ -615,7 +615,7 @@ func TestGV04_1_PresentationRevisionDiffRebindGuardConcurrentCASAndRollback(t *t
 	// 3. Diff preview detects column reordering + lost user inputs (removed control & out-of-range slider).
 	userLocalVals := map[string]model.ProjectedValue{
 		"reason_filter": model.ProjectedString("test_failure"),
-		"max_rows":      model.ProjectedNumber(30, "30"), // will exceed new max=10!
+		"max_rows":      model.ProjectedNumber(30, "30"),           // will exceed new max=10!
 		"reviewer_note": model.ProjectedString("check flaky test"), // control removed!
 	}
 	propClient1, err := eng.ProposePresentationRevision(owner, ProposePresentationRevisionRequest{

@@ -249,7 +249,7 @@ func TestAppImportPluginEndToEndWithRealCoreStorageAndOwnerAuth(t *testing.T) {
 	if err != nil {
 		t.Fatalf("core.StartLocal: %v", err)
 	}
-	defer eng.Close()
+	defer func() { _ = eng.Close() }()
 
 	ipcInfo := eng.IPCInfo()
 	parsedAddr, err := url.Parse(ipcInfo.Addr)

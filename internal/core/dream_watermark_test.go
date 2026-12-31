@@ -34,7 +34,7 @@ func seedPeriodicDreamHistory(tb testing.TB, historyDir string, days, lastDayMsg
 			if seq%2 == 0 {
 				speaker = model.SpeakerDot
 			}
-			sb.WriteString(fmt.Sprintf("## [msg:%s] %s %s\n", id, ts, speaker))
+			fmt.Fprintf(&sb, "## [msg:%s] %s %s\n", id, ts, speaker)
 			sb.WriteString("<!-- segment:seg-001 -->\n")
 			sb.WriteString("Periodic dream benchmark message body.\n\n")
 			if d == days-1 && seq == msgCount {

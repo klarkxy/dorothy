@@ -2199,13 +2199,14 @@ func formatDeepViewSummary(doc *deepui.Doc, env deepui.Env) string {
 				label = n.ID
 			}
 			valStr := formatDisplayValue(v)
-			if n.Type == deepui.TypeToggle {
+			switch n.Type {
+			case deepui.TypeToggle:
 				if v.Kind == deepui.ValBool && v.Bool {
 					valStr = "开启"
 				} else {
 					valStr = "关闭"
 				}
-			} else if n.Type == deepui.TypeChoice {
+			case deepui.TypeChoice:
 				valStr = formatChoiceDisplay(n, v)
 			}
 			if n.Unit != "" && valStr != "" {

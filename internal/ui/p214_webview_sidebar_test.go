@@ -382,7 +382,7 @@ func TestP214_V208_NarrowScreenPreserveDraftScrollFocusAndBackgroundReminder(t *
 	if err != nil {
 		t.Fatalf("StartLocal: %v", err)
 	}
-	defer eng.Close()
+	defer func() { _ = eng.Close() }()
 
 	rb1, err := NewRemoteBridge(t.Context(), RemoteBridgeOptions{
 		DataDir:  dir,
@@ -446,7 +446,7 @@ func TestP214_V208_NarrowScreenPreserveDraftScrollFocusAndBackgroundReminder(t *
 	if err != nil {
 		t.Fatalf("NewRemoteBridge 2: %v", err)
 	}
-	defer rb2.Close()
+	defer func() { _ = rb2.Close() }()
 	stReopen := NewState(rb2)
 	found := false
 	stReopen.mu.Lock()
@@ -621,7 +621,7 @@ func TestP214_DegradedWebViewFallbackAndCoreCLIIndependence(t *testing.T) {
 	if err != nil {
 		t.Fatalf("StartLocal: %v", err)
 	}
-	defer eng.Close()
+	defer func() { _ = eng.Close() }()
 
 	st := NewState(eng)
 	st.SetWebViewBackend(UnavailableWebViewBackend{Reason: "missing libwebkit2gtk-4.1.so.0 (simulated)"})

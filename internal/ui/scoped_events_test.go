@@ -294,14 +294,14 @@ func TestCompareReminderIDStrictWeakOrdering(t *testing.T) {
 			for _, c := range ids {
 				bc := compareReminderID(b, c)
 				ac := compareReminderID(a, c)
-				if ab < 0 && bc < 0 && !(ac < 0) {
+				if ab < 0 && bc < 0 && ac >= 0 {
 					t.Fatalf("transitivity failed: %q < %q < %q but cmp(%q,%q)=%d", a, b, c, a, c, ac)
 				}
 			}
 		}
 	}
 	// Specifically verify the mixed case: r2 < r10 < r1_foo.
-	if !(compareReminderID("r2", "r10") < 0 && compareReminderID("r10", "r1_foo") < 0 && compareReminderID("r2", "r1_foo") < 0) {
+	if compareReminderID("r2", "r10") >= 0 || compareReminderID("r10", "r1_foo") >= 0 || compareReminderID("r2", "r1_foo") >= 0 {
 		t.Fatalf("expected r2 < r10 < r1_foo")
 	}
 }
