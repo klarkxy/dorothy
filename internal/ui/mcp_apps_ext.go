@@ -1,13 +1,14 @@
 package ui
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"html"
 	"math"
-	"sort"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -1422,7 +1423,7 @@ func (h *MCPAppHost) activeInitializedExtSessionsLocked() []extSessionTarget {
 			origin:   sess.origin,
 		})
 	}
-	sort.Slice(targets, func(i, j int) bool { return targets[i].viewID < targets[j].viewID })
+	slices.SortFunc(targets, func(a, b extSessionTarget) int { return cmp.Compare(a.viewID, b.viewID) })
 	return targets
 }
 

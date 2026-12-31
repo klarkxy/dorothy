@@ -16,10 +16,10 @@ import (
 func TestAttachedSnapshotDoesNotDependOnStreamBeforeEOF(t *testing.T) {
 	mux := http.NewServeMux()
 	mux.HandleFunc("/v1/clients/attach", func(w http.ResponseWriter, r *http.Request) {
-		fmt.Fprint(w, `{"client_id":"test","instance_id":"local"}`)
+		_, _ = fmt.Fprint(w, `{"client_id":"test","instance_id":"local"}`)
 	})
 	mux.HandleFunc("/v1/snapshot", func(w http.ResponseWriter, r *http.Request) {
-		fmt.Fprint(w, `{"instance_id":"local","last_event_seq":7}`)
+		_, _ = fmt.Fprint(w, `{"instance_id":"local","last_event_seq":7}`)
 	})
 	mux.HandleFunc("/v1/commands", func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(http.StatusAccepted) })
 	mux.HandleFunc("/v1/events/stream", func(w http.ResponseWriter, r *http.Request) {

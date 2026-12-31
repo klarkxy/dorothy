@@ -91,7 +91,7 @@ func TestP213_V202_CoreWorksWithoutOptionalCapabilitiesAndHintsMissing(t *testin
 	if err := eng.Start(context.Background()); err != nil {
 		t.Fatalf("Start: %v", err)
 	}
-	defer eng.Close()
+	defer func() { _ = eng.Close() }()
 
 	info := eng.IPCInfo()
 
@@ -354,7 +354,7 @@ func TestP213_CoreIPCZeroInferenceAndRestartDurability(t *testing.T) {
 	if err := eng2.Start(context.Background()); err != nil {
 		t.Fatalf("Start 2: %v", err)
 	}
-	defer eng2.Close()
+	defer func() { _ = eng2.Close() }()
 	attachPRTransport(eng2)
 
 	info2 := eng2.IPCInfo()
@@ -414,7 +414,7 @@ func TestP213_V271_RevokeActionLeavesHarnessUntouchedAndBlocksExternalImpersonat
 	if err := eng.Start(context.Background()); err != nil {
 		t.Fatalf("Start: %v", err)
 	}
-	defer eng.Close()
+	defer func() { _ = eng.Close() }()
 
 	info := eng.IPCInfo()
 	harnessBefore := eng.getConfig().Harness
@@ -558,7 +558,7 @@ func TestP213_StandaloneOwnerAuthForCapabilityMutations(t *testing.T) {
 	if err != nil {
 		t.Fatalf("StartLocal: %v", err)
 	}
-	defer eng.Close()
+	defer func() { _ = eng.Close() }()
 
 	info := eng.IPCInfo()
 	exe := coreHelperBin(t)
@@ -630,7 +630,7 @@ func TestP213_VerifierRegressions_FilePathAndWatchWorkspaceScope(t *testing.T) {
 	if err := eng.Start(context.Background()); err != nil {
 		t.Fatalf("Start: %v", err)
 	}
-	defer eng.Close()
+	defer func() { _ = eng.Close() }()
 
 	info := eng.IPCInfo()
 	exe := coreHelperBin(t)
@@ -750,7 +750,7 @@ func TestP213_GeminiReviewRegressions_AuthScopeAndSchedulerPoll(t *testing.T) {
 	if err := eng.Start(context.Background()); err != nil {
 		t.Fatalf("Start: %v", err)
 	}
-	defer eng.Close()
+	defer func() { _ = eng.Close() }()
 
 	info := eng.IPCInfo()
 	exe := coreHelperBin(t)

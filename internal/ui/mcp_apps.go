@@ -10,7 +10,6 @@ import (
 	"fmt"
 	"html"
 	"slices"
-	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -153,37 +152,37 @@ type MCPAppMountOptions struct {
 
 // MCPAppViewRecord tracks a host-mounted MCP App or external page session.
 type MCPAppViewRecord struct {
-	AppID               string                       `json:"app_id"`
-	ViewID              string                       `json:"view_id"`
-	Mode                PresentationMode             `json:"mode"`
-	Connection          string                       `json:"connection,omitempty"`
-	Operation           string                       `json:"operation,omitempty"`
-	Workspace           string                       `json:"workspace,omitempty"`
-	ReadbackOperation   string                       `json:"readback_operation,omitempty"`
-	ResourceURI         string                       `json:"resource_uri,omitempty"`
-	ResourceDigest      string                       `json:"resource_digest,omitempty"`
-	SandboxOrigin       string                       `json:"sandbox_origin"`
-	FromHistory         bool                         `json:"from_history,omitempty"`
-	ReadOnly            bool                         `json:"read_only,omitempty"`
-	FallbackActive      bool                         `json:"fallback_active,omitempty"`
-	FallbackReason      string                       `json:"fallback_reason,omitempty"`
-	Trackable           bool                         `json:"trackable"`
-	Confirmation        model.CapabilityConfirmation `json:"confirmation"`
-	ManualCheckHint     string                       `json:"manual_check_hint,omitempty"`
-	KnownEvidence       string                       `json:"known_evidence,omitempty"`
-	InitialInput        map[string]any               `json:"initial_input,omitempty"`
-	LastResult          *model.CapabilityInvokeResult `json:"last_result,omitempty"`
-	CanonicalResult     *CanonicalBusinessResult     `json:"canonical_result,omitempty"`
-	LastCheckedAt       time.Time                    `json:"last_checked_at"`
-	LastConfirmedAt     *time.Time                   `json:"last_confirmed_at,omitempty"`
-	ResourceUpdates     int                          `json:"resource_updates"`
-	RefreshCount        int                          `json:"refresh_count"`
-	WokeModelCount      int                          `json:"woke_model_count"`
-	AllowedTools        map[string]bool              `json:"-"`
-	AllowWrite          bool                         `json:"allow_write,omitempty"`
-	GrantedObjects      map[string]bool              `json:"-"`
-	StandardRequestID   string                       `json:"standard_request_id,omitempty"`
-	Closed              bool                         `json:"closed,omitempty"`
+	AppID             string                        `json:"app_id"`
+	ViewID            string                        `json:"view_id"`
+	Mode              PresentationMode              `json:"mode"`
+	Connection        string                        `json:"connection,omitempty"`
+	Operation         string                        `json:"operation,omitempty"`
+	Workspace         string                        `json:"workspace,omitempty"`
+	ReadbackOperation string                        `json:"readback_operation,omitempty"`
+	ResourceURI       string                        `json:"resource_uri,omitempty"`
+	ResourceDigest    string                        `json:"resource_digest,omitempty"`
+	SandboxOrigin     string                        `json:"sandbox_origin"`
+	FromHistory       bool                          `json:"from_history,omitempty"`
+	ReadOnly          bool                          `json:"read_only,omitempty"`
+	FallbackActive    bool                          `json:"fallback_active,omitempty"`
+	FallbackReason    string                        `json:"fallback_reason,omitempty"`
+	Trackable         bool                          `json:"trackable"`
+	Confirmation      model.CapabilityConfirmation  `json:"confirmation"`
+	ManualCheckHint   string                        `json:"manual_check_hint,omitempty"`
+	KnownEvidence     string                        `json:"known_evidence,omitempty"`
+	InitialInput      map[string]any                `json:"initial_input,omitempty"`
+	LastResult        *model.CapabilityInvokeResult `json:"last_result,omitempty"`
+	CanonicalResult   *CanonicalBusinessResult      `json:"canonical_result,omitempty"`
+	LastCheckedAt     time.Time                     `json:"last_checked_at"`
+	LastConfirmedAt   *time.Time                    `json:"last_confirmed_at,omitempty"`
+	ResourceUpdates   int                           `json:"resource_updates"`
+	RefreshCount      int                           `json:"refresh_count"`
+	WokeModelCount    int                           `json:"woke_model_count"`
+	AllowedTools      map[string]bool               `json:"-"`
+	AllowWrite        bool                          `json:"allow_write,omitempty"`
+	GrantedObjects    map[string]bool               `json:"-"`
+	StandardRequestID string                        `json:"standard_request_id,omitempty"`
+	Closed            bool                          `json:"closed,omitempty"`
 }
 
 func (r MCPAppViewRecord) clone() MCPAppViewRecord {
@@ -357,7 +356,7 @@ func mergeObjects(existing, requested []string) []string {
 	for o := range set {
 		out = append(out, o)
 	}
-	sort.Strings(out)
+	slices.Sort(out)
 	return out
 }
 
@@ -618,7 +617,7 @@ func (h *MCPAppHost) BuildParameterForm(connName, opName string) (AppParameterFo
 	for k := range allSet {
 		names = append(names, k)
 	}
-	sort.Strings(names)
+	slices.Sort(names)
 	fields := make([]AppParameterField, 0, len(names))
 	for _, name := range names {
 		fields = append(fields, AppParameterField{
@@ -1129,7 +1128,7 @@ func (h *MCPAppHost) MountMCPApp(
 		for obj := range coreObjSet {
 			coreObjs = append(coreObjs, obj)
 		}
-		sort.Strings(coreObjs)
+		slices.Sort(coreObjs)
 		if len(coreObjs) > 0 {
 			_, _ = h.ensureCoreViewGrant(snap.ViewID, rec.Workspace, coreActions, coreObjs)
 		}
@@ -1263,7 +1262,7 @@ func (h *MCPAppHost) HandleMCPAppToolCall(ctx context.Context, req MCPAppToolCal
 	if rec.ReadbackOperation != "" && rec.Connection != "" {
 		allowedObjects = append(allowedObjects, rec.Connection+"/"+rec.ReadbackOperation)
 	}
-	sort.Strings(allowedObjects)
+	slices.Sort(allowedObjects)
 	caller, gErr := h.ensureCoreViewGrant(req.ViewID, rec.Workspace, allowedActions, allowedObjects)
 	if gErr != nil {
 		return model.CapabilityInvokeResult{}, false, gErr
@@ -1743,7 +1742,7 @@ func (h *MCPAppHost) HandleExternalEvent(ctx context.Context, ev model.Capabilit
 			}
 		}
 		h.mu.Unlock()
-		sort.Strings(notifyViews)
+		slices.Sort(notifyViews)
 		for _, vid := range notifyViews {
 			h.PushExtAppToolResult(vid, notifyRes)
 		}

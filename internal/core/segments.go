@@ -1644,7 +1644,7 @@ func (e *Engine) ForkSegmentWithGrant(
 	}
 
 	// Enforce workspace boundaries for BOTH segment attempts and non-segment restricted callers (V2-69).
-	if !(isOwnUnboundTask && wsID == "") && !e.callerAllowsWorkspace(caller, wsID) {
+	if (!isOwnUnboundTask || wsID != "") && !e.callerAllowsWorkspace(caller, wsID) {
 		return model.SegmentForkResponse{}, SegmentAttemptGrant{}, &ActionExecError{
 			Status:  http.StatusForbidden,
 			Code:    "workspace_out_of_scope",
@@ -1652,7 +1652,7 @@ func (e *Engine) ForkSegmentWithGrant(
 		}
 	}
 	isUnboundMasterFork := (isMaster || (caller.Kind == model.CallerSegmentAttempt && caller.Scope.Role == model.SegmentRoleMain && !caller.Scope.IsProjectRestricted())) && wsID == "" && strings.TrimSpace(parentNode.WorkspaceID) == "" && len(effectiveParentScope.AllowedProjects) == 0
-	if !((isOwnUnboundTask || isUnboundMasterFork) && wsID == "") && effectiveParentScope.IsProjectRestricted() && !effectiveParentScope.AllowsProject(wsID) {
+	if ((!isOwnUnboundTask && !isUnboundMasterFork) || wsID != "") && effectiveParentScope.IsProjectRestricted() && !effectiveParentScope.AllowsProject(wsID) {
 		return model.SegmentForkResponse{}, SegmentAttemptGrant{}, &ActionExecError{
 			Status:  http.StatusForbidden,
 			Code:    "workspace_out_of_scope",

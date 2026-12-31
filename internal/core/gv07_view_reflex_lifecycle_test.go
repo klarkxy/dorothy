@@ -409,7 +409,7 @@ func TestGV07_1_UnpinnedDryRunRejectAndTwoDayRollingWindowDedup(t *testing.T) {
 		t.Fatalf("Close 2: %v", err)
 	}
 	eng3 := newP212Engine(t, dataDir, clk, acp, true)
-	defer eng3.Close()
+	defer func() { _ = eng3.Close() }()
 	eng3.runSchedulerTick(context.Background())
 	if finalRuns, _ := eng3.store.ListReflexRuleRuns(ruleID); len(finalRuns) != 2 {
 		t.Fatalf("expected still 2 runs after second restart, got %d", len(finalRuns))
@@ -466,7 +466,7 @@ func TestGV07_1_UnpinnedDryRunRejectAndTwoDayRollingWindowDedup(t *testing.T) {
 		RelativeWindow: "7d",
 		Trigger:        model.ReflexTriggerSpec{Kind: model.ReflexTriggerSchedule, CronExpr: "0 8 * * *", Timezone: "Asia/Shanghai"},
 	})
-	defer httpPropResp.Body.Close()
+	defer func() { _ = httpPropResp.Body.Close() }()
 	if httpPropResp.StatusCode != http.StatusCreated {
 		t.Fatalf("POST /v1/views/reflex/propose after restart: status=%d", httpPropResp.StatusCode)
 	}
@@ -482,13 +482,13 @@ func TestGV07_1_UnpinnedDryRunRejectAndTwoDayRollingWindowDedup(t *testing.T) {
 		CandidateID: httpProp.Candidate.ID,
 		Reason:      "http decline test",
 	})
-	defer httpRejResp.Body.Close()
+	defer func() { _ = httpRejResp.Body.Close() }()
 	if httpRejResp.StatusCode != http.StatusOK {
 		t.Fatalf("POST /v1/views/reflex/reject: status=%d", httpRejResp.StatusCode)
 	}
 
 	httpDiscResp := doIPC(http.MethodGet, "/v1/views/reflex/discover?workspace=proj-alpha", nil)
-	defer httpDiscResp.Body.Close()
+	defer func() { _ = httpDiscResp.Body.Close() }()
 	if httpDiscResp.StatusCode != http.StatusOK {
 		t.Fatalf("GET /v1/views/reflex/discover: status=%d", httpDiscResp.StatusCode)
 	}
@@ -506,7 +506,7 @@ func TestGV07_1_ProposeFromDirectVerifiedExecutionWithoutViewOrPin(t *testing.T)
 	startTime := time.Date(2026, 12, 18, 9, 0, 0, 0, time.UTC)
 	clk := newFakeClock(startTime)
 	eng := newP212Engine(t, dataDir, clk, &p212CountingACPFactory{}, true)
-	defer eng.Close()
+	defer func() { _ = eng.Close() }()
 	owner := p212OwnerCaller()
 
 	seedGV07TaskAt(t, eng, model.ManagedTask{ID: "t-direct-1", Workspace: "proj-alpha", Title: "fail 1", Status: "failed", FailureReason: "timeout"}, startTime.Add(-2*time.Hour))
@@ -545,7 +545,7 @@ func TestGV07_1_RejectStaticAndUnsupportedAndForbiddenPayloads(t *testing.T) {
 	startTime := time.Date(2026, 12, 18, 9, 0, 0, 0, time.UTC)
 	clk := newFakeClock(startTime)
 	eng := newP212Engine(t, dataDir, clk, &p212CountingACPFactory{}, true)
-	defer eng.Close()
+	defer func() { _ = eng.Close() }()
 	owner := p212OwnerCaller()
 	mainSeg := eng.Snapshot().Segment.SegmentID
 

@@ -7,7 +7,6 @@ import (
 	"fmt"
 	"maps"
 	"slices"
-	"sort"
 	"strings"
 	"time"
 
@@ -317,11 +316,11 @@ func collectMatchingEarlyReceiptsTx(be *bbolt.Bucket, ticket model.WaitTicket) (
 	if err != nil {
 		return nil, err
 	}
-	sort.Slice(matched, func(i, j int) bool {
-		if !matched[i].ReceivedAt.Equal(matched[j].ReceivedAt) {
-			return matched[i].ReceivedAt.Before(matched[j].ReceivedAt)
+	slices.SortFunc(matched, func(a, b model.WaitEarlyReceipt) int {
+		if c := a.ReceivedAt.Compare(b.ReceivedAt); c != 0 {
+			return c
 		}
-		return comparePrefixedID(matched[i].ID, matched[j].ID, "wer-") < 0
+		return comparePrefixedID(a.ID, b.ID, "wer-")
 	})
 	return matched, nil
 }
@@ -1086,28 +1085,31 @@ func (s *Store) DeliverWaitResultAtomic(in model.WaitResultDelivery) (WaitResult
 			}
 			switch {
 			case len(armedMatches) > 0:
-				sort.Slice(armedMatches, func(i, j int) bool {
-					im := armedMatches[i].ExpectedTargetVersion == strings.TrimSpace(in.TargetVersion)
-					jm := armedMatches[j].ExpectedTargetVersion == strings.TrimSpace(in.TargetVersion)
-					if im != jm {
-						return im
+				slices.SortFunc(armedMatches, func(a, b model.WaitTicket) int {
+					am := a.ExpectedTargetVersion == strings.TrimSpace(in.TargetVersion)
+					bm := b.ExpectedTargetVersion == strings.TrimSpace(in.TargetVersion)
+					if am != bm {
+						if am {
+							return -1
+						}
+						return 1
 					}
-					return armedMatches[i].CreatedAt.Before(armedMatches[j].CreatedAt)
+					return a.CreatedAt.Compare(b.CreatedAt)
 				})
 				ticket = armedMatches[0]
 				found = true
 			case len(pendingMatches) > 0:
-				sort.Slice(pendingMatches, func(i, j int) bool {
-					return pendingMatches[i].CreatedAt.Before(pendingMatches[j].CreatedAt)
+				slices.SortFunc(pendingMatches, func(a, b model.WaitTicket) int {
+					return a.CreatedAt.Compare(b.CreatedAt)
 				})
 				ticket = pendingMatches[0]
 				found = true
 			case len(terminalMatches) > 0:
-				sort.Slice(terminalMatches, func(i, j int) bool {
-					if !terminalMatches[i].CreatedAt.Equal(terminalMatches[j].CreatedAt) {
-						return terminalMatches[i].CreatedAt.After(terminalMatches[j].CreatedAt)
+				slices.SortFunc(terminalMatches, func(a, b model.WaitTicket) int {
+					if c := b.CreatedAt.Compare(a.CreatedAt); c != 0 {
+						return c
 					}
-					return comparePrefixedID(terminalMatches[i].TicketID, terminalMatches[j].TicketID, "wt-") > 0
+					return comparePrefixedID(b.TicketID, a.TicketID, "wt-")
 				})
 				ticket = terminalMatches[0]
 				found = true
@@ -1716,8 +1718,8 @@ func (s *Store) ExpireDueWaitTicketsAtomic(now time.Time) ([]model.WaitTicket, e
 		}
 		return nil
 	})
-	sort.Slice(expired, func(i, j int) bool {
-		return comparePrefixedID(expired[i].TicketID, expired[j].TicketID, "wt-") < 0
+	slices.SortFunc(expired, func(a, b model.WaitTicket) int {
+		return comparePrefixedID(a.TicketID, b.TicketID, "wt-")
 	})
 	return expired, err
 }
@@ -2339,8 +2341,8 @@ func (s *Store) ReconcileWaitTicketsForStartupAtomic(
 		}); err != nil {
 			return err
 		}
-		sort.Slice(all, func(i, j int) bool {
-			return comparePrefixedID(all[i].TicketID, all[j].TicketID, "wt-") < 0
+		slices.SortFunc(all, func(a, b model.WaitTicket) int {
+			return comparePrefixedID(a.TicketID, b.TicketID, "wt-")
 		})
 
 		for _, ticket := range all {
@@ -2546,8 +2548,8 @@ func (s *Store) ListWaitTickets(filter model.WaitTicketFilter) ([]model.WaitTick
 			return nil
 		})
 	})
-	sort.Slice(out, func(i, j int) bool {
-		return comparePrefixedID(out[i].TicketID, out[j].TicketID, "wt-") < 0
+	slices.SortFunc(out, func(a, b model.WaitTicket) int {
+		return comparePrefixedID(a.TicketID, b.TicketID, "wt-")
 	})
 	return out, err
 }
@@ -2581,8 +2583,8 @@ func (s *Store) ListPendingResumeWaitTickets() ([]model.WaitTicket, error) {
 			return nil
 		})
 	})
-	sort.Slice(out, func(i, j int) bool {
-		return comparePrefixedID(out[i].TicketID, out[j].TicketID, "wt-") < 0
+	slices.SortFunc(out, func(a, b model.WaitTicket) int {
+		return comparePrefixedID(a.TicketID, b.TicketID, "wt-")
 	})
 	return out, err
 }
@@ -2607,8 +2609,8 @@ func (s *Store) ListWaitEarlyReceipts() ([]model.WaitEarlyReceipt, error) {
 			return nil
 		})
 	})
-	sort.Slice(out, func(i, j int) bool {
-		return comparePrefixedID(out[i].ID, out[j].ID, "wer-") < 0
+	slices.SortFunc(out, func(a, b model.WaitEarlyReceipt) int {
+		return comparePrefixedID(a.ID, b.ID, "wer-")
 	})
 	return out, err
 }
@@ -2637,8 +2639,8 @@ func (s *Store) ListWaitPendingJudgments(ticketID string) ([]model.WaitPendingJu
 			return nil
 		})
 	})
-	sort.Slice(out, func(i, j int) bool {
-		return comparePrefixedID(out[i].ID, out[j].ID, "wjudg-") < 0
+	slices.SortFunc(out, func(a, b model.WaitPendingJudgment) int {
+		return comparePrefixedID(a.ID, b.ID, "wjudg-")
 	})
 	return out, err
 }

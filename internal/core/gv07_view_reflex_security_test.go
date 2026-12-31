@@ -19,7 +19,7 @@ func TestGV07_2_UnauthorizedForkDreamAndRevokedCallersFailClosed(t *testing.T) {
 	startTime := time.Date(2026, 12, 18, 9, 0, 0, 0, time.UTC)
 	clk := newFakeClock(startTime)
 	eng := newP212Engine(t, dataDir, clk, &p212CountingACPFactory{}, true)
-	defer eng.Close()
+	defer func() { _ = eng.Close() }()
 	owner := p212OwnerCaller()
 	mainSeg := eng.Snapshot().Segment.SegmentID
 
@@ -152,7 +152,7 @@ func TestGV07_2_CandidateModifiedAfterReviewBlocksEnable(t *testing.T) {
 	startTime := time.Date(2026, 12, 18, 9, 0, 0, 0, time.UTC)
 	clk := newFakeClock(startTime)
 	eng := newP212Engine(t, dataDir, clk, &p212CountingACPFactory{}, true)
-	defer eng.Close()
+	defer func() { _ = eng.Close() }()
 	owner := p212OwnerCaller()
 	mainSeg := eng.Snapshot().Segment.SegmentID
 
@@ -411,7 +411,7 @@ func TestGV07_2_DuplicateEventsGrantNarrowingPauseExpiryAndImmediateRevocation(t
 		t.Fatalf("Close: %v", err)
 	}
 	eng2 := newP212Engine(t, dataDir, clk, acp, true)
-	defer eng2.Close()
+	defer func() { _ = eng2.Close() }()
 
 	// Advance to Day 2 08:05 -> revoked rule MUST NOT fire!
 	clk.Set(wantDay2.Add(5 * time.Minute))
@@ -437,7 +437,7 @@ func TestGV07_2_IndependentLifecycleFromPinUnpinAndCardRetention(t *testing.T) {
 	startTime := time.Date(2026, 12, 18, 7, 30, 0, 0, shanghai)
 	clk := newFakeClock(startTime)
 	eng := newP212Engine(t, dataDir, clk, &p212CountingACPFactory{}, true)
-	defer eng.Close()
+	defer func() { _ = eng.Close() }()
 	owner := p212OwnerCaller()
 	mainSeg := eng.Snapshot().Segment.SegmentID
 
@@ -551,7 +551,7 @@ func TestGV07_2_P402ReadOnlyPRTrackingRegressionSample(t *testing.T) {
 	clk := newFakeClock(startTime)
 	acp := &p212CountingACPFactory{}
 	eng := newP402ModelFreeEngine(t, dataDir, clk, acp)
-	defer eng.Close()
+	defer func() { _ = eng.Close() }()
 	owner := p212OwnerCaller()
 
 	fixture := newP402ReplayMCPFixture("gv07-pr-ro")

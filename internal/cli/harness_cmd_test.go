@@ -45,7 +45,7 @@ func TestP208_CLIConfigHarnessModelAndStandaloneOwnerGuard(t *testing.T) {
 	if err := eng.Start(context.Background()); err != nil {
 		t.Fatalf("Start: %v", err)
 	}
-	defer eng.Close()
+	defer func() { _ = eng.Close() }()
 
 	info := eng.IPCInfo()
 	t.Setenv("DORO_ADDR", info.Addr)
@@ -128,7 +128,7 @@ func TestP208_StandaloneOwnerGuardOnPolicyAndConfigRollback(t *testing.T) {
 	if err != nil {
 		t.Fatalf("StartLocal: %v", err)
 	}
-	defer eng.Close()
+	defer func() { _ = eng.Close() }()
 
 	info := eng.IPCInfo()
 	// Plain IPC token (CallerLocalCLI) in standalone mode MUST be blocked from policy/rollback mutations!

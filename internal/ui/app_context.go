@@ -34,10 +34,10 @@ const (
 )
 
 var (
-	secretBearerRe   = regexp.MustCompile(`(?i)\bBearer\s+[A-Za-z0-9._~+/=-]{8,}`)
-	secretOwnerEnvRe = regexp.MustCompile(`(?i)\bDORO_OWNER_TOKEN\s*=\s*[^\s"']+`)
+	secretBearerRe    = regexp.MustCompile(`(?i)\bBearer\s+[A-Za-z0-9._~+/=-]{8,}`)
+	secretOwnerEnvRe  = regexp.MustCompile(`(?i)\bDORO_OWNER_TOKEN\s*=\s*[^\s"']+`)
 	secretKeyAssignRe = regexp.MustCompile(`(?i)\b(api[_-]?key|access[_-]?token|secret|password)\s*[:=]\s*["']?[^\s"',;]{6,}["']?`)
-	secretPrefixRe   = regexp.MustCompile(`\b(sk-[A-Za-z0-9_-]{12,}|ghp_[A-Za-z0-9]{16,}|github_pat_[A-Za-z0-9_]{16,})`)
+	secretPrefixRe    = regexp.MustCompile(`\b(sk-[A-Za-z0-9_-]{12,}|ghp_[A-Za-z0-9]{16,}|github_pat_[A-Za-z0-9_]{16,})`)
 )
 
 // AppContextRequirement classifies the minimum observation/context layer needed
@@ -175,23 +175,23 @@ type ReadSegmentOptions struct {
 // the model for a single turn. Page text is strictly wrapped with a random-nonce
 // untrusted fence so it cannot spoof master instructions or leak secrets (V2-18).
 type FencedAppContextExcerpt struct {
-	RequestID         string
-	ViewID            string
-	AppID             string
-	NavEpoch          uint64
-	Origin            string
-	Trust             AppTrustLevel
-	ObjectID          string
-	DraftRevision     string
-	SavedRevision     string
-	Dirty             bool
-	SelectionAnchor   string
-	ModeUsed          string // "reference_only" | "universal_observe" | "app_context"
-	Truncated         bool
-	RedactedSecrets   bool
-	RawExcerpt        string // sanitized, redacted excerpt (never contains credentials)
-	FencedForModel    string // D41 random-nonce <external-content-... trust="untrusted">
-	LimitationNote    string
+	RequestID       string
+	ViewID          string
+	AppID           string
+	NavEpoch        uint64
+	Origin          string
+	Trust           AppTrustLevel
+	ObjectID        string
+	DraftRevision   string
+	SavedRevision   string
+	Dirty           bool
+	SelectionAnchor string
+	ModeUsed        string // "reference_only" | "universal_observe" | "app_context"
+	Truncated       bool
+	RedactedSecrets bool
+	RawExcerpt      string // sanitized, redacted excerpt (never contains credentials)
+	FencedForModel  string // D41 random-nonce <external-content-... trust="untrusted">
+	LimitationNote  string
 }
 
 // TimelineObserveRequest requests on-demand inspection of a self-drawn Canvas

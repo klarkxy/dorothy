@@ -406,7 +406,7 @@ func seedBenchmarkHistory(b *testing.B, dir string, days, lastDayMsgs int) (*His
 			if seq%2 == 0 {
 				speaker = model.SpeakerDot
 			}
-			sb.WriteString(fmt.Sprintf("## [msg:%s] %s %s\n", id, ts, speaker))
+			fmt.Fprintf(&sb, "## [msg:%s] %s %s\n", id, ts, speaker)
 			sb.WriteString("<!-- segment:seg-001 -->\n")
 			sb.WriteString("Benchmark history message body for idle dream watermark check.\n\n")
 			if d == days-1 && seq == msgCount {

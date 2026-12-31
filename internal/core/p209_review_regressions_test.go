@@ -64,7 +64,7 @@ func TestP209_Regression_NativeForkCredentialIsolationAndSharedTeardown(t *testi
 	if err := eng.Start(context.Background()); err != nil {
 		t.Fatal(err)
 	}
-	defer eng.Close()
+	defer func() { _ = eng.Close() }()
 
 	owner := model.CallerIdentity{Kind: model.CallerOwnerClient, ID: "owner"}
 	mainBr, _, _ := eng.store.GetBranch("main")
@@ -202,7 +202,7 @@ func TestP209_Regression_RestoreFallbackTokenIsolationDreamPolicyAndMainSync(t *
 	if err := eng.Start(context.Background()); err != nil {
 		t.Fatal(err)
 	}
-	defer eng.Close()
+	defer func() { _ = eng.Close() }()
 
 	mainBr, _, _ := eng.store.GetBranch("main")
 	origSegID := mainBr.HeadSegmentID
@@ -346,7 +346,7 @@ func TestP209_Regression_ForkLosslessRollbackAndPolicyMapping(t *testing.T) {
 	if err := eng.Start(context.Background()); err != nil {
 		t.Fatal(err)
 	}
-	defer eng.Close()
+	defer func() { _ = eng.Close() }()
 
 	owner := model.CallerIdentity{Kind: model.CallerOwnerClient, ID: "owner"}
 	mainBr, _, _ := eng.store.GetBranch("main")
@@ -480,7 +480,7 @@ func TestP209_Regression_SealWithHandoffPreconditionsAndInFlightGuard(t *testing
 	if err := eng.Start(context.Background()); err != nil {
 		t.Fatal(err)
 	}
-	defer eng.Close()
+	defer func() { _ = eng.Close() }()
 
 	owner := model.CallerIdentity{Kind: model.CallerOwnerClient, ID: "owner"}
 	forkRes, _, execErr := eng.ForkSegmentWithGrant(context.Background(), owner, model.SegmentForkRequest{
@@ -539,12 +539,16 @@ func TestP209_Regression_SealWithHandoffPreconditionsAndInFlightGuard(t *testing
 		Force:     false,
 	}, "non_forced_inflight", false); nonForcedErr == nil || nonForcedErr.Code != "turn_in_flight" {
 		close(releaseInFlight)
-		<-turnDone
+		if err := <-turnDone; err != nil {
+			t.Logf("in-flight turn ended: %v", err)
+		}
 		t.Fatalf("expected 409 turn_in_flight on non-forced mid-turn seal, got %+v", nonForcedErr)
 	}
 	if handoffPrompts.Load() != 0 {
 		close(releaseInFlight)
-		<-turnDone
+		if err := <-turnDone; err != nil {
+			t.Logf("in-flight turn ended: %v", err)
+		}
 		t.Fatalf("expected 0 handoff prompts on rejected mid-turn seal, got %d", handoffPrompts.Load())
 	}
 
@@ -553,7 +557,9 @@ func TestP209_Regression_SealWithHandoffPreconditionsAndInFlightGuard(t *testing
 		Force:     true,
 	}, "force_seal_during_inflight", false)
 	close(releaseInFlight)
-	<-turnDone
+	if err := <-turnDone; err != nil {
+		t.Logf("in-flight turn ended: %v", err)
+	}
 
 	if sErr != nil {
 		t.Fatalf("forced SealSegmentWithHandoffRequest during in-flight turn: %+v", sErr)
@@ -723,7 +729,7 @@ func TestP209_Regression_RotateMergeIntentConflictsMainEpochAndCrashRepair(t *te
 	if err := eng2.Start(context.Background()); err != nil {
 		t.Fatal(err)
 	}
-	defer eng2.Close()
+	defer func() { _ = eng2.Close() }()
 
 	recAfter, found, err := eng2.store.GetWriteIntent(crashIntent.Key)
 	if err != nil || !found || recAfter.Status != model.WorkIntentConfirmed {
@@ -798,7 +804,7 @@ func TestP209_Regression_ProductionWiringActionForkSealAndColdRestoreWakeup(t *t
 	if err := eng.Start(context.Background()); err != nil {
 		t.Fatal(err)
 	}
-	defer eng.Close()
+	defer func() { _ = eng.Close() }()
 
 	owner := model.CallerIdentity{Kind: model.CallerOwnerClient, ID: "owner"}
 	mainBr, _, _ := eng.store.GetBranch("main")
@@ -893,7 +899,7 @@ func TestP209_Regression_MainTurnAfterRotateMergeDoesNotDoubleRotate(t *testing.
 	if err := eng.Start(context.Background()); err != nil {
 		t.Fatal(err)
 	}
-	defer eng.Close()
+	defer func() { _ = eng.Close() }()
 
 	owner := model.CallerIdentity{Kind: model.CallerOwnerClient, ID: "owner"}
 	mainBr, _, _ := eng.store.GetBranch("main")

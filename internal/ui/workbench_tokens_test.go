@@ -572,9 +572,10 @@ func stripCSSComments(css string) string {
 		}
 		if inQuote != 0 {
 			b.WriteByte(ch)
-			if ch == '\\' {
+			switch ch {
+			case '\\':
 				escaped = true
-			} else if ch == inQuote {
+			case inQuote:
 				inQuote = 0
 			}
 			continue
@@ -622,9 +623,10 @@ func splitCSSOutsideDelims(s string, sep byte) []string {
 			continue
 		}
 		if inQuote != 0 {
-			if ch == '\\' {
+			switch ch {
+			case '\\':
 				escaped = true
-			} else if ch == inQuote {
+			case inQuote:
 				inQuote = 0
 			}
 			continue
@@ -673,9 +675,10 @@ func findMatchingCSSBrace(s string, openIdx int) int {
 			continue
 		}
 		if inQuote != 0 {
-			if ch == '\\' {
+			switch ch {
+			case '\\':
 				escaped = true
-			} else if ch == inQuote {
+			case inQuote:
 				inQuote = 0
 			}
 			continue
@@ -800,9 +803,10 @@ func extractCSSReducedMotionMediaBodies(cssLower string) []string {
 			continue
 		}
 		if inQuote != 0 {
-			if ch == '\\' {
+			switch ch {
+			case '\\':
 				escaped = true
-			} else if ch == inQuote {
+			case inQuote:
 				inQuote = 0
 			}
 			continue
@@ -881,9 +885,10 @@ func extractCSSRuleDeclarations(cssLower, selector string) [][]string {
 			continue
 		}
 		if inQuote != 0 {
-			if ch == '\\' {
+			switch ch {
+			case '\\':
 				escaped = true
-			} else if ch == inQuote {
+			case inQuote:
 				inQuote = 0
 			}
 			continue
@@ -1465,7 +1470,7 @@ func resolveCSSHexVar(name string, raw map[string]string, depth int) (string, bo
 		isHex := true
 		for i := 1; i < 7; i++ {
 			c := val[i]
-			if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')) {
+			if (c < '0' || c > '9') && (c < 'a' || c > 'f') && (c < 'A' || c > 'F') {
 				isHex = false
 				break
 			}

@@ -78,14 +78,14 @@ func (f *fakeACPFactory) allPrompts() []promptRecord {
 type fakeACPClient struct {
 	factory *fakeACPFactory
 
-	mu            sync.Mutex
-	started       bool
-	alive         bool
-	closed        bool
-	startOpts     acpclient.StartOptions
-	newSessions   []string
-	restoredIDs   []string
-	cancelledIDs  []string
+	mu           sync.Mutex
+	started      bool
+	alive        bool
+	closed       bool
+	startOpts    acpclient.StartOptions
+	newSessions  []string
+	restoredIDs  []string
+	cancelledIDs []string
 }
 
 var _ acpclient.SessionRunner = (*fakeACPClient)(nil)
@@ -302,7 +302,7 @@ func ipcDo(t *testing.T, info model.IPCInfo, method, path string, body any, with
 	if err != nil {
 		t.Fatalf("http %s %s failed: %v", method, path, err)
 	}
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 	raw, err := io.ReadAll(resp.Body)
 	if err != nil {
 		t.Fatalf("read response body: %v", err)
@@ -424,7 +424,7 @@ func TestEngineMasterMessageStreamAndRestartRestore(t *testing.T) {
 	if err := eng2.Start(context.Background()); err != nil {
 		t.Fatalf("Start 2: %v", err)
 	}
-	defer eng2.Close()
+	defer func() { _ = eng2.Close() }()
 
 	snap2 := eng2.Snapshot()
 	if len(snap2.Messages) != 2 {
@@ -479,7 +479,7 @@ func TestEngineForcedRotationAndWakeup(t *testing.T) {
 	if err := eng.Start(context.Background()); err != nil {
 		t.Fatalf("Start: %v", err)
 	}
-	defer eng.Close()
+	defer func() { _ = eng.Close() }()
 
 	evCh, unsub := eng.Subscribe()
 	defer unsub()
@@ -619,7 +619,7 @@ func TestEngineReminderSchedulerFiresAndWakesDot(t *testing.T) {
 	if err := eng.Start(context.Background()); err != nil {
 		t.Fatalf("Start: %v", err)
 	}
-	defer eng.Close()
+	defer func() { _ = eng.Close() }()
 
 	evCh, unsub := eng.Subscribe()
 	defer unsub()
@@ -699,7 +699,7 @@ func TestEngineDreamTriggerAndCognitionVersionHistory(t *testing.T) {
 	if err := eng.Start(context.Background()); err != nil {
 		t.Fatalf("Start: %v", err)
 	}
-	defer eng.Close()
+	defer func() { _ = eng.Close() }()
 
 	evCh, unsub := eng.Subscribe()
 	defer unsub()
@@ -799,7 +799,7 @@ func TestEngineIPCAuthAgreementsD41BrowserAndHistory(t *testing.T) {
 	if err := eng.Start(context.Background()); err != nil {
 		t.Fatalf("Start: %v", err)
 	}
-	defer eng.Close()
+	defer func() { _ = eng.Close() }()
 
 	info := eng.IPCInfo()
 
@@ -939,7 +939,7 @@ func TestEngineSwitchHarnessExternalMemoryEditAndIdleReap(t *testing.T) {
 	if err := eng.Start(context.Background()); err != nil {
 		t.Fatalf("Start: %v", err)
 	}
-	defer eng.Close()
+	defer func() { _ = eng.Close() }()
 
 	evCh, unsub := eng.Subscribe()
 	defer unsub()
@@ -1157,7 +1157,7 @@ func TestEngineProcessVisibilityToolsThoughtAndPlan(t *testing.T) {
 	if err := eng.Start(context.Background()); err != nil {
 		t.Fatalf("Start: %v", err)
 	}
-	defer eng.Close()
+	defer func() { _ = eng.Close() }()
 
 	evCh, unsub := eng.Subscribe()
 	defer unsub()
@@ -1265,7 +1265,7 @@ func TestEngineStreamCardsErrorSegmentReminderAndConfigSync(t *testing.T) {
 	if err := eng.Start(context.Background()); err != nil {
 		t.Fatalf("Start: %v", err)
 	}
-	defer eng.Close()
+	defer func() { _ = eng.Close() }()
 
 	evCh, unsub := eng.Subscribe()
 	defer unsub()

@@ -1,6 +1,7 @@
 package ui
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -8,7 +9,6 @@ import (
 	"net/http"
 	"reflect"
 	"slices"
-	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -229,7 +229,7 @@ func translateKanbanActionError(err error) error {
 	}
 	for cur := err; cur != nil; cur = errors.Unwrap(cur) {
 		rv := reflect.ValueOf(cur)
-		if rv.Kind() == reflect.Ptr && !rv.IsNil() {
+		if rv.Kind() == reflect.Pointer && !rv.IsNil() {
 			rv = rv.Elem()
 		}
 		if rv.Kind() != reflect.Struct {
@@ -1670,7 +1670,7 @@ func (k *KanbanApp) projectCardLocked(task model.ManagedTask, detail *model.Task
 
 	segActions := computeSegmentActions(task, segNode, hasSeg, takenOver)
 
-	var worktreePath string = task.WorktreePath
+	worktreePath := task.WorktreePath
 	if worktreePath == "" && hasSeg {
 		worktreePath = segNode.WorkspaceDir
 	}
@@ -1780,16 +1780,16 @@ func computeSegmentActions(task model.ManagedTask, seg model.SegmentNode, hasSeg
 }
 
 func (k *KanbanApp) rebuildOrderLocked() {
-	sort.SliceStable(k.cardOrder, func(i, j int) bool {
-		ci, oki := k.cards[k.cardOrder[i]]
-		cj, okj := k.cards[k.cardOrder[j]]
+	slices.SortStableFunc(k.cardOrder, func(a, b string) int {
+		ci, oki := k.cards[a]
+		cj, okj := k.cards[b]
 		if !oki || !okj {
-			return k.cardOrder[i] < k.cardOrder[j]
+			return cmp.Compare(a, b)
 		}
-		if !ci.CreatedAt.Equal(cj.CreatedAt) {
-			return ci.CreatedAt.Before(cj.CreatedAt)
+		if c := ci.CreatedAt.Compare(cj.CreatedAt); c != 0 {
+			return c
 		}
-		return ci.TaskID < cj.TaskID
+		return cmp.Compare(ci.TaskID, cj.TaskID)
 	})
 }
 

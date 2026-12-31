@@ -724,7 +724,7 @@ func TestGV08_1_EndToEndJourneyACPToModelFreeTwoDayReflexAndRevocation(t *testin
 	eng3 = nil
 
 	eng4 := startModelFreeEngine()
-	defer eng4.Close()
+	defer func() { _ = eng4.Close() }()
 	getNotifs4, stopCollect4 := startNotifCollector(eng4)
 
 	clk.Set(day3Fire.Add(10 * time.Second))

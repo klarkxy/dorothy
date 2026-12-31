@@ -334,7 +334,7 @@ func TestP216_V213_InternalAndExternalA42B42CloseReopenCancelAndCompletionRace(t
 			},
 		}
 	})
-	defer eng.Close()
+	defer func() { _ = eng.Close() }()
 
 	// Allow autonomous takeover onto backup harness/model for internal task stability verification.
 	eng.SetDotTakeoverJudge(p216MockJudge{})
@@ -608,7 +608,7 @@ func TestP216_V214_SettingsAndKanbanSharedSidebarPinSwitchNarrowReturnCloseReope
 	acp := &p216BlockingACPFactory{}
 	acp.disableAll.Store(true)
 	eng := startP216Engine(t, dataDir, clk, acp, time.Hour)
-	defer eng.Close()
+	defer func() { _ = eng.Close() }()
 
 	t1 := p216CreateTask(t, eng, model.TaskCreateRequest{
 		ID:    "task-v214-1",
@@ -944,7 +944,7 @@ func TestP216_V220_BidirectionalCancelSharedValidationSelectionSwitchAndLateRece
 	acp := &p216BlockingACPFactory{}
 	acp.disableAll.Store(true)
 	eng := startP216Engine(t, dataDir, clk, acp, time.Hour)
-	defer eng.Close()
+	defer func() { _ = eng.Close() }()
 
 	task1 := p216CreateTask(t, eng, model.TaskCreateRequest{
 		ID:    "task-v220-1",
@@ -1133,7 +1133,7 @@ func TestP216_V223_LightweightKanbanRefQueryAndUniversalSelectionNoUnrelatedDump
 	clk := newP216Clock(time.Date(2026, 12, 20, 14, 0, 0, 0, time.UTC))
 	acp := &p216BlockingACPFactory{}
 	eng := startP216Engine(t, dataDir, clk, acp, time.Hour)
-	defer eng.Close()
+	defer func() { _ = eng.Close() }()
 
 	// Seed a Kanban task with a backing segment containing a long secret/transcript,
 	// PLUS an unrelated task so we verify neither leaks into the lightweight ref query.
@@ -1388,7 +1388,7 @@ func TestP216_V261_DualViewSegmentSteerInterruptAndVersionedTakeoverRelease(t *t
 			},
 		}
 	})
-	defer eng.Close()
+	defer func() { _ = eng.Close() }()
 
 	ws, _, err := eng.ResolveOrCreateWorkspace(model.WorkspaceResolveRequest{
 		WorkspaceID: "ws-v261",
@@ -1865,7 +1865,7 @@ func TestP216_V277_RealP210TasksPersistentReflexFailureSummaryZeroInference(t *t
 	}
 	engClosed = true
 	eng2 := startP216Engine(t, dataDir, clk, acp, 15*time.Millisecond)
-	defer eng2.Close()
+	defer func() { _ = eng2.Close() }()
 
 	disp3, dErr3 := eng2.DispatchReflexEvent(ctx, owner, failEv)
 	if dErr3 != nil || len(disp3.Runs) != 1 || disp3.Runs[0].Status != model.ReflexRuleRunSkipped || disp3.ModelCalls != 0 {
@@ -1893,7 +1893,7 @@ func TestP216_ViewCommandSecurityAndHTTP_RemoteBridgeEndToEnd(t *testing.T) {
 	acp := &p216BlockingACPFactory{}
 	acp.disableAll.Store(true)
 	eng := startP216Engine(t, dataDir, clk, acp, time.Hour)
-	defer eng.Close()
+	defer func() { _ = eng.Close() }()
 
 	task := p216CreateTask(t, eng, model.TaskCreateRequest{
 		ID:    "task-http-1",
@@ -1907,7 +1907,7 @@ func TestP216_ViewCommandSecurityAndHTTP_RemoteBridgeEndToEnd(t *testing.T) {
 	if err != nil {
 		t.Fatalf("NewRemoteBridge: %v", err)
 	}
-	defer rb.Close()
+	defer func() { _ = rb.Close() }()
 
 	st := NewState(rb)
 	fakeWV := NewFakeWebViewBackend()
@@ -2047,7 +2047,7 @@ func TestP216_ReviewRegressions(t *testing.T) {
 			},
 		}
 	})
-	defer eng.Close()
+	defer func() { _ = eng.Close() }()
 
 	wsAlpha, _, err := eng.ResolveOrCreateWorkspace(model.WorkspaceResolveRequest{
 		WorkspaceID: "ws-reg-alpha",
@@ -2294,7 +2294,7 @@ func TestP216_ReviewRegressions(t *testing.T) {
 	if err != nil {
 		t.Fatalf("NewRemoteBridge: %v", err)
 	}
-	defer rb.Close()
+	defer func() { _ = rb.Close() }()
 
 	desktopState := NewState(rb)
 	desktopWV := NewFakeWebViewBackend()
@@ -2611,7 +2611,7 @@ func TestP216_MargoIntegrationRegressions(t *testing.T) {
 			},
 		}
 	})
-	defer eng.Close()
+	defer func() { _ = eng.Close() }()
 
 	ws, _, err := eng.ResolveOrCreateWorkspace(model.WorkspaceResolveRequest{
 		WorkspaceID: "ws-margo-r2",
@@ -2862,7 +2862,7 @@ func TestP216_MargoIntegrationRegressions(t *testing.T) {
 	if rbErr != nil {
 		t.Fatalf("NewRemoteBridge: %v", rbErr)
 	}
-	defer rb.Close()
+	defer func() { _ = rb.Close() }()
 	rkg := NewRemoteKanbanGateway(rb)
 	if _, fErr := rkg.InvokeAction(ctx, p216Owner(), model.ActionInvokeRequest{Action: model.ActionConfigSet}); !errors.Is(fErr, ErrViewActionForbidden) {
 		t.Fatalf("expected ErrViewActionForbidden for config.set on RemoteKanbanGateway, got %v", fErr)

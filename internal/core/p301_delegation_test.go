@@ -95,12 +95,6 @@ func (s *p301MockDriverSpec) setLoginFingerprint(fp string) {
 	s.loginFingerprint = fp
 }
 
-func (s *p301MockDriverSpec) setCanFork(v bool) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	s.canFork = v
-}
-
 type p301ProtocolMockRunner struct {
 	spec *p301MockDriverSpec
 
@@ -587,7 +581,7 @@ func p301HTTPRequestErr(addr, token, method, path string, body any) (int, []byte
 	if err != nil {
 		return 0, nil, fmt.Errorf("http %s %s: %w", method, path, err)
 	}
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 	data, _ := io.ReadAll(resp.Body)
 	return resp.StatusCode, data, nil
 }
@@ -726,7 +720,7 @@ func TestP301_EndToEndLocalACPForkDelegationSameModelAndCrossModel(t *testing.T)
 			}
 
 			eng := startP301Engine(t, dataDir, spec, nil)
-			defer eng.Close()
+			defer func() { _ = eng.Close() }()
 
 			// 1. Seed master anchor message on main and run 1 main turn to establish live parent ACP session.
 			mainBr, _, err := eng.store.GetBranch("main")
@@ -916,7 +910,7 @@ func TestP301_ClientDetachAndReconnectContinuity(t *testing.T) {
 		loginFingerprint: "fp-reconnect-1",
 	}
 	eng := startP301Engine(t, dataDir, spec, nil)
-	defer eng.Close()
+	defer func() { _ = eng.Close() }()
 
 	ipc := eng.IPCInfo()
 	owner := model.CallerIdentity{Kind: model.CallerOwnerClient, ID: "cli-init-1"}
@@ -1077,7 +1071,7 @@ func TestP301_ClientDetachAndReconnectContinuity(t *testing.T) {
 		t.Fatalf("close eng1: %v", err)
 	}
 	eng2 := startP301Engine(t, dataDir, spec, nil)
-	defer eng2.Close()
+	defer func() { _ = eng2.Close() }()
 
 	snapAfterRestart, execErr := eng2.InspectTaskDelegation(reconnCaller, "task-reconnect")
 	if execErr != nil {
@@ -1118,7 +1112,7 @@ func TestP301_V301_SameNameProjectsIsolationAndSingleCardInvariant(t *testing.T)
 
 	spec := &p301MockDriverSpec{canFork: true, canResume: true}
 	eng := startP301Engine(t, dataDir, spec, nil)
-	defer eng.Close()
+	defer func() { _ = eng.Close() }()
 
 	ipc := eng.IPCInfo()
 	owner := model.CallerIdentity{Kind: model.CallerOwnerClient, ID: "owner"}
@@ -1291,7 +1285,7 @@ func TestP301_V301_SameNameProjectsIsolationAndSingleCardInvariant(t *testing.T)
 	}); fErr == nil || fErr.Status != http.StatusForbidden {
 		t.Fatalf("expected 403 blocking unauthorized child DelegateTaskFork, got %v", fErr)
 	}
-	if _, statErr := os.Stat(filepath.Join(root, "should-not-be-created")); !os.IsNotExist(statErr) {
+	if _, statErr := os.Stat(filepath.Join(root, "should-not-be-created")); !errors.Is(statErr, os.ErrNotExist) {
 		t.Fatalf("unauthorized DelegateTaskFork must not create workspace directory before auth check")
 	}
 	if _, iErr := eng.InspectTaskDelegation(childCaller, "task-beta"); iErr == nil || iErr.Status != http.StatusForbidden {
@@ -1321,7 +1315,7 @@ func TestP301_V301_SameNameProjectsIsolationAndSingleCardInvariant(t *testing.T)
 	}); escErr == nil || escErr.Status != http.StatusForbidden || escErr.Code != "workspace_out_of_scope" {
 		t.Fatalf("expected 403 workspace_out_of_scope for valid WorkspaceID + out-of-scope WorkspaceDir, got %v", escErr)
 	}
-	if _, statErr := os.Stat(escapeDir); !os.IsNotExist(statErr) {
+	if _, statErr := os.Stat(escapeDir); !errors.Is(statErr, os.ErrNotExist) {
 		t.Fatalf("out-of-scope WorkspaceDir must NOT be created on disk before workspace root check")
 	}
 
@@ -1458,7 +1452,7 @@ func TestP301_FixedFailureAndWaitFixturesWithD158Boundary(t *testing.T) {
 		loginFingerprint: "fp-initial-v1",
 	}
 	eng := startP301Engine(t, dataDir, spec, nil)
-	defer eng.Close()
+	defer func() { _ = eng.Close() }()
 
 	mainBr, _, _ := eng.store.GetBranch("main")
 	anchorResp, execErr := eng.SendSegmentMessage(ctx, owner, model.SegmentMessageRequest{
@@ -1625,7 +1619,7 @@ func TestP301_ReviewRegressions_MargoHardening(t *testing.T) {
 		loginFingerprint: "fp-margo-1",
 	}
 	eng := startP301Engine(t, dataDir, spec, nil)
-	defer eng.Close()
+	defer func() { _ = eng.Close() }()
 
 	mainBr, _, _ := eng.store.GetBranch("main")
 	mainSegID := mainBr.HeadSegmentID
@@ -1698,7 +1692,7 @@ func TestP301_ReviewRegressions_MargoHardening(t *testing.T) {
 	}); bErr == nil || bErr.Status != http.StatusConflict || bErr.Code != "active_fork_cannot_replace_main" {
 		t.Fatalf("expected 409 active_fork_cannot_replace_main, got %v", bErr)
 	}
-	if _, statErr := os.Stat(badDir); !os.IsNotExist(statErr) {
+	if _, statErr := os.Stat(badDir); !errors.Is(statErr, os.ErrNotExist) {
 		t.Fatalf("conflict error must not create workspace dir on disk")
 	}
 	if _, foundTask, _ := eng.store.GetTask("task-conflict-no-side-effects"); foundTask {

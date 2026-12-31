@@ -475,7 +475,7 @@ func (e *Engine) DelegateTaskFork(
 	}
 	isOwnUnboundTask := caller.Kind == model.CallerSegmentAttempt && caller.Scope.TaskID != "" && caller.Scope.TaskID == reqTaskID &&
 		existingTaskFound && strings.TrimSpace(existingTask.Workspace) == "" && strings.TrimSpace(parentNode.WorkspaceID) == ""
-	if !(isOwnUnboundTask && wsID == "") && !e.callerAllowsWorkspace(caller, wsID) {
+	if (!isOwnUnboundTask || wsID != "") && !e.callerAllowsWorkspace(caller, wsID) {
 		return TaskDelegationResult{}, &ActionExecError{
 			Status:  http.StatusForbidden,
 			Code:    "workspace_out_of_scope",
@@ -484,7 +484,7 @@ func (e *Engine) DelegateTaskFork(
 	}
 	isUnboundMasterFork := (isMaster || (caller.Kind == model.CallerSegmentAttempt && caller.Scope.Role == model.SegmentRoleMain && !caller.Scope.IsProjectRestricted())) &&
 		wsID == "" && strings.TrimSpace(parentNode.WorkspaceID) == "" && len(effectiveParentScope.AllowedProjects) == 0
-	if !((isOwnUnboundTask || isUnboundMasterFork) && wsID == "") && effectiveParentScope.IsProjectRestricted() && !effectiveParentScope.AllowsProject(wsID) {
+	if ((!isOwnUnboundTask && !isUnboundMasterFork) || wsID != "") && effectiveParentScope.IsProjectRestricted() && !effectiveParentScope.AllowsProject(wsID) {
 		return TaskDelegationResult{}, &ActionExecError{
 			Status:  http.StatusForbidden,
 			Code:    "workspace_out_of_scope",
@@ -628,7 +628,65 @@ func (e *Engine) DelegateTaskFork(
 
 	forkBrief := formatDelegationForkBrief(task, req, wsID, wsDir, anchorID, anchorText)
 
+	return e.executeDelegationPipeline(ctx, caller, delegationPipelineParams{
+		req:                    req,
+		parentNode:             parentNode,
+		task:                   task,
+		workspaceID:            wsID,
+		workspaceDir:           wsDir,
+		anchorID:               anchorID,
+		anchorText:             anchorText,
+		forkFromID:             forkFromID,
+		forkBrief:              forkBrief,
+		targetHarness:          targetHarness,
+		targetModel:            targetModel,
+		boundary:               boundary,
+		existingTaskPriorSegID: existingTaskPriorSegID,
+	})
+}
+
+type delegationPipelineParams struct {
+	req                    TaskDelegationRequest
+	parentNode             model.SegmentNode
+	task                   model.ManagedTask
+	workspaceID            string
+	workspaceDir           string
+	worktreeLeaseID        string
+	anchorID               string
+	anchorText             string
+	forkFromID             string
+	forkBrief              string
+	targetHarness          model.HarnessKind
+	targetModel            string
+	boundary               VerificationBoundaryNote
+	existingTaskPriorSegID string
+	onRollback             func()
+	afterAttemptCreated    func(updatedTask model.ManagedTask, att model.TaskAttempt, childNode model.SegmentNode) (rollbackReason string, err *ActionExecError)
+}
+
+func (e *Engine) executeDelegationPipeline(
+	ctx context.Context,
+	caller model.CallerIdentity,
+	p delegationPipelineParams,
+) (TaskDelegationResult, *ActionExecError) {
+	req := p.req
+	parentNode := p.parentNode
+	task := p.task
+	wsID := p.workspaceID
+	wsDir := p.workspaceDir
+	anchorID := p.anchorID
+	anchorText := p.anchorText
+	forkFromID := p.forkFromID
+	forkBrief := p.forkBrief
+	targetHarness := p.targetHarness
+	targetModel := p.targetModel
+	boundary := p.boundary
+	cfg := e.getConfig()
+
 	recordWaiting := func(waitCode, waitReason string) (TaskDelegationResult, *ActionExecError) {
+		if p.onRollback != nil {
+			p.onRollback()
+		}
 		reason := strings.TrimSpace(waitReason)
 		if reason == "" {
 			reason = waitCode
@@ -736,6 +794,9 @@ func (e *Engine) DelegateTaskFork(
 	if fErr != nil {
 		waitCode, waitReason, isWaitable := e.classifyDelegationLaunchError(targetHarness, fErr)
 		if !isWaitable {
+			if p.onRollback != nil {
+				p.onRollback()
+			}
 			return TaskDelegationResult{}, fErr
 		}
 		return recordWaiting(waitCode, waitReason)
@@ -759,11 +820,12 @@ func (e *Engine) DelegateTaskFork(
 	if childSlot != nil {
 		childSlot.stateMu.RLock()
 		c := childSlot.acpClient
+		slotSessionID := childSlot.acpSessionID
 		childSlot.stateMu.RUnlock()
 		if c != nil {
 			if reqEffort != "" {
 				if setter, ok := c.(acpclient.EffortSetter); ok {
-					_ = setter.SetEffort(ctx, forkRes.ACPSessionID, reqEffort)
+					_ = setter.SetEffort(ctx, firstNonEmptyString(forkRes.ACPSessionID, slotSessionID), reqEffort)
 				}
 			}
 			if mp, ok := c.(acpclient.SessionMetadataProvider); ok {
@@ -830,16 +892,33 @@ func (e *Engine) DelegateTaskFork(
 		Harness:             targetHarness,
 		Model:               effectiveActualModel,
 		WorktreePath:        wsDir,
+		WorktreeLeaseID:     p.worktreeLeaseID,
 		LoginEnvFingerprint: loginFP,
 		Status:              model.AttemptStatusActive,
 		MaxRetries:          storage.DefaultTaskMaxRetries,
 	}, model.AttemptStatusSuperseded, nil, caller.SourceLabel())
 	if aErr != nil {
 		e.rollbackFailedFork(childNode, childBr.Ref, prevBr, prevBrExisted, prevTask, true, "attempt_registration_failed")
+		if p.onRollback != nil {
+			p.onRollback()
+		}
 		return TaskDelegationResult{}, translateStorageError(aErr)
 	}
 	e.syncTaskCache(updatedTask)
 	e.broadcastTaskChanged(updatedTask)
+
+	if p.afterAttemptCreated != nil {
+		if rollbackReason, hookErr := p.afterAttemptCreated(updatedTask, att, childNode); hookErr != nil {
+			if rollbackReason == "" {
+				rollbackReason = "after_attempt_created_failed"
+			}
+			e.rollbackFailedFork(childNode, childBr.Ref, prevBr, prevBrExisted, prevTask, true, rollbackReason)
+			if p.onRollback != nil {
+				p.onRollback()
+			}
+			return TaskDelegationResult{}, hookErr
+		}
+	}
 
 	// Persist ForkMethod durably so native_fork does not degrade to prefix_replay after slot close/restart.
 	if e.store != nil && forkRes.Method != "" {
@@ -848,11 +927,12 @@ func (e *Engine) DelegateTaskFork(
 
 	// If a prior active attempt on this task was superseded by this new delegation, immediately
 	// seal its segment (core-checkpoint), close its slot, and revoke its attempt token.
-	if existingTaskPriorSegID != "" && existingTaskPriorSegID != childNode.SegmentID {
-		_ = e.sealSegmentCheckpointQuietly(existingTaskPriorSegID, "superseded_by_new_delegation_attempt")
+	if p.existingTaskPriorSegID != "" && p.existingTaskPriorSegID != childNode.SegmentID {
+		_ = e.sealSegmentCheckpointQuietly(p.existingTaskPriorSegID, "superseded_by_new_delegation_attempt")
 	}
 
 	slotInfo, _ = e.InspectDriverSlot(childNode.SegmentID)
+	slotInfo.AttemptID = att.ID
 	slotInfo.ForkMethod = forkRes.Method
 	slotInfo.ActualModel = effectiveActualModel
 	slotInfo.ActualEffort = effectiveActualEffort

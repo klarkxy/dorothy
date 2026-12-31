@@ -65,7 +65,7 @@ func (d *KanbanDeliverablesController) ReadFileSlice(diffSessionID string, offse
 		}
 		return FileSliceResult{}, err
 	}
-	defer f.Close()
+	defer func() { _ = f.Close() }()
 
 	info, err := f.Stat()
 	if err != nil {
@@ -493,7 +493,7 @@ func (d *KanbanDeliverablesController) AttemptDiffWriteBack(
 		}
 	}
 	d.metrics.WriteBackSaved++
-	d.recordTraceLocked("writeback_saved", fmt.Sprintf("task=%s file=%s sha=%s", sess.TaskID, sess.FilePath, newHash[:minIntP401(12, len(newHash))]))
+	d.recordTraceLocked("writeback_saved", fmt.Sprintf("task=%s file=%s sha=%s", sess.TaskID, sess.FilePath, newHash[:min(12, len(newHash))]))
 	d.mu.Unlock()
 	d.pushDeliverablesDOM()
 
@@ -616,7 +616,7 @@ func readBoundedFile(path string, maxBytes int64) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	defer f.Close()
+	defer func() { _ = f.Close() }()
 	return io.ReadAll(io.LimitReader(f, maxBytes))
 }
 
@@ -625,7 +625,7 @@ func sha256FileP401(path string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	defer f.Close()
+	defer func() { _ = f.Close() }()
 	h := sha256.New()
 	if _, err := io.Copy(h, f); err != nil {
 		return "", err
@@ -855,11 +855,4 @@ func sanitizeDiffIDPart(s string) string {
 		return b.String()[:20]
 	}
 	return b.String()
-}
-
-func minIntP401(a, b int) int {
-	if a < b {
-		return a
-	}
-	return b
 }

@@ -1,9 +1,10 @@
 package storage
 
 import (
+	"cmp"
 	"encoding/json"
 	"fmt"
-	"sort"
+	"slices"
 	"strings"
 
 	"dorothy/internal/model"
@@ -73,8 +74,8 @@ func (s *Store) ListCapabilityConnections() ([]model.CapabilityConnectionConfig,
 	if err != nil {
 		return nil, err
 	}
-	sort.Slice(out, func(i, j int) bool {
-		return out[i].Name < out[j].Name
+	slices.SortFunc(out, func(a, b model.CapabilityConnectionConfig) int {
+		return cmp.Compare(a.Name, b.Name)
 	})
 	return out, nil
 }
@@ -124,11 +125,11 @@ func (s *Store) ListCapabilityWaits() ([]model.CapabilityWaitRecord, error) {
 	if err != nil {
 		return nil, err
 	}
-	sort.Slice(out, func(i, j int) bool {
-		if !out[i].CreatedAt.Equal(out[j].CreatedAt) {
-			return out[i].CreatedAt.Before(out[j].CreatedAt)
+	slices.SortFunc(out, func(a, b model.CapabilityWaitRecord) int {
+		if c := a.CreatedAt.Compare(b.CreatedAt); c != 0 {
+			return c
 		}
-		return out[i].ID < out[j].ID
+		return cmp.Compare(a.ID, b.ID)
 	})
 	return out, nil
 }

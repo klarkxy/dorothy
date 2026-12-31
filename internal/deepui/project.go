@@ -4,7 +4,7 @@ import (
 	"fmt"
 	"math"
 	"regexp"
-	"sort"
+	"slices"
 	"strings"
 
 	"dorothy/internal/model"
@@ -1026,7 +1026,7 @@ func buildRedactedSummary(title string, root *model.ProjectedNode, controls []mo
 				stableIDs = append(stableIDs, c.ControlID)
 			}
 		}
-		sort.Strings(stableIDs)
+		slices.Sort(stableIDs)
 		if len(stableIDs) > 0 {
 			parts = append(parts, "控件: "+strings.Join(stableIDs, ", "))
 		}

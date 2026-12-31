@@ -32,7 +32,7 @@ func TestProcessDueWaitPollsBoundedConcurrencyAndDeterministicOrder(t *testing.T
 			notifyCount.Add(1)
 		},
 	})
-	defer mgr.Close()
+	defer func() { _ = mgr.Close() }()
 
 	// Register 6 waits across distinct connections in unsorted ID order to verify
 	// bounded concurrency (<= defaultWaitPollConcurrency) and deterministic sorted dueIDs output.
@@ -163,7 +163,7 @@ func TestProcessDueWaitPollsContextCancellation(t *testing.T) {
 	}
 
 	mgr := NewManager(ManagerOptions{Now: nowFn})
-	defer mgr.Close()
+	defer func() { _ = mgr.Close() }()
 
 	started := make(chan struct{}, 8)
 	mgr.RegisterInMemoryTransport("cancel-mcp", func(ctx context.Context) (mcp.Transport, error) {

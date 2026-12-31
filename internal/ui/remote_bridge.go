@@ -88,7 +88,7 @@ func ProbeLocalCore(ctx context.Context, dataDir string) (model.IPCInfo, bool, e
 	if err != nil {
 		return model.IPCInfo{}, false, nil
 	}
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 	if resp.StatusCode != http.StatusOK {
 		return model.IPCInfo{}, false, nil
 	}
@@ -717,7 +717,7 @@ func (b *RemoteBridge) consumeStreamOnce() error {
 	if err != nil {
 		return err
 	}
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 	if resp.StatusCode != http.StatusOK {
 		body, _ := io.ReadAll(io.LimitReader(resp.Body, 64*1024))
 		return parseRemoteBridgeError(resp.StatusCode, body)
@@ -925,7 +925,7 @@ func (b *RemoteBridge) doJSONWithEndpoint(ctx context.Context, addr, token, meth
 	if err != nil {
 		return nil, err
 	}
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 	raw, err := io.ReadAll(io.LimitReader(resp.Body, 16<<20))
 	if err != nil {
 		return nil, err

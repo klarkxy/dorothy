@@ -425,7 +425,6 @@ func (e *Engine) HandleTaskAttemptFailure(
 		}
 		task = createdTask
 		att = createdAtt
-		attID = att.ID
 		req.ExpectedVersion = nil
 	}
 

@@ -5,7 +5,6 @@ import (
 	"errors"
 	"fmt"
 	"slices"
-	"sort"
 	"strconv"
 	"strings"
 
@@ -272,7 +271,6 @@ func (s *Store) CleanupOrphanGeneratedViewRevisions(workspaceID string) (model.O
 		if bDefs != nil {
 			var delDefs [][]byte
 			_ = bDefs.ForEach(func(k, v []byte) error {
-				keyStr := string(k)
 				var rev model.GeneratedViewDefinitionRevision
 				if err := json.Unmarshal(v, &rev); err != nil {
 					report.SkippedCount++
@@ -282,7 +280,7 @@ func (s *Store) CleanupOrphanGeneratedViewRevisions(workspaceID string) (model.O
 					report.SkippedCount++
 					return nil
 				}
-				if protectedRevs[keyStr] {
+				if protectedRevs[string(k)] {
 					report.SkippedCount++
 					return nil
 				}
@@ -301,7 +299,6 @@ func (s *Store) CleanupOrphanGeneratedViewRevisions(workspaceID string) (model.O
 		if bSnaps != nil {
 			var delSnaps [][]byte
 			_ = bSnaps.ForEach(func(k, v []byte) error {
-				snapID := string(k)
 				var snap model.GeneratedViewResultSnapshot
 				if err := json.Unmarshal(v, &snap); err != nil {
 					report.SkippedCount++
@@ -311,7 +308,7 @@ func (s *Store) CleanupOrphanGeneratedViewRevisions(workspaceID string) (model.O
 					report.SkippedCount++
 					return nil
 				}
-				if protectedSnaps[snapID] {
+				if protectedSnaps[string(k)] {
 					report.SkippedCount++
 					return nil
 				}
@@ -335,11 +332,11 @@ func (s *Store) CleanupOrphanGeneratedViewRevisions(workspaceID string) (model.O
 		for id := range protectedSnaps {
 			report.ProtectedSnapshotIDs = append(report.ProtectedSnapshotIDs, id)
 		}
-		sort.Strings(report.ProtectedDefinitionIDs)
-		sort.Strings(report.ProtectedRevisionKeys)
-		sort.Strings(report.ProtectedSnapshotIDs)
-		sort.Strings(report.DeletedRevisionKeys)
-		sort.Strings(report.DeletedSnapshotIDs)
+		slices.Sort(report.ProtectedDefinitionIDs)
+		slices.Sort(report.ProtectedRevisionKeys)
+		slices.Sort(report.ProtectedSnapshotIDs)
+		slices.Sort(report.DeletedRevisionKeys)
+		slices.Sort(report.DeletedSnapshotIDs)
 		return nil
 	})
 	return report, err

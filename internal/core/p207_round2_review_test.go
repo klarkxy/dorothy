@@ -264,7 +264,6 @@ func TestP207_Round2_TakeoverExclusionScopeAndAllowedObjectsBounds(t *testing.T)
 	}
 }
 
-
 func TestP207_Round3_DemotedLineageSealTerminalAndMergeDefaultMain(t *testing.T) {
 	eng := newP207Round2TestEngine(t, nil)
 	owner := model.CallerIdentity{Kind: model.CallerOwnerClient, ID: "owner"}
@@ -355,14 +354,14 @@ func TestP207_Round3_DemotedLineageSealTerminalAndMergeDefaultMain(t *testing.T)
 	}
 	// Simulate passive preemption of B1 -> B2 becomes active foreground head on branch/preempt-r3.
 	b2Template := model.SegmentNode{
-		Ref:         "branch/preempt-r3",
-		FullRef:     model.FullBranchRef("branch/preempt-r3"),
-		Role:        model.SegmentRoleBranch,
-		Status:      model.SegmentStatusActive,
-		Harness:     bFork.Segment.Harness,
-		Model:       bFork.Segment.Model,
-		Controller:  "dot",
-		Scope:       bFork.Segment.Scope,
+		Ref:        "branch/preempt-r3",
+		FullRef:    model.FullBranchRef("branch/preempt-r3"),
+		Role:       model.SegmentRoleBranch,
+		Status:     model.SegmentStatusActive,
+		Harness:    bFork.Segment.Harness,
+		Model:      bFork.Segment.Model,
+		Controller: "dot",
+		Scope:      bFork.Segment.Scope,
 	}
 	b2Template.WorkspaceID = wsR3.ID
 	_, b2Node, _, _, pErr := eng.store.PreemptForegroundSegmentAtomic("branch/preempt-r3", b2Template, wsR3.ID, "msg-preempt")

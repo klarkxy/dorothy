@@ -1,12 +1,12 @@
 package ui
 
 import (
+	"cmp"
 	"crypto/sha256"
 	"encoding/hex"
 	"fmt"
 	"math"
 	"slices"
-	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -767,7 +767,7 @@ func (s *deepViewStore) applyValidDoc(st *deepViewCardState, doc *deepui.Doc, sr
 			editedIDs = append(editedIDs, id)
 		}
 	}
-	sort.Strings(editedIDs)
+	slices.Sort(editedIDs)
 
 	for _, id := range editedIDs {
 		userVal, hasUserVal := st.values[id]
@@ -1277,8 +1277,8 @@ func (s *deepViewStore) MigrateStreamTurnToMessage(ws, seg, turnID, finalSeg, fi
 		return nil, false
 	}
 
-	sort.Slice(matches, func(i, j int) bool {
-		return matches[i].st.streamKey.BlockIndex < matches[j].st.streamKey.BlockIndex
+	slices.SortFunc(matches, func(a, b streamMatch) int {
+		return cmp.Compare(a.st.streamKey.BlockIndex, b.st.streamKey.BlockIndex)
 	})
 
 	if now.IsZero() {

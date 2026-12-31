@@ -397,7 +397,9 @@ func TestEstimateTokens(t *testing.T) {
 		t.Errorf("unexpected token estimates: ascii=%d cjk=%d longCJK=%d", ascii, cjk, longCJK)
 	}
 	// Deterministic across calls.
-	if EstimateTokens("测试稳定性123") != EstimateTokens("测试稳定性123") {
+	first := EstimateTokens("测试稳定性123")
+	second := EstimateTokens("测试稳定性123")
+	if first != second {
 		t.Errorf("EstimateTokens is non-deterministic")
 	}
 }

@@ -1,13 +1,14 @@
 package storage
 
 import (
+	"cmp"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
 	"regexp"
-	"sort"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -211,12 +212,12 @@ func (h *HistoryLog) AppendMessage(msg model.HistoryMessage) (model.HistoryMessa
 	}
 
 	var b strings.Builder
-	b.WriteString(fmt.Sprintf("## [msg:%s] %s %s\n", msgID, now.Format(time.RFC3339), msg.Speaker))
+	fmt.Fprintf(&b, "## [msg:%s] %s %s\n", msgID, now.Format(time.RFC3339), msg.Speaker)
 	if cleanSeg != "" {
-		b.WriteString(fmt.Sprintf("<!-- segment:%s -->\n", cleanSeg))
+		fmt.Fprintf(&b, "<!-- segment:%s -->\n", cleanSeg)
 	}
 	if cleanSum != "" {
-		b.WriteString(fmt.Sprintf("<!-- summary:%s -->\n", cleanSum))
+		fmt.Fprintf(&b, "<!-- summary:%s -->\n", cleanSum)
 	}
 	if !meta.isEmpty() {
 		rawMeta, err := json.Marshal(meta)
@@ -226,7 +227,7 @@ func (h *HistoryLog) AppendMessage(msg model.HistoryMessage) (model.HistoryMessa
 		safeMeta := strings.ReplaceAll(string(rawMeta), "-->", `--\u003e`)
 		safeMeta = strings.ReplaceAll(safeMeta, "\r", "")
 		safeMeta = strings.ReplaceAll(safeMeta, "\n", "")
-		b.WriteString(fmt.Sprintf("<!-- meta:%s -->\n", safeMeta))
+		fmt.Fprintf(&b, "<!-- meta:%s -->\n", safeMeta)
 	}
 	b.WriteString(escapedBody)
 	b.WriteString("\n\n")
@@ -645,11 +646,11 @@ func (h *HistoryLog) listDayFiles(ascending bool) ([]dayFile, error) {
 			path: filepath.Join(h.dir, e.Name()),
 		})
 	}
-	sort.Slice(files, func(i, j int) bool {
+	slices.SortFunc(files, func(a, b dayFile) int {
 		if ascending {
-			return files[i].date < files[j].date
+			return cmp.Compare(a.date, b.date)
 		}
-		return files[i].date > files[j].date
+		return cmp.Compare(b.date, a.date)
 	})
 	return files, nil
 }

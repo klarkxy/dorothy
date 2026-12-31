@@ -38,7 +38,7 @@ func TestP212_Round3_IntersectGrantAndRuleTargetsFailClosed(t *testing.T) {
 func TestP212_Round3_PartialRunBlocksSuccessNotificationAndEvent(t *testing.T) {
 	clk := newFakeClock(time.Date(2026, 12, 19, 1, 0, 0, 0, time.UTC))
 	eng := newP212Engine(t, t.TempDir(), clk, &p212CountingACPFactory{}, false)
-	defer eng.Close()
+	defer func() { _ = eng.Close() }()
 
 	ctx := context.Background()
 	owner := p212OwnerCaller()
@@ -143,7 +143,7 @@ func TestP212_Round3_PartialRunBlocksSuccessNotificationAndEvent(t *testing.T) {
 func TestP212_Round3_CandidateDefaultWorkspaceAndNotifEphemeralScan(t *testing.T) {
 	clk := newFakeClock(time.Date(2026, 12, 19, 1, 0, 0, 0, time.UTC))
 	eng := newP212Engine(t, t.TempDir(), clk, &p212CountingACPFactory{}, false)
-	defer eng.Close()
+	defer func() { _ = eng.Close() }()
 
 	// 1. Restricted segment omitting Scope.Workspace inherits its own workspace instead of 403.
 	segScope := model.DefaultSegmentScope(model.SegmentRoleTask, "ws-alpha", "")

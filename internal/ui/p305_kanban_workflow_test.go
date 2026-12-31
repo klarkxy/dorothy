@@ -52,7 +52,7 @@ func TestP305_KanbanSingleCardTracesReviewReworkDisconnectTakeoverAndMasterContr
 			},
 		}
 	})
-	defer eng.Close()
+	defer func() { _ = eng.Close() }()
 	eng.SetDotTakeoverJudge(p216MockJudge{})
 
 	owner := p216Owner()

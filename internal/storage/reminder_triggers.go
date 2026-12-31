@@ -1,10 +1,11 @@
 package storage
 
 import (
+	"cmp"
 	"encoding/json"
 	"errors"
 	"fmt"
-	"sort"
+	"slices"
 	"strings"
 	"time"
 
@@ -158,11 +159,11 @@ func (s *Store) ListReminderTriggers(reminderID string, pendingViewOnly bool) ([
 }
 
 func sortReminderTriggers(items []model.ReminderTrigger) {
-	sort.Slice(items, func(i, j int) bool {
-		if !items[i].ScheduledAt.Equal(items[j].ScheduledAt) {
-			return items[i].ScheduledAt.Before(items[j].ScheduledAt)
+	slices.SortFunc(items, func(a, b model.ReminderTrigger) int {
+		if c := a.ScheduledAt.Compare(b.ScheduledAt); c != 0 {
+			return c
 		}
-		return items[i].ID < items[j].ID
+		return cmp.Compare(a.ID, b.ID)
 	})
 }
 
@@ -231,11 +232,11 @@ func (s *Store) ListIncompleteReminderTriggers() ([]model.ReminderTrigger, error
 	if err != nil {
 		return nil, err
 	}
-	sort.Slice(out, func(i, j int) bool {
-		if !out[i].ScheduledAt.Equal(out[j].ScheduledAt) {
-			return out[i].ScheduledAt.Before(out[j].ScheduledAt)
+	slices.SortFunc(out, func(a, b model.ReminderTrigger) int {
+		if c := a.ScheduledAt.Compare(b.ScheduledAt); c != 0 {
+			return c
 		}
-		return out[i].ID < out[j].ID
+		return cmp.Compare(a.ID, b.ID)
 	})
 	return out, nil
 }

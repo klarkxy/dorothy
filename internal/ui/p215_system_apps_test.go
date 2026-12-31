@@ -1208,10 +1208,10 @@ func TestP215_V243_SelfDescribingSettingsFontSizeFailedModelSwitchRollbackAndSec
 	}, false)
 
 	for label, blob := range map[string]string{
-		"snapshot":     string(rawSnap),
-		"config_hist":  string(rawHist),
-		"sysapp_audit": string(rawAudit),
-		"view_audit":   string(rawViewAudit),
+		"snapshot":      string(rawSnap),
+		"config_hist":   string(rawHist),
+		"sysapp_audit":  string(rawAudit),
+		"view_audit":    string(rawViewAudit),
 		"settings_html": htmlDoc,
 	} {
 		if strings.Contains(blob, secretVal) {

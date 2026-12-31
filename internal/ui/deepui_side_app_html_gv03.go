@@ -4,7 +4,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"html"
-	"sort"
+	"slices"
 	"strings"
 
 	"dorothy/internal/model"
@@ -193,7 +193,7 @@ func renderDeepViewSSRBody(proj DeepViewComputedProjection) string {
 		for k := range proj.Metrics {
 			keys = append(keys, k)
 		}
-		sort.Strings(keys)
+		slices.Sort(keys)
 		b.WriteString(`<div class="dv-row">`)
 		for _, k := range keys {
 			v := proj.Metrics[k]

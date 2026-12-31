@@ -1,11 +1,12 @@
 package core
 
 import (
+	"cmp"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
-	"sort"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -113,11 +114,11 @@ func (e *Engine) ListClients() []model.ClientSession {
 		out = append(out, *sess)
 	}
 	e.clientsMu.RUnlock()
-	sort.Slice(out, func(i, j int) bool {
-		if !out[i].AttachedAt.Equal(out[j].AttachedAt) {
-			return out[i].AttachedAt.Before(out[j].AttachedAt)
+	slices.SortFunc(out, func(a, b model.ClientSession) int {
+		if c := a.AttachedAt.Compare(b.AttachedAt); c != 0 {
+			return c
 		}
-		return out[i].ClientID < out[j].ClientID
+		return cmp.Compare(a.ClientID, b.ClientID)
 	})
 	return out
 }
@@ -432,7 +433,7 @@ func (e *Engine) registerClientAndSyncRoutes(mux *http.ServeMux) {
 			return true
 		}
 
-		var sentSeq uint64 = afterSeq
+		sentSeq := afterSeq
 		if snapshotRequired {
 			snap := e.Snapshot()
 			snapEv := model.Event{

@@ -49,7 +49,7 @@ func handleLocalCore(ctx context.Context, cmd string, args []string, global Clie
 
 	client, err := discoverLocalOwner(dataDir)
 	if err != nil {
-		fmt.Fprintf(stderr, "doro: %v\n", err)
+		_, _ = fmt.Fprintf(stderr, "doro: %v\n", err)
 		return 1
 	}
 	attachCallerHeaders(client, global)
@@ -74,7 +74,7 @@ func handleLocalCore(ctx context.Context, cmd string, args []string, global Clie
 		err = writeFormattedJSON(stdout, raw)
 	}
 	if err != nil {
-		fmt.Fprintf(stderr, "doro: %v\n", err)
+		_, _ = fmt.Fprintf(stderr, "doro: %v\n", err)
 		return 1
 	}
 	return 0
@@ -85,7 +85,7 @@ func serveLocal(ctx context.Context, dir string, stdout, stderr io.Writer) int {
 	defer stop()
 	var random [32]byte
 	if _, err := rand.Read(random[:]); err != nil {
-		fmt.Fprintf(stderr, "doro: generate owner credential: %v\n", err)
+		_, _ = fmt.Fprintf(stderr, "doro: generate owner credential: %v\n", err)
 		return 1
 	}
 	token := hex.EncodeToString(random[:])
@@ -93,7 +93,7 @@ func serveLocal(ctx context.Context, dir string, stdout, stderr io.Writer) int {
 		DataDir: dir, Standalone: true, OwnerToken: token,
 	})
 	if err != nil {
-		fmt.Fprintf(stderr, "doro: start Core: %v\n", err)
+		_, _ = fmt.Fprintf(stderr, "doro: start Core: %v\n", err)
 		return 1
 	}
 	// The capability is scoped to this listener. Keep it out of the
@@ -101,17 +101,17 @@ func serveLocal(ctx context.Context, dir string, stdout, stderr io.Writer) int {
 	endpoint, err := url.Parse(engine.IPCInfo().Addr)
 	if err != nil || endpoint.Port() == "" {
 		_ = engine.Close()
-		fmt.Fprintln(stderr, "doro: invalid owner listener address")
+		_, _ = fmt.Fprintln(stderr, "doro: invalid owner listener address")
 		return 1
 	}
 	if _, err := fmt.Fprintf(stdout, "%s=%s.%s\n", model.LocalOwnerTokenEnv, endpoint.Port(), token); err != nil {
 		_ = engine.Close()
-		fmt.Fprintf(stderr, "doro: show owner credential: %v\n", err)
+		_, _ = fmt.Fprintf(stderr, "doro: show owner credential: %v\n", err)
 		return 1
 	}
 	<-engine.Done()
 	if err := engine.Close(); err != nil {
-		fmt.Fprintf(stderr, "doro: stop Core: %v\n", err)
+		_, _ = fmt.Fprintf(stderr, "doro: stop Core: %v\n", err)
 		return 1
 	}
 	return 0

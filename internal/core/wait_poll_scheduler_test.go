@@ -177,7 +177,7 @@ func TestWaitPollLiveSchedulerReminderLatency(t *testing.T) {
 	if err := eng.Start(context.Background()); err != nil {
 		t.Fatalf("Start: %v", err)
 	}
-	defer eng.Close()
+	defer func() { _ = eng.Close() }()
 
 	pollStarted := make(chan struct{}, 8)
 	releasePolls := make(chan struct{})
@@ -331,7 +331,7 @@ func TestRegression_OnClockDoesNotRunWaitPollsSynchronouslyAndSingleFlight(t *te
 	if err := eng.Start(context.Background()); err != nil {
 		t.Fatalf("Start: %v", err)
 	}
-	defer eng.Close()
+	defer func() { _ = eng.Close() }()
 
 	started := make(chan struct{}, 4)
 	release := make(chan struct{})
@@ -442,7 +442,7 @@ func TestRegression_CheckDueReflexRulesReleasesSchedMuBeforeExecuteTemporaryRefl
 	clk := newFakeClock(time.Date(2026, 12, 21, 12, 0, 0, 0, time.UTC))
 	acp := &p212CountingACPFactory{}
 	eng := newP212Engine(t, dir, clk, acp, true)
-	defer eng.Close()
+	defer func() { _ = eng.Close() }()
 	owner := p212OwnerCaller()
 
 	started := make(chan struct{}, 1)
@@ -575,7 +575,7 @@ func TestRegression_SlowScheduledReflexSingleFlightAndMaxFires(t *testing.T) {
 	clk := newFakeClock(time.Date(2026, 12, 21, 12, 0, 0, 0, time.UTC))
 	acp := &p212CountingACPFactory{}
 	eng := newP212Engine(t, dir, clk, acp, true)
-	defer eng.Close()
+	defer func() { _ = eng.Close() }()
 	owner := p212OwnerCaller()
 
 	started := make(chan int32, 8)

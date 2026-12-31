@@ -8,7 +8,6 @@ import (
 	"fmt"
 	"net/http"
 	"slices"
-	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -999,9 +998,7 @@ func (e *Engine) ValidateChildDelegation(
 	// and verify the new edge creates NO cycle.
 	adj := make(map[string][]string, len(wf.Steps)+2)
 	for _, s := range wf.Steps {
-		for _, dep := range s.DependsOn {
-			adj[s.StepID] = append(adj[s.StepID], dep)
-		}
+		adj[s.StepID] = append(adj[s.StepID], s.DependsOn...)
 	}
 	for _, edge := range wf.SubDelegationEdges {
 		adj[edge.FromStepID] = append(adj[edge.FromStepID], edge.ToStepID)
@@ -1436,7 +1433,7 @@ func (e *Engine) BuildP305BoundaryReport(wf *WorkflowPlan) P305BoundaryReport {
 			}
 		}
 	}
-	sort.Strings(faultKinds)
+	slices.Sort(faultKinds)
 	return P305BoundaryReport{
 		VerificationMode:        P305MockVerificationMode,
 		MockACPVerified:         true,
@@ -1738,7 +1735,7 @@ func detectDAGCycle(adj map[string][]string) []string {
 			}
 		}
 	}
-	sort.Strings(nodes)
+	slices.Sort(nodes)
 
 	color := make(map[string]int, len(nodes))
 	stack := make([]string, 0, len(nodes))
@@ -1751,7 +1748,7 @@ func detectDAGCycle(adj map[string][]string) []string {
 		stack = append(stack, u)
 
 		neighbors := slices.Clone(adj[u])
-		sort.Strings(neighbors)
+		slices.Sort(neighbors)
 		for _, v := range neighbors {
 			if color[v] == colorVisiting {
 				cycle := append([]string{}, stack[pos[v]:]...)
@@ -1785,7 +1782,7 @@ func computeArtifactContentDigest(stepID string, ver int, commitSHA, artifactRef
 	h := sha256.New()
 	_, _ = fmt.Fprintf(h, "step=%s\nver=%d\ncommit=%s\nref=%s\n", stepID, ver, strings.TrimSpace(commitSHA), strings.TrimSpace(artifactRef))
 	sortedFiles := slices.Clone(changedFiles)
-	sort.Strings(sortedFiles)
+	slices.Sort(sortedFiles)
 	for _, f := range sortedFiles {
 		_, _ = fmt.Fprintf(h, "file=%s\n", f)
 	}

@@ -1,6 +1,7 @@
 package capability
 
 import (
+	"cmp"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -10,7 +11,6 @@ import (
 	"net/http"
 	"os"
 	"slices"
-	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -160,7 +160,7 @@ func (m *Manager) convergeMatchingWaitsOnRefresh(cKey, oKey, objRef string, res 
 		ids = append(ids, w.ID)
 	}
 	m.mu.RUnlock()
-	sort.Strings(ids)
+	slices.Sort(ids)
 	for _, id := range ids {
 		_ = m.applyReadbackToWait(id, "", "", res)
 	}
@@ -368,11 +368,11 @@ func (m *Manager) ListWaits(connectionFilter string) []model.CapabilityWaitRecor
 		}
 		out = append(out, cloneWaitRecord(*w))
 	}
-	sort.Slice(out, func(i, j int) bool {
-		if !out[i].CreatedAt.Equal(out[j].CreatedAt) {
-			return out[i].CreatedAt.Before(out[j].CreatedAt)
+	slices.SortFunc(out, func(a, b model.CapabilityWaitRecord) int {
+		if c := a.CreatedAt.Compare(b.CreatedAt); c != 0 {
+			return c
 		}
-		return out[i].ID < out[j].ID
+		return cmp.Compare(a.ID, b.ID)
 	})
 	return out
 }
@@ -492,7 +492,9 @@ func (m *Manager) HandleExternalEvent(ctx context.Context, evt model.CapabilityE
 		}}, nil
 	}
 
-	sort.Slice(snapshots, func(i, j int) bool { return snapshots[i].ID < snapshots[j].ID })
+	slices.SortFunc(snapshots, func(a, b model.CapabilityWaitRecord) int {
+		return cmp.Compare(a.ID, b.ID)
+	})
 	outcomes := make([]model.CapabilityEventOutcome, 0, len(snapshots))
 
 	for _, snap := range snapshots {
@@ -687,7 +689,7 @@ func (m *Manager) ProcessDueWaitPolls(ctx context.Context, now time.Time) []mode
 		return nil
 	}
 
-	sort.Strings(dueIDs)
+	slices.Sort(dueIDs)
 	if len(dueIDs) == 1 {
 		if ctx.Err() != nil {
 			return nil

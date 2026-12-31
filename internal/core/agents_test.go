@@ -98,7 +98,7 @@ func TestEngineAgentsDiscoveryCustomCRUDProbeAndIPC(t *testing.T) {
 	if err := eng.Start(context.Background()); err != nil {
 		t.Fatalf("Start: %v", err)
 	}
-	defer eng.Close()
+	defer func() { _ = eng.Close() }()
 
 	// 1. Snapshot and GET /v1/agents expose discovered catalog immediately.
 	snap := eng.Snapshot()

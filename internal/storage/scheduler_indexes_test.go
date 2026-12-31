@@ -47,7 +47,7 @@ func TestSchedulerIndexesLifecycleTransitions(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Open: %v", err)
 	}
-	defer s.Close()
+	defer func() { _ = s.Close() }()
 
 	base := time.Date(2026, 6, 1, 10, 0, 0, 0, time.UTC)
 	now := base
@@ -338,7 +338,7 @@ func TestExpireDueWaitTicketsAtomicZeroWriteTxWhenIdle(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Open: %v", err)
 	}
-	defer s.Close()
+	defer func() { _ = s.Close() }()
 
 	base := time.Date(2026, 6, 1, 10, 0, 0, 0, time.UTC)
 	s.SetNowFunc(func() time.Time { return base })
@@ -513,7 +513,7 @@ func TestSchedulerIndexesBackfillOnLegacyDB(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Open legacy db: %v", err)
 	}
-	defer s2.Close()
+	defer func() { _ = s2.Close() }()
 
 	// Verify schema marker persisted in bucketMeta.
 	var marker []byte
@@ -676,7 +676,7 @@ func TestSchedulerIndexesBackfillSkipsCorruptJSON(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Open legacy db with corrupt JSON should succeed, got: %v", err)
 	}
-	defer s2.Close()
+	defer func() { _ = s2.Close() }()
 
 	var marker []byte
 	if err := s2.db.View(func(tx *bbolt.Tx) error {
@@ -715,7 +715,7 @@ func TestSchedulerIndexesExplicitWhitespaceIDNormalization(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Open: %v", err)
 	}
-	defer s.Close()
+	defer func() { _ = s.Close() }()
 
 	base := time.Date(2026, 6, 1, 10, 0, 0, 0, time.UTC)
 	s.SetNowFunc(func() time.Time { return base })
@@ -891,7 +891,7 @@ func TestExpireDueWaitTicketsAtomicSkipsShortIndexKey(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Open: %v", err)
 	}
-	defer s.Close()
+	defer func() { _ = s.Close() }()
 
 	base := time.Date(2026, 6, 1, 10, 0, 0, 0, time.UTC)
 	s.SetNowFunc(func() time.Time { return base })
@@ -948,7 +948,7 @@ func BenchmarkIdleSchedulerTickStorageScans(b *testing.B) {
 			if err != nil {
 				b.Fatalf("Open: %v", err)
 			}
-			defer s.Close()
+			defer func() { _ = s.Close() }()
 			s.SetNowFunc(func() time.Time { return now })
 
 			// Seed N historical completed records in each of the 5 primary buckets

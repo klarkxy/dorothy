@@ -1,6 +1,7 @@
 package ui
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -8,7 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
-	"sort"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -95,7 +96,6 @@ type State struct {
 	// Client-local navigation, selection, and conflict state (never synced across clients, V2-47, V2-48)
 	activeBranchRef     string
 	selectedWorkspaceID string
-	selectedTaskID      string
 	localSelection      string
 	coreOffline         bool
 
@@ -1808,8 +1808,8 @@ func (s *State) upsertReminderLocked(rem model.Reminder) bool {
 		}
 	}
 	s.reminders = append(s.reminders, rem)
-	sort.Slice(s.reminders, func(i, j int) bool {
-		return compareReminderID(s.reminders[i].ID, s.reminders[j].ID) < 0
+	slices.SortFunc(s.reminders, func(a, b model.Reminder) int {
+		return compareReminderID(a.ID, b.ID)
 	})
 	return false
 }
@@ -2577,16 +2577,19 @@ func canonicalEfforts(in []string) []string {
 		seen[key] = true
 		out = append(out, v)
 	}
-	sort.SliceStable(out, func(i, j int) bool {
-		ri, okI := effortOrderIndex[strings.ToLower(out[i])]
-		rj, okJ := effortOrderIndex[strings.ToLower(out[j])]
+	slices.SortStableFunc(out, func(a, b string) int {
+		ri, okI := effortOrderIndex[strings.ToLower(a)]
+		rj, okJ := effortOrderIndex[strings.ToLower(b)]
 		if okI && okJ {
-			return ri < rj
+			return cmp.Compare(ri, rj)
 		}
 		if okI != okJ {
-			return okI
+			if okI {
+				return -1
+			}
+			return 1
 		}
-		return false
+		return 0
 	})
 	return out
 }
@@ -2791,7 +2794,7 @@ func parseReminderSchedule(raw string, now time.Time) (*time.Time, string, error
 	if strings.HasPrefix(strings.ToLower(text), "cron:") {
 		expr := strings.TrimSpace(text[5:])
 		if len(strings.Fields(expr)) != 5 {
-			return nil, "", fmt.Errorf("Cron 表达式需要 5 段（例如 0 9 * * *）")
+			return nil, "", fmt.Errorf("cron 表达式需要 5 段（例如 0 9 * * *）")
 		}
 		return nil, expr, nil
 	}

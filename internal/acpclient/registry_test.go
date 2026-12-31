@@ -104,9 +104,9 @@ func TestRegistryLoadAndMergeStandardManifest(t *testing.T) {
 	writeTestManifest(t, agentsDir, "extns.json", manifest3)
 
 	fakeBins := map[string]string{
-		"acme-acp":     `/usr/local/bin/acme-acp`,
-		"nested-cli":   `/usr/local/bin/nested-cli`,
-		"ext-ns-cli":   `/usr/local/bin/ext-ns-cli`,
+		"acme-acp":         `/usr/local/bin/acme-acp`,
+		"nested-cli":       `/usr/local/bin/nested-cli`,
+		"ext-ns-cli":       `/usr/local/bin/ext-ns-cli`,
 		"claude-agent-acp": `/usr/local/bin/claude-agent-acp`,
 	}
 	finder := func(name string) (string, bool) {

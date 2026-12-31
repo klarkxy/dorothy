@@ -2,11 +2,11 @@ package storage
 
 import (
 	"bytes"
+	"cmp"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"slices"
-	"sort"
 	"strings"
 	"time"
 
@@ -106,8 +106,8 @@ func (s *Store) ListReflexGrants() ([]model.ReflexAuthGrant, error) {
 	if err != nil {
 		return nil, err
 	}
-	sort.Slice(out, func(i, j int) bool {
-		return comparePrefixedID(out[i].ID, out[j].ID, "rgrant-") < 0
+	slices.SortFunc(out, func(a, b model.ReflexAuthGrant) int {
+		return comparePrefixedID(a.ID, b.ID, "rgrant-")
 	})
 	return out, nil
 }
@@ -312,8 +312,8 @@ func (s *Store) ListReflexCandidates(includeAll bool) ([]model.ReflexCandidate, 
 	if err != nil {
 		return nil, err
 	}
-	sort.Slice(out, func(i, j int) bool {
-		return comparePrefixedID(out[i].ID, out[j].ID, "cand-") < 0
+	slices.SortFunc(out, func(a, b model.ReflexCandidate) int {
+		return comparePrefixedID(a.ID, b.ID, "cand-")
 	})
 	return out, nil
 }
@@ -442,8 +442,8 @@ func (s *Store) ListReflexRules(includeAll bool) ([]model.ReflexRule, error) {
 	if err != nil {
 		return nil, err
 	}
-	sort.Slice(out, func(i, j int) bool {
-		return comparePrefixedID(out[i].ID, out[j].ID, "rule-") < 0
+	slices.SortFunc(out, func(a, b model.ReflexRule) int {
+		return comparePrefixedID(a.ID, b.ID, "rule-")
 	})
 	return out, nil
 }
@@ -490,11 +490,11 @@ func (s *Store) DueReflexRules(now time.Time) ([]model.ReflexRule, error) {
 	if err != nil {
 		return nil, err
 	}
-	sort.Slice(out, func(i, j int) bool {
-		if !out[i].NextFireAt.Equal(out[j].NextFireAt) {
-			return out[i].NextFireAt.Before(out[j].NextFireAt)
+	slices.SortFunc(out, func(a, b model.ReflexRule) int {
+		if c := a.NextFireAt.Compare(b.NextFireAt); c != 0 {
+			return c
 		}
-		return comparePrefixedID(out[i].ID, out[j].ID, "rule-") < 0
+		return comparePrefixedID(a.ID, b.ID, "rule-")
 	})
 	return out, nil
 }
@@ -524,8 +524,8 @@ func (s *Store) EnabledEventReflexRules() ([]model.ReflexRule, error) {
 	if err != nil {
 		return nil, err
 	}
-	sort.Slice(out, func(i, j int) bool {
-		return comparePrefixedID(out[i].ID, out[j].ID, "rule-") < 0
+	slices.SortFunc(out, func(a, b model.ReflexRule) int {
+		return comparePrefixedID(a.ID, b.ID, "rule-")
 	})
 	return out, nil
 }
@@ -845,11 +845,11 @@ func (s *Store) ListReflexRuleRuns(ruleID string) ([]model.ReflexRuleRun, error)
 	if err != nil {
 		return nil, err
 	}
-	sort.Slice(out, func(i, j int) bool {
-		if !out[i].CreatedAt.Equal(out[j].CreatedAt) {
-			return out[i].CreatedAt.Before(out[j].CreatedAt)
+	slices.SortFunc(out, func(a, b model.ReflexRuleRun) int {
+		if c := a.CreatedAt.Compare(b.CreatedAt); c != 0 {
+			return c
 		}
-		return comparePrefixedID(out[i].RunID, out[j].RunID, "rrun-") < 0
+		return comparePrefixedID(a.RunID, b.RunID, "rrun-")
 	})
 	return out, nil
 }
@@ -880,11 +880,11 @@ func (s *Store) ListIncompleteReflexRuleRuns() ([]model.ReflexRuleRun, error) {
 	if err != nil {
 		return nil, err
 	}
-	sort.Slice(out, func(i, j int) bool {
-		if !out[i].CreatedAt.Equal(out[j].CreatedAt) {
-			return out[i].CreatedAt.Before(out[j].CreatedAt)
+	slices.SortFunc(out, func(a, b model.ReflexRuleRun) int {
+		if c := a.CreatedAt.Compare(b.CreatedAt); c != 0 {
+			return c
 		}
-		return out[i].ID < out[j].ID
+		return cmp.Compare(a.ID, b.ID)
 	})
 	return out, nil
 }
@@ -1002,8 +1002,8 @@ func (s *Store) ListReflexPendingJudgments(ruleID string) ([]model.ReflexPending
 	if err != nil {
 		return nil, err
 	}
-	sort.Slice(out, func(i, j int) bool {
-		return comparePrefixedID(out[i].ID, out[j].ID, "rjudg-") < 0
+	slices.SortFunc(out, func(a, b model.ReflexPendingJudgment) int {
+		return comparePrefixedID(a.ID, b.ID, "rjudg-")
 	})
 	return out, nil
 }
