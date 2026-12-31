@@ -2,7 +2,6 @@ package model
 
 import (
 	"slices"
-	"sort"
 	"strings"
 	"time"
 )
@@ -352,8 +351,8 @@ func SyncPolicyCatalog(policy HarnessPolicy, models []ModelOption, now time.Time
 	}
 
 	out.UpdatedAt = now
-	sort.Strings(newlyDiscovered)
-	sort.Strings(rediscovered)
+	slices.Sort(newlyDiscovered)
+	slices.Sort(rediscovered)
 	return out, newlyDiscovered, rediscovered
 }
 
@@ -393,7 +392,7 @@ func PreviewPolicyModeSwitch(policy HarnessPolicy, targetMode ModelPolicyMode) (
 	for k := range next.Models {
 		keys = append(keys, k)
 	}
-	sort.Strings(keys)
+	slices.Sort(keys)
 
 	// Capture effective choices before mode change so known models keep their effective AllowUse.
 	before := make(map[string]EffectiveModelPermission, len(keys))

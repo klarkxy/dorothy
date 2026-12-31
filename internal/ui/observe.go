@@ -4,7 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"image"
-	"sort"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -561,7 +561,7 @@ func (r SnapshotObserveResult) FormatFencedForModel() string {
 		for k := range r.AmbiguousLabels {
 			keys = append(keys, k)
 		}
-		sort.Strings(keys)
+		slices.Sort(keys)
 		for _, k := range keys {
 			fmt.Fprintf(&b, "ambiguous_action=%q count=%d (must disambiguate by card/object ID; coordinate writes forbidden)\n",
 				k, r.AmbiguousLabels[k])

@@ -7,7 +7,6 @@ import (
 	"net/http"
 	"reflect"
 	"slices"
-	"sort"
 	"strings"
 
 	"dorothy/internal/acpclient"
@@ -702,7 +701,7 @@ func (e *Engine) OtherAvailableHarnesses(excludeID string) []string {
 		}
 		out = append(out, ag.ID)
 	}
-	sort.Strings(out)
+	slices.Sort(out)
 	return out
 }
 
@@ -837,7 +836,7 @@ func (e *Engine) RecomputeLoginIsolation(agents []model.DiscoveredAgent) []model
 					sharedWith = append(sharedWith, out[idx].ID)
 				}
 			}
-			sort.Strings(sharedWith)
+			slices.Sort(sharedWith)
 			out[i].LoginIsolation = model.LoginIsolationShared
 			out[i].SharedLoginWith = sharedWith
 			out[i].ClaimsSeparateAccount = false
@@ -1031,7 +1030,7 @@ func (e *Engine) ListHarnessSummaries() []model.HarnessSummaryView {
 			effModels = append(effModels, model.EvaluateEffectiveModelPermission(p, mid))
 		}
 		branches := affected[nid]
-		sort.Strings(branches)
+		slices.Sort(branches)
 		out = append(out, model.HarnessSummaryView{
 			ID:                    ag.ID,
 			Name:                  ag.Name,
@@ -1062,7 +1061,7 @@ func (e *Engine) ListHarnessSummaries() []model.HarnessSummaryView {
 			extraIDs = append(extraIDs, nid)
 		}
 	}
-	sort.Strings(extraIDs)
+	slices.Sort(extraIDs)
 	for _, nid := range extraIDs {
 		p := model.CloneHarnessPolicy(cfg.HarnessPolicies[nid])
 		modelIDs := collectHarnessModelIDs(p, nil)
@@ -1107,7 +1106,7 @@ func collectHarnessModelIDs(policy model.HarnessPolicy, discovered []model.Model
 	for mid := range set {
 		out = append(out, mid)
 	}
-	sort.Strings(out)
+	slices.Sort(out)
 	return out
 }
 

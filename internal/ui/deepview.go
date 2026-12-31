@@ -6,7 +6,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
-	"sort"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -331,7 +331,7 @@ func renderDeepInvalidatedNotices(c *ui.Context, st *deepViewCardState, cardKey 
 	for id := range st.invalidated {
 		ids = append(ids, id)
 	}
-	sort.Strings(ids)
+	slices.Sort(ids)
 	tones := dvTonesFor(colors)
 	for _, id := range ids {
 		inv := st.invalidated[id]
@@ -2416,7 +2416,7 @@ func formatRawSummary(raw map[string]any) string {
 	for k := range raw {
 		keys = append(keys, k)
 	}
-	sort.Strings(keys)
+	slices.Sort(keys)
 	var lines []string
 	for _, k := range keys {
 		lines = append(lines, fmt.Sprintf("%s: %v", k, raw[k]))

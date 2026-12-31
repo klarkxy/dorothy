@@ -1285,7 +1285,7 @@ func TestP301_V301_SameNameProjectsIsolationAndSingleCardInvariant(t *testing.T)
 	}); fErr == nil || fErr.Status != http.StatusForbidden {
 		t.Fatalf("expected 403 blocking unauthorized child DelegateTaskFork, got %v", fErr)
 	}
-	if _, statErr := os.Stat(filepath.Join(root, "should-not-be-created")); !os.IsNotExist(statErr) {
+	if _, statErr := os.Stat(filepath.Join(root, "should-not-be-created")); !errors.Is(statErr, os.ErrNotExist) {
 		t.Fatalf("unauthorized DelegateTaskFork must not create workspace directory before auth check")
 	}
 	if _, iErr := eng.InspectTaskDelegation(childCaller, "task-beta"); iErr == nil || iErr.Status != http.StatusForbidden {
@@ -1315,7 +1315,7 @@ func TestP301_V301_SameNameProjectsIsolationAndSingleCardInvariant(t *testing.T)
 	}); escErr == nil || escErr.Status != http.StatusForbidden || escErr.Code != "workspace_out_of_scope" {
 		t.Fatalf("expected 403 workspace_out_of_scope for valid WorkspaceID + out-of-scope WorkspaceDir, got %v", escErr)
 	}
-	if _, statErr := os.Stat(escapeDir); !os.IsNotExist(statErr) {
+	if _, statErr := os.Stat(escapeDir); !errors.Is(statErr, os.ErrNotExist) {
 		t.Fatalf("out-of-scope WorkspaceDir must NOT be created on disk before workspace root check")
 	}
 
@@ -1692,7 +1692,7 @@ func TestP301_ReviewRegressions_MargoHardening(t *testing.T) {
 	}); bErr == nil || bErr.Status != http.StatusConflict || bErr.Code != "active_fork_cannot_replace_main" {
 		t.Fatalf("expected 409 active_fork_cannot_replace_main, got %v", bErr)
 	}
-	if _, statErr := os.Stat(badDir); !os.IsNotExist(statErr) {
+	if _, statErr := os.Stat(badDir); !errors.Is(statErr, os.ErrNotExist) {
 		t.Fatalf("conflict error must not create workspace dir on disk")
 	}
 	if _, foundTask, _ := eng.store.GetTask("task-conflict-no-side-effects"); foundTask {

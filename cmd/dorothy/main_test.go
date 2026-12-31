@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"image/png"
 	"io"
 	"os"
@@ -131,7 +132,7 @@ func TestHeadlessModeCommandsAndEOF(t *testing.T) {
 	}
 
 	// Verify ipc.json was cleaned up on engine.Close().
-	if _, err := os.Stat(filepath.Join(dataDir, "ipc.json")); !os.IsNotExist(err) {
+	if _, err := os.Stat(filepath.Join(dataDir, "ipc.json")); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("expected ipc.json removed on clean shutdown, stat err=%v", err)
 	}
 

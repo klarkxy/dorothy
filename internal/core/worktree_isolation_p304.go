@@ -2,6 +2,7 @@ package core
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -16,7 +17,6 @@ import (
 	"path/filepath"
 	"runtime"
 	"slices"
-	"sort"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -950,7 +950,7 @@ func (e *Engine) DetectWorkCopyConflicts(
 			overlapping = append(overlapping, p)
 		}
 	}
-	sort.Strings(overlapping)
+	slices.Sort(overlapping)
 
 	tmpDir, err := os.MkdirTemp("", "dorothy-p304-merge-*")
 	if err != nil {
@@ -1037,7 +1037,7 @@ func (e *Engine) DetectWorkCopyConflicts(
 				masterOverlaps = append(masterOverlaps, md.Path)
 			}
 		}
-		sort.Strings(masterOverlaps)
+		slices.Sort(masterOverlaps)
 	}
 	masterIntact, _ := verifyMasterDraftIntegrity(leftLease.SourceRootPath, leftLease.PreExistingDirtyFiles)
 
@@ -1162,7 +1162,7 @@ func (e *Engine) ReverifyWorkCopy(
 						}
 					}
 				}
-				sort.Strings(report.MasterChangedFiles)
+				slices.Sort(report.MasterChangedFiles)
 			}
 			if report.MasterEditedSinceBind {
 				report.Findings = append(report.Findings, fmt.Sprintf("master working copy edited since bind: %s", strings.Join(report.MasterChangedFiles, ", ")))
@@ -1180,7 +1180,7 @@ func (e *Engine) ReverifyWorkCopy(
 				for _, ch := range changes {
 					report.WorkCopyDirtyFiles = append(report.WorkCopyDirtyFiles, ch.Path)
 				}
-				sort.Strings(report.WorkCopyDirtyFiles)
+				slices.Sort(report.WorkCopyDirtyFiles)
 			}
 		}
 	} else if !report.DirectoryMissing {
@@ -1992,7 +1992,9 @@ func captureMasterDirtySnapshots(ctx context.Context, repoRoot string) ([]model.
 		}
 		snaps = append(snaps, snap)
 	}
-	sort.Slice(snaps, func(i, j int) bool { return snaps[i].Path < snaps[j].Path })
+	slices.SortFunc(snaps, func(a, b model.WorkCopyDirtySnapshot) int {
+		return cmp.Compare(a.Path, b.Path)
+	})
 	return snaps, nil
 }
 
@@ -2008,7 +2010,7 @@ func verifyMasterDraftIntegrity(sourceRoot string, baseline []model.WorkCopyDirt
 			modified = append(modified, snap.Path)
 		}
 	}
-	sort.Strings(modified)
+	slices.Sort(modified)
 	return len(modified) == 0, modified
 }
 
@@ -2055,8 +2057,10 @@ func collectGitWorkCopyDiff(
 		changes = append(changes, ch)
 		untrackedPaths = append(untrackedPaths, rel)
 	}
-	sort.Slice(changes, func(i, j int) bool { return changes[i].Path < changes[j].Path })
-	sort.Strings(untrackedPaths)
+	slices.SortFunc(changes, func(a, b model.WorkCopyFileChange) int {
+		return cmp.Compare(a.Path, b.Path)
+	})
+	slices.Sort(untrackedPaths)
 
 	diffOut, err := runGitCommand(ctx, wtDir, "diff", "--no-color", "--no-ext-diff", baseCommit)
 	if err != nil {
@@ -2122,7 +2126,7 @@ func collectNonGitWorkCopyDiff(
 	for p := range pathSet {
 		allPaths = append(allPaths, p)
 	}
-	sort.Strings(allPaths)
+	slices.Sort(allPaths)
 
 	var changes []model.WorkCopyFileChange
 	var patchBuf bytes.Buffer
@@ -2451,7 +2455,7 @@ func hashDirectoryTargets(rootDir string, targets []string) (map[string]string, 
 	for k := range hashes {
 		keys = append(keys, k)
 	}
-	sort.Strings(keys)
+	slices.Sort(keys)
 	fpHash := sha256.New()
 	for _, k := range keys {
 		_, _ = fmt.Fprintf(fpHash, "%s=%s\n", k, hashes[k])
@@ -2473,7 +2477,7 @@ func diffHashMaps(base, cur map[string]string) []string {
 			changed = append(changed, k)
 		}
 	}
-	sort.Strings(changed)
+	slices.Sort(changed)
 	return changed
 }
 

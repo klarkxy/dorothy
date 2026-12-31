@@ -2,6 +2,7 @@ package core
 
 import (
 	"context"
+	"errors"
 	"net/http"
 	"os"
 	"os/exec"
@@ -378,7 +379,7 @@ func TestP304_V304_ConcurrentGitWorktreeIsolationAndConflictVisibility(t *testin
 	if clErrB != nil || !cleanB.Cleaned {
 		t.Fatalf("cleanup B failed: err=%v res=%+v", clErrB, cleanB)
 	}
-	if _, err := os.Stat(leaseA.WorkCopyPath); !os.IsNotExist(err) {
+	if _, err := os.Stat(leaseA.WorkCopyPath); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("expected worktree A %q to be removed", leaseA.WorkCopyPath)
 	}
 
@@ -690,7 +691,7 @@ func TestP304_EdgeCases_MissingDir_LostProcess_BranchHeadMoved_RestartPersistenc
 	}); errMiss == nil || errMiss.Code != "directory_missing" {
 		t.Fatalf("expected directory_missing, got %+v", errMiss)
 	}
-	if _, err := os.Stat(missingDir); !os.IsNotExist(err) {
+	if _, err := os.Stat(missingDir); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("missing source dir should not have been created")
 	}
 
@@ -940,7 +941,7 @@ func TestP304_SafeCleanupGuards(t *testing.T) {
 	if okErr != nil || !cleanOK.Cleaned {
 		t.Fatalf("expected confirmed cleanup to succeed, got err=%v res=%+v", okErr, cleanOK)
 	}
-	if _, err := os.Stat(pWT.Lease.WorkCopyPath); !os.IsNotExist(err) {
+	if _, err := os.Stat(pWT.Lease.WorkCopyPath); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("expected cleaned worktree %q to be deleted", pWT.Lease.WorkCopyPath)
 	}
 	// Avoid unused import warning for time if needed in future assertions.
@@ -1247,7 +1248,7 @@ func TestP304_DelegateWithWorkCopy_NonWaitableLaunchErrorPropagatesAndRollsBack(
 			t.Fatalf("expected provisional work copy lease to be rolled back, found active lease: %+v", lease)
 		}
 		if lease.WorkCopyPath != "" && lease.WorkCopyPath != lease.SourceRootPath {
-			if _, statErr := os.Stat(lease.WorkCopyPath); !os.IsNotExist(statErr) {
+			if _, statErr := os.Stat(lease.WorkCopyPath); !errors.Is(statErr, os.ErrNotExist) {
 				t.Fatalf("expected provisional isolated worktree %q to be cleaned up, statErr=%v", lease.WorkCopyPath, statErr)
 			}
 		}

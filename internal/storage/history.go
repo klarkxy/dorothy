@@ -1,13 +1,14 @@
 package storage
 
 import (
+	"cmp"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
 	"regexp"
-	"sort"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -645,11 +646,11 @@ func (h *HistoryLog) listDayFiles(ascending bool) ([]dayFile, error) {
 			path: filepath.Join(h.dir, e.Name()),
 		})
 	}
-	sort.Slice(files, func(i, j int) bool {
+	slices.SortFunc(files, func(a, b dayFile) int {
 		if ascending {
-			return files[i].date < files[j].date
+			return cmp.Compare(a.date, b.date)
 		}
-		return files[i].date > files[j].date
+		return cmp.Compare(b.date, a.date)
 	})
 	return files, nil
 }

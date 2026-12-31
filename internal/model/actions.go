@@ -3,7 +3,6 @@ package model
 import (
 	"encoding/json"
 	"slices"
-	"sort"
 	"strings"
 	"time"
 )
@@ -616,7 +615,7 @@ func RedactConfigView(cfg AppConfig, standalone, modelAvailable, needsRotation b
 		for k := range cfg.Harness.ExtraEnv {
 			keys = append(keys, k)
 		}
-		sort.Strings(keys)
+		slices.Sort(keys)
 		for _, k := range keys {
 			secrets = append(secrets, SecretStatusView{
 				Scope:      "harness.extra_env",
@@ -644,7 +643,7 @@ func RedactConfigView(cfg AppConfig, standalone, modelAvailable, needsRotation b
 				for k := range ca.Env {
 					envKeys = append(envKeys, k)
 				}
-				sort.Strings(envKeys)
+				slices.Sort(envKeys)
 				for _, k := range envKeys {
 					secrets = append(secrets, SecretStatusView{
 						Scope:      "custom_agent:" + ca.ID + ".env",

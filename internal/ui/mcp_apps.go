@@ -10,7 +10,6 @@ import (
 	"fmt"
 	"html"
 	"slices"
-	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -357,7 +356,7 @@ func mergeObjects(existing, requested []string) []string {
 	for o := range set {
 		out = append(out, o)
 	}
-	sort.Strings(out)
+	slices.Sort(out)
 	return out
 }
 
@@ -618,7 +617,7 @@ func (h *MCPAppHost) BuildParameterForm(connName, opName string) (AppParameterFo
 	for k := range allSet {
 		names = append(names, k)
 	}
-	sort.Strings(names)
+	slices.Sort(names)
 	fields := make([]AppParameterField, 0, len(names))
 	for _, name := range names {
 		fields = append(fields, AppParameterField{
@@ -1129,7 +1128,7 @@ func (h *MCPAppHost) MountMCPApp(
 		for obj := range coreObjSet {
 			coreObjs = append(coreObjs, obj)
 		}
-		sort.Strings(coreObjs)
+		slices.Sort(coreObjs)
 		if len(coreObjs) > 0 {
 			_, _ = h.ensureCoreViewGrant(snap.ViewID, rec.Workspace, coreActions, coreObjs)
 		}
@@ -1263,7 +1262,7 @@ func (h *MCPAppHost) HandleMCPAppToolCall(ctx context.Context, req MCPAppToolCal
 	if rec.ReadbackOperation != "" && rec.Connection != "" {
 		allowedObjects = append(allowedObjects, rec.Connection+"/"+rec.ReadbackOperation)
 	}
-	sort.Strings(allowedObjects)
+	slices.Sort(allowedObjects)
 	caller, gErr := h.ensureCoreViewGrant(req.ViewID, rec.Workspace, allowedActions, allowedObjects)
 	if gErr != nil {
 		return model.CapabilityInvokeResult{}, false, gErr
@@ -1743,7 +1742,7 @@ func (h *MCPAppHost) HandleExternalEvent(ctx context.Context, ev model.Capabilit
 			}
 		}
 		h.mu.Unlock()
-		sort.Strings(notifyViews)
+		slices.Sort(notifyViews)
 		for _, vid := range notifyViews {
 			h.PushExtAppToolResult(vid, notifyRes)
 		}

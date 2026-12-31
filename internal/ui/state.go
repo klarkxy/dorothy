@@ -1,6 +1,7 @@
 package ui
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -8,7 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
-	"sort"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -1807,8 +1808,8 @@ func (s *State) upsertReminderLocked(rem model.Reminder) bool {
 		}
 	}
 	s.reminders = append(s.reminders, rem)
-	sort.Slice(s.reminders, func(i, j int) bool {
-		return compareReminderID(s.reminders[i].ID, s.reminders[j].ID) < 0
+	slices.SortFunc(s.reminders, func(a, b model.Reminder) int {
+		return compareReminderID(a.ID, b.ID)
 	})
 	return false
 }
@@ -2576,16 +2577,19 @@ func canonicalEfforts(in []string) []string {
 		seen[key] = true
 		out = append(out, v)
 	}
-	sort.SliceStable(out, func(i, j int) bool {
-		ri, okI := effortOrderIndex[strings.ToLower(out[i])]
-		rj, okJ := effortOrderIndex[strings.ToLower(out[j])]
+	slices.SortStableFunc(out, func(a, b string) int {
+		ri, okI := effortOrderIndex[strings.ToLower(a)]
+		rj, okJ := effortOrderIndex[strings.ToLower(b)]
 		if okI && okJ {
-			return ri < rj
+			return cmp.Compare(ri, rj)
 		}
 		if okI != okJ {
-			return okI
+			if okI {
+				return -1
+			}
+			return 1
 		}
-		return false
+		return 0
 	})
 	return out
 }

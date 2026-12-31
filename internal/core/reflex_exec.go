@@ -1,6 +1,7 @@
 package core
 
 import (
+	"cmp"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -10,7 +11,6 @@ import (
 	"net/http"
 	"reflect"
 	"slices"
-	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -354,8 +354,8 @@ func (e *Engine) executeTaskList(ctx context.Context, caller model.CallerIdentit
 		all = append(all, t)
 	}
 
-	sort.Slice(all, func(i, j int) bool {
-		return all[i].ID < all[j].ID
+	slices.SortFunc(all, func(a, b model.ManagedTask) int {
+		return cmp.Compare(a.ID, b.ID)
 	})
 
 	total := len(all)
@@ -645,7 +645,7 @@ func validateTemporaryReflexPlan(req model.TemporaryReflexRequest) (*compiledRef
 		for d := range depsSet {
 			deps = append(deps, d)
 		}
-		sort.Strings(deps)
+		slices.Sort(deps)
 
 		compiled[i] = compiledReflexStep{
 			index:    i,
@@ -849,7 +849,7 @@ func computeReflexPayloadHash(req model.TemporaryReflexRequest, plan *compiledRe
 			_ = json.Unmarshal(cs.step.Params, &p)
 		}
 		deps := slices.Clone(cs.step.DependsOn)
-		sort.Strings(deps)
+		slices.Sort(deps)
 		steps[i] = canonicalStep{
 			ID:              cs.step.ID,
 			Kind:            cs.kind,
@@ -868,7 +868,7 @@ func computeReflexPayloadHash(req model.TemporaryReflexRequest, plan *compiledRe
 		}
 	}
 	ret := slices.Clone(req.ReturnSteps)
-	sort.Strings(ret)
+	slices.Sort(ret)
 	envelope := struct {
 		Mode        model.ReflexMode        `json:"mode"`
 		Policy      model.ReflexErrorPolicy `json:"policy"`

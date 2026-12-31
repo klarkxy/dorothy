@@ -12,7 +12,7 @@ import (
 	"image/png"
 	"math"
 	"regexp"
-	"sort"
+	"slices"
 	"strings"
 	"time"
 
@@ -989,7 +989,7 @@ func (o *WebViewObserver) ObserveScreenshot(ctx context.Context, req ScreenshotO
 		reqID = req.Pinned.RequestID
 	}
 
-	sort.Strings(maskSigParts)
+	slices.Sort(maskSigParts)
 	cacheKey := fmt.Sprintf("%s|%d|%s|%s|%s|%.1f,%.1f,%.1f,%.1f|z=%.2f|dpr=%.2f|max=%dx%d|masks=%s",
 		meta.binding.ViewID, meta.binding.NavEpoch, meta.binding.Origin,
 		layout.FrameRevision, scope,

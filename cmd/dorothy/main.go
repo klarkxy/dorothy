@@ -80,7 +80,7 @@ type connectedCore struct {
 // connectOrStartCore probes for an already-running local Dorothy Core first and
 // attaches via RemoteBridge (so exiting the desktop detaches without stopping Core).
 // Only when no healthy Core exists does it acquire the bbolt lock via StartLocal.
-// If another process wins the startup race (bbolt.ErrTimeout), it re-probes and
+// If another process wins the startup race (bbolt/errors.ErrTimeout), it re-probes and
 // attaches rather than creating a second authoritative Core (V2-45, V2-49).
 func connectOrStartCore(ctx context.Context, dataDir, doroBinDir string, opts cliOptions) (*connectedCore, error) {
 	kind := model.ClientKindDesktop

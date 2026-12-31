@@ -180,7 +180,7 @@ func p405NewOwnerToken(t *testing.T) string {
 // verifies the P4-05 / V4-05 first-boot and model-free local daily-use gate:
 //   - Empty data directory initializes Core without P1 migration or any model.
 //   - Standalone CLI Core holds exclusive bbolt ownership; a competing StartLocal
-//     fails with bbolt.ErrTimeout and never overwrites ipc.json.
+//     fails with bbolt/errors.ErrTimeout and never overwrites ipc.json.
 //   - CLI and Desktop clients attach to the exact same single Core instance.
 //   - Model-free reminder creation, idempotent owner messaging, history readback,
 //     and offline settings repair + rollback work with zero model calls.
@@ -225,13 +225,13 @@ func TestP405_V405_EmptyDirFirstBootSingleCoreModelFreeRemindersAndSettingsRepai
 		t.Fatal("security violation: standalone ownerToken leaked into ipc.json")
 	}
 
-	// 2. Single-Core lock: competing StartLocal MUST fail with bbolt.ErrTimeout and leave ipc.json untouched.
+	// 2. Single-Core lock: competing StartLocal MUST fail with bbolt/errors.ErrTimeout and leave ipc.json untouched.
 	if _, _, dupErr := StartLocal(ctx, LocalOptions{
 		DataDir:    dataDir,
 		Standalone: true,
 		OwnerToken: p405NewOwnerToken(t),
 	}); !errors.Is(dupErr, bbolterrors.ErrTimeout) {
-		t.Fatalf("expected bbolt.ErrTimeout on duplicate StartLocal, got %v", dupErr)
+		t.Fatalf("expected bbolt/errors.ErrTimeout on duplicate StartLocal, got %v", dupErr)
 	}
 	ipcBytesAfter, err := os.ReadFile(filepath.Join(dataDir, "ipc.json"))
 	if err != nil {

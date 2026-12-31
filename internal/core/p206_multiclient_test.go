@@ -47,7 +47,7 @@ func TestV245HeadlessCoreTwoCLIsAndDetachVsStop(t *testing.T) {
 		_ = second.Close()
 	}
 	if !errors.Is(err, bbolterrors.ErrTimeout) {
-		t.Fatalf("expected bbolt.ErrTimeout for competing Core, got %v", err)
+		t.Fatalf("expected bbolt/errors.ErrTimeout for competing Core, got %v", err)
 	}
 
 	info := eng.IPCInfo()
