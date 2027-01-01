@@ -229,6 +229,119 @@ func appendWaitEvidence(ticket *model.WaitTicket, rec model.WaitEvidenceRecord, 
 	ticket.Evidence = append(ticket.Evidence, rec)
 }
 
+func appendEarlyReceiptEvidence(
+	ticket *model.WaitTicket,
+	rec model.WaitEarlyReceipt,
+	disp model.WaitEvidenceDisposition,
+	reason string,
+	now time.Time,
+	coalescedDuplicate bool,
+) {
+	ev := model.WaitEvidenceRecord{
+		ReceiptID:     rec.ReceiptID,
+		TicketID:      ticket.TicketID,
+		TargetKey:     rec.TargetKey,
+		TargetRef:     rec.TargetRef,
+		TargetVersion: rec.TargetVersion,
+		Status:        rec.Status,
+		Summary:       rec.Summary,
+		Disposition:   disp,
+		Reason:        reason,
+		ReceivedAt:    rec.ReceivedAt,
+	}
+	if coalescedDuplicate {
+		ev.ReceivedAt = rec.UpdatedAt
+	} else {
+		ev.Payload = rec.Payload
+		ev.Fields = rec.Fields
+	}
+	appendWaitEvidence(ticket, ev, now)
+}
+
+func drainEarlyReceiptsTx(
+	be *bbolt.Bucket,
+	ticket *model.WaitTicket,
+	ignoredCounter *uint64,
+	disp model.WaitEvidenceDisposition,
+	reason string,
+	now time.Time,
+) {
+	matched, err := collectMatchingEarlyReceiptsTx(be, *ticket)
+	if err != nil {
+		return
+	}
+	for _, rec := range matched {
+		_ = be.Delete([]byte(rec.ID))
+		ticket.LateDeliveries += 1 + rec.DuplicateCount
+		if ignoredCounter != nil {
+			*ignoredCounter++
+		}
+		appendEarlyReceiptEvidence(ticket, rec, disp, reason, now, false)
+	}
+}
+
+type waitDeliveryRejectOptions struct {
+	Disposition        model.WaitEvidenceDisposition
+	Reason             string
+	OutcomeReason      string
+	Duplicate          bool
+	TriggeredWakeup    bool
+	TimedOutOnDelivery bool
+	SaveCounters       bool
+}
+
+func rejectWaitDeliveryTx(
+	tx *bbolt.Tx,
+	ticket *model.WaitTicket,
+	counters model.WaitTicketCounters,
+	in model.WaitResultDelivery,
+	receiptID string,
+	targetKey string,
+	targetRef string,
+	recvAt time.Time,
+	now time.Time,
+	opts waitDeliveryRejectOptions,
+) (WaitResultDeliveryOutcome, error) {
+	appendWaitEvidence(ticket, model.WaitEvidenceRecord{
+		ReceiptID:     receiptID,
+		TicketID:      ticket.TicketID,
+		TargetKey:     firstNonEmpty(targetKey, ticket.TargetKey),
+		TargetRef:     firstNonEmpty(targetRef, ticket.TargetRef),
+		TargetVersion: strings.TrimSpace(in.TargetVersion),
+		Status:        strings.TrimSpace(in.Status),
+		Summary:       strings.TrimSpace(in.Summary),
+		Payload:       in.Payload,
+		Fields:        in.Fields,
+		Disposition:   opts.Disposition,
+		Reason:        opts.Reason,
+		ReceivedAt:    recvAt,
+	}, now)
+	ticket.Version++
+	ticket.UpdatedAt = now
+	if err := putWaitTicketTx(tx, *ticket); err != nil {
+		return WaitResultDeliveryOutcome{}, err
+	}
+	if opts.SaveCounters {
+		if err := saveWaitCountersTx(tx, counters, now); err != nil {
+			return WaitResultDeliveryOutcome{}, err
+		}
+	}
+	outcomeReason := opts.OutcomeReason
+	if outcomeReason == "" {
+		outcomeReason = opts.Reason
+	}
+	tCopy := *ticket
+	return WaitResultDeliveryOutcome{
+		Ticket:             &tCopy,
+		Accepted:           false,
+		Duplicate:          opts.Duplicate,
+		TriggeredWakeup:    opts.TriggeredWakeup,
+		TimedOutOnDelivery: opts.TimedOutOnDelivery,
+		Disposition:        opts.Disposition,
+		Reason:             outcomeReason,
+	}, nil
+}
+
 func saveWaitResponsibilityCheckpointTx(tx *bbolt.Tx, ticket model.WaitTicket, now time.Time) {
 	if sid := strings.TrimSpace(ticket.SegmentID); sid != "" {
 		if bs := tx.Bucket(bucketSegments); bs != nil {
@@ -368,20 +481,7 @@ func pairEarlyReceiptsIntoTicketTx(
 				ticket.LateDeliveries++
 				counters.LateReceiptsIgnored++
 			}
-			appendWaitEvidence(ticket, model.WaitEvidenceRecord{
-				ReceiptID:     rec.ReceiptID,
-				TicketID:      ticket.TicketID,
-				TargetKey:     rec.TargetKey,
-				TargetRef:     rec.TargetRef,
-				TargetVersion: rec.TargetVersion,
-				Status:        rec.Status,
-				Summary:       rec.Summary,
-				Payload:       rec.Payload,
-				Fields:        rec.Fields,
-				Disposition:   disp,
-				Reason:        reason,
-				ReceivedAt:    rec.ReceivedAt,
-			}, now)
+			appendEarlyReceiptEvidence(ticket, rec, disp, reason, now, false)
 			continue
 		}
 
@@ -390,20 +490,7 @@ func pairEarlyReceiptsIntoTicketTx(
 			(!ticket.DeadlineAt.IsZero() && !rec.ReceivedAt.Before(ticket.DeadlineAt)) {
 			ticket.StaleDeliveries++
 			counters.ExpiredReceiptsIgnored++
-			appendWaitEvidence(ticket, model.WaitEvidenceRecord{
-				ReceiptID:     rec.ReceiptID,
-				TicketID:      ticket.TicketID,
-				TargetKey:     rec.TargetKey,
-				TargetRef:     rec.TargetRef,
-				TargetVersion: rec.TargetVersion,
-				Status:        rec.Status,
-				Summary:       rec.Summary,
-				Payload:       rec.Payload,
-				Fields:        rec.Fields,
-				Disposition:   model.WaitEvidenceExpiredReceipt,
-				Reason:        "early receipt expired before or at deadline",
-				ReceivedAt:    rec.ReceivedAt,
-			}, now)
+			appendEarlyReceiptEvidence(ticket, rec, model.WaitEvidenceExpiredReceipt, "early receipt expired before or at deadline", now, false)
 			continue
 		}
 
@@ -411,39 +498,13 @@ func pairEarlyReceiptsIntoTicketTx(
 		if wantVer := strings.TrimSpace(ticket.ExpectedTargetVersion); wantVer != "" && strings.TrimSpace(rec.TargetVersion) != wantVer {
 			ticket.StaleDeliveries++
 			counters.StaleReceiptsIgnored++
-			appendWaitEvidence(ticket, model.WaitEvidenceRecord{
-				ReceiptID:     rec.ReceiptID,
-				TicketID:      ticket.TicketID,
-				TargetKey:     rec.TargetKey,
-				TargetRef:     rec.TargetRef,
-				TargetVersion: rec.TargetVersion,
-				Status:        rec.Status,
-				Summary:       rec.Summary,
-				Payload:       rec.Payload,
-				Fields:        rec.Fields,
-				Disposition:   model.WaitEvidenceStaleVersion,
-				Reason:        fmt.Sprintf("target_version %q does not match expected %q", rec.TargetVersion, wantVer),
-				ReceivedAt:    rec.ReceivedAt,
-			}, now)
+			appendEarlyReceiptEvidence(ticket, rec, model.WaitEvidenceStaleVersion, fmt.Sprintf("target_version %q does not match expected %q", rec.TargetVersion, wantVer), now, false)
 			continue
 		}
 
 		// Check structured wakeup condition.
 		if okCond, condReason := matchesWakeupCondition(ticket.Condition, rec.Status, rec.Fields); !okCond {
-			appendWaitEvidence(ticket, model.WaitEvidenceRecord{
-				ReceiptID:     rec.ReceiptID,
-				TicketID:      ticket.TicketID,
-				TargetKey:     rec.TargetKey,
-				TargetRef:     rec.TargetRef,
-				TargetVersion: rec.TargetVersion,
-				Status:        rec.Status,
-				Summary:       rec.Summary,
-				Payload:       rec.Payload,
-				Fields:        rec.Fields,
-				Disposition:   model.WaitEvidenceConditionUnmet,
-				Reason:        condReason,
-				ReceivedAt:    rec.ReceivedAt,
-			}, now)
+			appendEarlyReceiptEvidence(ticket, rec, model.WaitEvidenceConditionUnmet, condReason, now, false)
 			continue
 		}
 
@@ -469,34 +530,17 @@ func pairEarlyReceiptsIntoTicketTx(
 			DecidedAt:     now,
 			DecidedBy:     firstNonEmpty(rec.Source, "early_receipt_pair"),
 		}
-		appendWaitEvidence(ticket, model.WaitEvidenceRecord{
-			ReceiptID:     rec.ReceiptID,
-			TicketID:      ticket.TicketID,
-			TargetKey:     rec.TargetKey,
-			TargetRef:     rec.TargetRef,
-			TargetVersion: rec.TargetVersion,
-			Status:        rec.Status,
-			Summary:       rec.Summary,
-			Payload:       rec.Payload,
-			Fields:        rec.Fields,
-			Disposition:   model.WaitEvidenceAcceptedWinner,
-			Reason:        "paired early receipt atomically on registration",
-			ReceivedAt:    rec.ReceivedAt,
-		}, now)
+		appendEarlyReceiptEvidence(ticket, rec, model.WaitEvidenceAcceptedWinner, "paired early receipt atomically on registration", now, false)
 		if rec.DuplicateCount > 0 {
 			ticket.DuplicateDeliveries += rec.DuplicateCount
-			appendWaitEvidence(ticket, model.WaitEvidenceRecord{
-				ReceiptID:     rec.ReceiptID,
-				TicketID:      ticket.TicketID,
-				TargetKey:     rec.TargetKey,
-				TargetRef:     rec.TargetRef,
-				TargetVersion: rec.TargetVersion,
-				Status:        rec.Status,
-				Summary:       rec.Summary,
-				Disposition:   model.WaitEvidenceDuplicate,
-				Reason:        fmt.Sprintf("%d duplicate early receipt(s) coalesced before registration", rec.DuplicateCount),
-				ReceivedAt:    rec.UpdatedAt,
-			}, now)
+			appendEarlyReceiptEvidence(
+				ticket,
+				rec,
+				model.WaitEvidenceDuplicate,
+				fmt.Sprintf("%d duplicate early receipt(s) coalesced before registration", rec.DuplicateCount),
+				now,
+				true,
+			)
 		}
 		counters.EarlyReceiptsPaired++
 		counters.TicketsFulfilled++
@@ -580,27 +624,14 @@ func transitionTicketToTimedOutTx(
 	}
 
 	// Consume any matching early receipts strictly as expired evidence.
-	if matched, err := collectMatchingEarlyReceiptsTx(be, *ticket); err == nil {
-		for _, rec := range matched {
-			_ = be.Delete([]byte(rec.ID))
-			ticket.LateDeliveries += 1 + rec.DuplicateCount
-			counters.ExpiredReceiptsIgnored++
-			appendWaitEvidence(ticket, model.WaitEvidenceRecord{
-				ReceiptID:     rec.ReceiptID,
-				TicketID:      ticket.TicketID,
-				TargetKey:     rec.TargetKey,
-				TargetRef:     rec.TargetRef,
-				TargetVersion: rec.TargetVersion,
-				Status:        rec.Status,
-				Summary:       rec.Summary,
-				Payload:       rec.Payload,
-				Fields:        rec.Fields,
-				Disposition:   model.WaitEvidenceExpiredReceipt,
-				Reason:        "buffered receipt discarded as evidence after ticket timeout",
-				ReceivedAt:    rec.ReceivedAt,
-			}, now)
-		}
-	}
+	drainEarlyReceiptsTx(
+		be,
+		ticket,
+		&counters.ExpiredReceiptsIgnored,
+		model.WaitEvidenceExpiredReceipt,
+		"buffered receipt discarded as evidence after ticket timeout",
+		now,
+	)
 	return triggeredWakeup
 }
 
@@ -633,27 +664,14 @@ func transitionTicketToCancelledTx(
 
 	// Consume any buffered early receipts strictly as cancelled-ticket evidence
 	// so they can never resurrect or pair with a later ticket.
-	if matched, err := collectMatchingEarlyReceiptsTx(be, *ticket); err == nil {
-		for _, rec := range matched {
-			_ = be.Delete([]byte(rec.ID))
-			ticket.LateDeliveries += 1 + rec.DuplicateCount
-			counters.LateReceiptsIgnored++
-			appendWaitEvidence(ticket, model.WaitEvidenceRecord{
-				ReceiptID:     rec.ReceiptID,
-				TicketID:      ticket.TicketID,
-				TargetKey:     rec.TargetKey,
-				TargetRef:     rec.TargetRef,
-				TargetVersion: rec.TargetVersion,
-				Status:        rec.Status,
-				Summary:       rec.Summary,
-				Payload:       rec.Payload,
-				Fields:        rec.Fields,
-				Disposition:   model.WaitEvidenceCancelledTicket,
-				Reason:        "buffered receipt discarded as evidence because ticket was cancelled",
-				ReceivedAt:    rec.ReceivedAt,
-			}, now)
-		}
-	}
+	drainEarlyReceiptsTx(
+		be,
+		ticket,
+		&counters.LateReceiptsIgnored,
+		model.WaitEvidenceCancelledTicket,
+		"buffered receipt discarded as evidence because ticket was cancelled",
+		now,
+	)
 }
 
 // PrepareWaitTicketAtomic pre-allocates and persists a WaitTicket in pending_arm
@@ -1123,37 +1141,12 @@ func (s *Store) DeliverWaitResultAtomic(in model.WaitResultDelivery) (WaitResult
 				transitionTicketToCancelledTx(be, bj, &ticket, &counters, now, cancelReason, "core:deliver_pending_cancel_guard")
 				ticket.LateDeliveries++
 				counters.LateReceiptsIgnored++
-				appendWaitEvidence(&ticket, model.WaitEvidenceRecord{
-					ReceiptID:     receiptID,
-					TicketID:      ticket.TicketID,
-					TargetKey:     firstNonEmpty(targetKey, ticket.TargetKey),
-					TargetRef:     firstNonEmpty(targetRef, ticket.TargetRef),
-					TargetVersion: strings.TrimSpace(in.TargetVersion),
-					Status:        strings.TrimSpace(in.Status),
-					Summary:       strings.TrimSpace(in.Summary),
-					Payload:       in.Payload,
-					Fields:        in.Fields,
-					Disposition:   model.WaitEvidenceCancelledTicket,
-					Reason:        "waiter cancelled before arming; receipt retained as evidence only",
-					ReceivedAt:    recvAt,
-				}, now)
-				ticket.Version++
-				ticket.UpdatedAt = now
-				if err := putWaitTicketTx(tx, ticket); err != nil {
-					return err
-				}
-				if err := saveWaitCountersTx(tx, counters, now); err != nil {
-					return err
-				}
-				tCopy := ticket
-				out = WaitResultDeliveryOutcome{
-					Ticket:          &tCopy,
-					Accepted:        false,
-					TriggeredWakeup: false,
-					Disposition:     model.WaitEvidenceCancelledTicket,
-					Reason:          "waiter cancelled before arming; receipt retained as evidence only",
-				}
-				return nil
+				out, err = rejectWaitDeliveryTx(tx, &ticket, counters, in, receiptID, targetKey, targetRef, recvAt, now, waitDeliveryRejectOptions{
+					Disposition:  model.WaitEvidenceCancelledTicket,
+					Reason:       "waiter cancelled before arming; receipt retained as evidence only",
+					SaveCounters: true,
+				})
+				return err
 			}
 			if !ticket.DeadlineAt.IsZero() && !now.Before(ticket.DeadlineAt) {
 				trig, waitErr := settleDueWaitTx(tx, be, &ticket, &counters, now, "pending_arm_deadline_exceeded")
@@ -1162,38 +1155,15 @@ func (s *Store) DeliverWaitResultAtomic(in model.WaitResultDelivery) (WaitResult
 				}
 				ticket.LateDeliveries++
 				counters.ExpiredReceiptsIgnored++
-				appendWaitEvidence(&ticket, model.WaitEvidenceRecord{
-					ReceiptID:     receiptID,
-					TicketID:      ticket.TicketID,
-					TargetKey:     firstNonEmpty(targetKey, ticket.TargetKey),
-					TargetRef:     firstNonEmpty(targetRef, ticket.TargetRef),
-					TargetVersion: strings.TrimSpace(in.TargetVersion),
-					Status:        strings.TrimSpace(in.Status),
-					Summary:       strings.TrimSpace(in.Summary),
-					Payload:       in.Payload,
-					Fields:        in.Fields,
-					Disposition:   model.WaitEvidenceExpiredReceipt,
-					Reason:        "pending_arm ticket expired before receipt delivery; receipt retained as evidence only",
-					ReceivedAt:    recvAt,
-				}, now)
-				ticket.Version++
-				ticket.UpdatedAt = now
-				if err := putWaitTicketTx(tx, ticket); err != nil {
-					return err
-				}
-				if err := saveWaitCountersTx(tx, counters, now); err != nil {
-					return err
-				}
-				tCopy := ticket
-				out = WaitResultDeliveryOutcome{
-					Ticket:             &tCopy,
-					Accepted:           false,
+				out, err = rejectWaitDeliveryTx(tx, &ticket, counters, in, receiptID, targetKey, targetRef, recvAt, now, waitDeliveryRejectOptions{
+					Disposition:        model.WaitEvidenceExpiredReceipt,
+					Reason:             "pending_arm ticket expired before receipt delivery; receipt retained as evidence only",
+					OutcomeReason:      "pending_arm ticket expired before receipt delivery; expired receipt retained as evidence only",
 					TriggeredWakeup:    trig,
 					TimedOutOnDelivery: ticket.Status == model.WaitTicketStatusTimedOut,
-					Disposition:        model.WaitEvidenceExpiredReceipt,
-					Reason:             "pending_arm ticket expired before receipt delivery; expired receipt retained as evidence only",
-				}
-				return nil
+					SaveCounters:       true,
+				})
+				return err
 			}
 		}
 
@@ -1375,38 +1345,13 @@ func (s *Store) DeliverWaitResultAtomic(in model.WaitResultDelivery) (WaitResult
 					counters.LateReceiptsIgnored++
 				}
 			}
-			appendWaitEvidence(&ticket, model.WaitEvidenceRecord{
-				ReceiptID:     receiptID,
-				TicketID:      ticket.TicketID,
-				TargetKey:     firstNonEmpty(targetKey, ticket.TargetKey),
-				TargetRef:     firstNonEmpty(targetRef, ticket.TargetRef),
-				TargetVersion: strings.TrimSpace(in.TargetVersion),
-				Status:        strings.TrimSpace(in.Status),
-				Summary:       strings.TrimSpace(in.Summary),
-				Payload:       in.Payload,
-				Fields:        in.Fields,
-				Disposition:   disp,
-				Reason:        reason,
-				ReceivedAt:    recvAt,
-			}, now)
-			ticket.Version++
-			ticket.UpdatedAt = now
-			if err := putWaitTicketTx(tx, ticket); err != nil {
-				return err
-			}
-			if err := saveWaitCountersTx(tx, counters, now); err != nil {
-				return err
-			}
-			tCopy := ticket
-			out = WaitResultDeliveryOutcome{
-				Ticket:          &tCopy,
-				Accepted:        false,
-				Duplicate:       isDup,
-				TriggeredWakeup: false,
-				Disposition:     disp,
-				Reason:          reason,
-			}
-			return nil
+			out, err = rejectWaitDeliveryTx(tx, &ticket, counters, in, receiptID, targetKey, targetRef, recvAt, now, waitDeliveryRejectOptions{
+				Disposition:  disp,
+				Reason:       reason,
+				Duplicate:    isDup,
+				SaveCounters: true,
+			})
+			return err
 		}
 
 		// Case 4: Ticket is armed.
@@ -1415,37 +1360,13 @@ func (s *Store) DeliverWaitResultAtomic(in model.WaitResultDelivery) (WaitResult
 			transitionTicketToCancelledTx(be, bj, &ticket, &counters, now, cancelReason, "core:deliver_cancel_guard")
 			ticket.LateDeliveries++
 			counters.LateReceiptsIgnored++
-			appendWaitEvidence(&ticket, model.WaitEvidenceRecord{
-				ReceiptID:     receiptID,
-				TicketID:      ticket.TicketID,
-				TargetKey:     firstNonEmpty(targetKey, ticket.TargetKey),
-				TargetRef:     firstNonEmpty(targetRef, ticket.TargetRef),
-				TargetVersion: strings.TrimSpace(in.TargetVersion),
-				Status:        strings.TrimSpace(in.Status),
-				Summary:       strings.TrimSpace(in.Summary),
-				Payload:       in.Payload,
-				Fields:        in.Fields,
+			out, err = rejectWaitDeliveryTx(tx, &ticket, counters, in, receiptID, targetKey, targetRef, recvAt, now, waitDeliveryRejectOptions{
 				Disposition:   model.WaitEvidenceCancelledTicket,
 				Reason:        "waiter cancelled before delivery; receipt retained as evidence only",
-				ReceivedAt:    recvAt,
-			}, now)
-			ticket.Version++
-			ticket.UpdatedAt = now
-			if err := putWaitTicketTx(tx, ticket); err != nil {
-				return err
-			}
-			if err := saveWaitCountersTx(tx, counters, now); err != nil {
-				return err
-			}
-			tCopy := ticket
-			out = WaitResultDeliveryOutcome{
-				Ticket:          &tCopy,
-				Accepted:        false,
-				TriggeredWakeup: false,
-				Disposition:     model.WaitEvidenceCancelledTicket,
-				Reason:          "waiter cancelled; receipt retained as evidence only",
-			}
-			return nil
+				OutcomeReason: "waiter cancelled; receipt retained as evidence only",
+				SaveCounters:  true,
+			})
+			return err
 		}
 
 		// Guard B: Deadline already elapsed before/at delivery -> timeout wins; late receipt is evidence only!
@@ -1456,75 +1377,28 @@ func (s *Store) DeliverWaitResultAtomic(in model.WaitResultDelivery) (WaitResult
 			}
 			ticket.LateDeliveries++
 			counters.ExpiredReceiptsIgnored++
-			appendWaitEvidence(&ticket, model.WaitEvidenceRecord{
-				ReceiptID:     receiptID,
-				TicketID:      ticket.TicketID,
-				TargetKey:     firstNonEmpty(targetKey, ticket.TargetKey),
-				TargetRef:     firstNonEmpty(targetRef, ticket.TargetRef),
-				TargetVersion: strings.TrimSpace(in.TargetVersion),
-				Status:        strings.TrimSpace(in.Status),
-				Summary:       strings.TrimSpace(in.Summary),
-				Payload:       in.Payload,
-				Fields:        in.Fields,
-				Disposition:   model.WaitEvidenceExpiredReceipt,
-				Reason:        "receipt arrived at or after ticket deadline; recorded as late evidence",
-				ReceivedAt:    recvAt,
-			}, now)
-			ticket.Version++
-			ticket.UpdatedAt = now
-			if err := putWaitTicketTx(tx, ticket); err != nil {
-				return err
-			}
-			if err := saveWaitCountersTx(tx, counters, now); err != nil {
-				return err
-			}
-			tCopy := ticket
-			out = WaitResultDeliveryOutcome{
-				Ticket:             &tCopy,
-				Accepted:           false,
+			out, err = rejectWaitDeliveryTx(tx, &ticket, counters, in, receiptID, targetKey, targetRef, recvAt, now, waitDeliveryRejectOptions{
+				Disposition:        model.WaitEvidenceExpiredReceipt,
+				Reason:             "receipt arrived at or after ticket deadline; recorded as late evidence",
+				OutcomeReason:      "ticket deadline already elapsed; expired receipt retained as evidence only",
 				TriggeredWakeup:    trig,
 				TimedOutOnDelivery: ticket.Status == model.WaitTicketStatusTimedOut,
-				Disposition:        model.WaitEvidenceExpiredReceipt,
-				Reason:             "ticket deadline already elapsed; expired receipt retained as evidence only",
-			}
-			return nil
+				SaveCounters:       true,
+			})
+			return err
 		}
 
 		// Guard C: Explicit receipt expiry timestamp.
 		if !in.ExpiresAt.IsZero() && !now.Before(in.ExpiresAt) {
 			ticket.StaleDeliveries++
 			counters.ExpiredReceiptsIgnored++
-			appendWaitEvidence(&ticket, model.WaitEvidenceRecord{
-				ReceiptID:     receiptID,
-				TicketID:      ticket.TicketID,
-				TargetKey:     firstNonEmpty(targetKey, ticket.TargetKey),
-				TargetRef:     firstNonEmpty(targetRef, ticket.TargetRef),
-				TargetVersion: strings.TrimSpace(in.TargetVersion),
-				Status:        strings.TrimSpace(in.Status),
-				Summary:       strings.TrimSpace(in.Summary),
-				Payload:       in.Payload,
-				Fields:        in.Fields,
+			out, err = rejectWaitDeliveryTx(tx, &ticket, counters, in, receiptID, targetKey, targetRef, recvAt, now, waitDeliveryRejectOptions{
 				Disposition:   model.WaitEvidenceExpiredReceipt,
 				Reason:        "receipt expired before delivery; wait remains armed",
-				ReceivedAt:    recvAt,
-			}, now)
-			ticket.Version++
-			ticket.UpdatedAt = now
-			if err := putWaitTicketTx(tx, ticket); err != nil {
-				return err
-			}
-			if err := saveWaitCountersTx(tx, counters, now); err != nil {
-				return err
-			}
-			tCopy := ticket
-			out = WaitResultDeliveryOutcome{
-				Ticket:          &tCopy,
-				Accepted:        false,
-				TriggeredWakeup: false,
-				Disposition:     model.WaitEvidenceExpiredReceipt,
-				Reason:          "expired receipt recorded as evidence only",
-			}
-			return nil
+				OutcomeReason: "expired receipt recorded as evidence only",
+				SaveCounters:  true,
+			})
+			return err
 		}
 
 		// Guard D: Expected target version check.
@@ -1532,69 +1406,22 @@ func (s *Store) DeliverWaitResultAtomic(in model.WaitResultDelivery) (WaitResult
 			ticket.StaleDeliveries++
 			counters.StaleReceiptsIgnored++
 			reason := fmt.Sprintf("target_version %q does not match expected %q", strings.TrimSpace(in.TargetVersion), wantVer)
-			appendWaitEvidence(&ticket, model.WaitEvidenceRecord{
-				ReceiptID:     receiptID,
-				TicketID:      ticket.TicketID,
-				TargetKey:     firstNonEmpty(targetKey, ticket.TargetKey),
-				TargetRef:     firstNonEmpty(targetRef, ticket.TargetRef),
-				TargetVersion: strings.TrimSpace(in.TargetVersion),
-				Status:        strings.TrimSpace(in.Status),
-				Summary:       strings.TrimSpace(in.Summary),
-				Payload:       in.Payload,
-				Fields:        in.Fields,
-				Disposition:   model.WaitEvidenceStaleVersion,
-				Reason:        reason,
-				ReceivedAt:    recvAt,
-			}, now)
-			ticket.Version++
-			ticket.UpdatedAt = now
-			if err := putWaitTicketTx(tx, ticket); err != nil {
-				return err
-			}
-			if err := saveWaitCountersTx(tx, counters, now); err != nil {
-				return err
-			}
-			tCopy := ticket
-			out = WaitResultDeliveryOutcome{
-				Ticket:          &tCopy,
-				Accepted:        false,
-				TriggeredWakeup: false,
-				Disposition:     model.WaitEvidenceStaleVersion,
-				Reason:          reason,
-			}
-			return nil
+			out, err = rejectWaitDeliveryTx(tx, &ticket, counters, in, receiptID, targetKey, targetRef, recvAt, now, waitDeliveryRejectOptions{
+				Disposition:  model.WaitEvidenceStaleVersion,
+				Reason:       reason,
+				SaveCounters: true,
+			})
+			return err
 		}
 
 		// Guard E: Structured wakeup condition check.
 		if okCond, condReason := matchesWakeupCondition(ticket.Condition, in.Status, in.Fields); !okCond {
-			appendWaitEvidence(&ticket, model.WaitEvidenceRecord{
-				ReceiptID:     receiptID,
-				TicketID:      ticket.TicketID,
-				TargetKey:     firstNonEmpty(targetKey, ticket.TargetKey),
-				TargetRef:     firstNonEmpty(targetRef, ticket.TargetRef),
-				TargetVersion: strings.TrimSpace(in.TargetVersion),
-				Status:        strings.TrimSpace(in.Status),
-				Summary:       strings.TrimSpace(in.Summary),
-				Payload:       in.Payload,
-				Fields:        in.Fields,
-				Disposition:   model.WaitEvidenceConditionUnmet,
-				Reason:        condReason,
-				ReceivedAt:    recvAt,
-			}, now)
-			ticket.Version++
-			ticket.UpdatedAt = now
-			if err := putWaitTicketTx(tx, ticket); err != nil {
-				return err
-			}
-			tCopy := ticket
-			out = WaitResultDeliveryOutcome{
-				Ticket:          &tCopy,
-				Accepted:        false,
-				TriggeredWakeup: false,
-				Disposition:     model.WaitEvidenceConditionUnmet,
-				Reason:          condReason,
-			}
-			return nil
+			out, err = rejectWaitDeliveryTx(tx, &ticket, counters, in, receiptID, targetKey, targetRef, recvAt, now, waitDeliveryRejectOptions{
+				Disposition:  model.WaitEvidenceConditionUnmet,
+				Reason:       condReason,
+				SaveCounters: false,
+			})
+			return err
 		}
 
 		fulfillWait(&ticket, &counters, in, receiptID, targetKey, targetRef, recvAt, now)
