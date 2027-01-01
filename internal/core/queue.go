@@ -275,16 +275,18 @@ func (e *Engine) turnWorkerLoop(ctx context.Context) {
 					}
 				}(item, seq, seqErr)
 
+				stopDrain := false
 				select {
 				case <-doneCh:
-					if waitDriver.Load() {
-						break
-					}
+					stopDrain = waitDriver.Load()
 				case <-demotedCh:
 					// Demoted S1 continues to finish in its background goroutine; immediately
 					// loop to claim and run S2's foreground message on the reserved slot.
 				case <-ctx.Done():
 					return
+				}
+				if stopDrain {
+					break
 				}
 				continue
 			}
