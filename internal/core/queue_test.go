@@ -3,6 +3,7 @@ package core
 import (
 	"context"
 	"errors"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -154,5 +155,16 @@ func TestTurnWorkerLoopRunMainWaitingDriverYieldsToWakeTurn(t *testing.T) {
 			t.Fatalf("timed out waiting for resumed prompts, got %d", len(factory.allPrompts()))
 		}
 		time.Sleep(15 * time.Millisecond)
+	}
+
+	prompts := factory.allPrompts()
+	if len(prompts) != 2 {
+		t.Fatalf("expected 2 resumed prompts, got %d", len(prompts))
+	}
+	if !strings.Contains(prompts[0].Text, "first-offline-msg") {
+		t.Fatalf("expected first resumed prompt to contain %q, got %q", "first-offline-msg", prompts[0].Text)
+	}
+	if !strings.Contains(prompts[1].Text, "second-offline-msg") {
+		t.Fatalf("expected second resumed prompt to contain %q, got %q", "second-offline-msg", prompts[1].Text)
 	}
 }
