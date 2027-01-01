@@ -180,6 +180,7 @@ func (e *Engine) probeAgentAsync(targetID string) error {
 
 	e.lifeMu.Lock()
 	if e.closed || !e.started {
+		closed := e.closed
 		e.lifeMu.Unlock()
 		e.agentsMu.Lock()
 		delete(e.probing, key)
@@ -190,7 +191,7 @@ func (e *Engine) probeAgentAsync(targetID string) error {
 			}
 		}
 		e.agentsMu.Unlock()
-		if e.closed {
+		if closed {
 			return ErrEngineClosed
 		}
 		return ErrEngineNotStarted
