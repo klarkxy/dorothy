@@ -3591,7 +3591,16 @@ func (k *KanbanApp) SubscribeToCore(ctx context.Context, bridge CoreBridge) func
 	evCh, unsub := bridge.Subscribe()
 	done := make(chan struct{})
 	var once sync.Once
+	stop := func() {
+		once.Do(func() {
+			close(done)
+			if unsub != nil {
+				unsub()
+			}
+		})
+	}
 	go func() {
+		defer stop()
 		for {
 			select {
 			case <-ctx.Done():
@@ -3606,14 +3615,7 @@ func (k *KanbanApp) SubscribeToCore(ctx context.Context, bridge CoreBridge) func
 			}
 		}
 	}()
-	return func() {
-		once.Do(func() {
-			close(done)
-			if unsub != nil {
-				unsub()
-			}
-		})
-	}
+	return stop
 }
 
 func (k *KanbanApp) pushRenderedDOM() {
