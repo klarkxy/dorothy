@@ -1,6 +1,8 @@
 //go:build windows
 
-package acpclient
+// Package proctree provides cross-platform process-tree isolation and
+// termination helpers for child subprocesses and their descendants.
+package proctree
 
 import (
 	"fmt"
@@ -56,28 +58,36 @@ type jobObjectExtendedLimitInformation struct {
 	PeakJobMemoryUsed     uintptr
 }
 
-type processTree struct {
+// Tree tracks a started subprocess and its descendant process tree.
+type Tree struct {
 	mu       sync.Mutex
 	pid      int
 	job      syscall.Handle
 	assigned bool
+	killed   bool
 }
 
-func configureProcessCmd(cmd *exec.Cmd) {
-	cmd.SysProcAttr = &syscall.SysProcAttr{
-		HideWindow: true,
+// ConfigureCmd configures cmd prior to Start so Windows subprocesses do not
+// flash a console window.
+func ConfigureCmd(cmd *exec.Cmd) {
+	if cmd == nil {
+		return
 	}
+	if cmd.SysProcAttr == nil {
+		cmd.SysProcAttr = &syscall.SysProcAttr{}
+	}
+	cmd.SysProcAttr.HideWindow = true
 }
 
-// attachProcessTree places the started Windows subprocess into a Job Object
-// configured with JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE so closing the handle or
-// crashing the parent process terminates the entire child process tree.
-func attachProcessTree(cmd *exec.Cmd) (*processTree, error) {
+// Attach places the started Windows subprocess into a Job Object configured
+// with JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE so closing the handle or crashing
+// the parent process terminates the entire child process tree.
+func Attach(cmd *exec.Cmd) (*Tree, error) {
 	if cmd == nil || cmd.Process == nil {
 		return nil, nil
 	}
 	pid := cmd.Process.Pid
-	pt := &processTree{pid: pid}
+	pt := &Tree{pid: pid}
 
 	jobHandle, _, err := procCreateJobObjectW.Call(0, 0)
 	if jobHandle == 0 {
@@ -116,22 +126,29 @@ func attachProcessTree(cmd *exec.Cmd) (*processTree, error) {
 	return pt, nil
 }
 
-func (pt *processTree) active() bool {
+// Active reports whether the process tree is currently attached to a Job Object.
+func (pt *Tree) Active() bool {
 	if pt == nil {
 		return false
 	}
 	pt.mu.Lock()
 	defer pt.mu.Unlock()
-	return pt.assigned && pt.job != 0
+	return !pt.killed && pt.assigned && pt.job != 0
 }
 
 // Kill terminates the entire process tree via the Job Object handle and falls
 // back to taskkill /T /F /PID when Job Object assignment was unavailable.
-func (pt *processTree) Kill() error {
+// Kill is safe for concurrent and repeated calls.
+func (pt *Tree) Kill() error {
 	if pt == nil {
 		return nil
 	}
 	pt.mu.Lock()
+	if pt.killed {
+		pt.mu.Unlock()
+		return nil
+	}
+	pt.killed = true
 	job := pt.job
 	assigned := pt.assigned
 	pid := pt.pid

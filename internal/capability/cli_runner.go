@@ -10,11 +10,15 @@ import (
 	"os/exec"
 	"runtime"
 	"strings"
+	"sync"
 	"time"
 
 	"dorothy/internal/acpclient"
 	"dorothy/internal/model"
+	"dorothy/internal/proctree"
 )
+
+const cliWaitDelay = 500 * time.Millisecond
 
 type limitedBuffer struct {
 	buf       bytes.Buffer
@@ -84,7 +88,31 @@ func (m *Manager) invokeCLI(
 	callCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 
+	var (
+		treeMu   sync.Mutex
+		tree     *proctree.Tree
+		canceled bool
+	)
+
 	cmd := exec.CommandContext(callCtx, launchBin, launchArgs...)
+	proctree.ConfigureCmd(cmd)
+	cmd.WaitDelay = cliWaitDelay
+	cmd.Cancel = func() error {
+		treeMu.Lock()
+		canceled = true
+		pt := tree
+		treeMu.Unlock()
+		if pt != nil {
+			return pt.Kill()
+		}
+		if pt, _ := proctree.Attach(cmd); pt != nil {
+			return pt.Kill()
+		}
+		if cmd.Process != nil {
+			return cmd.Process.Kill()
+		}
+		return nil
+	}
 	if cfg.WorkDir != "" {
 		cmd.Dir = cfg.WorkDir
 	}
@@ -109,7 +137,21 @@ func (m *Manager) invokeCLI(
 	cmd.Stdout = stdoutBuf
 	cmd.Stderr = stderrBuf
 
-	runErr := cmd.Run()
+	runErr := cmd.Start()
+	if runErr == nil {
+		pt, _ := proctree.Attach(cmd)
+		treeMu.Lock()
+		tree = pt
+		alreadyCanceled := canceled
+		treeMu.Unlock()
+		if alreadyCanceled && pt != nil {
+			_ = pt.Kill()
+		}
+		runErr = cmd.Wait()
+		if pt != nil {
+			_ = pt.Kill()
+		}
+	}
 	checkedAt := m.nowFn().UTC()
 	baseResult.CheckedAt = checkedAt
 

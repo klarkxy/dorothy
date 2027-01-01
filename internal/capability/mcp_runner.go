@@ -15,6 +15,8 @@ import (
 
 	"dorothy/internal/acpclient"
 	"dorothy/internal/model"
+	"dorothy/internal/proctree"
+	"dorothy/internal/proctree/mcptransport"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
 
@@ -342,6 +344,7 @@ func (m *Manager) ensureMCPSessionOpLocked(ctx context.Context, mc *managedConne
 
 	var transport mcp.Transport
 	var managedCmd *exec.Cmd
+	var managedTransport *mcptransport.CommandTransport
 
 	switch cfg.Transport {
 	case "in_memory":
@@ -368,9 +371,13 @@ func (m *Manager) ensureMCPSessionOpLocked(ctx context.Context, mc *managedConne
 			cmd.Dir = cfg.WorkDir
 		}
 		cmd.Env = buildSanitizedCapabilityEnv(os.Environ(), cfg.CredentialRefs)
-		transport = &mcp.CommandTransport{Command: cmd}
 		if cfg.Ownership == model.OwnershipManaged {
+			proctree.ConfigureCmd(cmd)
+			managedTransport = &mcptransport.CommandTransport{Command: cmd}
+			transport = managedTransport
 			managedCmd = cmd
+		} else {
+			transport = &mcp.CommandTransport{Command: cmd}
 		}
 
 	case "streamable_http":
@@ -396,12 +403,20 @@ func (m *Manager) ensureMCPSessionOpLocked(ctx context.Context, mc *managedConne
 
 	sess, err := client.Connect(connCtx, transport, nil)
 	if err != nil {
+		if managedTransport != nil {
+			_ = managedTransport.Kill()
+		}
 		return nil, err
 	}
 
 	mc.mcpClient = client
 	mc.mcpSession = sess
 	mc.managedCmd = managedCmd
+	if managedTransport != nil {
+		mc.managedTree = managedTransport.Tree()
+	} else {
+		mc.managedTree = nil
+	}
 	m.mu.Lock()
 	mc.connected = true
 	mc.available = true
@@ -430,13 +445,21 @@ func (m *Manager) closeConnectionSessionOpLocked(mc *managedConnection) (bool, e
 	// Strictly honor ProcessOwnership (V2-05):
 	// Only terminate a subprocess that Dorothy itself spawned (OwnershipManaged).
 	// For OwnershipExternal (user's existing service), never kill any external process.
-	if mc.cfg.Ownership == model.OwnershipManaged && mc.managedCmd != nil {
-		if mc.managedCmd.Process != nil {
-			_ = mc.managedCmd.Process.Kill()
+	if mc.cfg.Ownership == model.OwnershipManaged {
+		if mc.managedTree != nil {
+			_ = mc.managedTree.Kill()
 			terminated = true
+			mc.managedTree = nil
 		}
-		mc.managedCmd = nil
+		if mc.managedCmd != nil {
+			if !terminated && mc.managedCmd.Process != nil {
+				_ = mc.managedCmd.Process.Kill()
+				terminated = true
+			}
+			mc.managedCmd = nil
+		}
 	} else {
+		mc.managedTree = nil
 		mc.managedCmd = nil
 	}
 
