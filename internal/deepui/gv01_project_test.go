@@ -120,7 +120,7 @@ func TestGV01_SecurityRejectsHTMLIPCCommandsAndResourcePaths(t *testing.T) {
 	}
 
 	// Secret redaction in summary.
-	redacted := RedactSummary("ok Bearer secretToken123456 DORO_OWNER_TOKEN=tok123 sk-1234567890abcdef", 200)
+	redacted := RedactSummary("ok Bearer secretToken123456 DOROTHY_OWNER_TOKEN=tok123 sk-1234567890abcdef", 200)
 	for _, leak := range []string{"secretToken123456", "tok123", "sk-1234567890abcdef"} {
 		if strings.Contains(redacted, leak) {
 			t.Errorf("summary leaked secret %q: %q", leak, redacted)
@@ -342,7 +342,7 @@ func TestGV01_SharedFixturesAndLocalTableFilterSort(t *testing.T) {
 		t.Fatalf("unmarshal shared fixtures: %v", err)
 	}
 	serialized := string(raw)
-	for _, secretPattern := range []string{"Bearer ", "DORO_OWNER_TOKEN", "ghp_", "C:\\"} {
+	for _, secretPattern := range []string{"Bearer ", "DOROTHY_OWNER_TOKEN", "ghp_", "C:\\"} {
 		if strings.Contains(serialized, secretPattern) {
 			t.Errorf("shared fixtures must be desensitized, found %q", secretPattern)
 		}

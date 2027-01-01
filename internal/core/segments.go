@@ -419,16 +419,16 @@ func (e *Engine) runSegmentTurn(ctx context.Context, segmentID, prompt, ownerMsg
 			activeSlot.stateMu.RUnlock()
 		} else {
 			ipc := e.IPCInfo()
-			var doroAddr, doroToken, doroBinDir string
+			var dorothyAddr, dorothyToken, dorothyBinDir string
 			if node.Role != model.SegmentRoleDream {
-				doroAddr = ipc.Addr
-				doroBinDir = e.doroBinDir
+				dorothyAddr = ipc.Addr
+				dorothyBinDir = e.dorothyBinDir
 				if e.auth != nil {
 					grant, gErr := e.auth.IssueSegmentAttempt(node.SegmentID, "", node.Scope)
 					if gErr != nil {
 						return model.HistoryMessage{}, gErr
 					}
-					doroToken = grant.Token
+					dorothyToken = grant.Token
 					activeSlot.stateMu.Lock()
 					activeSlot.attemptID = grant.AttemptID
 					activeSlot.attemptToken = grant.Token
@@ -438,14 +438,14 @@ func (e *Engine) runSegmentTurn(ctx context.Context, segmentID, prompt, ownerMsg
 
 			newClient := e.newACPClient()
 			if err := newClient.Start(ctx, acpclient.StartOptions{
-				CWD:            cwd,
-				Config:         harnessCfg,
-				CustomAgents:   cfg.CustomAgents,
-				AgentsDir:      cfg.AgentsDir(),
-				DoroAddr:       doroAddr,
-				DoroToken:      doroToken,
-				DoroBinDir:     doroBinDir,
-				DoroRestricted: true,
+				CWD:               cwd,
+				Config:            harnessCfg,
+				CustomAgents:      cfg.CustomAgents,
+				AgentsDir:         cfg.AgentsDir(),
+				DorothyAddr:       dorothyAddr,
+				DorothyToken:      dorothyToken,
+				DorothyBinDir:     dorothyBinDir,
+				DorothyRestricted: true,
 			}); err != nil {
 				_ = newClient.Close()
 				if ctx.Err() != nil {

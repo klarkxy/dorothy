@@ -99,7 +99,7 @@ func TestFlagValidationErrors(t *testing.T) {
 
 func TestHeadlessModeCommandsAndEOF(t *testing.T) {
 	dataDir := filepath.Join(t.TempDir(), "headless-data")
-	doroBinDir := t.TempDir()
+	dorothyBinDir := t.TempDir()
 
 	fireAt := time.Now().Add(2 * time.Hour).UTC().Truncate(time.Second)
 	cmds := []string{
@@ -120,7 +120,7 @@ func TestHeadlessModeCommandsAndEOF(t *testing.T) {
 	code := run(
 		[]string{
 			"--data-dir", dataDir,
-			"--doro-bin-dir", doroBinDir,
+			"--dorothy-bin-dir", dorothyBinDir,
 			"--headless",
 		},
 		strings.NewReader(strings.Join(cmds, "\n")+"\n"),

@@ -17,10 +17,10 @@ import (
 	"dorothy/internal/model"
 )
 
-const pluginImportHelpText = `doro app import-plugin - Explicitly import MCP connections from a local Agent Plugins Spec v1.1.0 directory
+const pluginImportHelpText = `dorothy app import-plugin - Explicitly import MCP connections from a local Agent Plugins Spec v1.1.0 directory
 
 Usage:
-  doro app import-plugin <local-dir> [--dry-run] [--yes] [--json] [--overwrite] [--rename <server>=<alias>[,...]]
+  dorothy app import-plugin <local-dir> [--dry-run] [--yes] [--json] [--overwrite] [--rename <server>=<alias>[,...]]
 
 Options:
   --dry-run                    Preview translated MCP connections locally without contacting Core or writing config
@@ -79,7 +79,7 @@ func handleAppImportPlugin(
 		return 0
 	}
 	if len(pf.positionals) != 1 || strings.TrimSpace(pf.positionals[0]) == "" {
-		return usageErr(stderr, errors.New("app import-plugin requires <local-dir> (run `doro app import-plugin --help`)"))
+		return usageErr(stderr, errors.New("app import-plugin requires <local-dir> (run `dorothy app import-plugin --help`)"))
 	}
 
 	dryRun := pf.boolVal("dry-run")
@@ -107,11 +107,11 @@ func handleAppImportPlugin(
 		var valErr *capability.PluginImportValidationError
 		if errors.As(err, &valErr) {
 			for _, issue := range valErr.Issues {
-				_, _ = fmt.Fprintf(stderr, "doro: plugin validation error (%s): %s\n", issue.Code, issue.String())
+				_, _ = fmt.Fprintf(stderr, "dorothy: plugin validation error (%s): %s\n", issue.Code, issue.String())
 			}
 			return 2
 		}
-		_, _ = fmt.Fprintf(stderr, "doro: import-plugin failed: %v\n", err)
+		_, _ = fmt.Fprintf(stderr, "dorothy: import-plugin failed: %v\n", err)
 		return 2
 	}
 
@@ -140,25 +140,25 @@ func handleAppImportPlugin(
 		_, _ = fmt.Fprintf(stderr, "Import %d managed MCP connection(s) into Dorothy? [y/N]: ", len(plan.Connections))
 		confirmed, readErr := readYesNoConfirmation(stdin)
 		if readErr != nil {
-			_, _ = fmt.Fprintf(stderr, "doro: read confirmation: %v\n", readErr)
+			_, _ = fmt.Fprintf(stderr, "dorothy: read confirmation: %v\n", readErr)
 			return 1
 		}
 		if !confirmed {
-			_, _ = fmt.Fprintln(stderr, "doro: import cancelled; no connections were registered (pass --yes to confirm non-interactively or --dry-run to preview)")
+			_, _ = fmt.Fprintln(stderr, "dorothy: import cancelled; no connections were registered (pass --yes to confirm non-interactively or --dry-run to preview)")
 			return 1
 		}
 	}
 
 	client, err := DiscoverIPCClient(global)
 	if err != nil {
-		_, _ = fmt.Fprintf(stderr, "doro: %v\n", err)
+		_, _ = fmt.Fprintf(stderr, "dorothy: %v\n", err)
 		return 1
 	}
 
 	// Pre-flight check against existing managed catalog so conflicts abort before any write.
 	var catalog model.CapabilityCatalogResponse
 	if err := client.DoJSON(ctx, http.MethodGet, "/v1/apps?all=true", nil, &catalog); err != nil {
-		_, _ = fmt.Fprintf(stderr, "doro: %v\n", err)
+		_, _ = fmt.Fprintf(stderr, "dorothy: %v\n", err)
 		return 1
 	}
 	existing := make(map[string]bool, len(catalog.Connections))
@@ -174,7 +174,7 @@ func handleAppImportPlugin(
 	}
 	if len(conflicts) > 0 && !overwrite {
 		slices.Sort(conflicts)
-		_, _ = fmt.Fprintf(stderr, "doro: connection name conflict: %s already registered (pass --overwrite to replace or --rename <server>=<alias> to choose another alias)\n", strings.Join(conflicts, ", "))
+		_, _ = fmt.Fprintf(stderr, "dorothy: connection name conflict: %s already registered (pass --overwrite to replace or --rename <server>=<alias> to choose another alias)\n", strings.Join(conflicts, ", "))
 		return 1
 	}
 
@@ -186,9 +186,9 @@ func handleAppImportPlugin(
 		if err := client.DoJSON(ctx, http.MethodPost, "/v1/apps/register", planned.Config, &health); err != nil {
 			rollbackNote := rollbackImportedConnections(ctx, client, newlyCreated)
 			if rollbackNote != "" {
-				_, _ = fmt.Fprintf(stderr, "doro: register %q failed: %v (%s)\n", planned.Config.Name, err, rollbackNote)
+				_, _ = fmt.Fprintf(stderr, "dorothy: register %q failed: %v (%s)\n", planned.Config.Name, err, rollbackNote)
 			} else {
-				_, _ = fmt.Fprintf(stderr, "doro: register %q failed: %v\n", planned.Config.Name, err)
+				_, _ = fmt.Fprintf(stderr, "dorothy: register %q failed: %v\n", planned.Config.Name, err)
 			}
 			return 1
 		}
@@ -295,11 +295,11 @@ func rollbackImportedConnections(ctx context.Context, client *IPCClient, newlyCr
 func writePluginImportJSON(stdout, stderr io.Writer, payload pluginImportOutput) int {
 	raw, err := json.Marshal(payload)
 	if err != nil {
-		_, _ = fmt.Fprintf(stderr, "doro: encode json output: %v\n", err)
+		_, _ = fmt.Fprintf(stderr, "dorothy: encode json output: %v\n", err)
 		return 1
 	}
 	if err := writeFormattedJSON(stdout, raw); err != nil {
-		_, _ = fmt.Fprintf(stderr, "doro: write output: %v\n", err)
+		_, _ = fmt.Fprintf(stderr, "dorothy: write output: %v\n", err)
 		return 1
 	}
 	return 0
@@ -383,7 +383,7 @@ func writePluginImportPreview(w io.Writer, plan *capability.PluginImportPlan, dr
 func writePluginImportResult(w io.Writer, plan *capability.PluginImportPlan, registered []model.CapabilityHealth) {
 	_, _ = fmt.Fprintf(w, "Imported %d managed MCP connection(s) from plugin %q:\n", len(registered), plan.Plugin.Name)
 	for _, h := range registered {
-		_, _ = fmt.Fprintf(w, "  - %s (kind=%s ownership=%s state=%s) -> next: `doro app probe %s`\n",
+		_, _ = fmt.Fprintf(w, "  - %s (kind=%s ownership=%s state=%s) -> next: `dorothy app probe %s`\n",
 			h.Connection, h.Kind, h.Ownership, h.State, h.Connection)
 	}
 	if dm := plan.DorothyDisplay; dm != nil && dm.DisplayName != "" {

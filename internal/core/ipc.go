@@ -116,7 +116,7 @@ func (e *Engine) invokeHTTPAction(
 		}
 	}
 
-	ws := strings.TrimSpace(r.Header.Get("X-Doro-Workspace"))
+	ws := strings.TrimSpace(r.Header.Get("X-Dorothy-Workspace"))
 	if ws == "" {
 		ws = strings.TrimSpace(r.URL.Query().Get("workspace"))
 	}
@@ -125,10 +125,10 @@ func (e *Engine) invokeHTTPAction(
 		Action:         action,
 		TargetID:       targetID,
 		Workspace:      ws,
-		ClientID:       strings.TrimSpace(r.Header.Get("X-Doro-Client-ID")),
-		RequestID:      strings.TrimSpace(r.Header.Get("X-Doro-Request-ID")),
-		ClaimedCaller:  r.Header.Get("X-Doro-Caller"),
-		ClaimedSegment: r.Header.Get("X-Doro-Segment"),
+		ClientID:       strings.TrimSpace(r.Header.Get("X-Dorothy-Client-ID")),
+		RequestID:      strings.TrimSpace(r.Header.Get("X-Dorothy-Request-ID")),
+		ClaimedCaller:  r.Header.Get("X-Dorothy-Caller"),
+		ClaimedSegment: r.Header.Get("X-Dorothy-Segment"),
 		Params:         rawParams,
 	}
 	if ev, ok := parseExpectedVersionHeader(r); ok {
@@ -141,7 +141,7 @@ func (e *Engine) invokeHTTPAction(
 		return
 	}
 	if resp.Replayed {
-		w.Header().Set("X-Doro-Replayed", "true")
+		w.Header().Set("X-Dorothy-Replayed", "true")
 	}
 	if unwrapData {
 		writeIPCJSON(w, successStatus, resp.Data)
@@ -182,11 +182,11 @@ func (e *Engine) registerIPCRoutes(mux *http.ServeMux) {
 		e.invokeHTTPAction(w, r, caller, model.ActionList, "", nil, http.StatusOK, true)
 	}))
 	mux.HandleFunc("POST /v1/actions/invoke", e.withCallerAuth(func(w http.ResponseWriter, r *http.Request, caller model.CallerIdentity) {
-		hdrCaller := r.Header.Get("X-Doro-Caller")
-		hdrSegment := r.Header.Get("X-Doro-Segment")
-		hdrWorkspace := strings.TrimSpace(r.Header.Get("X-Doro-Workspace"))
-		hdrClientID := strings.TrimSpace(r.Header.Get("X-Doro-Client-ID"))
-		hdrRequestID := strings.TrimSpace(r.Header.Get("X-Doro-Request-ID"))
+		hdrCaller := r.Header.Get("X-Dorothy-Caller")
+		hdrSegment := r.Header.Get("X-Dorothy-Segment")
+		hdrWorkspace := strings.TrimSpace(r.Header.Get("X-Dorothy-Workspace"))
+		hdrClientID := strings.TrimSpace(r.Header.Get("X-Dorothy-Client-ID"))
+		hdrRequestID := strings.TrimSpace(r.Header.Get("X-Dorothy-Request-ID"))
 		if spoofErr := e.auth.VerifyIdentityClaims(caller, hdrCaller, hdrSegment); spoofErr != nil {
 			writeIPCError(w, spoofErr.Status, spoofErr.Code, spoofErr.Message)
 			return
@@ -222,7 +222,7 @@ func (e *Engine) registerIPCRoutes(mux *http.ServeMux) {
 			return
 		}
 		if resp.Replayed {
-			w.Header().Set("X-Doro-Replayed", "true")
+			w.Header().Set("X-Dorothy-Replayed", "true")
 		}
 		writeIPCJSON(w, http.StatusOK, resp)
 	}))
@@ -257,7 +257,7 @@ func (e *Engine) registerIPCRoutes(mux *http.ServeMux) {
 			return
 		}
 		if e.standalone && caller.Kind != model.CallerOwnerClient {
-			writeIPCError(w, http.StatusForbidden, "owner_capability_required", "protected secret write in standalone mode requires DORO_OWNER_TOKEN")
+			writeIPCError(w, http.StatusForbidden, "owner_capability_required", "protected secret write in standalone mode requires DOROTHY_OWNER_TOKEN")
 			return
 		}
 		var req struct {

@@ -191,7 +191,7 @@ func TestP405_V405_EmptyDirFirstBootSingleCoreModelFreeRemindersAndSettingsRepai
 	dataDir := t.TempDir()
 	ownerToken := p405NewOwnerToken(t)
 
-	// 1. Empty-dir first boot in standalone mode (matches `doro serve`).
+	// 1. Empty-dir first boot in standalone mode (matches `dorothy serve`).
 	eng1, cfg1, err := StartLocal(ctx, LocalOptions{
 		DataDir:    dataDir,
 		Standalone: true,
@@ -269,8 +269,8 @@ func TestP405_V405_EmptyDirFirstBootSingleCoreModelFreeRemindersAndSettingsRepai
 
 	// 4. Model-free owner message with idempotent retry (zero duplicate writes) + reminder creation.
 	msgHeaders := map[string]string{
-		"X-Doro-Client-ID":  "cli-p405-primary",
-		"X-Doro-Request-ID": "req-p405-note-1",
+		"X-Dorothy-Client-ID":  "cli-p405-primary",
+		"X-Dorothy-Request-ID": "req-p405-note-1",
 	}
 	for attempt := 1; attempt <= 2; attempt++ {
 		mResp, mRaw := p405HTTPDo(t, ipc1.Addr, ownerToken, http.MethodPost, "/v1/local/messages", msgHeaders, map[string]string{
@@ -289,8 +289,8 @@ func TestP405_V405_EmptyDirFirstBootSingleCoreModelFreeRemindersAndSettingsRepai
 
 	// Create deterministic model-free reminder.
 	remResp, remRaw := p405HTTPDo(t, ipc1.Addr, ipc1.Token, http.MethodPost, "/v1/reminders", map[string]string{
-		"X-Doro-Client-ID":  "cli-p405-primary",
-		"X-Doro-Request-ID": "req-p405-rem-1",
+		"X-Dorothy-Client-ID":  "cli-p405-primary",
+		"X-Dorothy-Request-ID": "req-p405-rem-1",
 	}, model.ReminderAddRequest{
 		Text: "P4-05 无模型日常提醒",
 		When: "+3h",
@@ -300,8 +300,8 @@ func TestP405_V405_EmptyDirFirstBootSingleCoreModelFreeRemindersAndSettingsRepai
 	}
 	// Duplicate reminder with same RequestID must be deduplicated cleanly.
 	remDupResp, _ := p405HTTPDo(t, ipc1.Addr, ipc1.Token, http.MethodPost, "/v1/reminders", map[string]string{
-		"X-Doro-Client-ID":  "cli-p405-primary",
-		"X-Doro-Request-ID": "req-p405-rem-1",
+		"X-Dorothy-Client-ID":  "cli-p405-primary",
+		"X-Dorothy-Request-ID": "req-p405-rem-1",
 	}, model.ReminderAddRequest{
 		Text: "P4-05 无模型日常提醒",
 		When: "+3h",

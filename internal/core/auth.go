@@ -414,7 +414,7 @@ func (a *AuthRegistry) AuthorizeAction(
 	case model.CallerLocalCLI:
 		// In standalone mode, global config/policy writes, master message withdrawals, segment
 		// takeover/release, persistent reflex rule/grant mutations, and capability registry
-		// mutations require the out-of-band DORO_OWNER_TOKEN.
+		// mutations require the out-of-band DOROTHY_OWNER_TOKEN.
 		if a.standalone {
 			switch spec.Name {
 			case model.ActionConfigSet, model.ActionConfigReset, model.ActionConfigRollback,
@@ -428,7 +428,7 @@ func (a *AuthRegistry) AuthorizeAction(
 				return &AuthError{
 					Status:  http.StatusForbidden,
 					Code:    "owner_capability_required",
-					Message: fmt.Sprintf("%s in standalone mode requires DORO_OWNER_TOKEN", spec.Name),
+					Message: fmt.Sprintf("%s in standalone mode requires DOROTHY_OWNER_TOKEN", spec.Name),
 				}
 			}
 		}
@@ -550,7 +550,7 @@ func InspectSameAccountBoundary(ipcPath string) model.SameAccountBoundaryReport 
 	report := model.SameAccountBoundaryReport{
 		DiscoveryPath:  ipcPath,
 		OSLevelSandbox: false,
-		BoundaryNote:   "Restricted doro callers refuse ipc.json fallback and strip DORO_HOME/DORO_OWNER_TOKEN, but unmanaged processes running under the same OS user account can still read 0600 local files directly.",
+		BoundaryNote:   "Restricted dorothy callers refuse ipc.json fallback and strip DOROTHY_HOME/DOROTHY_OWNER_TOKEN, but unmanaged processes running under the same OS user account can still read 0600 local files directly.",
 	}
 	if strings.TrimSpace(ipcPath) == "" {
 		return report

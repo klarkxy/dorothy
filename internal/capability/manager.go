@@ -1,5 +1,5 @@
 // Package capability manages explicitly registered CLI tools, standard MCP
-// servers, and unobservable external pages under `doro app <conn> <op>`
+// servers, and unobservable external pages under `dorothy app <conn> <op>`
 // without scanning, hijacking, or modifying ACP harness configurations (D157, P2-13).
 package capability
 
@@ -413,7 +413,7 @@ func (m *Manager) teardownConnection(name string, remove bool) (model.Capability
 	}, nil
 }
 
-// RevokeOperation immediately revokes a single `doro app <conn> <op>` entry without
+// RevokeOperation immediately revokes a single `dorothy app <conn> <op>` entry without
 // affecting other operations, other connections, or ACP harness configuration (V2-05, V2-71).
 func (m *Manager) RevokeOperation(connName, opName, reason string) (model.CapabilityRevokeReport, *Error) {
 	cKey := strings.ToLower(strings.TrimSpace(connName))
@@ -486,7 +486,7 @@ func (m *Manager) RevokeOperation(connName, opName, reason string) (model.Capabi
 	m.emitCatalogEvent(model.CapabilityEventPayload{
 		Connection: cKey,
 		Operation:  oKey,
-		Summary:    fmt.Sprintf("revoked doro app %s %s (%s)", cKey, oKey, reason),
+		Summary:    fmt.Sprintf("revoked dorothy app %s %s (%s)", cKey, oKey, reason),
 		WokeModel:  false,
 	})
 
@@ -497,7 +497,7 @@ func (m *Manager) RevokeOperation(connName, opName, reason string) (model.Capabi
 		Reason:                 reason,
 		AffectedWaits:          affectedWaits,
 		HarnessConfigUntouched: true,
-		Message:                fmt.Sprintf("revoked doro app %s %s; ACP harness configuration and other tools remain untouched", cKey, oKey),
+		Message:                fmt.Sprintf("revoked dorothy app %s %s; ACP harness configuration and other tools remain untouched", cKey, oKey),
 	}, nil
 }
 
@@ -640,7 +640,7 @@ func (m *Manager) probeCLI(mc *managedConnection, cfg model.CapabilityConnection
 	return h
 }
 
-// Invoke executes an explicitly registered `doro app <connection> <operation>` action.
+// Invoke executes an explicitly registered `dorothy app <connection> <operation>` action.
 func (m *Manager) Invoke(ctx context.Context, req model.CapabilityInvokeRequest) (model.CapabilityInvokeResult, *Error) {
 	return m.invokeInternal(ctx, req, false)
 }
@@ -659,7 +659,7 @@ func (m *Manager) invokeInternal(ctx context.Context, req model.CapabilityInvoke
 		return model.CapabilityInvokeResult{}, &Error{
 			Status:  http.StatusNotFound,
 			Code:    "capability_unavailable",
-			Message: fmt.Sprintf("capability connection %q is not registered; check `doro app list`", req.Connection),
+			Message: fmt.Sprintf("capability connection %q is not registered; check `dorothy app list`", req.Connection),
 		}
 	}
 	cfg := cloneConnectionConfig(mc.cfg)
@@ -699,21 +699,21 @@ func (m *Manager) invokeInternal(ctx context.Context, req model.CapabilityInvoke
 		return model.CapabilityInvokeResult{}, &Error{
 			Status:  http.StatusForbidden,
 			Code:    "action_revoked",
-			Message: fmt.Sprintf("doro app %s %s has been revoked: %s", cKey, oKey, reason),
+			Message: fmt.Sprintf("dorothy app %s %s has been revoked: %s", cKey, oKey, reason),
 		}
 	}
 	if incompatReason != "" {
 		return model.CapabilityInvokeResult{}, &Error{
 			Status:  http.StatusConflict,
 			Code:    "operation_incompatible",
-			Message: fmt.Sprintf("doro app %s %s is unavailable after tool update: %s", cKey, oKey, incompatReason),
+			Message: fmt.Sprintf("dorothy app %s %s is unavailable after tool update: %s", cKey, oKey, incompatReason),
 		}
 	}
 	if readbackOnly && op.Mutating {
 		return model.CapabilityInvokeResult{}, &Error{
 			Status:  http.StatusBadRequest,
 			Code:    "refresh_requires_readonly",
-			Message: fmt.Sprintf("doro app %s %s is mutating; refresh/readback never replays write operations", cKey, oKey),
+			Message: fmt.Sprintf("dorothy app %s %s is mutating; refresh/readback never replays write operations", cKey, oKey),
 		}
 	}
 
@@ -927,7 +927,7 @@ func (m *Manager) buildHealthLocked(mc *managedConnection) model.CapabilityHealt
 			Connection:         cfg.Name,
 			Operation:          op.Name,
 			Address:            cfg.Name + "/" + op.Name,
-			CLIUsage:           fmt.Sprintf("doro app %s %s", cfg.Name, op.Name),
+			CLIUsage:           fmt.Sprintf("dorothy app %s %s", cfg.Name, op.Name),
 			ToolName:           op.ToolName,
 			Summary:            op.Summary,
 			Exposure:           op.Exposure,
@@ -1023,7 +1023,7 @@ func normalizeAndValidateConnection(in model.CapabilityConnectionConfig) (model.
 		return model.CapabilityConnectionConfig{}, &Error{
 			Status:  http.StatusConflict,
 			Code:    "name_conflict",
-			Message: fmt.Sprintf("connection name %q conflicts with a reserved doro core command or doro app verb; choose an explicit alias", cfg.Name),
+			Message: fmt.Sprintf("connection name %q conflicts with a reserved dorothy core command or dorothy app verb; choose an explicit alias", cfg.Name),
 		}
 	}
 	if !validAliasRe.MatchString(cfg.Name) {

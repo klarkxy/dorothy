@@ -23,22 +23,22 @@ func TestRestrictedCallerRefusesDiscoveryFallbackAndForwardsSpoofChecks(t *testi
 		StartedAt: time.Now(),
 	})
 
-	// 1. Subprocess marked DORO_RESTRICTED=1 clears DORO_TOKEN and sets DORO_HOME to dataDir:
+	// 1. Subprocess marked DOROTHY_RESTRICTED=1 clears DOROTHY_TOKEN and sets DOROTHY_HOME to dataDir:
 	// must fail closed before sending any request to fileSrv.
 	t.Setenv(model.RestrictedCallerEnv, "1")
-	t.Setenv("DORO_ADDR", fileSrv.URL)
-	t.Setenv("DORO_TOKEN", "")
-	t.Setenv("DORO_HOME", dataDir)
+	t.Setenv("DOROTHY_ADDR", fileSrv.URL)
+	t.Setenv("DOROTHY_TOKEN", "")
+	t.Setenv("DOROTHY_HOME", dataDir)
 
 	code, _, errOut := runCLI(t, "", "status")
 	if code == 0 || !strings.Contains(errOut, "fallback to ipc.json is forbidden") {
-		t.Fatalf("expected restricted caller without DORO_TOKEN to refuse ipc.json fallback, got code=%d stderr=%q", code, errOut)
+		t.Fatalf("expected restricted caller without DOROTHY_TOKEN to refuse ipc.json fallback, got code=%d stderr=%q", code, errOut)
 	}
 	if len(*fileReqs) != 0 {
 		t.Fatalf("restricted caller sent request using discovery fallback: %+v", *fileReqs)
 	}
 
-	// 2. Even when DORO_RESTRICTED is unset, partial DORO_ADDR without DORO_TOKEN must not backfill token from ipc.json.
+	// 2. Even when DOROTHY_RESTRICTED is unset, partial DOROTHY_ADDR without DOROTHY_TOKEN must not backfill token from ipc.json.
 	t.Setenv(model.RestrictedCallerEnv, "")
 	code, _, errOut = runCLI(t, "", "status")
 	if code == 0 || !strings.Contains(errOut, "partial fallback to ipc.json is forbidden") {
@@ -50,7 +50,7 @@ func TestRestrictedCallerRefusesDiscoveryFallbackAndForwardsSpoofChecks(t *testi
 
 	// 3. Explicit restricted token + spoof assertion headers reach server and surface 403 error cleanly.
 	segSrv, _ := startTestIPCServer(t, "seg_valid_tok", func(w http.ResponseWriter, r *http.Request, rec recordedReq) {
-		if r.Header.Get("X-Doro-Caller") == "owner_client" || r.Header.Get("X-Doro-Segment") == "seg-parent" {
+		if r.Header.Get("X-Dorothy-Caller") == "owner_client" || r.Header.Get("X-Dorothy-Segment") == "seg-parent" {
 			w.WriteHeader(http.StatusForbidden)
 			_ = json.NewEncoder(w).Encode(model.IPCError{
 				Code:  "identity_spoof_rejected",
@@ -64,8 +64,8 @@ func TestRestrictedCallerRefusesDiscoveryFallbackAndForwardsSpoofChecks(t *testi
 	})
 
 	t.Setenv(model.RestrictedCallerEnv, "1")
-	t.Setenv("DORO_ADDR", segSrv.URL)
-	t.Setenv("DORO_TOKEN", "seg_valid_tok")
+	t.Setenv("DOROTHY_ADDR", segSrv.URL)
+	t.Setenv("DOROTHY_TOKEN", "seg_valid_tok")
 
 	code, _, errOut = runCLI(t, "", "actions", "--as-caller", "owner_client")
 	if code == 0 || !strings.Contains(errOut, "identity_spoof_rejected") {
@@ -109,8 +109,8 @@ func TestConfigGetSetAndActionsCommands(t *testing.T) {
 		}
 	})
 
-	t.Setenv("DORO_ADDR", srv.URL)
-	t.Setenv("DORO_TOKEN", tok)
+	t.Setenv("DOROTHY_ADDR", srv.URL)
+	t.Setenv("DOROTHY_TOKEN", tok)
 
 	code, out, errOut := runCLI(t, "", "config", "get")
 	if code != 0 || !strings.Contains(out, `"font_size": 16`) {

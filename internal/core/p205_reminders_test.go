@@ -1024,7 +1024,7 @@ func TestP205_V246_AllClientsDisconnectFireAndReconnectOtherTerminal(t *testing.
 }
 
 // TestP205_StandaloneHeadlessReminderFiresZeroInference verifies standalone
-// Core (doro serve mode) fires fixed reminders with PendingQueue=0, marks
+// Core (dorothy serve mode) fires fixed reminders with PendingQueue=0, marks
 // pending_view, prevents resurrecting cancelled reminders via resume, and
 // enforces AllowedObjects isolation on reminder.triggers.
 func TestP205_StandaloneHeadlessReminderFiresZeroInference(t *testing.T) {

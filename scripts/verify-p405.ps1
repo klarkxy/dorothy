@@ -5,7 +5,7 @@ Reproducible P4-05 / V4-05 build, binary packaging smoke, and daily-use acceptan
 
 .DESCRIPTION
 1. Builds all Go packages and runs `go vet ./...`.
-2. Compiles real `dorothy` and `doro` binaries into an isolated temporary directory
+2. Compiles real `dorothy-desktop` and `dorothy` binaries into an isolated temporary directory
    (never committing binaries into the repo), runs an empty-dir standalone Core + CLI +
    headless desktop attach-first & exit-boundary smoke test, and verifies `--render-tabs` PNG output.
 3. Runs P4-05 Core & Desktop acceptance tests (`TestP405`).
@@ -42,7 +42,7 @@ function Invoke-Checked {
 
 function Wait-CoreStatus {
     param(
-        [string]$DoroBin,
+        [string]$DorothyCLIBin,
         [string]$DataDir,
         [int]$TimeoutSeconds = 10
     )
@@ -50,7 +50,7 @@ function Wait-CoreStatus {
     while ((Get-Date) -lt $deadline) {
         $prevEAP = $ErrorActionPreference
         $ErrorActionPreference = "Continue"
-        $out = & $DoroBin --data-dir $DataDir status 2>$null
+        $out = & $DorothyCLIBin --data-dir $DataDir status 2>$null
         $code = $LASTEXITCODE
         $ErrorActionPreference = $prevEAP
         if ($code -eq 0 -and $out) {
@@ -78,25 +78,25 @@ $renderDir = Join-Path $smokeRoot "render-tabs"
 New-Item -ItemType Directory -Force -Path $binDir, $dataDir, $renderDir | Out-Null
 
 $exeSuffix = if ($IsWindows -or $env:OS -eq "Windows_NT") { ".exe" } else { "" }
-$dorothyBin = Join-Path $binDir ("dorothy" + $exeSuffix)
-$doroBin = Join-Path $binDir ("doro" + $exeSuffix)
+$desktopBin = Join-Path $binDir ("dorothy-desktop" + $exeSuffix)
+$cliBin = Join-Path $binDir ("dorothy" + $exeSuffix)
 $serveProc = $null
 $stderrTask = $null
 $stdoutDrainTask = $null
 
 try {
     $buildSw = [System.Diagnostics.Stopwatch]::StartNew()
-    Invoke-Checked -Exe "go" -ArgumentList @("build", "-trimpath", "-o", $dorothyBin, "./cmd/dorothy") -Description "go build ./cmd/dorothy"
-    Invoke-Checked -Exe "go" -ArgumentList @("build", "-trimpath", "-o", $doroBin, "./cmd/doro") -Description "go build ./cmd/doro"
+    Invoke-Checked -Exe "go" -ArgumentList @("build", "-trimpath", "-o", $desktopBin, "./cmd/dorothy-desktop") -Description "go build ./cmd/dorothy-desktop"
+    Invoke-Checked -Exe "go" -ArgumentList @("build", "-trimpath", "-o", $cliBin, "./cmd/dorothy") -Description "go build ./cmd/dorothy"
     $buildSw.Stop()
 
-    $dorothySizeMB = [math]::Round((Get-Item $dorothyBin).Length / 1MB, 2)
-    $doroSizeMB = [math]::Round((Get-Item $doroBin).Length / 1MB, 2)
-    Write-Host ("    Built binaries in {0} ms: dorothy={1} MB, doro={2} MB" -f $buildSw.ElapsedMilliseconds, $dorothySizeMB, $doroSizeMB)
+    $desktopSizeMB = [math]::Round((Get-Item $desktopBin).Length / 1MB, 2)
+    $cliSizeMB = [math]::Round((Get-Item $cliBin).Length / 1MB, 2)
+    Write-Host ("    Built binaries in {0} ms: dorothy-desktop={1} MB, dorothy={2} MB" -f $buildSw.ElapsedMilliseconds, $desktopSizeMB, $cliSizeMB)
 
     # Start standalone Core from completely empty dataDir using ProcessStartInfo.ArgumentList
     # so paths containing spaces are preserved verbatim without shell/string splitting.
-    $psi = [System.Diagnostics.ProcessStartInfo]::new($doroBin)
+    $psi = [System.Diagnostics.ProcessStartInfo]::new($cliBin)
     $psi.UseShellExecute = $false
     $psi.RedirectStandardOutput = $true
     $psi.RedirectStandardError = $true
@@ -107,102 +107,102 @@ try {
 
     $serveProc = [System.Diagnostics.Process]::Start($psi)
     if ($null -eq $serveProc) {
-        throw "Failed to launch standalone Core process: $doroBin"
+        throw "Failed to launch standalone Core process: $cliBin"
     }
     $stdoutLineTask = $serveProc.StandardOutput.ReadLineAsync()
     $stderrTask = $serveProc.StandardError.ReadToEndAsync()
 
-    $status1 = Wait-CoreStatus -DoroBin $doroBin -DataDir $dataDir -TimeoutSeconds 10
+    $status1 = Wait-CoreStatus -DorothyCLIBin $cliBin -DataDir $dataDir -TimeoutSeconds 10
     $instanceID1 = if ($status1.status -and $status1.status.instance_id) { $status1.status.instance_id } else { $status1.instance_id }
     if (-not $instanceID1) {
         throw ("Standalone Core returned empty instance_id: " + ($status1 | ConvertTo-Json -Compress))
     }
     Write-Host "    Standalone Core ready: instance_id=$instanceID1"
 
-    # Extract out-of-band DORO_OWNER_TOKEN from serve stdout.
+    # Extract out-of-band DOROTHY_OWNER_TOKEN from serve stdout.
     if (-not $stdoutLineTask.Wait(5000)) {
-        throw "Timed out reading DORO_OWNER_TOKEN from doro serve stdout"
+        throw "Timed out reading DOROTHY_OWNER_TOKEN from dorothy serve stdout"
     }
     $firstLine = [string]$stdoutLineTask.Result
     $stdoutDrainTask = $serveProc.StandardOutput.ReadToEndAsync()
     $ownerToken = ""
-    if ($firstLine -match '^DORO_OWNER_TOKEN=(.+)$') {
+    if ($firstLine -match '^DOROTHY_OWNER_TOKEN=(.+)$') {
         $ownerToken = $Matches[1].Trim()
     }
     if (-not $ownerToken) {
-        throw "Failed to capture DORO_OWNER_TOKEN from doro serve stdout (line: $firstLine)"
+        throw "Failed to capture DOROTHY_OWNER_TOKEN from dorothy serve stdout (line: $firstLine)"
     }
 
     # Verify owner token format and confirm secret is NOT present in ipc.json.
     $ipcRaw = Get-Content (Join-Path $dataDir "ipc.json") -Raw
     $tokenParts = $ownerToken -split '\.'
     if ($tokenParts.Count -ne 2 -or -not $tokenParts[0] -or -not $tokenParts[1]) {
-        throw "Unexpected DORO_OWNER_TOKEN format (expected <port>.<secret>)"
+        throw "Unexpected DOROTHY_OWNER_TOKEN format (expected <port>.<secret>)"
     }
     $tokenSecret = $tokenParts[1]
     if ($ipcRaw -like "*$tokenSecret*") {
-        throw "Security violation: DORO_OWNER_TOKEN secret leaked into ipc.json"
+        throw "Security violation: DOROTHY_OWNER_TOKEN secret leaked into ipc.json"
     }
 
     # Model-free CLI operations: add reminder, send owner message, check history.
-    $remOut = & $doroBin --data-dir $dataDir --client-id cli-p405-smoke --request-id req-p405-rem-1 reminder add --when "+2h" --text "P4-05 binary smoke reminder"
-    if ($LASTEXITCODE -ne 0) { throw "doro reminder add failed: $remOut" }
+    $remOut = & $cliBin --data-dir $dataDir --client-id cli-p405-smoke --request-id req-p405-rem-1 reminder add --when "+2h" --text "P4-05 binary smoke reminder"
+    if ($LASTEXITCODE -ne 0) { throw "dorothy reminder add failed: $remOut" }
 
-    $prevOwner = $env:DORO_OWNER_TOKEN
+    $prevOwner = $env:DOROTHY_OWNER_TOKEN
     try {
-        $env:DORO_OWNER_TOKEN = $ownerToken
-        $msgOut = & $doroBin --data-dir $dataDir --client-id cli-p405-smoke --request-id req-p405-msg-1 message --text "P4-05 binary smoke note"
-        if ($LASTEXITCODE -ne 0) { throw "doro message failed: $msgOut" }
-        $setOut = & $doroBin --data-dir $dataDir settings
-        if ($LASTEXITCODE -ne 0) { throw "doro settings failed: $setOut" }
+        $env:DOROTHY_OWNER_TOKEN = $ownerToken
+        $msgOut = & $cliBin --data-dir $dataDir --client-id cli-p405-smoke --request-id req-p405-msg-1 message --text "P4-05 binary smoke note"
+        if ($LASTEXITCODE -ne 0) { throw "dorothy message failed: $msgOut" }
+        $setOut = & $cliBin --data-dir $dataDir settings
+        if ($LASTEXITCODE -ne 0) { throw "dorothy settings failed: $setOut" }
     } finally {
-        if ($null -eq $prevOwner) { Remove-Item Env:DORO_OWNER_TOKEN -ErrorAction SilentlyContinue }
-        else { $env:DORO_OWNER_TOKEN = $prevOwner }
+        if ($null -eq $prevOwner) { Remove-Item Env:DOROTHY_OWNER_TOKEN -ErrorAction SilentlyContinue }
+        else { $env:DOROTHY_OWNER_TOKEN = $prevOwner }
     }
 
-    # Attach dorothy --headless to the EXACT SAME running Core, request snapshot, then exit cleanly.
-    $headlessOut = '{"kind":"request_snapshot"}' | & $dorothyBin --data-dir $dataDir --headless
-    if ($LASTEXITCODE -ne 0) { throw "dorothy --headless attach failed (exit $LASTEXITCODE)" }
+    # Attach dorothy-desktop --headless to the EXACT SAME running Core, request snapshot, then exit cleanly.
+    $headlessOut = '{"kind":"request_snapshot"}' | & $desktopBin --data-dir $dataDir --headless
+    if ($LASTEXITCODE -ne 0) { throw "dorothy-desktop --headless attach failed (exit $LASTEXITCODE)" }
     $headlessJoined = ($headlessOut | Out-String)
     if ($headlessJoined -notlike "*P4-05 binary smoke reminder*" -or $headlessJoined -notlike "*P4-05 binary smoke note*") {
-        throw "dorothy --headless snapshot did not reflect standalone Core reminder/message state"
+        throw "dorothy-desktop --headless snapshot did not reflect standalone Core reminder/message state"
     }
 
-    # Exit boundary: after dorothy --headless exits, standalone Core MUST still be alive with the exact same InstanceID!
-    $status2 = Wait-CoreStatus -DoroBin $doroBin -DataDir $dataDir -TimeoutSeconds 5
+    # Exit boundary: after dorothy-desktop --headless exits, standalone Core MUST still be alive with the exact same InstanceID!
+    $status2 = Wait-CoreStatus -DorothyCLIBin $cliBin -DataDir $dataDir -TimeoutSeconds 5
     $instanceID2 = if ($status2.status -and $status2.status.instance_id) { $status2.status.instance_id } else { $status2.instance_id }
     if ($instanceID2 -ne $instanceID1) {
         throw "Exit boundary violated: Core instance_id changed from $instanceID1 to $instanceID2"
     }
-    Write-Host "    PASS: dorothy --headless attached to same Core ($instanceID1) and detached without stopping Core"
+    Write-Host "    PASS: dorothy-desktop --headless attached to same Core ($instanceID1) and detached without stopping Core"
 
     # Also verify --render-tabs attaches to running Core and writes 5 non-empty PNGs.
-    & $dorothyBin --data-dir $dataDir --render-tabs $renderDir
-    if ($LASTEXITCODE -ne 0) { throw "dorothy --render-tabs failed (exit $LASTEXITCODE)" }
+    & $desktopBin --data-dir $dataDir --render-tabs $renderDir
+    if ($LASTEXITCODE -ne 0) { throw "dorothy-desktop --render-tabs failed (exit $LASTEXITCODE)" }
     foreach ($tab in @("chat", "memory", "reminders", "settings", "agents")) {
         $pngPath = Join-Path $renderDir ($tab + ".png")
         if (-not (Test-Path $pngPath) -or (Get-Item $pngPath).Length -lt 1024) {
             throw "Expected valid non-empty PNG at $pngPath"
         }
     }
-    Write-Host "    PASS: dorothy --render-tabs produced 5 valid PNGs while Core remained running"
+    Write-Host "    PASS: dorothy-desktop --render-tabs produced 5 valid PNGs while Core remained running"
 
     # Cleanly stop Core via owner capability and verify ipc.json is removed.
-    $prevOwner = $env:DORO_OWNER_TOKEN
+    $prevOwner = $env:DOROTHY_OWNER_TOKEN
     try {
-        $env:DORO_OWNER_TOKEN = $ownerToken
-        $stopOut = & $doroBin --data-dir $dataDir stop
-        if ($LASTEXITCODE -ne 0) { throw "doro stop failed: $stopOut" }
+        $env:DOROTHY_OWNER_TOKEN = $ownerToken
+        $stopOut = & $cliBin --data-dir $dataDir stop
+        if ($LASTEXITCODE -ne 0) { throw "dorothy stop failed: $stopOut" }
     } finally {
-        if ($null -eq $prevOwner) { Remove-Item Env:DORO_OWNER_TOKEN -ErrorAction SilentlyContinue }
-        else { $env:DORO_OWNER_TOKEN = $prevOwner }
+        if ($null -eq $prevOwner) { Remove-Item Env:DOROTHY_OWNER_TOKEN -ErrorAction SilentlyContinue }
+        else { $env:DOROTHY_OWNER_TOKEN = $prevOwner }
     }
     if (-not $serveProc.WaitForExit(8000)) {
-        throw "Standalone Core did not exit cleanly within 8s after doro stop"
+        throw "Standalone Core did not exit cleanly within 8s after dorothy stop"
     }
     if ($serveProc.ExitCode -ne 0) {
         $serveStderr = if ($stderrTask -and $stderrTask.Wait(2000)) { $stderrTask.Result } else { "" }
-        throw "Standalone Core exited with non-zero code $($serveProc.ExitCode) after doro stop. stderr: $serveStderr"
+        throw "Standalone Core exited with non-zero code $($serveProc.ExitCode) after dorothy stop. stderr: $serveStderr"
     }
     if (Test-Path (Join-Path $dataDir "ipc.json")) {
         throw "ipc.json was not removed after clean Core stop"

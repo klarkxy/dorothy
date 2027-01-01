@@ -98,23 +98,23 @@ type VerificationBoundaryNote struct {
 // registrations or an explicit waiting state when the harness is unauthenticated, unavailable,
 // or experienced a combination/policy change (P3-01, V3-01).
 type TaskDelegationResult struct {
-	Delegated          bool                     `json:"delegated"`
-	Waiting            bool                     `json:"waiting,omitempty"`
-	WaitingCode        string                   `json:"waiting_code,omitempty"`
-	WaitingReason      string                   `json:"waiting_reason,omitempty"`
-	Registration       DelegationRegistration   `json:"registration"`
-	Task               model.ManagedTask        `json:"task"`
-	Attempt            *model.TaskAttempt       `json:"attempt,omitempty"`
-	Segment            *model.SegmentNode       `json:"segment,omitempty"`
-	Branch             *model.BranchRefState    `json:"branch,omitempty"`
-	Grant              *SegmentAttemptGrant     `json:"-"`
-	AnchorMasterMsgID  string                   `json:"anchor_master_msg_id,omitempty"`
-	AnchorMasterText   string                   `json:"anchor_master_text,omitempty"`
-	ForkBrief          string                   `json:"fork_brief,omitempty"`
-	WakeupPrompt       string                   `json:"wakeup_prompt,omitempty"`
-	VisibleDoroActions []model.ActionName       `json:"visible_doro_actions,omitempty"`
-	MarkdownPath       string                   `json:"markdown_path,omitempty"`
-	Boundary           VerificationBoundaryNote `json:"boundary"`
+	Delegated             bool                     `json:"delegated"`
+	Waiting               bool                     `json:"waiting,omitempty"`
+	WaitingCode           string                   `json:"waiting_code,omitempty"`
+	WaitingReason         string                   `json:"waiting_reason,omitempty"`
+	Registration          DelegationRegistration   `json:"registration"`
+	Task                  model.ManagedTask        `json:"task"`
+	Attempt               *model.TaskAttempt       `json:"attempt,omitempty"`
+	Segment               *model.SegmentNode       `json:"segment,omitempty"`
+	Branch                *model.BranchRefState    `json:"branch,omitempty"`
+	Grant                 *SegmentAttemptGrant     `json:"-"`
+	AnchorMasterMsgID     string                   `json:"anchor_master_msg_id,omitempty"`
+	AnchorMasterText      string                   `json:"anchor_master_text,omitempty"`
+	ForkBrief             string                   `json:"fork_brief,omitempty"`
+	WakeupPrompt          string                   `json:"wakeup_prompt,omitempty"`
+	VisibleDorothyActions []model.ActionName       `json:"visible_dorothy_actions,omitempty"`
+	MarkdownPath          string                   `json:"markdown_path,omitempty"`
+	Boundary              VerificationBoundaryNote `json:"boundary"`
 }
 
 // DelegationMergeReceipt captures the verifiable receipt produced when a sealed task
@@ -175,7 +175,7 @@ type DelegationReconnectSnapshot struct {
 	ModelVerificationStatus string                   `json:"model_verification_status,omitempty"`
 	WorkspaceID             string                   `json:"workspace_id,omitempty"`
 	WorkspaceDir            string                   `json:"workspace_dir,omitempty"`
-	VisibleDoroActions      []model.ActionName       `json:"visible_doro_actions"`
+	VisibleDorothyActions   []model.ActionName       `json:"visible_dorothy_actions"`
 	MarkdownPath            string                   `json:"markdown_path,omitempty"`
 	HasHandoffBlock         bool                     `json:"has_handoff_block"`
 	Messages                []model.HistoryMessage   `json:"messages"`
@@ -192,7 +192,7 @@ func (e *Engine) BuildVerificationBoundaryNote() VerificationBoundaryNote {
 		Mode:                       P301MockVerificationMode,
 		RealACPLoginStatus:         P301PendingRealDeviceStatus,
 		HarnessNativeToolsStatus:   P301PendingRealDeviceStatus,
-		HarnessNativeToolsBoundary: "doro segment scope restricts Dorothy managed actions only; harness-native shell, filesystem tools, and native subagents are governed by the harness/OS and remain 待实测 on real devices (D158).",
+		HarnessNativeToolsBoundary: "dorothy segment scope restricts Dorothy managed actions only; harness-native shell, filesystem tools, and native subagents are governed by the harness/OS and remain 待实测 on real devices (D158).",
 		SameAccountBoundary:        InspectSameAccountBoundary(e.ipcPath),
 	}
 }
@@ -957,18 +957,18 @@ func (e *Engine) executeDelegationPipeline(
 			SegmentID:     childNode.SegmentID,
 			DriverSlot:    slotInfo,
 		},
-		Task:               updatedTask,
-		Attempt:            &attCopy,
-		Segment:            &segCopy,
-		Branch:             &brCopy,
-		Grant:              &grantCopy,
-		AnchorMasterMsgID:  anchorID,
-		AnchorMasterText:   anchorText,
-		ForkBrief:          forkBrief,
-		WakeupPrompt:       forkRes.WakeupPrompt,
-		VisibleDoroActions: visibleActions,
-		MarkdownPath:       childNode.MarkdownPath,
-		Boundary:           boundary,
+		Task:                  updatedTask,
+		Attempt:               &attCopy,
+		Segment:               &segCopy,
+		Branch:                &brCopy,
+		Grant:                 &grantCopy,
+		AnchorMasterMsgID:     anchorID,
+		AnchorMasterText:      anchorText,
+		ForkBrief:             forkBrief,
+		WakeupPrompt:          forkRes.WakeupPrompt,
+		VisibleDorothyActions: visibleActions,
+		MarkdownPath:          childNode.MarkdownPath,
+		Boundary:              boundary,
 	}, nil
 }
 
@@ -1252,7 +1252,7 @@ func (e *Engine) CompleteTaskDelegation(
 
 // InspectTaskDelegation returns a full read-only snapshot of a delegated task for client
 // detach/reconnect continuity verification (P3-01 step 3): reported harness, actual model,
-// workspace dir, visible doro actions, per-segment Markdown history, [handoff:<seg>] status,
+// workspace dir, visible dorothy actions, per-segment Markdown history, [handoff:<seg>] status,
 // and merge receipt.
 func (e *Engine) InspectTaskDelegation(
 	caller model.CallerIdentity,
@@ -1401,7 +1401,7 @@ func (e *Engine) InspectTaskDelegation(
 		ModelVerificationStatus: firstNonEmptyString(slotInfo.VerificationStatus, segNode.ModelVerificationStatus),
 		WorkspaceID:             firstNonEmptyString(segNode.WorkspaceID, task.Workspace),
 		WorkspaceDir:            wsDir,
-		VisibleDoroActions:      visibleActions,
+		VisibleDorothyActions:   visibleActions,
 		MarkdownPath:            segNode.MarkdownPath,
 		HasHandoffBlock:         hasHandoffBlock,
 		Messages:                msgs,

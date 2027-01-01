@@ -1148,7 +1148,7 @@ func TestP212_StandaloneOwnerTokenGuardAndCrashRestartIdempotency(t *testing.T) 
 	eng := newP212Engine(t, dataDir, clk, acp, true)
 	ipc := eng.IPCInfo()
 
-	// Helper to call HTTP IPC with either plain ipc.json token or DORO_OWNER_TOKEN.
+	// Helper to call HTTP IPC with either plain ipc.json token or DOROTHY_OWNER_TOKEN.
 	httpClient := &http.Client{Transport: &http.Transport{DisableKeepAlives: true}}
 	doPost := func(path, token string, body any) int {
 		raw, _ := json.Marshal(body)
@@ -1343,7 +1343,7 @@ func TestP212_VerifierRegressions(t *testing.T) {
 		Notification:    &model.ReflexNotificationSpec{Recipient: "master", Title: "beta"},
 	})
 
-	// --- Finding #1: Auth, action-scope, workspace isolation & X-Doro-Caller/Segment spoof checks ---
+	// --- Finding #1: Auth, action-scope, workspace isolation & X-Dorothy-Caller/Segment spoof checks ---
 	taskSeg, _ := eng.auth.IssueSegmentAttempt("seg-task-reg", "att-1", model.DefaultSegmentScope(model.SegmentRoleTask, "proj-alpha", "task-1"))
 	taskCaller := model.CallerIdentity{
 		Kind: model.CallerSegmentAttempt, ID: "seg-task-reg/att-1",
@@ -1391,18 +1391,18 @@ func TestP212_VerifierRegressions(t *testing.T) {
 		t.Fatalf("expected workspace_out_of_scope for proj-alpha view dry-running proj-beta rule, got %v", err)
 	}
 
-	// Spoofed X-Doro-Caller / X-Doro-Segment headers on /v1/reflex/* HTTP routes MUST return 403!
+	// Spoofed X-Dorothy-Caller / X-Dorothy-Segment headers on /v1/reflex/* HTTP routes MUST return 403!
 	httpClient := &http.Client{Transport: &http.Transport{DisableKeepAlives: true}}
 	spoofReq, _ := http.NewRequest(http.MethodGet, ipc.Addr+"/v1/reflex/rules", nil)
 	spoofReq.Header.Set("Authorization", "Bearer "+viewGrant.Token)
-	spoofReq.Header.Set("X-Doro-Caller", "owner_cli")
+	spoofReq.Header.Set("X-Dorothy-Caller", "owner_cli")
 	spoofResp, err := httpClient.Do(spoofReq)
 	if err != nil {
 		t.Fatalf("spoof GET /v1/reflex/rules: %v", err)
 	}
 	_ = spoofResp.Body.Close()
 	if spoofResp.StatusCode != http.StatusForbidden {
-		t.Fatalf("expected 403 for spoofed X-Doro-Caller header, got %d", spoofResp.StatusCode)
+		t.Fatalf("expected 403 for spoofed X-Dorothy-Caller header, got %d", spoofResp.StatusCode)
 	}
 
 	// --- Finding #2: NarrowReflexGrant empty slices MUST NOT widen restricted grant ---

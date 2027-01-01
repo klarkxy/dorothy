@@ -600,8 +600,8 @@ type ReflexEventDispatchResult struct {
 // --- Static Validation & Security Checks (V2-38, V2-39, V2-78) ---
 
 var forbiddenEphemeralTokens = []string{
-	"doro_owner_token",
-	"doro_token",
+	"dorothy_owner_token",
+	"dorothy_token",
 	"bearer ",
 	"session_token",
 	"attempt_token",

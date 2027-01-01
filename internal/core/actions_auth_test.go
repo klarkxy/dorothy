@@ -313,25 +313,25 @@ func TestV270AntiSpoofRotationSealAndBoundaryReport(t *testing.T) {
 	if len(prompts) != 1 {
 		t.Fatalf("expected 1 prompt, got %d", len(prompts))
 	}
-	seg1Token := prompts[0].DoroToken
+	seg1Token := prompts[0].DorothyToken
 	ipcInfo := eng.IPCInfo()
 	if seg1Token == "" || seg1Token == ipcInfo.Token || !strings.HasPrefix(seg1Token, "seg_") {
 		t.Fatalf("ACP subprocess must receive a scoped seg_ capability distinct from ipc.json token: got %q vs ipc %q", seg1Token, ipcInfo.Token)
 	}
-	if prompts[0].DoroHome != "" {
-		t.Fatalf("ACP subprocess must not receive DORO_HOME discovery path, got %q", prompts[0].DoroHome)
+	if prompts[0].DorothyHome != "" {
+		t.Fatalf("ACP subprocess must not receive DOROTHY_HOME discovery path, got %q", prompts[0].DorothyHome)
 	}
 
 	// 1. Spoofing owner or parent segment ID via headers or invoke payload must be rejected with 403.
 	taskGrant, _ := eng.Auth().IssueSegmentAttempt("seg-child", "att-1", model.DefaultSegmentScope(model.SegmentRoleTask, "proj-a", "t1"))
 	resp, raw := ipcDoWithToken(t, ipcInfo.Addr, taskGrant.Token, http.MethodGet, "/v1/status", nil, map[string]string{
-		"X-Doro-Caller": "owner_client",
+		"X-Dorothy-Caller": "owner_client",
 	})
 	if resp.StatusCode != http.StatusForbidden || !strings.Contains(string(raw), "identity_spoof_rejected") {
 		t.Fatalf("expected 403 identity_spoof_rejected on caller spoof, got %d %s", resp.StatusCode, string(raw))
 	}
 	resp, raw = ipcDoWithToken(t, ipcInfo.Addr, taskGrant.Token, http.MethodGet, "/v1/status", nil, map[string]string{
-		"X-Doro-Segment": "seg-0001",
+		"X-Dorothy-Segment": "seg-0001",
 	})
 	if resp.StatusCode != http.StatusForbidden || !strings.Contains(string(raw), "identity_spoof_rejected") {
 		t.Fatalf("expected 403 identity_spoof_rejected on parent segment spoof, got %d %s", resp.StatusCode, string(raw))
@@ -652,7 +652,7 @@ func (r *transientFailNewSessionRunner) NewSession(ctx context.Context, cwd, mod
 // 1. Caller-supplied Workspace cannot override server-authoritative task workspace or access unbound tasks.
 // 2. Disjoint child-scope project attenuation retains RestrictProjects=true (zero allowed projects, never wildcard).
 // 3. Untagged private main messages (msgWS=="") remain hidden from project-scoped segments, views, and ?workspace queries.
-// 4. POST /v1/actions/batch and /v1/actions/invoke reject spoofed HTTP headers even when body claims are omitted or benign, and propagate X-Doro-Workspace.
+// 4. POST /v1/actions/batch and /v1/actions/invoke reject spoofed HTTP headers even when body claims are omitted or benign, and propagate X-Dorothy-Workspace.
 // 5. Transient rotation / NewSession failure after RestoreSession failure does not brick main recovery with premature SealSegment.
 func TestPR45ReviewBoundaryRegressions(t *testing.T) {
 	dir := t.TempDir()
@@ -695,7 +695,7 @@ func TestPR45ReviewBoundaryRegressions(t *testing.T) {
 	branchGrant, _ := eng.Auth().IssueSegmentAttempt("seg-branch-a", "att-1", branchScope)
 	addr := eng.IPCInfo().Addr
 
-	// (1) Passing X-Doro-Workspace: proj-dorothy or ?workspace=proj-dorothy must NOT bypass task-other's real proj-other workspace
+	// (1) Passing X-Dorothy-Workspace: proj-dorothy or ?workspace=proj-dorothy must NOT bypass task-other's real proj-other workspace
 	// or allow a project-restricted caller to access an unbound task.
 	for _, path := range []string{
 		"/v1/tasks/task-other",
@@ -707,7 +707,7 @@ func TestPR45ReviewBoundaryRegressions(t *testing.T) {
 			method = http.MethodPost
 		}
 		resp, raw := ipcDoWithToken(t, addr, branchGrant.Token, method, path+"?workspace=proj-dorothy", nil, map[string]string{
-			"X-Doro-Workspace": "proj-dorothy",
+			"X-Dorothy-Workspace": "proj-dorothy",
 		})
 		if resp.StatusCode != http.StatusForbidden || !strings.Contains(string(raw), "workspace_out_of_scope") {
 			t.Fatalf("expected 403 workspace_out_of_scope on %s %s, got %d %s", method, path, resp.StatusCode, string(raw))
@@ -749,21 +749,21 @@ func TestPR45ReviewBoundaryRegressions(t *testing.T) {
 	}
 
 	// (4) POST /v1/actions/batch and /v1/actions/invoke must reject spoofed HTTP headers (even if step body sets benign claimed_caller)
-	// and propagate X-Doro-Workspace across steps.
+	// and propagate X-Dorothy-Workspace across steps.
 	resp, raw = ipcDoWithToken(t, addr, branchGrant.Token, http.MethodPost, "/v1/actions/batch", map[string]any{
 		"steps": []model.ActionInvokeRequest{
 			{ID: "1", Action: model.ActionStatusGet, ClaimedCaller: "segment_attempt"},
 		},
-	}, map[string]string{"X-Doro-Caller": "owner_client"})
+	}, map[string]string{"X-Dorothy-Caller": "owner_client"})
 	if resp.StatusCode != http.StatusForbidden || !strings.Contains(string(raw), "identity_spoof_rejected") {
 		t.Fatalf("expected batch header spoof to fail with 403 identity_spoof_rejected, got %d %s", resp.StatusCode, string(raw))
 	}
 	unscopedView, _ := eng.Auth().IssueViewGrant("global-panel", "", []model.ActionName{model.ActionHistoryRecent}, nil)
 	resp, raw = ipcDoWithToken(t, addr, unscopedView.Token, http.MethodPost, "/v1/actions/batch", map[string]any{
 		"steps": []model.ActionInvokeRequest{{ID: "1", Action: model.ActionHistoryRecent}},
-	}, map[string]string{"X-Doro-Workspace": "proj-dorothy"})
+	}, map[string]string{"X-Dorothy-Workspace": "proj-dorothy"})
 	if resp.StatusCode != http.StatusOK || strings.Contains(string(raw), "私人主线日记内容") {
-		t.Fatalf("expected batch X-Doro-Workspace header to filter untagged messages, got %d %s", resp.StatusCode, string(raw))
+		t.Fatalf("expected batch X-Dorothy-Workspace header to filter untagged messages, got %d %s", resp.StatusCode, string(raw))
 	}
 
 	// (5) Transient NewSession failure after RestoreSession failure must not permanently brick main recovery with 403 segment_sealed.

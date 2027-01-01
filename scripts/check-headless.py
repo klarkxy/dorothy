@@ -1,4 +1,4 @@
-"""Replay #4 using a built doro executable. Uses only an isolated temp home."""
+"""Replay #4 using a built dorothy executable. Uses only an isolated temp home."""
 import datetime
 import json
 import os
@@ -21,7 +21,7 @@ def verify(binary, root):
     env.update({
         "HOME": str(home), "USERPROFILE": str(home),
         "APPDATA": str(home), "LOCALAPPDATA": str(home),
-        "DORO_HOME": str(data), "PATH": str(home),
+        "DOROTHY_HOME": str(data), "PATH": str(home),
     })
     servers = []
 
@@ -50,7 +50,7 @@ def verify(binary, root):
     def take_owner_capability(process):
         line = process.stdout.readline().decode("ascii").strip()
         key, sep, value = line.partition("=")
-        assert sep and key == "DORO_OWNER_TOKEN" and "." in value
+        assert sep and key == "DOROTHY_OWNER_TOKEN" and "." in value
         owner_env[key] = value
         return value
 
@@ -109,6 +109,6 @@ def verify(binary, root):
 
 if __name__ == "__main__":
     if len(sys.argv) != 2:
-        raise SystemExit("usage: python scripts/check-headless.py <built doro>")
+        raise SystemExit("usage: python scripts/check-headless.py <built dorothy>")
     with tempfile.TemporaryDirectory(prefix="dorothy-headless-") as temp:
         verify(str(Path(sys.argv[1]).resolve(strict=True)), Path(temp))

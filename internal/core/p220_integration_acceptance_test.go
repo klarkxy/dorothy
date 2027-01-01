@@ -494,7 +494,7 @@ func TestP220_V233_V245_V202_FreshBootModelFreeMultiClientAndCoreRestart(t *test
 	// V2-33: Leave master message offline -> recorded once, parked pending, zero inference.
 	msgResp, msgRaw := ipcDoWithToken(t, info1.Addr, ownerToken, http.MethodPost, "/v1/local/messages", map[string]string{
 		"text": "明早八点提醒我复盘集成验收，现在没有模型先留着。",
-	}, map[string]string{"X-Doro-Request-ID": "req-p220-msg-1", "X-Doro-Client-ID": "cli-p220-1"})
+	}, map[string]string{"X-Dorothy-Request-ID": "req-p220-msg-1", "X-Dorothy-Client-ID": "cli-p220-1"})
 	if msgResp.StatusCode != http.StatusAccepted && msgResp.StatusCode != http.StatusOK && msgResp.StatusCode != http.StatusCreated {
 		t.Fatalf("V2-33 local message failed: %d %s", msgResp.StatusCode, string(msgRaw))
 	}
@@ -507,15 +507,15 @@ func TestP220_V233_V245_V202_FreshBootModelFreeMultiClientAndCoreRestart(t *test
 	}
 	_ = os.MkdirAll(taskReq.RootPath, 0o755)
 	c1Resp, c1Raw := ipcDoWithToken(t, info1.Addr, ownerToken, http.MethodPost, "/v1/tasks", taskReq, map[string]string{
-		"X-Doro-Request-ID": "req-p220-task-create-1",
-		"X-Doro-Client-ID":  "cli-p220-1",
+		"X-Dorothy-Request-ID": "req-p220-task-create-1",
+		"X-Dorothy-Client-ID":  "cli-p220-1",
 	})
 	if c1Resp.StatusCode != http.StatusCreated {
 		t.Fatalf("V2-47 create task: %d %s", c1Resp.StatusCode, string(c1Raw))
 	}
 	c1DupResp, _ := ipcDoWithToken(t, info1.Addr, ownerToken, http.MethodPost, "/v1/tasks", taskReq, map[string]string{
-		"X-Doro-Request-ID": "req-p220-task-create-1",
-		"X-Doro-Client-ID":  "cli-p220-1",
+		"X-Dorothy-Request-ID": "req-p220-task-create-1",
+		"X-Dorothy-Client-ID":  "cli-p220-1",
 	})
 	if c1DupResp.StatusCode != http.StatusCreated && c1DupResp.StatusCode != http.StatusOK {
 		t.Fatalf("V2-47 idempotent retry failed: %d", c1DupResp.StatusCode)
@@ -530,14 +530,14 @@ func TestP220_V233_V245_V202_FreshBootModelFreeMultiClientAndCoreRestart(t *test
 	u1Resp, u1Raw := ipcDoWithToken(t, info1.Addr, ownerToken, http.MethodPost, "/v1/tasks/"+createdTask.ID, model.TaskUpdateRequest{
 		ExpectedVersion: &v1,
 		ProgressNote:    &note1,
-	}, map[string]string{"X-Doro-Client-ID": "cli-p220-1"})
+	}, map[string]string{"X-Dorothy-Client-ID": "cli-p220-1"})
 	if u1Resp.StatusCode != http.StatusOK {
 		t.Fatalf("V2-47 cli-1 update failed: %d %s", u1Resp.StatusCode, string(u1Raw))
 	}
 	u2Resp, u2Raw := ipcDoWithToken(t, info1.Addr, ownerToken, http.MethodPost, "/v1/tasks/"+createdTask.ID, model.TaskUpdateRequest{
 		ExpectedVersion: &v1,
 		ProgressNote:    &note2,
-	}, map[string]string{"X-Doro-Client-ID": "cli-p220-2"})
+	}, map[string]string{"X-Dorothy-Client-ID": "cli-p220-2"})
 	if u2Resp.StatusCode != http.StatusConflict || !strings.Contains(string(u2Raw), "version_conflict") {
 		t.Fatalf("V2-47 expected 409 version_conflict on stale update, got %d %s", u2Resp.StatusCode, string(u2Raw))
 	}

@@ -1213,24 +1213,24 @@ func (e *Engine) startACPClientLocked(ctx context.Context, cfg model.AppConfig, 
 	defer e.setAgentStarting(false)
 
 	ipc := e.IPCInfo()
-	doroToken := ipc.Token
+	dorothyToken := ipc.Token
 	if e.auth != nil {
 		grant, gErr := e.auth.IssueSegmentAttempt(segmentID, "", model.DefaultSegmentScope(model.SegmentRoleMain, cfg.WorkspaceDir, ""))
 		if gErr != nil {
 			return nil, gErr
 		}
-		doroToken = grant.Token
+		dorothyToken = grant.Token
 	}
 	client := e.newACPClient()
 	err := client.Start(ctx, acpclient.StartOptions{
-		CWD:            cfg.WorkspaceDir,
-		Config:         cfg.Harness,
-		CustomAgents:   cfg.CustomAgents,
-		AgentsDir:      cfg.AgentsDir(),
-		DoroAddr:       ipc.Addr,
-		DoroToken:      doroToken,
-		DoroBinDir:     e.doroBinDir,
-		DoroRestricted: true,
+		CWD:               cfg.WorkspaceDir,
+		Config:            cfg.Harness,
+		CustomAgents:      cfg.CustomAgents,
+		AgentsDir:         cfg.AgentsDir(),
+		DorothyAddr:       ipc.Addr,
+		DorothyToken:      dorothyToken,
+		DorothyBinDir:     e.dorothyBinDir,
+		DorothyRestricted: true,
 	})
 	if err != nil {
 		_ = client.Close()

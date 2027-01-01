@@ -127,7 +127,7 @@ func (e *Engine) analyzeReview(parent context.Context, j model.ReflexPendingJudg
 	defer func() { _ = os.RemoveAll(dir) }()
 	runner := e.newACPClient()
 	defer func() { _ = runner.Close() }()
-	if err := runner.Start(ctx, acpclient.StartOptions{CWD: dir, Config: cfg.Harness, CustomAgents: cfg.CustomAgents, AgentsDir: cfg.AgentsDir(), DoroRestricted: true, DenyPermissions: true}); err != nil {
+	if err := runner.Start(ctx, acpclient.StartOptions{CWD: dir, Config: cfg.Harness, CustomAgents: cfg.CustomAgents, AgentsDir: cfg.AgentsDir(), DorothyRestricted: true, DenyPermissions: true}); err != nil {
 		park("runner_unavailable")
 		return
 	}

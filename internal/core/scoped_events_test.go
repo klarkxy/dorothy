@@ -21,7 +21,7 @@ func setupBenchmarkEngine(tb testing.TB) (*Engine, model.Reminder, model.Reminde
 	factory := newFakeACPFactory()
 	eng, err := NewEngine(EngineOptions{
 		Config:            cfg,
-		DoroBinDir:        filepath.Join(dataDir, "bin"),
+		DorothyBinDir:     filepath.Join(dataDir, "bin"),
 		NewACPClient:      factory.New,
 		Browser:           &fakeBrowser{},
 		SchedulerInterval: time.Hour,

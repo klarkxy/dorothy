@@ -19,7 +19,7 @@ import (
 	"dorothy/internal/persona"
 )
 
-// --- Observation primitive 1: ObserveAppList (`doro app list`) ---
+// --- Observation primitive 1: ObserveAppList (`dorothy app list`) ---
 
 // ObserveAppList returns approved open panels, active/visible state, and
 // available observation modes with strictly zero page body, zero full URLs,
@@ -305,7 +305,7 @@ func (o *WebViewObserver) captureWithContext(ctx context.Context, inst WebViewIn
 	}
 }
 
-// --- Observation primitive 2: ObserveFocus (`doro app focus`) ---
+// --- Observation primitive 2: ObserveFocus (`dorothy app focus`) ---
 
 // ObserveFocus reads the active or pinned target's role, label, caret/range
 // selection, and bounded surrounding text strictly on demand without invoking
@@ -509,7 +509,7 @@ func (o *WebViewObserver) ObserveFocus(ctx context.Context, req FocusObserveRequ
 	return res, nil
 }
 
-// --- Observation primitive 3: ObserveSnapshot (`doro app snapshot`) ---
+// --- Observation primitive 3: ObserveSnapshot (`dorothy app snapshot`) ---
 
 // ObserveSnapshot extracts a bounded, visible structured DOM/accessibility tree
 // summary around the target or viewport, redacting sensitive/restricted nodes,
@@ -840,7 +840,7 @@ func markAmbiguousSnapshotNodes(nodes []SnapshotNode, ambiguous map[string]int) 
 	}
 }
 
-// --- Observation primitive 4: ObserveScreenshot (`doro app screenshot`) ---
+// --- Observation primitive 4: ObserveScreenshot (`dorothy app screenshot`) ---
 
 // ObserveScreenshot captures a cropped local element/region or visible viewport
 // PNG strictly from the specified visible WebView, verifying Agent vision

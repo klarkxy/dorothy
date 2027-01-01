@@ -40,7 +40,7 @@ GOOS=windows golangci-lint run ./...
 
 Run the exact commands executed by `.github/workflows/ci.yml` before pushing changes:
 
-1. **Build all packages and binaries (`./cmd/doro` and `./cmd/dorothy`)**
+1. **Build all packages and binaries (`./cmd/dorothy` and `./cmd/dorothy-desktop`)**
    ```sh
    go build ./...
    ```
@@ -52,11 +52,11 @@ Run the exact commands executed by `.github/workflows/ci.yml` before pushing cha
    ```sh
    go test -race -count=1 ./...
    ```
-4. **Run the isolated headless `doro` CLI smoke check**
+4. **Run the isolated headless `dorothy` CLI smoke check**
    ```sh
    tmp_dir="$(mktemp -d)"
-   go build -o "$tmp_dir/doro" ./cmd/doro
-   python3 -I scripts/check-headless.py "$tmp_dir/doro"
+   go build -o "$tmp_dir/dorothy" ./cmd/dorothy
+   python3 -I scripts/check-headless.py "$tmp_dir/dorothy"
    rm -rf "$tmp_dir"
    ```
 
