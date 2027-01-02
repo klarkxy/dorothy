@@ -55,10 +55,7 @@ type managedBrowserSession struct {
 func (s *managedBrowserSession) Close() error {
 	closeErr := s.mcpSession.Close()
 	killErr := s.transport.Kill()
-	if closeErr != nil {
-		return closeErr
-	}
-	return killErr
+	return errors.Join(closeErr, killErr)
 }
 
 type toolSchemaInfo struct {

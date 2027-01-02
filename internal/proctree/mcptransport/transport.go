@@ -8,11 +8,17 @@ import (
 	"errors"
 	"os/exec"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"dorothy/internal/proctree"
+	"github.com/modelcontextprotocol/go-sdk/jsonrpc"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
+
+// DefaultTerminateDuration is the default graceful shutdown wait passed to
+// mcp.CommandTransport when CommandTransport.TerminateDuration is <= 0.
+const DefaultTerminateDuration = 2 * time.Second
 
 // CommandTransport wraps mcp.CommandTransport with cross-platform process-tree
 // isolation (Windows Job Object / Unix process group) so closing the session or
@@ -38,9 +44,14 @@ func (t *CommandTransport) Connect(ctx context.Context) (mcp.Connection, error) 
 
 	proctree.ConfigureCmd(t.Command)
 
+	td := t.TerminateDuration
+	if td <= 0 {
+		td = DefaultTerminateDuration
+	}
+
 	inner := &mcp.CommandTransport{
 		Command:           t.Command,
-		TerminateDuration: t.TerminateDuration,
+		TerminateDuration: td,
 		MaxLineLength:     t.MaxLineLength,
 	}
 	conn, err := inner.Connect(ctx)
@@ -60,8 +71,9 @@ func (t *CommandTransport) Connect(ctx context.Context) (mcp.Connection, error) 
 	t.mu.Unlock()
 
 	return &commandConn{
-		Connection: conn,
-		tree:       tree,
+		Connection:        conn,
+		kill:              func() error { return tree.Kill() },
+		terminateDuration: td,
 	}, nil
 }
 
@@ -100,14 +112,59 @@ func (t *CommandTransport) Kill() error {
 
 type commandConn struct {
 	mcp.Connection
-	tree *proctree.Tree
+	kill              func() error
+	terminateDuration time.Duration
+	hasRead           atomic.Bool
+}
+
+func (c *commandConn) Read(ctx context.Context) (jsonrpc.Message, error) {
+	msg, err := c.Connection.Read(ctx)
+	if err == nil {
+		c.hasRead.Store(true)
+	}
+	return msg, err
 }
 
 func (c *commandConn) Close() error {
-	closeErr := c.Connection.Close()
-	killErr := c.tree.Kill()
-	if closeErr != nil {
-		return closeErr
+	kill := c.kill
+	if kill == nil {
+		kill = func() error { return nil }
 	}
-	return killErr
+	if !c.hasRead.Load() {
+		// Handshake failed or was canceled before the subprocess ever replied;
+		// terminate the entire process tree immediately so inner Close unblocks
+		// without waiting through graceful stdin-EOF/SIGTERM timers.
+		killErr := kill()
+		closeErr := c.Connection.Close()
+		return errors.Join(closeErr, killErr)
+	}
+
+	td := c.terminateDuration
+	if td <= 0 {
+		td = DefaultTerminateDuration
+	}
+
+	closeDone := make(chan error, 1)
+	go func() {
+		closeDone <- c.Connection.Close()
+	}()
+
+	var (
+		closeErr error
+		killErr  error
+	)
+	timer := time.NewTimer(td)
+	defer timer.Stop()
+
+	select {
+	case closeErr = <-closeDone:
+		killErr = kill()
+	case <-timer.C:
+		// Graceful stdin-EOF shutdown exceeded terminateDuration; terminate the
+		// entire process tree immediately so pipeRWC.Close unblocks instead of
+		// waiting through additional SIGTERM/SIGKILL cycles.
+		killErr = kill()
+		closeErr = <-closeDone
+	}
+	return errors.Join(closeErr, killErr)
 }

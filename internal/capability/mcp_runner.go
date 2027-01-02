@@ -447,7 +447,7 @@ func (m *Manager) closeConnectionSessionOpLocked(mc *managedConnection) (bool, e
 	// For OwnershipExternal (user's existing service), never kill any external process.
 	if mc.cfg.Ownership == model.OwnershipManaged {
 		if mc.managedTree != nil {
-			_ = mc.managedTree.Kill()
+			closeErr = errors.Join(closeErr, mc.managedTree.Kill())
 			terminated = true
 			mc.managedTree = nil
 		}

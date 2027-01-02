@@ -192,12 +192,17 @@ func TestManagerFailedHandshakeTerminatesGrandchild(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
 	defer cancel()
 
+	start := time.Now()
 	_, err := mgr.Execute(ctx, model.BrowserActionRequest{
 		Action: "navigate",
 		URL:    "https://example.com/",
 	})
+	elapsed := time.Since(start)
 	if err == nil {
 		t.Fatal("expected handshake failure error, got nil")
+	}
+	if elapsed > 2500*time.Millisecond {
+		t.Fatalf("failed handshake took %s; expected bounded termination delay", elapsed)
 	}
 
 	gcPID := waitForBrowserPIDFile(t, pidFile, 2*time.Second)

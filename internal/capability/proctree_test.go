@@ -87,6 +87,24 @@ func TestCapabilityProcTreeHelperProcess(t *testing.T) {
 		time.Sleep(60 * time.Second)
 		os.Exit(0)
 
+	case "cli-exit0-grandchild-pipes":
+		if sep+2 >= len(args) {
+			os.Exit(2)
+		}
+		pidFile := args[sep+2]
+		gc := exec.Command(os.Args[0], "-test.run=^TestCapabilityProcTreeHelperProcess$", "--", "grandchild-sleep")
+		// Inherit stdout and stderr so cmd.Wait hits WaitDelay after the direct child exits 0.
+		gc.Stdout = os.Stdout
+		gc.Stderr = os.Stderr
+		if err := gc.Start(); err != nil {
+			os.Exit(3)
+		}
+		if err := os.WriteFile(pidFile, []byte(strconv.Itoa(gc.Process.Pid)), 0o600); err != nil {
+			os.Exit(4)
+		}
+		_, _ = os.Stdout.WriteString(`{"ok":true}`)
+		os.Exit(0)
+
 	case "grandchild-sleep":
 		time.Sleep(60 * time.Second)
 		os.Exit(0)
@@ -193,12 +211,17 @@ func TestManagedStdioMCPFailedHandshakeTerminatesGrandchild(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 
+	start := time.Now()
 	health, probeErr := mgr.ProbeConnection(ctx, "managed-stdio-hang")
+	elapsed := time.Since(start)
 	if probeErr != nil {
 		t.Fatalf("ProbeConnection unexpected error: %v", probeErr)
 	}
 	if health.Connected || health.State != "unavailable" {
 		t.Fatalf("expected unavailable health on failed handshake, got %+v", health)
+	}
+	if elapsed > 2500*time.Millisecond {
+		t.Fatalf("failed stdio MCP handshake took %s; expected bounded termination delay", elapsed)
 	}
 
 	gcPID := waitForCapabilityPIDFile(t, pidFile, 2*time.Second)
@@ -240,6 +263,53 @@ func TestCLITimeoutTerminatesGrandchildHoldingPipes(t *testing.T) {
 	}
 	if elapsed > 3*time.Second {
 		t.Fatalf("CLI timeout took %s; expected bounded return within WaitDelay", elapsed)
+	}
+
+	gcPID := waitForCapabilityPIDFile(t, pidFile, 2*time.Second)
+	waitForCapabilityProcessExit(t, gcPID, 3*time.Second)
+}
+
+func TestCLIExitZeroWithGrandchildHoldingPipesSucceeds(t *testing.T) {
+	mgr := capability.NewManager(capability.ManagerOptions{})
+	t.Cleanup(func() { _ = mgr.Close() })
+
+	pidFile := filepath.Join(t.TempDir(), "cli-exit0.pid")
+	_, regErr := mgr.RegisterConnection(model.CapabilityConnectionConfig{
+		Name:      "cli-exit0-tree",
+		Kind:      model.CapabilityKindCLI,
+		Ownership: model.OwnershipManaged,
+		Enabled:   true,
+		TimeoutMS: 5000,
+		Command:   os.Args[0],
+		BaseArgs:  []string{"-test.run=^TestCapabilityProcTreeHelperProcess$", "--", "cli-exit0-grandchild-pipes", pidFile},
+		Operations: []model.CapabilityOperationSpec{
+			{Name: "run", Exposure: model.ExposureAlways},
+		},
+	})
+	if regErr != nil {
+		t.Fatalf("RegisterConnection: %v", regErr)
+	}
+
+	start := time.Now()
+	res, invErr := mgr.Invoke(context.Background(), model.CapabilityInvokeRequest{
+		Connection: "cli-exit0-tree",
+		Operation:  "run",
+	})
+	elapsed := time.Since(start)
+	if invErr != nil {
+		t.Fatalf("Invoke unexpected domain error: %v", invErr)
+	}
+	if res.State != model.CapabilityStateOK || res.ErrorCode != "" {
+		t.Fatalf("expected ok result when direct child exited 0 and grandchild held pipes, got %+v", res)
+	}
+	if res.ExitCode == nil || *res.ExitCode != 0 {
+		t.Fatalf("expected exit code 0, got %+v", res.ExitCode)
+	}
+	if okVal, _ := res.Structured["ok"].(bool); !okVal {
+		t.Fatalf("expected parsed stdout payload ok=true, got %+v", res.Structured)
+	}
+	if elapsed > 3*time.Second {
+		t.Fatalf("CLI exit-0 with grandchild holding pipes took %s; expected bounded return within WaitDelay", elapsed)
 	}
 
 	gcPID := waitForCapabilityPIDFile(t, pidFile, 2*time.Second)

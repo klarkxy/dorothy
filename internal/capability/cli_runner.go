@@ -151,6 +151,9 @@ func (m *Manager) invokeCLI(
 		if pt != nil {
 			_ = pt.Kill()
 		}
+		if errors.Is(runErr, exec.ErrWaitDelay) && callCtx.Err() == nil && cmd.ProcessState != nil && cmd.ProcessState.Success() {
+			runErr = nil
+		}
 	}
 	checkedAt := m.nowFn().UTC()
 	baseResult.CheckedAt = checkedAt
