@@ -1114,7 +1114,7 @@ func TestLiveE2EPollFixes_SystemAppsUXAndLocalTime(t *testing.T) {
 		minimaxPos := strings.Index(doc, `data-harness-id="minimax"`)
 		detailsPos := strings.Index(doc, `<details class="uninstalled-harnesses"`)
 		codexPos := strings.Index(doc, `data-harness-id="codex"`)
-		if !(minimaxPos > 0 && detailsPos > minimaxPos && codexPos > detailsPos) {
+		if minimaxPos <= 0 || detailsPos <= minimaxPos || codexPos <= detailsPos {
 			t.Fatalf("expected installed harness before collapsed uninstalled details and codex inside it; positions minimax=%d details=%d codex=%d", minimaxPos, detailsPos, codexPos)
 		}
 		if strings.Contains(doc, `<details open`) {
