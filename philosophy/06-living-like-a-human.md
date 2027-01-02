@@ -1,4 +1,4 @@
-# Personal Agent 的哲学（五）：像人一样生活
+# Personal Agent 的哲学（六）：像人一样生活
 
 “这个用 doro 吧。”
 
