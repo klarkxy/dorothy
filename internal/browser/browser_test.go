@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"regexp"
+	"runtime"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -825,6 +826,20 @@ func TestScreenshotPathConfinement(t *testing.T) {
 	}
 }
 
+func createTestDirLink(t *testing.T, targetDir, linkDir string) {
+	t.Helper()
+	if err := os.Symlink(targetDir, linkDir); err != nil {
+		if runtime.GOOS == "windows" {
+			// Windows directory junctions do not require admin privileges and are resolved by filepath.EvalSymlinks.
+			if out, jErr := exec.Command("cmd", "/c", "mklink", "/J", linkDir, targetDir).CombinedOutput(); jErr != nil {
+				t.Skipf("directory symlink/junction creation unavailable on this Windows host: symlink=%v junction=%v (%s)", err, jErr, strings.TrimSpace(string(out)))
+			}
+			return
+		}
+		t.Skipf("directory symlink creation unavailable: %v", err)
+	}
+}
+
 func TestNewManagerCanonicalizesDefaultDataDir(t *testing.T) {
 	root := t.TempDir()
 	realTmp := filepath.Join(root, "real-tmp")
@@ -832,9 +847,7 @@ func TestNewManagerCanonicalizesDefaultDataDir(t *testing.T) {
 		t.Fatal(err)
 	}
 	aliasTmp := filepath.Join(root, "alias-tmp")
-	if err := os.Symlink(realTmp, aliasTmp); err != nil {
-		t.Fatalf("symlink creation failed: %v", err)
-	}
+	createTestDirLink(t, realTmp, aliasTmp)
 
 	t.Setenv("TMPDIR", aliasTmp)
 	t.Setenv("TEMP", aliasTmp)
@@ -876,9 +889,7 @@ func TestScreenshotPathConfinementSymlinkedBaseDir(t *testing.T) {
 		t.Fatal(err)
 	}
 	aliasDataDir := filepath.Join(root, "alias-data")
-	if err := os.Symlink(realDataDir, aliasDataDir); err != nil {
-		t.Fatalf("symlink creation failed: %v", err)
-	}
+	createTestDirLink(t, realDataDir, aliasDataDir)
 	canonicalScreenshotsDir, err := filepath.EvalSymlinks(realScreenshotsDir)
 	if err != nil {
 		t.Fatal(err)
