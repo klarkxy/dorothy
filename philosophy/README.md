@@ -13,3 +13,4 @@
 ## 草稿
 
 - [我，即是虫群](i-am-the-swarm.md)　Fork 与 Swarm（写作草稿）
+- [神圣的卡拉联系着我们](the-khala.md)　记忆与历史（写作草稿）
