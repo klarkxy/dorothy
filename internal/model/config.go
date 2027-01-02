@@ -12,12 +12,12 @@ import (
 
 const (
 	// DefaultAddress is the default form of address Dot uses for the user.
-	DefaultAddress   = "主人"
-	maxAddressRunes  = 40
-	MaxPersonaRunes  = 6000
-	DefaultFontSize  = 14
-	MinFontSize      = 12
-	MaxFontSize      = 18
+	DefaultAddress  = "主人"
+	maxAddressRunes = 40
+	MaxPersonaRunes = 6000
+	DefaultFontSize = 14
+	MinFontSize     = 12
+	MaxFontSize     = 18
 )
 
 // HarnessKind selects a built-in ACP agent adapter profile or a custom stdio ACP command (D9, D34, D45).
@@ -97,23 +97,23 @@ type DreamConfig struct {
 
 // AppConfig is the top-level persisted configuration for a Dorothy instance.
 type AppConfig struct {
-	DataDir             string              `json:"data_dir"`
-	WorkspaceDir        string              `json:"workspace_dir"`
+	DataDir             string                   `json:"data_dir"`
+	WorkspaceDir        string                   `json:"workspace_dir"`
 	Harness             HarnessConfig            `json:"harness"`
 	HarnessPolicies     map[string]HarnessPolicy `json:"harness_policies,omitempty"`
 	CustomAgents        []CustomAgentConfig      `json:"custom_agents,omitempty"`
-	Theme               string              `json:"theme,omitempty"`
-	Address             string              `json:"address,omitempty"`
-	Persona             string              `json:"persona,omitempty"`
-	FontSize            int                 `json:"font_size,omitempty"`
-	FontFamily          string              `json:"font_family,omitempty"`
-	ShowThought         bool                `json:"show_thought"`
-	SystemNotifications bool                `json:"system_notifications"`
-	EnableDeepUI        bool                `json:"enable_deep_ui"`
-	Browser             BrowserConfig       `json:"browser"`
-	Rotation            RotationConfig      `json:"rotation"`
-	Dream               DreamConfig         `json:"dream"`
-	IdleReapMinutes     int                 `json:"idle_reap_minutes"`
+	Theme               string                   `json:"theme,omitempty"`
+	Address             string                   `json:"address,omitempty"`
+	Persona             string                   `json:"persona,omitempty"`
+	FontSize            int                      `json:"font_size,omitempty"`
+	FontFamily          string                   `json:"font_family,omitempty"`
+	ShowThought         bool                     `json:"show_thought"`
+	SystemNotifications bool                     `json:"system_notifications"`
+	EnableDeepUI        bool                     `json:"enable_deep_ui"`
+	Browser             BrowserConfig            `json:"browser"`
+	Rotation            RotationConfig           `json:"rotation"`
+	Dream               DreamConfig              `json:"dream"`
+	IdleReapMinutes     int                      `json:"idle_reap_minutes"`
 }
 
 // AgentsDir returns the local ACP Agent Registry directory ($DATA_DIR/agents)

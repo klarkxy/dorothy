@@ -1,11 +1,12 @@
 package ui
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
-	"sort"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -162,7 +163,7 @@ func (g TSBridgeGrant) grantedMethodList() []BridgeMethod {
 			out = append(out, m)
 		}
 	}
-	sort.Slice(out, func(i, j int) bool { return out[i] < out[j] })
+	slices.SortFunc(out, cmp.Compare)
 	return out
 }
 
@@ -472,7 +473,7 @@ func (h *TSBridgeHost) ConfigureViewGrant(grant TSBridgeGrant) error {
 			}
 		}
 	}
-	sort.Strings(toolList)
+	slices.Sort(toolList)
 	if h.caps != nil {
 		for _, toolAddr := range toolList {
 			if toolConn, _, hasSlash := strings.Cut(toolAddr, "/"); hasSlash {

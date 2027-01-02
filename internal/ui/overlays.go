@@ -168,47 +168,54 @@ func (s *State) renderAgentPickerPopover(c *ui.Context, colors palette, enqueue 
 	if len(efforts) > 0 {
 		colsH -= 108
 	}
-	ui.Overlay(c, func() {
-		scrim := ui.Column(c.Key("picker-scrim")).
-			Absolute().Left(0).Top(0).Right(0).Bottom(0).
-			Background(colors.Scrim).Center().Padding(12).Modal()
-		scrim.Children(func() {
-			panel := ui.Column(c.Key("picker-panel")).
-				FillWidth().MaxWidth(580).
-				Background(colors.Surface).Border(1, colors.Line).
-				Radius(16).Clip().Role(ui.RoleDialog).Label("Agent 与模型").
-				Shadow(0, 12, 32, 0, colors.ShadowPop)
-
-			panel.Children(func() {
-				if s.pickerShowAddCustom {
-					s.renderAddCustomAgentForm(c, colors, enqueue)
-					return
-				}
-				ui.Row(c).FillWidth().Height(48).Shrink(0).Padding(0, 10, 0, 14).
-					BorderWidth(0, 0, 1, 0).BorderColor(colors.Line).
-					AlignItems(ui.Center).Gap(8).Children(func() {
-					ui.Icon(c, iconCPU).FontSize(17).TextColor(colors.Accent)
-					ui.Text(c, "Agent 与模型").FontSize(14).FontWeight(600).TextColor(colors.Text)
-					ui.Spacer(c)
-					if uiButton(c, "picker-done", "完成", nil, btnQuiet, colors, false).Clicked() {
-						s.closePickerLocked()
-					}
-				})
-				s.renderAgentPickerColumns(c, installed, uninstalled, activeID, selectedAgent, hasSelected, currentModel, currentEffort, colsH, colors, enqueue)
-				if len(efforts) > 0 {
-					s.renderEffortSliderFooter(c, selectedAgent, efforts, currentEffort, colors, enqueue)
-				}
-			})
-
-			if panel.PressedOutside() || scrim.OverlayShortcut(0, ui.KeyEscape) {
-				if s.pickerShowAddCustom {
-					s.pickerShowAddCustom = false
-				} else {
+	uiModalOverlay(
+		c,
+		colors,
+		"picker-panel",
+		ui.RoleDialog,
+		"Agent 与模型",
+		func() {
+			if s.pickerShowAddCustom {
+				s.pickerShowAddCustom = false
+			} else {
+				s.closePickerLocked()
+			}
+		},
+		modalOverlayOptions{
+			ScrimKey:              "picker-scrim",
+			Placement:             modalPlacementCenter,
+			DismissOnOutsideClick: true,
+			StylePanel: func(panel ui.Element) {
+				panel.FillWidth().
+					MaxWidth(580).
+					Background(colors.Surface).
+					Border(1, colors.Line).
+					Radius(16).
+					Clip().
+					Shadow(0, 12, 32, 0, colors.ShadowPop)
+			},
+		},
+		func() {
+			if s.pickerShowAddCustom {
+				s.renderAddCustomAgentForm(c, colors, enqueue)
+				return
+			}
+			ui.Row(c).FillWidth().Height(48).Shrink(0).Padding(0, 10, 0, 14).
+				BorderWidth(0, 0, 1, 0).BorderColor(colors.Line).
+				AlignItems(ui.Center).Gap(8).Children(func() {
+				ui.Icon(c, iconCPU).FontSize(17).TextColor(colors.Accent)
+				ui.Text(c, "Agent 与模型").FontSize(14).FontWeight(600).TextColor(colors.Text)
+				ui.Spacer(c)
+				if uiButton(c, "picker-done", "完成", nil, btnQuiet, colors, false).Clicked() {
 					s.closePickerLocked()
 				}
+			})
+			s.renderAgentPickerColumns(c, installed, uninstalled, activeID, selectedAgent, hasSelected, currentModel, currentEffort, colsH, colors, enqueue)
+			if len(efforts) > 0 {
+				s.renderEffortSliderFooter(c, selectedAgent, efforts, currentEffort, colors, enqueue)
 			}
-		})
-	})
+		},
+	)
 }
 
 func (s *State) renderEffortSliderFooter(
@@ -1139,6 +1146,7 @@ func (s *State) renderRemindersPage(c *ui.Context, colors palette, enqueue func(
 				// Quick-add card
 				uiCard(c, "rem-new-card", colors).Padding(12).Gap(10).Children(func() {
 					uiField(c, "rem-text", &s.reminderTextInput, "要提醒什么", "提醒内容", false, colors)
+					uiField(c, "rem-reply", &s.reminderUnlessReply, "收到整句就不提醒，例如「到了」（可选）", "此前收到这句回复就不提醒", false, colors)
 
 					whenTrim := strings.TrimSpace(s.reminderWhenInput)
 					showCustomInput := s.reminderCustomTimeOpen || (whenTrim != "" && whenTrim != "+30m" && whenTrim != "明天 09:00")
@@ -1169,18 +1177,23 @@ func (s *State) renderRemindersPage(c *ui.Context, colors palette, enqueue func(
 								s.reminderFormError = "请输入提醒内容"
 							} else {
 								fireAt, cronExpr, err := parseReminderSchedule(when, now)
+								phrase, conditionErr := model.NormalizeReplyCondition(s.reminderUnlessReply, cronExpr)
 								if err != nil {
 									s.reminderFormError = err.Error()
+								} else if conditionErr != nil {
+									s.reminderFormError = conditionErr.Error()
 								} else {
+									s.reminderUnlessReply = ""
 									s.reminderWhenInput = "+30m"
 									s.reminderTextInput = ""
 									s.reminderCustomTimeOpen = false
 									s.reminderFormError = ""
 									enqueue(model.Command{
-										Kind:     model.CmdAddReminder,
-										Text:     text,
-										FireAt:   fireAt,
-										CronExpr: cronExpr,
+										Kind:        model.CmdAddReminder,
+										UnlessReply: phrase,
+										Text:        text,
+										FireAt:      fireAt,
+										CronExpr:    cronExpr,
 									})
 								}
 							}
@@ -1218,7 +1231,7 @@ func (s *State) renderRemindersPage(c *ui.Context, colors palette, enqueue func(
 
 				if len(doneList) > 0 {
 					ui.Column(c).FillWidth().Gap(8).Children(func() {
-						uiSectionLabel(c, "已提醒", fmt.Sprintf("%d", len(doneList)), colors)
+						uiSectionLabel(c, "已结束", fmt.Sprintf("%d", len(doneList)), colors)
 						uiCard(c, "rem-done-card", colors).Children(func() {
 							for i, item := range doneList {
 								if i > 0 {
@@ -1279,6 +1292,9 @@ func (s *State) renderReminderRow(c *ui.Context, rem model.Reminder, now time.Ti
 					LineHeight(1.5).
 					TextColor(primaryFg).
 					Selectable()
+				if rem.UnlessReply != "" {
+					ui.Text(c, "约定回复「"+rem.UnlessReply+"」").FontSize(11.5).TextColor(colors.Text2).Selectable()
+				}
 
 				ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(8).Margin(6, 0, 0, 0).Children(func() {
 					ui.Row(c).AlignItems(ui.Center).Gap(5).Children(func() {
@@ -1356,7 +1372,7 @@ func (s *State) renderSettingsPage(c *ui.Context, colors palette, enqueue func(m
 									Background(colors.Canvas).
 									Radius(9).
 									Transition(uiColorTransition)
-								border := colors.LineStrong
+								border := colors.ControlBorder
 								wasFocused := s.addressFocused
 								nowFocused := false
 								box.Children(func() {
@@ -1464,7 +1480,7 @@ func (s *State) renderSettingsPage(c *ui.Context, colors palette, enqueue func(m
 									Background(colors.Canvas).
 									Radius(9).
 									Transition(uiColorTransition)
-								border := colors.LineStrong
+								border := colors.ControlBorder
 								box.Children(func() {
 									ta := ui.TextAreaBase(c.Key("settings-persona-input"), &s.personaInput).
 										FillWidth().

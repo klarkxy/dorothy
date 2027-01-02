@@ -2,7 +2,6 @@ package model
 
 import (
 	"slices"
-	"sort"
 	"strings"
 	"time"
 )
@@ -59,6 +58,8 @@ const (
 	CallPurposeAutonomousFork      ModelCallPurpose = "autonomous_fork"
 	CallPurposeAutonomousTakeover  ModelCallPurpose = "autonomous_takeover"
 	CallPurposeDream               ModelCallPurpose = "dream"
+	CallPurposeReviewAnalysis      ModelCallPurpose = "review_analysis"
+	CallPurposeReminder            ModelCallPurpose = "reminder"
 	CallPurposeHandoffSummary      ModelCallPurpose = "handoff_summary"
 )
 
@@ -66,7 +67,7 @@ const (
 // therefore requires both allow_use and allow_autonomous (V2-58).
 func (p ModelCallPurpose) RequiresAutonomous() bool {
 	switch p {
-	case CallPurposeAutonomousFork, CallPurposeAutonomousTakeover, CallPurposeDream:
+	case CallPurposeAutonomousFork, CallPurposeAutonomousTakeover, CallPurposeDream, CallPurposeReviewAnalysis, CallPurposeReminder:
 		return true
 	default:
 		return false
@@ -140,9 +141,11 @@ func NormalizeHarnessID(id string) string {
 // CloneHarnessPolicy returns a deep copy of p.
 func CloneHarnessPolicy(p HarnessPolicy) HarnessPolicy {
 	out := p
+	out.AllowedDataScopes = nil
 	if len(p.AllowedDataScopes) > 0 {
 		out.AllowedDataScopes = slices.Clone(p.AllowedDataScopes)
 	}
+	out.SharedLoginWith = nil
 	if len(p.SharedLoginWith) > 0 {
 		out.SharedLoginWith = slices.Clone(p.SharedLoginWith)
 	}
@@ -150,7 +153,8 @@ func CloneHarnessPolicy(p HarnessPolicy) HarnessPolicy {
 		v := *p.AllowPaid
 		out.AllowPaid = &v
 	}
-	if len(p.Models) > 0 {
+	out.Models = nil
+	if p.Models != nil {
 		out.Models = make(map[string]ModelPermissionRule, len(p.Models))
 		for k, r := range p.Models {
 			rc := r
@@ -162,6 +166,7 @@ func CloneHarnessPolicy(p HarnessPolicy) HarnessPolicy {
 				v := *r.AllowAutonomous
 				rc.AllowAutonomous = &v
 			}
+			rc.AllowedDataScopes = nil
 			if len(r.AllowedDataScopes) > 0 {
 				rc.AllowedDataScopes = slices.Clone(r.AllowedDataScopes)
 			}
@@ -346,8 +351,8 @@ func SyncPolicyCatalog(policy HarnessPolicy, models []ModelOption, now time.Time
 	}
 
 	out.UpdatedAt = now
-	sort.Strings(newlyDiscovered)
-	sort.Strings(rediscovered)
+	slices.Sort(newlyDiscovered)
+	slices.Sort(rediscovered)
 	return out, newlyDiscovered, rediscovered
 }
 
@@ -387,7 +392,7 @@ func PreviewPolicyModeSwitch(policy HarnessPolicy, targetMode ModelPolicyMode) (
 	for k := range next.Models {
 		keys = append(keys, k)
 	}
-	sort.Strings(keys)
+	slices.Sort(keys)
 
 	// Capture effective choices before mode change so known models keep their effective AllowUse.
 	before := make(map[string]EffectiveModelPermission, len(keys))
@@ -459,14 +464,14 @@ type ModelInvocationConstraints struct {
 // to one (SegmentID, TaskID, Harness, Model) so child forks, handbacks, or task
 // switches can never inherit or widen it (V2-58).
 type SegmentModelGrant struct {
-	SegmentID   string      `json:"segment_id,omitempty"`
-	TaskID      string      `json:"task_id,omitempty"`
-	Harness     HarnessKind `json:"harness"`
-	Model       string      `json:"model"`
-	OneShot     bool        `json:"one_shot"`
-	GrantedBy   string      `json:"granted_by,omitempty"`
-	GrantedAt   time.Time   `json:"granted_at,omitempty"`
-	Revoked     bool        `json:"revoked,omitempty"`
+	SegmentID string      `json:"segment_id,omitempty"`
+	TaskID    string      `json:"task_id,omitempty"`
+	Harness   HarnessKind `json:"harness"`
+	Model     string      `json:"model"`
+	OneShot   bool        `json:"one_shot"`
+	GrantedBy string      `json:"granted_by,omitempty"`
+	GrantedAt time.Time   `json:"granted_at,omitempty"`
+	Revoked   bool        `json:"revoked,omitempty"`
 }
 
 // Matches reports whether the one-shot grant matches the exact segment, task, harness, and model.
@@ -488,14 +493,14 @@ func (g *SegmentModelGrant) Matches(segID, taskID string, harness HarnessKind, m
 
 // ModelPolicyDecision captures the result of Core's unified pre-dispatch policy gate.
 type ModelPolicyDecision struct {
-	Allowed         bool                     `json:"allowed"`
-	Code            string                   `json:"code,omitempty"`
-	Reason          string                   `json:"reason,omitempty"`
-	HarnessID       string                   `json:"harness_id"`
-	ModelID         string                   `json:"model_id"`
-	Purpose         ModelCallPurpose         `json:"purpose"`
-	Effective       EffectiveModelPermission `json:"effective"`
-	UsedOneShotGrant bool                    `json:"used_one_shot_grant,omitempty"`
+	Allowed          bool                     `json:"allowed"`
+	Code             string                   `json:"code,omitempty"`
+	Reason           string                   `json:"reason,omitempty"`
+	HarnessID        string                   `json:"harness_id"`
+	ModelID          string                   `json:"model_id"`
+	Purpose          ModelCallPurpose         `json:"purpose"`
+	Effective        EffectiveModelPermission `json:"effective"`
+	UsedOneShotGrant bool                     `json:"used_one_shot_grant,omitempty"`
 }
 
 // HarnessSelectionView distinguishes saved, pending, and actual/effective runtime selections (V2-43, V2-59).
@@ -743,15 +748,15 @@ type ConfigRollbackRequest struct {
 
 // HarnessPolicySetRequest updates a harness instance's model permission mode and/or rules.
 type HarnessPolicySetRequest struct {
-	HarnessID              string                       `json:"harness_id,omitempty"`
-	Mode                   *ModelPolicyMode             `json:"mode,omitempty"`
-	DefaultAllowAutonomous *bool                        `json:"default_allow_autonomous,omitempty"`
-	AllowPaid              *bool                        `json:"allow_paid,omitempty"`
-	AllowedDataScopes      []string                     `json:"allowed_data_scopes,omitempty"`
-	ClearAllowedDataScopes bool                         `json:"clear_allowed_data_scopes,omitempty"`
-	Models                 map[string]ModelPolicyPatch  `json:"models,omitempty"`
-	DryRun                 bool                         `json:"dry_run,omitempty"`
-	ExpectedVersion        *int64                       `json:"expected_version,omitempty"`
+	HarnessID              string                      `json:"harness_id,omitempty"`
+	Mode                   *ModelPolicyMode            `json:"mode,omitempty"`
+	DefaultAllowAutonomous *bool                       `json:"default_allow_autonomous,omitempty"`
+	AllowPaid              *bool                       `json:"allow_paid,omitempty"`
+	AllowedDataScopes      []string                    `json:"allowed_data_scopes,omitempty"`
+	ClearAllowedDataScopes bool                        `json:"clear_allowed_data_scopes,omitempty"`
+	Models                 map[string]ModelPolicyPatch `json:"models,omitempty"`
+	DryRun                 bool                        `json:"dry_run,omitempty"`
+	ExpectedVersion        *int64                      `json:"expected_version,omitempty"`
 }
 
 // ModelPolicyPatch updates one model's rule under a specific harness instance.
@@ -801,18 +806,18 @@ type HarnessSummaryView struct {
 
 // HarnessStatusResponse exposes saved, pending, and actual runtime selections for a branch (V2-43, V2-51, V2-59).
 type HarnessStatusResponse struct {
-	BranchRef            string                `json:"branch_ref"`
-	SegmentID            string                `json:"segment_id,omitempty"`
-	ConfigVersion        int64                 `json:"config_version"`
-	Saved                HarnessSelectionView  `json:"saved"`
-	Pending              *HarnessSelectionView `json:"pending,omitempty"`
-	Actual               HarnessSelectionView  `json:"actual"`
-	NeedsRotation        bool                  `json:"needs_rotation"`
-	RotationReason       string                `json:"rotation_reason,omitempty"`
-	WaitingReason        string                `json:"waiting_reason,omitempty"`
-	UnverifiedIntents    int                   `json:"unverified_intents,omitempty"`
-	AvailableHarnesses   []string              `json:"available_harnesses,omitempty"`
-	AutoRoutingDisabled  bool                  `json:"auto_routing_disabled"`
+	BranchRef           string                `json:"branch_ref"`
+	SegmentID           string                `json:"segment_id,omitempty"`
+	ConfigVersion       int64                 `json:"config_version"`
+	Saved               HarnessSelectionView  `json:"saved"`
+	Pending             *HarnessSelectionView `json:"pending,omitempty"`
+	Actual              HarnessSelectionView  `json:"actual"`
+	NeedsRotation       bool                  `json:"needs_rotation"`
+	RotationReason      string                `json:"rotation_reason,omitempty"`
+	WaitingReason       string                `json:"waiting_reason,omitempty"`
+	UnverifiedIntents   int                   `json:"unverified_intents,omitempty"`
+	AvailableHarnesses  []string              `json:"available_harnesses,omitempty"`
+	AutoRoutingDisabled bool                  `json:"auto_routing_disabled"`
 }
 
 // HarnessProbeResponse reports the result of probing a harness and syncing its model catalog.

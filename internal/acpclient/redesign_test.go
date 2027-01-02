@@ -218,9 +218,9 @@ set "SCRIPT_DIR=%~dp0"
 	}
 	existing := map[string]bool{
 		`C:\Users\me\AppData\Roaming\npm\node_modules\@agentclientprotocol\claude-agent-acp\dist\index.js`: true,
-		`C:\pnpm\node.exe`:                        true,
+		`C:\pnpm\node.exe`: true,
 		`C:\pnpm\global\5\node_modules\opencode\cli.js`: true,
-		`C:\native\bin\native-agent.exe`:          true,
+		`C:\native\bin\native-agent.exe`:                true,
 	}
 
 	readFile := func(p string) ([]byte, error) {
@@ -294,8 +294,8 @@ func TestSanitizeChildEnvAndLoopbackNoProxy(t *testing.T) {
 	// Case 1: Host keys scrubbed, explicit ExtraEnv preserved, POSIX gets both NO_PROXY and no_proxy.
 	outPosix := SanitizeChildEnv(base, map[string]string{
 		"GEMINI_API_KEY": "explicit-gemini",
-		"DORO_ADDR":      "http://127.0.0.1:9999",
-	}, "/opt/doro/bin", []string{"/opt/homebrew/bin"}, ":", false)
+		"DOROTHY_ADDR":   "http://127.0.0.1:9999",
+	}, "/opt/dorothy/bin", []string{"/opt/homebrew/bin"}, ":", false)
 
 	envMap := envSliceToMap(outPosix)
 	if _, leaked := envMap["OPENAI_API_KEY"]; leaked {
@@ -310,14 +310,14 @@ func TestSanitizeChildEnvAndLoopbackNoProxy(t *testing.T) {
 	if envMap["GEMINI_API_KEY"] != "explicit-gemini" {
 		t.Fatalf("explicit GEMINI_API_KEY not preserved: %q", envMap["GEMINI_API_KEY"])
 	}
-	if envMap["KEEP_ME"] != "ok" || envMap["DORO_ADDR"] != "http://127.0.0.1:9999" {
-		t.Fatalf("expected KEEP_ME and DORO_ADDR preserved: %+v", envMap)
+	if envMap["KEEP_ME"] != "ok" || envMap["DOROTHY_ADDR"] != "http://127.0.0.1:9999" {
+		t.Fatalf("expected KEEP_ME and DOROTHY_ADDR preserved: %+v", envMap)
 	}
 	wantNoProxy := "internal.corp,localhost,127.0.0.1,::1,[::1]"
 	if envMap["NO_PROXY"] != wantNoProxy || envMap["no_proxy"] != wantNoProxy {
 		t.Fatalf("POSIX NO_PROXY=%q no_proxy=%q, want %q", envMap["NO_PROXY"], envMap["no_proxy"], wantNoProxy)
 	}
-	if envMap["PATH"] != "/opt/doro/bin:/usr/bin:/bin:/opt/homebrew/bin" {
+	if envMap["PATH"] != "/opt/dorothy/bin:/usr/bin:/bin:/opt/homebrew/bin" {
 		t.Fatalf("PATH = %q", envMap["PATH"])
 	}
 

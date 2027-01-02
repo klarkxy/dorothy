@@ -334,7 +334,7 @@ func TestP216_V213_InternalAndExternalA42B42CloseReopenCancelAndCompletionRace(t
 			},
 		}
 	})
-	defer eng.Close()
+	defer func() { _ = eng.Close() }()
 
 	// Allow autonomous takeover onto backup harness/model for internal task stability verification.
 	eng.SetDotTakeoverJudge(p216MockJudge{})
@@ -608,7 +608,7 @@ func TestP216_V214_SettingsAndKanbanSharedSidebarPinSwitchNarrowReturnCloseReope
 	acp := &p216BlockingACPFactory{}
 	acp.disableAll.Store(true)
 	eng := startP216Engine(t, dataDir, clk, acp, time.Hour)
-	defer eng.Close()
+	defer func() { _ = eng.Close() }()
 
 	t1 := p216CreateTask(t, eng, model.TaskCreateRequest{
 		ID:    "task-v214-1",
@@ -654,6 +654,7 @@ func TestP216_V214_SettingsAndKanbanSharedSidebarPinSwitchNarrowReturnCloseReope
 	}
 
 	// 1. Open Settings and Kanban in the shared side container, pin both.
+	sb.RegisterBuiltinSampleApps()
 	settingsSnap, err := st.OpenSideApp(SampleAppSettingsID)
 	if err != nil {
 		t.Fatalf("OpenSideApp settings: %v", err)
@@ -944,7 +945,7 @@ func TestP216_V220_BidirectionalCancelSharedValidationSelectionSwitchAndLateRece
 	acp := &p216BlockingACPFactory{}
 	acp.disableAll.Store(true)
 	eng := startP216Engine(t, dataDir, clk, acp, time.Hour)
-	defer eng.Close()
+	defer func() { _ = eng.Close() }()
 
 	task1 := p216CreateTask(t, eng, model.TaskCreateRequest{
 		ID:    "task-v220-1",
@@ -1133,7 +1134,7 @@ func TestP216_V223_LightweightKanbanRefQueryAndUniversalSelectionNoUnrelatedDump
 	clk := newP216Clock(time.Date(2026, 12, 20, 14, 0, 0, 0, time.UTC))
 	acp := &p216BlockingACPFactory{}
 	eng := startP216Engine(t, dataDir, clk, acp, time.Hour)
-	defer eng.Close()
+	defer func() { _ = eng.Close() }()
 
 	// Seed a Kanban task with a backing segment containing a long secret/transcript,
 	// PLUS an unrelated task so we verify neither leaks into the lightweight ref query.
@@ -1388,7 +1389,7 @@ func TestP216_V261_DualViewSegmentSteerInterruptAndVersionedTakeoverRelease(t *t
 			},
 		}
 	})
-	defer eng.Close()
+	defer func() { _ = eng.Close() }()
 
 	ws, _, err := eng.ResolveOrCreateWorkspace(model.WorkspaceResolveRequest{
 		WorkspaceID: "ws-v261",
@@ -1865,7 +1866,7 @@ func TestP216_V277_RealP210TasksPersistentReflexFailureSummaryZeroInference(t *t
 	}
 	engClosed = true
 	eng2 := startP216Engine(t, dataDir, clk, acp, 15*time.Millisecond)
-	defer eng2.Close()
+	defer func() { _ = eng2.Close() }()
 
 	disp3, dErr3 := eng2.DispatchReflexEvent(ctx, owner, failEv)
 	if dErr3 != nil || len(disp3.Runs) != 1 || disp3.Runs[0].Status != model.ReflexRuleRunSkipped || disp3.ModelCalls != 0 {
@@ -1893,7 +1894,7 @@ func TestP216_ViewCommandSecurityAndHTTP_RemoteBridgeEndToEnd(t *testing.T) {
 	acp := &p216BlockingACPFactory{}
 	acp.disableAll.Store(true)
 	eng := startP216Engine(t, dataDir, clk, acp, time.Hour)
-	defer eng.Close()
+	defer func() { _ = eng.Close() }()
 
 	task := p216CreateTask(t, eng, model.TaskCreateRequest{
 		ID:    "task-http-1",
@@ -1907,7 +1908,7 @@ func TestP216_ViewCommandSecurityAndHTTP_RemoteBridgeEndToEnd(t *testing.T) {
 	if err != nil {
 		t.Fatalf("NewRemoteBridge: %v", err)
 	}
-	defer rb.Close()
+	defer func() { _ = rb.Close() }()
 
 	st := NewState(rb)
 	fakeWV := NewFakeWebViewBackend()
@@ -2047,7 +2048,7 @@ func TestP216_ReviewRegressions(t *testing.T) {
 			},
 		}
 	})
-	defer eng.Close()
+	defer func() { _ = eng.Close() }()
 
 	wsAlpha, _, err := eng.ResolveOrCreateWorkspace(model.WorkspaceResolveRequest{
 		WorkspaceID: "ws-reg-alpha",
@@ -2170,6 +2171,7 @@ func TestP216_ReviewRegressions(t *testing.T) {
 	}
 
 	// Fix #6: Open() on an already-open panel preserves SelectedTaskID() so FreezeSelectedTaskRef keeps working!
+	st.Sidebar().RegisterBuiltinSampleApps()
 	if _, err := kb.SelectCard(intTask.ID); err != nil {
 		t.Fatalf("SelectCard intTask: %v", err)
 	}
@@ -2294,7 +2296,7 @@ func TestP216_ReviewRegressions(t *testing.T) {
 	if err != nil {
 		t.Fatalf("NewRemoteBridge: %v", err)
 	}
-	defer rb.Close()
+	defer func() { _ = rb.Close() }()
 
 	desktopState := NewState(rb)
 	desktopWV := NewFakeWebViewBackend()
@@ -2611,7 +2613,7 @@ func TestP216_MargoIntegrationRegressions(t *testing.T) {
 			},
 		}
 	})
-	defer eng.Close()
+	defer func() { _ = eng.Close() }()
 
 	ws, _, err := eng.ResolveOrCreateWorkspace(model.WorkspaceResolveRequest{
 		WorkspaceID: "ws-margo-r2",
@@ -2659,7 +2661,8 @@ func TestP216_MargoIntegrationRegressions(t *testing.T) {
 	drawerHTML := boardInst.HTML()
 	if !strings.Contains(drawerHTML, fmt.Sprintf(`data-view-id="%s"`, drawerSnap.ViewID)) ||
 		!strings.Contains(drawerHTML, fmt.Sprintf(`data-nav-epoch="%d"`, drawerSnap.NavEpoch)) ||
-		!strings.Contains(drawerHTML, `background: #161317`) ||
+		!strings.Contains(drawerHTML, `--doro-canvas: #161317;`) ||
+		!strings.Contains(drawerHTML, `background: var(--doro-canvas)`) ||
 		!strings.Contains(drawerHTML, `<div id="doro-app-root">`) ||
 		!strings.Contains(drawerHTML, `window.__dorothySystemApplyUpdate`) {
 		t.Fatalf("drawer open HTML missing live view_id/nav_epoch, dark theme, or in-place update root")
@@ -2679,7 +2682,7 @@ func TestP216_MargoIntegrationRegressions(t *testing.T) {
 	if _, err := st.Kanban().SelectCard(task.ID); err != nil {
 		t.Fatalf("SelectCard: %v", err)
 	}
-	if !strings.Contains(boardInst.HTML(), `background: #161317`) {
+	if !strings.Contains(boardInst.HTML(), `--doro-canvas: #161317;`) {
 		t.Fatalf("SelectCard flipped dark theme back to light")
 	}
 
@@ -2861,7 +2864,7 @@ func TestP216_MargoIntegrationRegressions(t *testing.T) {
 	if rbErr != nil {
 		t.Fatalf("NewRemoteBridge: %v", rbErr)
 	}
-	defer rb.Close()
+	defer func() { _ = rb.Close() }()
 	rkg := NewRemoteKanbanGateway(rb)
 	if _, fErr := rkg.InvokeAction(ctx, p216Owner(), model.ActionInvokeRequest{Action: model.ActionConfigSet}); !errors.Is(fErr, ErrViewActionForbidden) {
 		t.Fatalf("expected ErrViewActionForbidden for config.set on RemoteKanbanGateway, got %v", fErr)
@@ -3668,4 +3671,105 @@ func (g *p216BlockingSteerGateway) InvokeAction(ctx context.Context, caller mode
 		})
 	}
 	return resp, err
+}
+
+// TestP216_P25AndP27_SystemBoardAttrActionGroupingSingleWorkcopyAndCopyPolish verifies:
+//   - body carries data-system-app="system-board" (matching system-settings/memory/schedule)
+//   - workspace path and segment ID appear once per card (no duplicate path across meta + workcopy-bar)
+//   - primary everyday actions stay directly visible while advanced fork controls collapse into <details class="more-actions"><summary>更多控制</summary>
+//   - all 11 DOM data-kanban-action hooks remain present and clickable
+//   - Kanban header/subtitle uses natural Chinese copy without internal engineering jargon
+func TestP216_P25AndP27_SystemBoardAttrActionGroupingSingleWorkcopyAndCopyPolish(t *testing.T) {
+	worktree := `H:\Worktrees\task-live-e2e`
+	segID := "seg-live-01"
+	cards := []KanbanCard{
+		{
+			TaskID:           "task-live-1",
+			Title:            "修复登录表单校验",
+			DisplayPhase:     KanbanPhaseInProgress,
+			StatusLabelZH:    "进行中",
+			Version:          2,
+			Controller:       "dot",
+			ControlVersion:   1,
+			ActiveSegmentID:  segID,
+			Harness:          model.HarnessClaude,
+			Model:            "claude-sonnet",
+			WorktreePath:     worktree,
+			AttemptCount:     1,
+			AvailableActions: []string{"cancel", "report", "takeover", "complete"},
+			SegmentActions:   []string{"view_segment", "takeover_segment", "steer_soft", "steer_interrupt", "pause_segment"},
+		},
+	}
+
+	doc := RenderKanbanDocument(cards, "", "", "view-kb-p25", 3, KanbanAppOrigin, false)
+
+	// 1. data-system-app="system-board" on <body>.
+	if !strings.Contains(doc, `<body data-system-app="system-board"`) {
+		t.Fatalf("Kanban HTML <body> missing data-system-app=\"system-board\"")
+	}
+
+	// 2. Single workspace path & single segment ID per card (no duplicate path line).
+	if got := strings.Count(doc, worktree); got != 1 {
+		t.Fatalf("expected workspace path %q to appear exactly once in card HTML, got %d", worktree, got)
+	}
+	if got := strings.Count(doc, segID); got != 1 {
+		t.Fatalf("expected segment ID %q to appear exactly once in card HTML, got %d", segID, got)
+	}
+	if strings.Contains(doc, "副本: "+worktree) {
+		t.Fatalf("card .meta must not duplicate workspace path already rendered in workcopy-bar")
+	}
+
+	// 3. Primary actions directly visible; secondary/fork controls inside <details class="more-actions"><summary>更多控制</summary>.
+	actionsIdx := strings.Index(doc, `<div class="actions">`)
+	detailsStart := strings.Index(doc, `<details class="more-actions" data-more-actions="task-live-1"><summary>更多控制</summary>`)
+	detailsEnd := strings.Index(doc, `</details>`)
+	if actionsIdx < 0 || detailsStart < 0 || detailsEnd < detailsStart {
+		t.Fatalf("expected both primary .actions block and <details class=\"more-actions\"><summary>更多控制</summary> block")
+	}
+	primarySection := doc[actionsIdx:detailsStart]
+	secondarySection := doc[detailsStart:detailsEnd]
+
+	for _, primaryAct := range []string{"open_deliverables", "report", "complete", "cancel"} {
+		marker := fmt.Sprintf(`data-kanban-action="%s"`, primaryAct)
+		if !strings.Contains(primarySection, marker) {
+			t.Fatalf("expected primary action %q directly visible in .actions section", primaryAct)
+		}
+		if strings.Contains(secondarySection, marker) {
+			t.Fatalf("primary action %q must not be duplicated inside .more-actions", primaryAct)
+		}
+	}
+	for _, secondaryAct := range []string{"takeover", "view_segment", "takeover_segment", "steer_soft", "steer_interrupt", "pause_segment", "select"} {
+		marker := fmt.Sprintf(`data-kanban-action="%s"`, secondaryAct)
+		if !strings.Contains(secondarySection, marker) {
+			t.Fatalf("expected secondary action %q inside <details class=\"more-actions\">", secondaryAct)
+		}
+		if strings.Contains(primarySection, marker) {
+			t.Fatalf("secondary action %q must not clutter primary .actions row", secondaryAct)
+		}
+	}
+
+	// 4. P2-7 copy polish: natural Chinese without internal engineering jargon.
+	for _, jargon := range []string{"单一任务真相源投影", "按稳定 TaskID 锚定", "控制流转中", "已结案"} {
+		if strings.Contains(doc, jargon) {
+			t.Fatalf("Kanban HTML should not expose internal engineering jargon %q", jargon)
+		}
+	}
+	for _, natural := range []string{"<h1>任务看板</h1>", "共 1 项任务"} {
+		if !strings.Contains(doc, natural) {
+			t.Fatalf("Kanban HTML missing natural header copy %q", natural)
+		}
+	}
+
+	// 5. Card without WorktreePath still displays its ActiveSegmentID once in .meta.
+	noWorkcopyDoc := RenderKanbanDocument([]KanbanCard{{
+		TaskID:          "task-no-wt",
+		Title:           "纯对话分叉任务",
+		DisplayPhase:    KanbanPhaseInProgress,
+		StatusLabelZH:   "进行中",
+		Version:         1,
+		ActiveSegmentID: "seg-only-meta",
+	}}, "", "", "view-kb-p25", 3, KanbanAppOrigin, true)
+	if got := strings.Count(noWorkcopyDoc, "seg-only-meta"); got != 1 {
+		t.Fatalf("expected segment ID without worktree to appear once in .meta, got %d", got)
+	}
 }

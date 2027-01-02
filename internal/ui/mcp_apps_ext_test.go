@@ -219,11 +219,11 @@ func (g *simulatedExtAppsGuest) callServerTool(ctx context.Context, name string,
 
 // TestMCPAppExt_HandshakeInitialResultAndThemeFontSizeSync verifies:
 // 1. An unmodified @modelcontextprotocol/ext-apps ui:// page completes ui/initialize
-//    + ui/notifications/initialized and receives tool-input & tool-result without re-running the tool.
-// 2. Host Theme (light/dark/system) & FontSize are synced on handshake AND pushed live via
-//    ui/notifications/host-context-changed on State config/system-dark changes WITHOUT
-//    calling RefreshApp, rotating NavEpoch/ChannelToken, or waking the Agent.
-// 3. Sanitized HTML keeps host CSP first in <head>, strips comments, and leaks zero credentials.
+//   - ui/notifications/initialized and receives tool-input & tool-result without re-running the tool.
+//     2. Host Theme (light/dark/system) & FontSize are synced on handshake AND pushed live via
+//     ui/notifications/host-context-changed on State config/system-dark changes WITHOUT
+//     calling RefreshApp, rotating NavEpoch/ChannelToken, or waking the Agent.
+//     3. Sanitized HTML keeps host CSP first in <head>, strips comments, and leaks zero credentials.
 func TestMCPAppExt_HandshakeInitialResultAndThemeFontSizeSync(t *testing.T) {
 	ctx := context.Background()
 	eng, invoker, coreGrants := startTestCoreEngineForP217(t)
@@ -506,12 +506,12 @@ func TestMCPAppExt_HandshakeInitialResultAndThemeFontSizeSync(t *testing.T) {
 }
 
 // TestMCPAppExt_DisplayModeMappingAndOutOfBoundsRejection verifies:
-// - Display modes map accurately to apps.md §3 right-side single active panel (wide)
-//   and narrow-screen overlay (narrow).
-// - Out-of-bounds modes (fullscreen, pip, popup, window, standalone, modal, detached)
-//   are explicitly rejected and fall back cleanly to "inline" with audit records.
-// - Live wide <-> narrow window transitions push host-context-changed without reload.
-// - UI renders single active panel / narrow overlay with NO persistent left nav rail.
+//   - Display modes map accurately to apps.md §3 right-side single active panel (wide)
+//     and narrow-screen overlay (narrow).
+//   - Out-of-bounds modes (fullscreen, pip, popup, window, standalone, modal, detached)
+//     are explicitly rejected and fall back cleanly to "inline" with audit records.
+//   - Live wide <-> narrow window transitions push host-context-changed without reload.
+//   - UI renders single active panel / narrow overlay with NO persistent left nav rail.
 func TestMCPAppExt_DisplayModeMappingAndOutOfBoundsRejection(t *testing.T) {
 	ctx := context.Background()
 	eng, invoker, coreGrants := startTestCoreEngineForP217(t)
@@ -633,11 +633,11 @@ func TestMCPAppExt_DisplayModeMappingAndOutOfBoundsRejection(t *testing.T) {
 }
 
 // TestMCPAppExt_ManagedToolsCallAuthChainAndHistoryNonReplay verifies:
-// - Standard `tools/call` routes strictly through HandleMCPAppToolCall -> CoreViewGrant
-//   -> core.Engine.ExecuteAction (P2-03) -> P2-13 capability validation.
-// - Unauthorized tools, read-only writes, ungranted objects, cross-connection tools,
-//   and revoked CoreViewGrants are rejected fail-closed with zero server calls.
-// - History cards complete handshake & deliver stored result with zero write replay.
+//   - Standard `tools/call` routes strictly through HandleMCPAppToolCall -> CoreViewGrant
+//     -> core.Engine.ExecuteAction (P2-03) -> P2-13 capability validation.
+//   - Unauthorized tools, read-only writes, ungranted objects, cross-connection tools,
+//     and revoked CoreViewGrants are rejected fail-closed with zero server calls.
+//   - History cards complete handshake & deliver stored result with zero write replay.
 func TestMCPAppExt_ManagedToolsCallAuthChainAndHistoryNonReplay(t *testing.T) {
 	ctx := context.Background()
 	eng, invoker, coreGrants := startTestCoreEngineForP217(t)
@@ -1147,6 +1147,7 @@ func TestMCPAppExt_HostStylesDualThemeAndTrustDomainSync(t *testing.T) {
 		"--color-text-tertiary":        "#74636E",
 		"--color-border-primary":       "#E6DCE0",
 		"--color-border-secondary":     "#D4C4CB",
+		"--color-control-border":       "#8F7D87",
 		"--color-accent-primary":       "#A83862",
 		"--color-accent-secondary":     "#F7EAEF",
 		"--font-text-md-size":          "14px",
@@ -1180,8 +1181,9 @@ func TestMCPAppExt_HostStylesDualThemeAndTrustDomainSync(t *testing.T) {
 		"--dorothy-offline-line":         "#F2D9A6",
 		"--dorothy-offline-chip":         "#FEF6E7",
 		"--dorothy-switch-track-on":      "#A83862",
-		"--dorothy-switch-track-off":     "#D4C4CB",
+		"--dorothy-switch-track-off":     "#8F7D87",
 		"--dorothy-switch-knob":          "#FFFFFF",
+		"--dorothy-switch-knob-on":       "#FFFFFF",
 		"--dorothy-topbar-height":        "48px",
 	})
 
@@ -1194,6 +1196,7 @@ func TestMCPAppExt_HostStylesDualThemeAndTrustDomainSync(t *testing.T) {
 		"--color-text-tertiary":          "#AB99A5",
 		"--color-border-primary":         "#312832",
 		"--color-border-secondary":       "#443846",
+		"--color-control-border":         "#827385",
 		"--color-accent-primary":         "#E58AAA",
 		"--color-accent-secondary":       "#2D1F28",
 		"--color-on-accent":              "#3F001C",
@@ -1223,8 +1226,9 @@ func TestMCPAppExt_HostStylesDualThemeAndTrustDomainSync(t *testing.T) {
 		"--dorothy-offline-line":         "#594221",
 		"--dorothy-offline-chip":         "#2D2314",
 		"--dorothy-switch-track-on":      "#E58AAA",
-		"--dorothy-switch-track-off":     "#443846",
+		"--dorothy-switch-track-off":     "#827385",
 		"--dorothy-switch-knob":          "#FFFFFF",
+		"--dorothy-switch-knob-on":       "#3F001C",
 		"--dorothy-topbar-height":        "48px",
 		"--font-text-md-size":            "16px",
 		"--dorothy-theme-preference":     "dark",

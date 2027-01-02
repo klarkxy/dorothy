@@ -31,20 +31,7 @@ func (e *Engine) schedulerLoop(ctx context.Context) {
 }
 
 func (e *Engine) runSchedulerTick(ctx context.Context) {
-	if ctx.Err() != nil {
-		return
-	}
-	now := e.now()
-	e.checkDueReminders(ctx, now)
-	e.checkDueReflexRules(ctx, now)
-	e.checkDueWaitTickets(ctx, now)
-	if e.caps != nil {
-		e.caps.ProcessDueWaitPolls(ctx, now)
-	}
-	if !e.standalone {
-		e.reapIdleAgent(now)
-		e.checkPeriodicDream(now)
-	}
+	_ = e.lifeLoop(ctx, clockInput{at: e.now()})
 }
 
 func (e *Engine) checkDueReminders(ctx context.Context, now time.Time) {
@@ -213,33 +200,15 @@ func (e *Engine) finalizeReminderTriggerLocked(ctx context.Context, tr model.Rem
 	// an async follow-up item BEFORE external notifier convergence so an external
 	// delivery failure never drops the local follow-up.
 	followUpQueueID := strings.TrimSpace(tr.FollowUpQueueID)
-	if curRem.NeedsInference && !e.standalone {
-		qItem, newlyEnqueued, qErr := e.store.EnqueueReminderFollowUpIdempotent(
-			tr.ReminderID,
-			tr.ID,
-			reminderFiredPayload{
-				ReminderID:  tr.ReminderID,
-				TriggerID:   tr.ID,
-				ScheduledAt: tr.ScheduledAt.UTC(),
-				Text:        tr.ReminderText,
-			},
-			e.currentSegmentID(),
-			e.driverEpoch.Load(),
-		)
-		if qErr != nil {
-			if errors.Is(qErr, storage.ErrReminderTriggerSkipped) {
-				return
-			}
-			// Leave trigger unconfirmed so a transient queue error never silently drops follow-up.
-			e.emitError(fmt.Sprintf("enqueue reminder follow-up %s: %v", tr.ID, qErr))
-			return
+	due := reminderDue{reminder: curRem, trigger: tr, queueID: followUpQueueID}
+	if err := e.lifeLoop(ctx, &due); err != nil {
+		if !errors.Is(err, storage.ErrReminderTriggerSkipped) {
+			e.emitError(fmt.Sprintf("enqueue reminder follow-up %s: %v", tr.ID, err))
 		}
-		followUpQueueID = qItem.ID
-		trSnapshot.FollowUpQueueID = followUpQueueID
-		if newlyEnqueued {
-			e.signalTurn()
-		}
+		return
 	}
+	followUpQueueID = due.queueID
+	trSnapshot.FollowUpQueueID = followUpQueueID
 
 	markUnverified := func(intentKey, detail string, emitNotif bool) {
 		unverified, uErr := e.store.MarkReminderTriggerUnverified(
@@ -258,10 +227,15 @@ func (e *Engine) finalizeReminderTriggerLocked(ctx context.Context, tr model.Rem
 		}
 		if emitNotif {
 			trCopy := unverified
+			notifRem := e.latestReminder(&remCopy)
+			if notifRem == nil {
+				r := remCopy
+				notifRem = &r
+			}
 			if reachable := e.broadcastDeliverCount(model.Event{
 				Kind:      model.EventReminderNotification,
 				Timestamp: now.UTC(),
-				Reminder:  &remCopy,
+				Reminder:  notifRem,
 				Trigger:   &trCopy,
 			}); reachable > 0 {
 				if updated, dErr := e.store.RecordReminderTriggerDelivered(tr.ID, reachable); dErr == nil {
@@ -358,10 +332,15 @@ func (e *Engine) finalizeReminderTriggerLocked(ctx context.Context, tr model.Rem
 	}
 
 	notifTrig := confirmed
+	notifRem := e.latestReminder(&remCopy)
+	if notifRem == nil {
+		r := remCopy
+		notifRem = &r
+	}
 	if reachable := e.broadcastDeliverCount(model.Event{
 		Kind:      model.EventReminderNotification,
 		Timestamp: now.UTC(),
-		Reminder:  &remCopy,
+		Reminder:  notifRem,
 		Trigger:   &notifTrig,
 	}); reachable > 0 {
 		if delivered, dErr := e.store.RecordReminderTriggerDelivered(tr.ID, reachable); dErr == nil {
@@ -369,6 +348,7 @@ func (e *Engine) finalizeReminderTriggerLocked(ctx context.Context, tr model.Rem
 		}
 	}
 
+	e.recordLifeFact(ctx, "reminder.fired", tr.ID, "", "main", tr.ReminderID)
 	e.emitReminderChangedWithTrigger(&remCopy, &confirmed)
 	e.emitStatusChanged()
 }
@@ -436,8 +416,8 @@ func (e *Engine) checkPeriodicDream(now time.Time) {
 		return
 	}
 
-	newMsgs, err := e.history.Since(dreamState.LastDreamHistoryMsgID, 1)
-	if err != nil || len(newMsgs) == 0 {
+	hasNewMsgs, err := e.history.HasMessagesSince(dreamState.LastDreamHistoryMsgID)
+	if err != nil || !hasNewMsgs {
 		return
 	}
 
@@ -469,11 +449,6 @@ func isPeriodicDreamEligible(cfg model.DreamConfig, dreamState model.DreamState,
 		}
 	}
 	return true, ""
-}
-
-func (e *Engine) resolveReminderSchedule(fireAt *time.Time, when, cronExpr string) (time.Time, error) {
-	t, _, _, err := e.resolveReminderScheduleWithOptions(fireAt, when, cronExpr, "", "")
-	return t, err
 }
 
 func (e *Engine) resolveReminderScheduleWithOptions(
@@ -531,7 +506,7 @@ func (e *Engine) resumeReminder(id string) (model.Reminder, bool, error) {
 	switch rem.Status {
 	case model.ReminderActive:
 		return rem, false, nil
-	case model.ReminderCancelled, model.ReminderFired:
+	case model.ReminderCancelled, model.ReminderFired, model.ReminderSatisfied:
 		return model.Reminder{}, false, fmt.Errorf("%w (%s)", errReminderNotResumable, rem.Status)
 	}
 	now := e.now()
@@ -544,10 +519,11 @@ func (e *Engine) resumeReminder(id string) (model.Reminder, bool, error) {
 		}
 		rem.FireAt = nextFire.UTC()
 	}
-	if err := e.store.UpdateReminder(rem); err != nil {
+	persisted, err := e.store.UpdateReminder(rem)
+	if err != nil {
 		return model.Reminder{}, false, err
 	}
-	return rem, true, nil
+	return persisted, true, nil
 }
 
 // parseReminderTime parses absolute timestamps, local date/time strings, clock

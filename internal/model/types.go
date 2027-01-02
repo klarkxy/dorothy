@@ -52,6 +52,7 @@ type PlanEntry struct {
 
 // HistoryMessage is a single append-only entry recorded in daily or per-segment history markdown.
 type HistoryMessage struct {
+	OwnerSpan          *OwnerSpan  `json:"owner_span,omitempty"`
 	ID                 string      `json:"id"`
 	Timestamp          time.Time   `json:"timestamp"`
 	Speaker            Speaker     `json:"speaker"`
@@ -146,6 +147,7 @@ const (
 	ReminderActive    ReminderStatus = "active"
 	ReminderPaused    ReminderStatus = "paused"
 	ReminderFired     ReminderStatus = "fired"
+	ReminderSatisfied ReminderStatus = "satisfied"
 	ReminderCancelled ReminderStatus = "cancelled"
 )
 
@@ -159,6 +161,8 @@ func (s ReminderStatus) NaturalZH() string {
 		return "已暂停"
 	case ReminderFired:
 		return "已触发"
+	case ReminderSatisfied:
+		return "已收到回复"
 	case ReminderCancelled:
 		return "已取消"
 	default:
@@ -199,6 +203,8 @@ func NormalizeReminderMissedPolicy(p ReminderMissedPolicy) (ReminderMissedPolicy
 
 // Reminder represents a one-shot or recurring scheduled reminder owned by Dorothy Core (D20, D37, P2-05).
 type Reminder struct {
+	UnlessReply    string               `json:"unless_reply,omitempty"`
+	ReplyIDs       []string             `json:"reply_ids,omitempty"`
 	ID             string               `json:"id"`
 	Text           string               `json:"text"`
 	FireAt         time.Time            `json:"fire_at,omitempty"`
@@ -263,6 +269,7 @@ const (
 	QueueDreamTick     QueueItemKind = "dream_tick"
 	QueueRotateSegment QueueItemKind = "rotate_segment"
 	QueueSystemEvent   QueueItemKind = "system_event"
+	QueueLifeFact      QueueItemKind = "life_fact"
 )
 
 // TurnPhase tracks the fine-grained lifecycle of an active foreground turn (D163).
@@ -330,6 +337,8 @@ const (
 
 // QueueItem is a persisted work item processed sequentially by the main conversation loop.
 type QueueItem struct {
+	// Empty on pre-routing queues, which always targeted the main conversation.
+	BranchRef    string          `json:"branch_ref,omitempty"`
 	ID           string          `json:"id"`
 	Kind         QueueItemKind   `json:"kind"`
 	Status       QueueItemStatus `json:"status"`

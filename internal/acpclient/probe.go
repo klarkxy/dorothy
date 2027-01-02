@@ -1,11 +1,12 @@
 package acpclient
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"fmt"
 	"os"
-	"sort"
+	"slices"
 	"strings"
 	"time"
 
@@ -114,11 +115,11 @@ func NormalizeEfforts(efforts []string) []string {
 		})
 	}
 
-	sort.SliceStable(items, func(i, j int) bool {
-		if items[i].rank != items[j].rank {
-			return items[i].rank < items[j].rank
+	slices.SortStableFunc(items, func(a, b indexed) int {
+		if c := cmp.Compare(a.rank, b.rank); c != 0 {
+			return c
 		}
-		return items[i].index < items[j].index
+		return cmp.Compare(a.index, b.index)
 	})
 
 	out := make([]string, len(items))

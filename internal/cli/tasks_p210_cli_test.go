@@ -40,7 +40,7 @@ func TestP210_TaskCLICommandsAttemptsRetryTakeoverVerifyCancel(t *testing.T) {
 		return code, stdout.String(), stderr.String()
 	}
 
-	// 1. doro task attempts --id task-001
+	// 1. dorothy task attempts --id task-001
 	if code, _, stderr := run("task", "attempts", "--id", "task-001"); code != 0 {
 		t.Fatalf("task attempts failed (%d): %s", code, stderr)
 	}
@@ -48,7 +48,7 @@ func TestP210_TaskCLICommandsAttemptsRetryTakeoverVerifyCancel(t *testing.T) {
 		t.Fatalf("unexpected attempts call: %s %s", lastMethod, lastPath)
 	}
 
-	// 2. doro task retry --id task-001 --error "503 temporarily unavailable" --retry-after 5
+	// 2. dorothy task retry --id task-001 --error "503 temporarily unavailable" --retry-after 5
 	if code, _, stderr := run("task", "retry", "--id", "task-001", "--error", "503 temporarily unavailable", "--retry-after", "5"); code != 0 {
 		t.Fatalf("task retry failed (%d): %s", code, stderr)
 	}
@@ -59,7 +59,7 @@ func TestP210_TaskCLICommandsAttemptsRetryTakeoverVerifyCancel(t *testing.T) {
 		t.Fatalf("expected error_text forwarded, got %+v", lastBody)
 	}
 
-	// 3. doro task takeover --id task-001 --harness b-cli --model Neon --worktree wt-2 --reason quota_exhausted
+	// 3. dorothy task takeover --id task-001 --harness b-cli --model Neon --worktree wt-2 --reason quota_exhausted
 	if code, _, stderr := run("task", "takeover", "--id", "task-001", "--harness", "b-cli", "--model", "Neon", "--worktree", "wt-2", "--reason", "quota_exhausted"); code != 0 {
 		t.Fatalf("task takeover failed (%d): %s", code, stderr)
 	}
@@ -70,7 +70,7 @@ func TestP210_TaskCLICommandsAttemptsRetryTakeoverVerifyCancel(t *testing.T) {
 		t.Fatalf("unexpected takeover body: %+v", lastBody)
 	}
 
-	// 4. doro task verify --id task-001 --op op-pr-1 --status verified_created --result-ref PR#101 --local-stopped
+	// 4. dorothy task verify --id task-001 --op op-pr-1 --status verified_created --result-ref PR#101 --local-stopped
 	if code, _, stderr := run("task", "verify", "--id", "task-001", "--op", "op-pr-1", "--status", string(model.PendingOpVerifiedCreated), "--result-ref", "PR#101", "--local-stopped"); code != 0 {
 		t.Fatalf("task verify failed (%d): %s", code, stderr)
 	}
@@ -81,7 +81,7 @@ func TestP210_TaskCLICommandsAttemptsRetryTakeoverVerifyCancel(t *testing.T) {
 		t.Fatalf("unexpected verify body: %+v", lastBody)
 	}
 
-	// 5. doro task cancel --id task-001 --reason owner_abort --expected-version 3
+	// 5. dorothy task cancel --id task-001 --reason owner_abort --expected-version 3
 	if code, _, stderr := run("task", "cancel", "--id", "task-001", "--reason", "owner_abort", "--expected-version", "3"); code != 0 {
 		t.Fatalf("task cancel failed (%d): %s", code, stderr)
 	}

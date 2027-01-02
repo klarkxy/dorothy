@@ -1,11 +1,12 @@
 package storage
 
 import (
+	"bytes"
+	"cmp"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"slices"
-	"sort"
 	"strings"
 	"time"
 
@@ -105,8 +106,8 @@ func (s *Store) ListReflexGrants() ([]model.ReflexAuthGrant, error) {
 	if err != nil {
 		return nil, err
 	}
-	sort.Slice(out, func(i, j int) bool {
-		return comparePrefixedID(out[i].ID, out[j].ID, "rgrant-") < 0
+	slices.SortFunc(out, func(a, b model.ReflexAuthGrant) int {
+		return comparePrefixedID(a.ID, b.ID, "rgrant-")
 	})
 	return out, nil
 }
@@ -222,6 +223,14 @@ func (s *Store) NarrowReflexGrant(id string, req model.ReflexGrantNarrowRequest)
 			g.AllowedTargets = cleaned
 		}
 		g.UpdatedAt = s.now()
+		if err := cancelQuestions(tx, g.UpdatedAt, func(j model.ReflexPendingJudgment) string {
+			if j.GrantID == g.ID {
+				return "grant_narrowed"
+			}
+			return ""
+		}); err != nil {
+			return err
+		}
 		if err := putJSON(b, key, g); err != nil {
 			return err
 		}
@@ -303,8 +312,8 @@ func (s *Store) ListReflexCandidates(includeAll bool) ([]model.ReflexCandidate, 
 	if err != nil {
 		return nil, err
 	}
-	sort.Slice(out, func(i, j int) bool {
-		return comparePrefixedID(out[i].ID, out[j].ID, "cand-") < 0
+	slices.SortFunc(out, func(a, b model.ReflexCandidate) int {
+		return comparePrefixedID(a.ID, b.ID, "cand-")
 	})
 	return out, nil
 }
@@ -334,7 +343,8 @@ func (s *Store) CreateReflexRule(r model.ReflexRule) (model.ReflexRule, error) {
 			return errors.New("storage: reflex_rules bucket missing")
 		}
 		now := s.now()
-		if strings.TrimSpace(r.ID) == "" {
+		r.ID = strings.TrimSpace(r.ID)
+		if r.ID == "" {
 			seq, err := nextCounter(tx, keySeqReflexRule)
 			if err != nil {
 				return err
@@ -352,7 +362,7 @@ func (s *Store) CreateReflexRule(r model.ReflexRule) (model.ReflexRule, error) {
 		}
 		r.CreatedAt = now
 		r.UpdatedAt = now
-		if err := putJSON(b, []byte(r.ID), r); err != nil {
+		if err := putReflexRuleTx(tx, r); err != nil {
 			return err
 		}
 		out = r
@@ -386,12 +396,27 @@ func (s *Store) SaveReflexRule(r model.ReflexRule) error {
 		if b == nil {
 			return errors.New("storage: reflex_rules bucket missing")
 		}
-		key := []byte(strings.TrimSpace(r.ID))
-		if b.Get(key) == nil {
+		r.ID = strings.TrimSpace(r.ID)
+		key := []byte(r.ID)
+		prev, ok, err := getJSON[model.ReflexRule](b, key)
+		if err != nil {
+			return err
+		}
+		if !ok {
 			return ErrNotFound
 		}
 		r.UpdatedAt = s.now()
-		return putJSON(b, key, r)
+		if r.Version != prev.Version || r.GrantID != prev.GrantID || r.Status != prev.Status || questionHead(r) != questionHead(prev) || approvalsChanged(prev.WaitState, r.WaitState) {
+			if err := cancelQuestions(tx, r.UpdatedAt, func(j model.ReflexPendingJudgment) string {
+				if j.RuleID != r.ID {
+					return ""
+				}
+				return questionInvalid(r, j, r.UpdatedAt)
+			}); err != nil {
+				return err
+			}
+		}
+		return putReflexRuleTx(tx, r)
 	})
 }
 
@@ -417,8 +442,8 @@ func (s *Store) ListReflexRules(includeAll bool) ([]model.ReflexRule, error) {
 	if err != nil {
 		return nil, err
 	}
-	sort.Slice(out, func(i, j int) bool {
-		return comparePrefixedID(out[i].ID, out[j].ID, "rule-") < 0
+	slices.SortFunc(out, func(a, b model.ReflexRule) int {
+		return comparePrefixedID(a.ID, b.ID, "rule-")
 	})
 	return out, nil
 }
@@ -427,35 +452,49 @@ func (s *Store) ListReflexRules(includeAll bool) ([]model.ReflexRule, error) {
 // Candidates live in a physically separate bucket and are never scanned here (V2-39).
 func (s *Store) DueReflexRules(now time.Time) ([]model.ReflexRule, error) {
 	nowUTC := now.UTC()
+	cutoff := encodeTimeKey(nowUTC)
 	out := make([]model.ReflexRule, 0)
 	err := s.db.View(func(tx *bbolt.Tx) error {
+		idx := tx.Bucket(bucketIdxReflexRulesDue)
 		b := tx.Bucket(bucketReflexRules)
-		if b == nil {
+		if idx == nil || b == nil {
 			return nil
 		}
-		return b.ForEach(func(k, v []byte) error {
+		c := idx.Cursor()
+		for k, _ := c.First(); k != nil; k, _ = c.Next() {
+			if len(k) < timeKeyLen {
+				continue
+			}
+			if bytes.Compare(k[:timeKeyLen], cutoff[:]) > 0 {
+				break
+			}
+			idBytes := k[timeKeyLen:]
+			v := b.Get(idBytes)
+			if v == nil {
+				continue
+			}
 			var r model.ReflexRule
 			if err := json.Unmarshal(v, &r); err != nil {
-				return fmt.Errorf("storage: unmarshal reflex rule %q: %w", string(k), err)
+				return fmt.Errorf("storage: unmarshal reflex rule %q: %w", string(idBytes), err)
 			}
 			if r.Status != model.ReflexRuleEnabled || r.Trigger.Kind != model.ReflexTriggerSchedule {
-				return nil
+				continue
 			}
 			if r.NextFireAt.IsZero() || r.NextFireAt.After(nowUTC) {
-				return nil
+				continue
 			}
 			out = append(out, r)
-			return nil
-		})
+		}
+		return nil
 	})
 	if err != nil {
 		return nil, err
 	}
-	sort.Slice(out, func(i, j int) bool {
-		if !out[i].NextFireAt.Equal(out[j].NextFireAt) {
-			return out[i].NextFireAt.Before(out[j].NextFireAt)
+	slices.SortFunc(out, func(a, b model.ReflexRule) int {
+		if c := a.NextFireAt.Compare(b.NextFireAt); c != 0 {
+			return c
 		}
-		return comparePrefixedID(out[i].ID, out[j].ID, "rule-") < 0
+		return comparePrefixedID(a.ID, b.ID, "rule-")
 	})
 	return out, nil
 }
@@ -485,8 +524,8 @@ func (s *Store) EnabledEventReflexRules() ([]model.ReflexRule, error) {
 	if err != nil {
 		return nil, err
 	}
-	sort.Slice(out, func(i, j int) bool {
-		return comparePrefixedID(out[i].ID, out[j].ID, "rule-") < 0
+	slices.SortFunc(out, func(a, b model.ReflexRule) int {
+		return comparePrefixedID(a.ID, b.ID, "rule-")
 	})
 	return out, nil
 }
@@ -545,14 +584,15 @@ func (s *Store) CommitReflexRuleFire(plan ReflexRuleFirePlan) (model.ReflexRule,
 			if run.RuleVersion <= 0 {
 				run.RuleVersion = cur.Version
 			}
+			run.ID = strings.TrimSpace(run.ID)
 			if run.TriggerSlot != nil {
 				u := run.TriggerSlot.UTC()
 				run.TriggerSlot = &u
-				if strings.TrimSpace(run.ID) == "" {
+				if run.ID == "" {
 					run.ID = ReflexRuleScheduleRunID(ruleID, u)
 				}
 			}
-			if strings.TrimSpace(run.ID) == "" {
+			if run.ID == "" {
 				return errors.New("storage: reflex rule run id is required")
 			}
 			if lb.Get([]byte(run.ID)) != nil {
@@ -570,7 +610,7 @@ func (s *Store) CommitReflexRuleFire(plan ReflexRuleFirePlan) (model.ReflexRule,
 			}
 			run.CreatedAt = now
 			run.UpdatedAt = now
-			if err := putJSON(lb, []byte(run.ID), run); err != nil {
+			if err := putReflexRuleRunTx(tx, run); err != nil {
 				return err
 			}
 			created = append(created, run)
@@ -588,7 +628,7 @@ func (s *Store) CommitReflexRuleFire(plan ReflexRuleFirePlan) (model.ReflexRule,
 			cur.LastFiredAt = plan.LastFiredAt.UTC()
 		}
 		cur.UpdatedAt = now
-		if err := putJSON(rb, []byte(cur.ID), cur); err != nil {
+		if err := putReflexRuleTx(tx, cur); err != nil {
 			return err
 		}
 		updated = cur
@@ -653,7 +693,7 @@ func (s *Store) ClaimEventReflexRunIdempotent(
 		}
 		run.CreatedAt = now
 		run.UpdatedAt = now
-		if err := putJSON(lb, []byte(run.ID), run); err != nil {
+		if err := putReflexRuleRunTx(tx, run); err != nil {
 			return err
 		}
 		out = run
@@ -717,7 +757,7 @@ func (s *Store) RecordNonExecutingReflexRun(
 		}
 		run.CreatedAt = now
 		run.UpdatedAt = now
-		if err := putJSON(lb, []byte(run.ID), run); err != nil {
+		if err := putReflexRuleRunTx(tx, run); err != nil {
 			return err
 		}
 		out = run
@@ -734,7 +774,8 @@ func (s *Store) UpdateReflexRuleRun(run model.ReflexRuleRun) (model.ReflexRuleRu
 		if b == nil {
 			return errors.New("storage: reflex_rule_runs bucket missing")
 		}
-		key := []byte(strings.TrimSpace(run.ID))
+		run.ID = strings.TrimSpace(run.ID)
+		key := []byte(run.ID)
 		cur, ok, err := getJSON[model.ReflexRuleRun](b, key)
 		if err != nil {
 			return err
@@ -753,7 +794,7 @@ func (s *Store) UpdateReflexRuleRun(run model.ReflexRuleRun) (model.ReflexRuleRu
 			run.RunID = cur.RunID
 		}
 		run.UpdatedAt = s.now()
-		if err := putJSON(b, key, run); err != nil {
+		if err := putReflexRuleRunTx(tx, run); err != nil {
 			return err
 		}
 		out = run
@@ -804,11 +845,11 @@ func (s *Store) ListReflexRuleRuns(ruleID string) ([]model.ReflexRuleRun, error)
 	if err != nil {
 		return nil, err
 	}
-	sort.Slice(out, func(i, j int) bool {
-		if !out[i].CreatedAt.Equal(out[j].CreatedAt) {
-			return out[i].CreatedAt.Before(out[j].CreatedAt)
+	slices.SortFunc(out, func(a, b model.ReflexRuleRun) int {
+		if c := a.CreatedAt.Compare(b.CreatedAt); c != 0 {
+			return c
 		}
-		return comparePrefixedID(out[i].RunID, out[j].RunID, "rrun-") < 0
+		return comparePrefixedID(a.RunID, b.RunID, "rrun-")
 	})
 	return out, nil
 }
@@ -816,11 +857,16 @@ func (s *Store) ListReflexRuleRuns(ruleID string) ([]model.ReflexRuleRun, error)
 func (s *Store) ListIncompleteReflexRuleRuns() ([]model.ReflexRuleRun, error) {
 	out := make([]model.ReflexRuleRun, 0)
 	err := s.db.View(func(tx *bbolt.Tx) error {
+		idx := tx.Bucket(bucketIdxReflexRuleRunsIncomplete)
 		b := tx.Bucket(bucketReflexRuleRuns)
-		if b == nil {
+		if idx == nil || b == nil {
 			return nil
 		}
-		return b.ForEach(func(k, v []byte) error {
+		return idx.ForEach(func(k, _ []byte) error {
+			v := b.Get(k)
+			if v == nil {
+				return nil
+			}
 			var r model.ReflexRuleRun
 			if err := json.Unmarshal(v, &r); err != nil {
 				return fmt.Errorf("storage: unmarshal reflex rule run %q: %w", string(k), err)
@@ -834,11 +880,11 @@ func (s *Store) ListIncompleteReflexRuleRuns() ([]model.ReflexRuleRun, error) {
 	if err != nil {
 		return nil, err
 	}
-	sort.Slice(out, func(i, j int) bool {
-		if !out[i].CreatedAt.Equal(out[j].CreatedAt) {
-			return out[i].CreatedAt.Before(out[j].CreatedAt)
+	slices.SortFunc(out, func(a, b model.ReflexRuleRun) int {
+		if c := a.CreatedAt.Compare(b.CreatedAt); c != 0 {
+			return c
 		}
-		return out[i].ID < out[j].ID
+		return cmp.Compare(a.ID, b.ID)
 	})
 	return out, nil
 }
@@ -883,44 +929,43 @@ func (s *Store) CancelReflexRuleFollowUps(ruleID, reason string) (int, error) {
 		}
 
 		bl := tx.Bucket(bucketReflexRuleRuns)
-		if bl != nil {
-			c := bl.Cursor()
-			for k, v := c.First(); k != nil; k, v = c.Next() {
+		idx := tx.Bucket(bucketIdxReflexRuleRunsIncomplete)
+		if bl != nil && idx != nil {
+			var toCancel []model.ReflexRuleRun
+			_ = idx.ForEach(func(k, _ []byte) error {
+				v := bl.Get(k)
+				if v == nil {
+					return nil
+				}
 				var run model.ReflexRuleRun
 				if err := json.Unmarshal(v, &run); err != nil {
-					continue
+					return nil
 				}
 				if run.RuleID != ruleID || run.Status != model.ReflexRuleRunRecorded {
-					continue
+					return nil
 				}
+				toCancel = append(toCancel, run)
+				return nil
+			})
+			for _, run := range toCancel {
 				run.Status = model.ReflexRuleRunCancelled
 				run.Reason = reason
 				run.UpdatedAt = now
-				if err := putJSON(bl, k, run); err != nil {
+				if err := putReflexRuleRunTx(tx, run); err != nil {
 					return err
 				}
 				cancelled++
 			}
 		}
 
-		bj := tx.Bucket(bucketReflexJudgments)
-		if bj != nil {
-			c := bj.Cursor()
-			for k, v := c.First(); k != nil; k, v = c.Next() {
-				var j model.ReflexPendingJudgment
-				if err := json.Unmarshal(v, &j); err != nil {
-					continue
-				}
-				if j.RuleID != ruleID || j.Status == model.ReflexJudgmentResolved || j.Status == model.ReflexJudgmentCancelled {
-					continue
-				}
-				j.Status = model.ReflexJudgmentCancelled
-				j.UpdatedAt = now
-				if err := putJSON(bj, k, j); err != nil {
-					return err
-				}
-				cancelled++
+		if err := cancelQuestions(tx, now, func(j model.ReflexPendingJudgment) string {
+			if j.RuleID != ruleID {
+				return ""
 			}
+			cancelled++
+			return reason
+		}); err != nil {
+			return err
 		}
 		return nil
 	})
@@ -930,32 +975,8 @@ func (s *Store) CancelReflexRuleFollowUps(ruleID, reason string) (int, error) {
 // --- Pending Semantic Judgments (reflex_judgments) ---
 
 func (s *Store) CreateReflexPendingJudgment(j model.ReflexPendingJudgment) (model.ReflexPendingJudgment, error) {
-	var out model.ReflexPendingJudgment
-	err := s.db.Update(func(tx *bbolt.Tx) error {
-		b := tx.Bucket(bucketReflexJudgments)
-		if b == nil {
-			return errors.New("storage: reflex_judgments bucket missing")
-		}
-		now := s.now()
-		if strings.TrimSpace(j.ID) == "" {
-			seq, err := nextCounter(tx, keySeqReflexJudgment)
-			if err != nil {
-				return err
-			}
-			j.ID = fmt.Sprintf("rjudg-%04d", seq)
-		}
-		if j.Status == "" {
-			j.Status = model.ReflexJudgmentPendingModel
-		}
-		j.CreatedAt = now
-		j.UpdatedAt = now
-		if err := putJSON(b, []byte(j.ID), j); err != nil {
-			return err
-		}
-		out = j
-		return nil
-	})
-	return out, err
+	err := s.db.Update(func(tx *bbolt.Tx) error { return createQuestion(tx, &j, s.now()) })
+	return j, err
 }
 
 func (s *Store) ListReflexPendingJudgments(ruleID string) ([]model.ReflexPendingJudgment, error) {
@@ -981,8 +1002,8 @@ func (s *Store) ListReflexPendingJudgments(ruleID string) ([]model.ReflexPending
 	if err != nil {
 		return nil, err
 	}
-	sort.Slice(out, func(i, j int) bool {
-		return comparePrefixedID(out[i].ID, out[j].ID, "rjudg-") < 0
+	slices.SortFunc(out, func(a, b model.ReflexPendingJudgment) int {
+		return comparePrefixedID(a.ID, b.ID, "rjudg-")
 	})
 	return out, nil
 }

@@ -104,9 +104,9 @@ func TestRegistryLoadAndMergeStandardManifest(t *testing.T) {
 	writeTestManifest(t, agentsDir, "extns.json", manifest3)
 
 	fakeBins := map[string]string{
-		"acme-acp":     `/usr/local/bin/acme-acp`,
-		"nested-cli":   `/usr/local/bin/nested-cli`,
-		"ext-ns-cli":   `/usr/local/bin/ext-ns-cli`,
+		"acme-acp":         `/usr/local/bin/acme-acp`,
+		"nested-cli":       `/usr/local/bin/nested-cli`,
+		"ext-ns-cli":       `/usr/local/bin/ext-ns-cli`,
 		"claude-agent-acp": `/usr/local/bin/claude-agent-acp`,
 	}
 	finder := func(name string) (string, bool) {
@@ -503,11 +503,11 @@ func TestRegistryIsolationMalformedAndOutOfBounds(t *testing.T) {
   "command": "foo",
   "env_passthrough": ["DSH_SECRET_TOKEN"]
 }`,
-		"bad-doro-env.json": `{
-  "id": "bad-doro-env",
+		"bad-dorothy-env.json": `{
+  "id": "bad-dorothy-env",
   "name": "Bad Doro Env",
   "command": "foo",
-  "env": {"DORO_TOKEN": "stolen"}
+  "env": {"DOROTHY_TOKEN": "stolen"}
 }`,
 		"bad-ds-env.json": `{
   "id": "bad-ds-env",
@@ -599,7 +599,7 @@ func TestRegistryHostEnvStrippingAndPassthrough(t *testing.T) {
 		"DSH_TOKEN=host-dsh",
 		"DS_BOT_SECRET=host-dsbot",
 		"DEEPSEEK_KEY=host-deepseek",
-		"DORO_TOKEN=host-doro",
+		"DOROTHY_TOKEN=host-dorothy",
 		"ALLOWED_CUSTOM_URL=https://internal.local",
 		"UNLISTED_HOST_VAR=should-drop-in-allowlist",
 	}
@@ -624,9 +624,9 @@ func TestRegistryHostEnvStrippingAndPassthrough(t *testing.T) {
 		nil,
 		":",
 		false,
-		[]string{"ALLOWED_CUSTOM_URL", "OPENAI_API_KEY", "DSH_TOKEN", "DORO_TOKEN"},
+		[]string{"ALLOWED_CUSTOM_URL", "OPENAI_API_KEY", "DSH_TOKEN", "DOROTHY_TOKEN"},
 	))
-	for _, dropped := range []string{"OPENAI_API_KEY", "ANTHROPIC_API_KEY", "CLAUDE_CODE_OAUTH_TOKEN", "DSH_TOKEN", "DS_BOT_SECRET", "DEEPSEEK_KEY", "DORO_TOKEN", "UNLISTED_HOST_VAR"} {
+	for _, dropped := range []string{"OPENAI_API_KEY", "ANTHROPIC_API_KEY", "CLAUDE_CODE_OAUTH_TOKEN", "DSH_TOKEN", "DS_BOT_SECRET", "DEEPSEEK_KEY", "DOROTHY_TOKEN", "UNLISTED_HOST_VAR"} {
 		if _, exists := ptOut[dropped]; exists {
 			t.Errorf("env_passthrough mode leaked forbidden/unlisted host env %s", dropped)
 		}

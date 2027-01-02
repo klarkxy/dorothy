@@ -23,19 +23,6 @@ const (
 	turnDebounceRuneThreshold = 256
 )
 
-// needsRotationBeforeDelivery evaluates P2-09/D160 pre-delivery rotation conditions:
-// initial session, explicit NeedsRotation flag, harness/model mismatch, hard budget
-// overflow for incoming text, soft token watermark, turn limit, or idle+min-tokens expiry.
-// Calendar day rollover and cache state never force rotation on their own (V2-62, V2-63).
-func needsRotationBeforeDelivery(seg model.SegmentState, cfg model.AppConfig, now time.Time) (bool, string) {
-	dec := EvaluateSegmentRotation(RotationEvalInput{
-		Seg: seg,
-		Cfg: cfg,
-		Now: now,
-	})
-	return dec.ShouldRotate, dec.Reason
-}
-
 func needsRotationBeforeDeliveryWithInput(seg model.SegmentState, cfg model.AppConfig, now time.Time, incomingTokens int) (bool, string) {
 	dec := EvaluateSegmentRotation(RotationEvalInput{
 		Seg:            seg,
@@ -48,7 +35,7 @@ func needsRotationBeforeDeliveryWithInput(seg model.SegmentState, cfg model.AppC
 
 // deliverTurn executes a single master message or proactive reminder turn on
 // the hidden continuous ACP session, rotating or restoring per D39/D40.
-func (e *Engine) deliverTurn(ctx context.Context, triggerKind, msgID, text string, queueSeq uint64, attempts int) error {
+func (e *Engine) deliverTurn(ctx context.Context, triggerKind, msgID, text, workspace string, queueSeq uint64, attempts int) error {
 	if queueSeq != 0 && e.isQueueItemCancelled(queueSeq) {
 		return errQueueItemCancelled
 	}
@@ -181,8 +168,15 @@ func (e *Engine) deliverTurn(ctx context.Context, triggerKind, msgID, text strin
 
 	// P2-08 (V2-57, V2-58, V2-59): Pre-dispatch policy check BEFORE starting/reusing any driver.
 	// Main segment NEVER auto-switches harness or model without owner approval (V2-51).
-	preDec := e.EvaluateModelInvocation(string(cfg.Harness.Kind), cfg.Harness.Model, model.CallPurposeMainChat, nil, seg.SegmentID, "", nil)
+	purpose := model.CallPurposeMainChat
+	if triggerKind == "reminder" {
+		purpose = model.CallPurposeReminder
+	}
+	preDec := e.EvaluateModelInvocation(string(cfg.Harness.Kind), cfg.Harness.Model, purpose, nil, seg.SegmentID, "", nil)
 	if !preDec.Allowed {
+		if purpose == model.CallPurposeReminder {
+			return fmt.Errorf("%w: %s", ErrModelPolicyBlocked, preDec.Reason)
+		}
 		_, _ = e.updateSegmentState(func(st *model.SegmentState) {
 			if st.DriverEpoch > turnEpoch {
 				return
@@ -283,11 +277,9 @@ func (e *Engine) deliverTurn(ctx context.Context, triggerKind, msgID, text strin
 		if e.acpClient != nil && e.acpClient.Alive() && seg.ACPSessionID != "" && seg.TurnCount > 0 {
 			oldHarness := firstNonEmptyHarness(seg.ActualHarness, seg.Harness, cfg.Harness.Kind)
 			oldModel := firstNonEmptyString(seg.ActualModel, seg.Model)
-			if e.CanUseModelForHandoff(string(oldHarness), oldModel) {
-				if fresh, hErr := e.generateHandoffLocked(ctx, seg.ACPSessionID); hErr == nil && strings.TrimSpace(fresh) != "" {
-					handoff = strings.TrimSpace(fresh)
-					handoffSource = "model-cached"
-				}
+			if fresh := e.warmHandoff(ctx, e.acpClient, seg.ACPSessionID, oldHarness, oldModel); fresh != "" {
+				handoff = fresh
+				handoffSource = "model-cached"
 			} else {
 				// P2-08/D160 (V2-59): Old model revoked or unavailable — skip model-cached
 				// summary completely (zero new requests) and fall back to core-checkpoint!
@@ -528,7 +520,7 @@ func (e *Engine) deliverTurn(ctx context.Context, triggerKind, msgID, text strin
 		cfg.Harness.Model,
 		actualModel,
 		hasMeta,
-		model.CallPurposeMainChat,
+		purpose,
 		nil,
 		seg.SegmentID,
 		"",
@@ -673,7 +665,7 @@ func (e *Engine) deliverTurn(ctx context.Context, triggerKind, msgID, text strin
 	// Final TOCTOU barrier right before Prompt: if policy was revoked or driverEpoch
 	// bumped while NewSession/setup held acpMu (before turnCancel was registered),
 	// abort cleanly with ZERO Prompt calls to the revoked or superseded model (V2-59).
-	if reDec := e.EvaluateModelInvocation(string(cfg.Harness.Kind), effectiveActualModel, model.CallPurposeMainChat, nil, seg.SegmentID, "", nil); !reDec.Allowed {
+	if reDec := e.EvaluateModelInvocation(string(cfg.Harness.Kind), effectiveActualModel, purpose, nil, seg.SegmentID, "", nil); !reDec.Allowed {
 		if intentKey != "" && e.store != nil {
 			_ = e.store.CancelWriteIntent(intentKey, "policy_revoked_before_prompt")
 		}
@@ -826,6 +818,9 @@ func (e *Engine) deliverTurn(ctx context.Context, triggerKind, msgID, text strin
 		}
 	})
 
+	if promptErr == nil && (stopReason == "cancelled" || turnCtx.Err() != nil) {
+		promptErr = context.Canceled
+	}
 	if e.driverEpoch.Load() != turnEpoch {
 		if intentKey != "" && e.store != nil {
 			_ = e.store.CancelWriteIntent(intentKey, "stale_driver_epoch")
@@ -1070,16 +1065,24 @@ func (e *Engine) deliverTurn(ctx context.Context, triggerKind, msgID, text strin
 	finishSlot()
 	e.endMainTurnBusy(turnToken)
 	turnLease.Release(leaseReleaseReason)
+	if !staleEpoch && e.driverEpoch.Load() == turnEpoch && stopReason == "end_turn" {
+		e.RecordHarnessAvailability(string(cfg.Harness.Kind), model.AvailabilityAvailable, "")
+	}
 	if replyText != "" {
+		e.TagMessageWorkspace(dotMsg.ID, workspace)
 		e.broadcast(model.Event{
-			Kind:      model.EventMessageAdded,
-			Timestamp: doneTime,
-			SegmentID: mySegID,
-			Message:   &dotMsg,
+			WorkspaceID: workspace,
+			Kind:        model.EventMessageAdded,
+			Timestamp:   doneTime,
+			SegmentID:   mySegID,
+			Message:     &dotMsg,
 		})
 	}
 	e.setLastError("")
 	e.emitStatusChanged()
+	if dotMsg.ID != "" && stopReason == "end_turn" {
+		e.recordLifeFact(ctx, "agent.completed", dotMsg.ID, workspace, "main", mySegID)
+	}
 	return nil
 }
 
@@ -1090,6 +1093,12 @@ func (e *Engine) deliverTurn(ctx context.Context, triggerKind, msgID, text strin
 // NeedsRotation=true so the next turn opens a brand-new ACP session with a
 // full 3-tense wakeup prompt.
 func (e *Engine) RotateNow(ctx context.Context, reason string, force bool) (model.SegmentState, error) {
+	in := rotationInput{reason: reason, force: force}
+	err := e.lifeLoop(ctx, &in)
+	return in.state, err
+}
+
+func (e *Engine) rotateNow(ctx context.Context, reason string, force bool) (model.SegmentState, error) {
 	if err := e.ensureRunning(); err != nil {
 		return model.SegmentState{}, err
 	}
@@ -1125,11 +1134,8 @@ func (e *Engine) RotateNow(ctx context.Context, reason string, force bool) (mode
 	if e.acpClient != nil && e.acpClient.Alive() && seg.ACPSessionID != "" && seg.TurnCount > 0 {
 		oldHarness := firstNonEmptyHarness(seg.ActualHarness, seg.Harness, cfg.Harness.Kind)
 		oldModel := firstNonEmptyString(seg.ActualModel, seg.Model)
-		if e.CanUseModelForHandoff(string(oldHarness), oldModel) {
-			if h, hErr := e.generateHandoffLocked(ctx, seg.ACPSessionID); hErr == nil && strings.TrimSpace(h) != "" {
-				freshHandoff = strings.TrimSpace(h)
-			}
-		} else {
+		freshHandoff = e.warmHandoff(ctx, e.acpClient, seg.ACPSessionID, oldHarness, oldModel)
+		if freshHandoff == "" {
 			// P2-08 (D160, V2-59): Skip model summary on revoked/exhausted model; write core-checkpoint!
 			freshHandoff = BuildCoreCheckpointSummary(seg, nil, reason)
 		}
@@ -1195,26 +1201,6 @@ func (e *Engine) handleSwitchHarness(reason string, targetEpoch uint64) error {
 	return err
 }
 
-func (e *Engine) generateHandoffLocked(ctx context.Context, sessionID string) (string, error) {
-	if e.acpClient == nil || !e.acpClient.Alive() || strings.TrimSpace(sessionID) == "" {
-		return "", errors.New("core: no active session for handoff")
-	}
-
-	hCtx, cancel := context.WithTimeout(ctx, handoffTimeout)
-	defer cancel()
-
-	var buf strings.Builder
-	_, err := e.acpClient.Prompt(hCtx, sessionID, persona.BuildHandoffPrompt(), func(ev model.TurnEvent) {
-		if ev.Type == model.TurnEventTextDelta {
-			buf.WriteString(ev.Text)
-		}
-	})
-	if err != nil {
-		return "", err
-	}
-	return strings.TrimSpace(buf.String()), nil
-}
-
 func (e *Engine) startACPClientLocked(ctx context.Context, cfg model.AppConfig, segmentID string, epoch uint64) (acpclient.SessionRunner, error) {
 	if e.standalone {
 		return nil, ErrStandaloneInference
@@ -1227,24 +1213,24 @@ func (e *Engine) startACPClientLocked(ctx context.Context, cfg model.AppConfig, 
 	defer e.setAgentStarting(false)
 
 	ipc := e.IPCInfo()
-	doroToken := ipc.Token
+	dorothyToken := ipc.Token
 	if e.auth != nil {
 		grant, gErr := e.auth.IssueSegmentAttempt(segmentID, "", model.DefaultSegmentScope(model.SegmentRoleMain, cfg.WorkspaceDir, ""))
 		if gErr != nil {
 			return nil, gErr
 		}
-		doroToken = grant.Token
+		dorothyToken = grant.Token
 	}
 	client := e.newACPClient()
 	err := client.Start(ctx, acpclient.StartOptions{
-		CWD:            cfg.WorkspaceDir,
-		Config:         cfg.Harness,
-		CustomAgents:   cfg.CustomAgents,
-		AgentsDir:      cfg.AgentsDir(),
-		DoroAddr:       ipc.Addr,
-		DoroToken:      doroToken,
-		DoroBinDir:     e.doroBinDir,
-		DoroRestricted: true,
+		CWD:               cfg.WorkspaceDir,
+		Config:            cfg.Harness,
+		CustomAgents:      cfg.CustomAgents,
+		AgentsDir:         cfg.AgentsDir(),
+		DorothyAddr:       ipc.Addr,
+		DorothyToken:      dorothyToken,
+		DorothyBinDir:     e.dorothyBinDir,
+		DorothyRestricted: true,
 	})
 	if err != nil {
 		_ = client.Close()
@@ -1490,51 +1476,11 @@ func (e *Engine) finishMainTurnSlot(token uint64, segID string, client acpclient
 	}
 }
 
-func (e *Engine) setBusyState(busy bool) {
-	e.turnMu.Lock()
-	e.busy = busy
-	e.turnMu.Unlock()
-	e.emitStatusChanged()
-}
-
 func (e *Engine) setAgentStarting(starting bool) {
 	e.turnMu.Lock()
 	e.agentStarting = starting
 	e.turnMu.Unlock()
 	e.emitStatusChanged()
-}
-
-func (e *Engine) setActiveTurn(sessionID, msgID string, epoch uint64, cancel context.CancelFunc) {
-	e.turnMu.Lock()
-	e.activeSessionID = sessionID
-	e.activeMsgID = msgID
-	e.activeTurnEpoch = epoch
-	e.turnCancel = cancel
-	e.turnMu.Unlock()
-}
-
-func (e *Engine) clearActiveTurn() {
-	e.turnMu.Lock()
-	e.activeSessionID = ""
-	e.activeMsgID = ""
-	e.activeTurnEpoch = 0
-	e.turnCancel = nil
-	e.turnMu.Unlock()
-}
-
-func (e *Engine) setTurnPhase(phase model.TurnPhase) {
-	e.turnMu.Lock()
-	changed := e.turnPhase != phase
-	e.turnPhase = phase
-	e.turnMu.Unlock()
-	if changed {
-		if e.store != nil {
-			_, _ = e.updateSegmentState(func(st *model.SegmentState) {
-				st.TurnPhase = phase
-			})
-		}
-		e.emitStatusChanged()
-	}
 }
 
 func (e *Engine) transitionTurnPhase(from, to model.TurnPhase) bool {

@@ -7,7 +7,6 @@ import (
 	"net/http"
 	"reflect"
 	"slices"
-	"sort"
 	"strings"
 
 	"dorothy/internal/acpclient"
@@ -455,7 +454,7 @@ func (e *Engine) EvaluateModelInvocation(
 
 	// 3. Purpose-specific authorization (V2-58, V2-59).
 	switch purpose {
-	case model.CallPurposeAutonomousFork, model.CallPurposeAutonomousTakeover, model.CallPurposeDream:
+	case model.CallPurposeAutonomousFork, model.CallPurposeAutonomousTakeover, model.CallPurposeDream, model.CallPurposeReviewAnalysis, model.CallPurposeReminder:
 		if !eff.AllowAutonomous {
 			dec.Allowed = false
 			dec.Code = "model_autonomous_forbidden"
@@ -676,6 +675,9 @@ func (e *Engine) RecordHarnessAvailability(harnessID string, status model.Harnes
 		}
 	}
 	e.agentsMu.Unlock()
+	if status == model.AvailabilityAvailable && e.store != nil {
+		e.resumeBranchDriver(normID)
+	}
 }
 
 // OtherAvailableHarnesses lists installed local harnesses (excluding excludeID)
@@ -699,7 +701,7 @@ func (e *Engine) OtherAvailableHarnesses(excludeID string) []string {
 		}
 		out = append(out, ag.ID)
 	}
-	sort.Strings(out)
+	slices.Sort(out)
 	return out
 }
 
@@ -834,7 +836,7 @@ func (e *Engine) RecomputeLoginIsolation(agents []model.DiscoveredAgent) []model
 					sharedWith = append(sharedWith, out[idx].ID)
 				}
 			}
-			sort.Strings(sharedWith)
+			slices.Sort(sharedWith)
 			out[i].LoginIsolation = model.LoginIsolationShared
 			out[i].SharedLoginWith = sharedWith
 			out[i].ClaimsSeparateAccount = false
@@ -951,7 +953,6 @@ func (e *Engine) EnforcePolicyRevocation(harnessID string) {
 	e.emitStatusChanged()
 }
 
-
 func effectiveSegmentModelGrant(node model.SegmentNode) *model.SegmentModelGrant {
 	if node.ModelAuthGrant == nil || node.ModelAuthGrant.Revoked {
 		return nil
@@ -1029,7 +1030,7 @@ func (e *Engine) ListHarnessSummaries() []model.HarnessSummaryView {
 			effModels = append(effModels, model.EvaluateEffectiveModelPermission(p, mid))
 		}
 		branches := affected[nid]
-		sort.Strings(branches)
+		slices.Sort(branches)
 		out = append(out, model.HarnessSummaryView{
 			ID:                    ag.ID,
 			Name:                  ag.Name,
@@ -1060,7 +1061,7 @@ func (e *Engine) ListHarnessSummaries() []model.HarnessSummaryView {
 			extraIDs = append(extraIDs, nid)
 		}
 	}
-	sort.Strings(extraIDs)
+	slices.Sort(extraIDs)
 	for _, nid := range extraIDs {
 		p := model.CloneHarnessPolicy(cfg.HarnessPolicies[nid])
 		modelIDs := collectHarnessModelIDs(p, nil)
@@ -1105,7 +1106,7 @@ func collectHarnessModelIDs(policy model.HarnessPolicy, discovered []model.Model
 	for mid := range set {
 		out = append(out, mid)
 	}
-	sort.Strings(out)
+	slices.Sort(out)
 	return out
 }
 

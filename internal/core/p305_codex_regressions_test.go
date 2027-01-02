@@ -531,6 +531,27 @@ func TestP305_CodexFixes_PersistentNonCollidingIDsAcrossRestart(t *testing.T) {
 	}
 }
 
+// TestStepReviewRecordLegacyVisibleDoroActionsUnmarshal verifies that persisted
+// StepReviewRecord JSON written before the CLI rename (`visible_doro_actions`)
+// still loads into VisibleDorothyActions and re-serializes under the new key.
+func TestStepReviewRecordLegacyVisibleDoroActionsUnmarshal(t *testing.T) {
+	raw := []byte(`{"review_id":"rev-legacy","step_id":"s1","task_id":"t1","artifact_version":1,"content_digest":"abc","acceptance_version":1,"review_segment_id":"seg-1","visible_doro_actions":["task.report","segment.seal"],"verdict":"approved"}`)
+	var rec StepReviewRecord
+	if err := json.Unmarshal(raw, &rec); err != nil {
+		t.Fatalf("json.Unmarshal legacy StepReviewRecord: %v", err)
+	}
+	if len(rec.VisibleDorothyActions) != 2 || rec.VisibleDorothyActions[0] != model.ActionTaskReport || rec.VisibleDorothyActions[1] != model.ActionSegmentSeal {
+		t.Fatalf("expected legacy visible_doro_actions preserved, got %+v", rec.VisibleDorothyActions)
+	}
+	encoded, err := json.Marshal(rec)
+	if err != nil {
+		t.Fatalf("json.Marshal StepReviewRecord: %v", err)
+	}
+	if !strings.Contains(string(encoded), `"visible_dorothy_actions":["task.report","segment.seal"]`) {
+		t.Fatalf("expected new key on re-marshal, got %s", string(encoded))
+	}
+}
+
 // TestP305_CodexFixes_ReworkRejectsPendingUnreadyAndNonReworkableStates verifies Codex item #5:
 // StartWorkflowStepRework strictly refuses Pending steps (preventing bypass of dependency
 // readiness & concurrency budget) as well as NeedsVerification, WaitingTakeover, and Completed states.

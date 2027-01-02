@@ -584,7 +584,7 @@ func p306HTTPDo(t *testing.T, addr, token, clientID, method, path string, body a
 	if err != nil {
 		t.Fatalf("http %s %s: %v", method, path, err)
 	}
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 	raw, _ := io.ReadAll(resp.Body)
 	return resp, raw
 }

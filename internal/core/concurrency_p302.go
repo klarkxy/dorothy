@@ -1,11 +1,11 @@
 package core
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
 	"slices"
-	"sort"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -1247,7 +1247,7 @@ func (cm *ConcurrencyManager) activeForHarnessLocked(normHarness string) (int, [
 			segs = append(segs, sid)
 		}
 	}
-	sort.Strings(segs)
+	slices.Sort(segs)
 	return count, segs
 }
 
@@ -1272,7 +1272,7 @@ func (cm *ConcurrencyManager) activeSegmentsByClassLocked(fgOnly bool) []string 
 			segs = append(segs, sid)
 		}
 	}
-	sort.Strings(segs)
+	slices.Sort(segs)
 	return segs
 }
 
@@ -1315,7 +1315,7 @@ func (cm *ConcurrencyManager) canAdmitLocked(req TurnAcquireRequest, now time.Ti
 		if hActive >= hCap {
 			actions := []string{"wait", "cancel_queued"}
 			for _, seg := range blockers {
-				actions = append(actions, "doro segment steer --interrupt "+seg)
+				actions = append(actions, "dorothy segment steer --interrupt "+seg)
 			}
 			blockerDesc := "active turn"
 			if len(blockers) > 0 {
@@ -1351,7 +1351,7 @@ func (cm *ConcurrencyManager) canAdmitLocked(req TurnAcquireRequest, now time.Ti
 						}
 					}
 				}
-				sort.Strings(blockers)
+				slices.Sort(blockers)
 				detail := fmt.Sprintf("deferred: dream paused while system busy (fg=%d, bg=%d, queued=%d)", fgActive, bgActive, nonDreamQueued)
 				return false, WaitReasonDreamDeferred, detail, blockers, []string{"wait"}
 			}
@@ -1560,8 +1560,8 @@ func (cm *ConcurrencyManager) Snapshot(activeProcs, idleProcs int, procInfos []R
 			ho.ActiveSegIDs = append(ho.ActiveSegIDs, segID)
 		}
 	}
-	sort.Slice(activeList, func(i, j int) bool {
-		return activeList[i].LeaseID < activeList[j].LeaseID
+	slices.SortFunc(activeList, func(a, b ActiveTurnInfo) int {
+		return cmp.Compare(a.LeaseID, b.LeaseID)
 	})
 
 	queuedList := make([]QueuedTurnInfo, 0, len(cm.queued))
@@ -1574,25 +1574,24 @@ func (cm *ConcurrencyManager) Snapshot(activeProcs, idleProcs int, procInfos []R
 		ho := ensureHarness(string(entry.req.Harness))
 		ho.QueuedTurns++
 	}
-	sort.Slice(queuedList, func(i, j int) bool {
-		ri, rj := slotClassRank(queuedList[i].SlotClass), slotClassRank(queuedList[j].SlotClass)
-		if ri != rj {
-			return ri > rj
+	slices.SortFunc(queuedList, func(a, b QueuedTurnInfo) int {
+		if c := cmp.Compare(slotClassRank(b.SlotClass), slotClassRank(a.SlotClass)); c != 0 {
+			return c
 		}
-		if queuedList[i].EffectivePriority != queuedList[j].EffectivePriority {
-			return queuedList[i].EffectivePriority > queuedList[j].EffectivePriority
+		if c := cmp.Compare(b.EffectivePriority, a.EffectivePriority); c != 0 {
+			return c
 		}
-		return queuedList[i].EnqueuedAt.Before(queuedList[j].EnqueuedAt)
+		return a.EnqueuedAt.Compare(b.EnqueuedAt)
 	})
 
 	harnessList := make([]HarnessOccupancy, 0, len(harnessMap))
 	for _, ho := range harnessMap {
-		sort.Strings(ho.ActiveSegIDs)
+		slices.Sort(ho.ActiveSegIDs)
 		ho.Saturated = ho.MaxTurns > 0 && ho.ActiveTurns >= ho.MaxTurns
 		harnessList = append(harnessList, *ho)
 	}
-	sort.Slice(harnessList, func(i, j int) bool {
-		return harnessList[i].Harness < harnessList[j].Harness
+	slices.SortFunc(harnessList, func(a, b HarnessOccupancy) int {
+		return cmp.Compare(a.Harness, b.Harness)
 	})
 
 	return ConcurrencySnapshot{
@@ -2241,8 +2240,8 @@ func (e *Engine) collectResidentProcesses() (activeCount int, idleCount int, inf
 		}
 		infos = append(infos, rec.info)
 	}
-	sort.Slice(infos, func(i, j int) bool {
-		return infos[i].SegmentID < infos[j].SegmentID
+	slices.SortFunc(infos, func(a, b ResidentProcessInfo) int {
+		return cmp.Compare(a.SegmentID, b.SegmentID)
 	})
 	e.Concurrency().UpdatePeakResidentProcesses(activeCount + idleCount)
 	return activeCount, idleCount, infos
@@ -2399,11 +2398,14 @@ func (e *Engine) reapIdleSegmentSlotsInternal(now time.Time, checkTimeout bool) 
 	_, curIdle, _ := e.collectResidentProcesses()
 	if curIdle > concCfg.MaxIdleResidentProcesses {
 		excess := curIdle - concCfg.MaxIdleResidentProcesses
-		sort.Slice(remaining, func(i, j int) bool {
-			if remaining[i].isMain != remaining[j].isMain {
-				return !remaining[i].isMain
+		slices.SortFunc(remaining, func(a, b idleCandidate) int {
+			if a.isMain != b.isMain {
+				if !a.isMain {
+					return -1
+				}
+				return 1
 			}
-			return remaining[i].lastActiveAt.Before(remaining[j].lastActiveAt)
+			return a.lastActiveAt.Compare(b.lastActiveAt)
 		})
 		for _, cand := range remaining {
 			if excess <= 0 {

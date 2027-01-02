@@ -223,7 +223,7 @@ func TestGV06_1_BoundManagedTaskSummaryFilterDedupZeroModelTurns(t *testing.T) {
 			{
 				ID: "task-3", Workspace: "ws-alpha", Title: "部署脚本", Status: "failed",
 				FailureReason: "", // Unknown reason -> must remain ProjectedNull / "未知", never 0!
-				Version: 1, ActiveAttemptID: "att-33", AttemptCount: 1,
+				Version:       1, ActiveAttemptID: "att-33", AttemptCount: 1,
 				CreatedAt: now.Add(-36 * time.Hour), UpdatedAt: now.Add(-12 * time.Hour),
 			},
 			{
@@ -881,8 +881,8 @@ func TestGV06_2_OutOfOrderStaleAttemptPartialPageRevocationForgedSource(t *testi
 	if err != nil {
 		t.Fatalf("read AGENTS.md: %v", err)
 	}
-	if !strings.Contains(string(agentsBytes), "doro view bind --execution") {
-		t.Fatalf("expected AGENTS.md to include minimal doro view bind usage example")
+	if !strings.Contains(string(agentsBytes), "dorothy view bind --execution") {
+		t.Fatalf("expected AGENTS.md to include minimal dorothy view bind usage example")
 	}
 
 	// Final invariant check: 0 model calls and 0 persistent reflex rules across all GV-06-2 scenarios!

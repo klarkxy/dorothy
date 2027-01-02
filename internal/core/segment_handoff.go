@@ -239,19 +239,9 @@ func (e *Engine) SealSegmentWithHandoffRequest(
 			cfg := e.getConfig()
 			hKind := firstNonEmptyHarness(node.ActualHarness, node.Harness, cfg.Harness.Kind)
 			mID := firstNonEmptyString(node.ActualModel, node.Model, cfg.Harness.Model)
-			if e.CanUseModelForHandoff(string(hKind), mID) {
-				hCtx, cancel := context.WithTimeout(ctx, handoffTimeout)
-				var buf strings.Builder
-				_, pErr := liveClient.Prompt(hCtx, liveSessID, persona.BuildHandoffPrompt(), func(ev model.TurnEvent) {
-					if ev.Type == model.TurnEventTextDelta {
-						buf.WriteString(ev.Text)
-					}
-				})
-				cancel()
-				if pErr == nil && strings.TrimSpace(buf.String()) != "" {
-					req.HandoffSource = "model-cached"
-					req.Summary = strings.TrimSpace(buf.String())
-				}
+			if summary := e.warmHandoff(ctx, liveClient, liveSessID, hKind, mID); summary != "" {
+				req.HandoffSource = "model-cached"
+				req.Summary = summary
 			}
 		}
 	}
@@ -269,7 +259,7 @@ func (e *Engine) SealSegmentWithHandoffRequest(
 //   - Never injects internal summary prompts into the active parent segment.
 //   - Validates target (harness, model) via P2-08 policy before starting any ACP session.
 //   - Always runs the forked child in an isolated ACP subprocess carrying the child's own
-//     narrowed DORO_TOKEN so parent credentials never leak and child sealing revokes access.
+//     narrowed DOROTHY_TOKEN so parent credentials never leak and child sealing revokes access.
 //   - Same-harness + same-model: tries native ACP session/fork ONLY when CanFork is advertised
 //     (in the isolated child subprocess, or via parent fork + child RestoreSession), falling
 //     back to NewSession + static prefix replay with recent Summary Spine and parent S1[1..k].
@@ -365,20 +355,20 @@ func (e *Engine) ForkSegmentLossless(
 	// Resolve live parent client & session ID from parentSlot (or main's live engine client).
 	liveParentClient, liveParentSessID := e.resolveLiveParentSession(parentNode)
 
-	// Always start an isolated ACP subprocess with the child's own narrowed DORO_TOKEN so
-	// child doro CLI calls never inherit the parent subprocess's broader credentials and
+	// Always start an isolated ACP subprocess with the child's own narrowed DOROTHY_TOKEN so
+	// child dorothy CLI calls never inherit the parent subprocess's broader credentials and
 	// are immediately revoked when the child segment seals.
 	ipc := e.IPCInfo()
 	newClient := e.newACPClient()
 	if sErr := newClient.Start(ctx, acpclient.StartOptions{
-		CWD:            cwd,
-		Config:         harnessCfg,
-		CustomAgents:   cfg.CustomAgents,
-		AgentsDir:      cfg.AgentsDir(),
-		DoroAddr:       ipc.Addr,
-		DoroToken:      grant.Token,
-		DoroBinDir:     e.doroBinDir,
-		DoroRestricted: true,
+		CWD:               cwd,
+		Config:            harnessCfg,
+		CustomAgents:      cfg.CustomAgents,
+		AgentsDir:         cfg.AgentsDir(),
+		DorothyAddr:       ipc.Addr,
+		DorothyToken:      grant.Token,
+		DorothyBinDir:     e.dorothyBinDir,
+		DorothyRestricted: true,
 	}); sErr != nil {
 		_ = newClient.Close()
 		rollbackChild("driver_unavailable")
@@ -689,31 +679,31 @@ func (e *Engine) restoreOrFallbackCore(
 
 	// Dream runners must NEVER receive live IPC credentials (D162).
 	ipc := e.IPCInfo()
-	var doroAddr, doroToken, doroBinDir string
+	var dorothyAddr, dorothyToken, dorothyBinDir string
 	var origGrant SegmentAttemptGrant
 	if node.Role != model.SegmentRoleDream {
-		doroAddr = ipc.Addr
-		doroBinDir = e.doroBinDir
+		dorothyAddr = ipc.Addr
+		dorothyBinDir = e.dorothyBinDir
 		if e.auth != nil {
 			g, gErr := e.auth.IssueSegmentAttempt(node.SegmentID, "", node.Scope)
 			if gErr != nil {
 				return RestoreOutcome{}, heldSlot, node, br, gErr
 			}
 			origGrant = g
-			doroToken = g.Token
+			dorothyToken = g.Token
 		}
 	}
 
 	client := e.newACPClient()
 	if err := client.Start(ctx, acpclient.StartOptions{
-		CWD:            cwd,
-		Config:         harnessCfg,
-		CustomAgents:   cfg.CustomAgents,
-		AgentsDir:      cfg.AgentsDir(),
-		DoroAddr:       doroAddr,
-		DoroToken:      doroToken,
-		DoroBinDir:     doroBinDir,
-		DoroRestricted: true,
+		CWD:               cwd,
+		Config:            harnessCfg,
+		CustomAgents:      cfg.CustomAgents,
+		AgentsDir:         cfg.AgentsDir(),
+		DorothyAddr:       dorothyAddr,
+		DorothyToken:      dorothyToken,
+		DorothyBinDir:     dorothyBinDir,
+		DorothyRestricted: true,
 	}); err != nil {
 		_ = client.Close()
 		if origGrant.AttemptID != "" && e.auth != nil {
@@ -822,7 +812,7 @@ func (e *Engine) restoreOrFallbackCore(
 	if e.auth != nil {
 		e.auth.SealSegment(sealedOld.SegmentID)
 	}
-	// Never reuse the subprocess whose DORO_TOKEN was bound to sealedOld (now revoked),
+	// Never reuse the subprocess whose DOROTHY_TOKEN was bound to sealedOld (now revoked),
 	// and release sealedOld's slot, main engine client (when foreground main), and worktree leases.
 	_ = client.Close()
 	if br.Ref == "main" && wasForegroundHead {
@@ -857,30 +847,30 @@ func (e *Engine) restoreOrFallbackCore(
 	}
 
 	var newGrant SegmentAttemptGrant
-	var newDoroAddr, newDoroToken, newDoroBinDir string
+	var newDorothyAddr, newDorothyToken, newDorothyBinDir string
 	if node.Role != model.SegmentRoleDream {
-		newDoroAddr = ipc.Addr
-		newDoroBinDir = e.doroBinDir
+		newDorothyAddr = ipc.Addr
+		newDorothyBinDir = e.dorothyBinDir
 		if e.auth != nil {
 			g, gErr := e.auth.IssueSegmentAttempt(newSegID, "", node.Scope)
 			if gErr != nil {
 				return outcome, heldSlot, node, br, gErr
 			}
 			newGrant = g
-			newDoroToken = g.Token
+			newDorothyToken = g.Token
 		}
 	}
 
 	newClient := e.newACPClient()
 	if startErr := newClient.Start(ctx, acpclient.StartOptions{
-		CWD:            cwd,
-		Config:         harnessCfg,
-		CustomAgents:   cfg.CustomAgents,
-		AgentsDir:      cfg.AgentsDir(),
-		DoroAddr:       newDoroAddr,
-		DoroToken:      newDoroToken,
-		DoroBinDir:     newDoroBinDir,
-		DoroRestricted: true,
+		CWD:               cwd,
+		Config:            harnessCfg,
+		CustomAgents:      cfg.CustomAgents,
+		AgentsDir:         cfg.AgentsDir(),
+		DorothyAddr:       newDorothyAddr,
+		DorothyToken:      newDorothyToken,
+		DorothyBinDir:     newDorothyBinDir,
+		DorothyRestricted: true,
 	}); startErr != nil {
 		_ = newClient.Close()
 		if newGrant.AttemptID != "" && e.auth != nil {
@@ -1223,19 +1213,9 @@ func (e *Engine) MergeSegmentDynamic(
 		if liveClient != nil && liveSessID != "" {
 			hKind := firstNonEmptyHarness(dstNode.ActualHarness, dstNode.Harness, cfg.Harness.Kind)
 			mID := firstNonEmptyString(dstNode.ActualModel, dstNode.Model, cfg.Harness.Model)
-			if e.CanUseModelForHandoff(string(hKind), mID) {
-				hCtx, cancel := context.WithTimeout(ctx, handoffTimeout)
-				var buf strings.Builder
-				_, pErr := liveClient.Prompt(hCtx, liveSessID, persona.BuildHandoffPrompt(), func(ev model.TurnEvent) {
-					if ev.Type == model.TurnEventTextDelta {
-						buf.WriteString(ev.Text)
-					}
-				})
-				cancel()
-				if pErr == nil && strings.TrimSpace(buf.String()) != "" {
-					handoffSource = "model-cached"
-					oldTargetSummary = strings.TrimSpace(buf.String())
-				}
+			if summary := e.warmHandoff(ctx, liveClient, liveSessID, hKind, mID); summary != "" {
+				handoffSource = "model-cached"
+				oldTargetSummary = summary
 			}
 		}
 	}

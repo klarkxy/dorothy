@@ -1,11 +1,12 @@
 package ui
 
 import (
+	"cmp"
 	"crypto/sha256"
 	"encoding/hex"
 	"fmt"
 	"math"
-	"sort"
+	"slices"
 	"strings"
 	"time"
 
@@ -146,7 +147,7 @@ func computeDeepTableView(st *deepViewCardState, node *deepui.Node, env deepui.E
 				s := strings.TrimSpace(v.Str)
 				if s != "" {
 					res.colHasVal[ci] = true
-					if !(strings.HasPrefix(s, "¥") || strings.HasPrefix(s, "$") || strings.HasPrefix(s, "€") || strings.HasPrefix(s, "£")) {
+					if !strings.HasPrefix(s, "¥") && !strings.HasPrefix(s, "$") && !strings.HasPrefix(s, "€") && !strings.HasPrefix(s, "£") {
 						res.colAllNum[ci] = false
 					}
 				}
@@ -210,31 +211,28 @@ func computeDeepTableView(st *deepViewCardState, node *deepui.Node, env deepui.E
 		res.sortAsc = st.sortAsc[tableKey]
 	}
 	if node.Sortable && res.sortCol >= 0 && res.sortCol < len(cols) {
-		sort.SliceStable(res.rowOrder, func(a, b int) bool {
-			ca := res.resolved[res.rowOrder[a]][res.sortCol]
-			cb := res.resolved[res.rowOrder[b]][res.sortCol]
+		slices.SortStableFunc(res.rowOrder, func(a, b int) int {
+			ca := res.resolved[a][res.sortCol]
+			cb := res.resolved[b][res.sortCol]
 			if ca.unknown != cb.unknown {
-				return !ca.unknown
+				if !ca.unknown {
+					return -1
+				}
+				return 1
 			}
 			if ca.unknown && cb.unknown {
-				return false
+				return 0
 			}
-			var less bool
+			var order int
 			if ca.hasNum && cb.hasNum {
-				if ca.num == cb.num {
-					return false
-				}
-				less = ca.num < cb.num
+				order = cmp.Compare(ca.num, cb.num)
 			} else {
-				if ca.text == cb.text {
-					return false
-				}
-				less = ca.text < cb.text
+				order = cmp.Compare(ca.text, cb.text)
 			}
 			if res.sortAsc {
-				return less
+				return order
 			}
-			return !less
+			return -order
 		})
 	}
 
@@ -732,7 +730,7 @@ func FormatDeepViewCLIFallback(proj DeepViewComputedProjection) string {
 		for k := range proj.Metrics {
 			keys = append(keys, k)
 		}
-		sort.Strings(keys)
+		slices.Sort(keys)
 		parts := make([]string, 0, len(keys))
 		for _, k := range keys {
 			parts = append(parts, fmt.Sprintf("%s=%s", k, proj.Metrics[k]))

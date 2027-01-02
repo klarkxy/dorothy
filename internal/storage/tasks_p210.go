@@ -1,11 +1,11 @@
 package storage
 
 import (
+	"cmp"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"slices"
-	"sort"
 	"strings"
 
 	"go.etcd.io/bbolt"
@@ -135,7 +135,7 @@ func (s *Store) CreateTaskAttemptAtomic(
 		task.Version++
 		task.UpdatedAt = now
 
-		if err := putJSON(bt, []byte(task.ID), task); err != nil {
+		if err := s.putTask(bt, &task); err != nil {
 			return err
 		}
 		outTask = task
@@ -186,11 +186,11 @@ func (s *Store) ListTaskAttempts(taskID string) ([]model.TaskAttempt, error) {
 			return nil
 		})
 	})
-	sort.Slice(out, func(i, j int) bool {
-		if out[i].AttemptNo != out[j].AttemptNo {
-			return out[i].AttemptNo < out[j].AttemptNo
+	slices.SortFunc(out, func(a, b model.TaskAttempt) int {
+		if c := cmp.Compare(a.AttemptNo, b.AttemptNo); c != 0 {
+			return c
 		}
-		return comparePrefixedID(out[i].ID, out[j].ID, "tatt-") < 0
+		return comparePrefixedID(a.ID, b.ID, "tatt-")
 	})
 	return out, err
 }
@@ -272,7 +272,7 @@ func (s *Store) UpdateTaskAndAttemptAtomic(
 		}
 		task.Version++
 		task.UpdatedAt = now
-		if err := putJSON(bt, []byte(task.ID), task); err != nil {
+		if err := s.putTask(bt, &task); err != nil {
 			return err
 		}
 		outTask = task
@@ -456,7 +456,7 @@ func (s *Store) BeginTaskPendingOpAtomic(
 		task.AvailableActions = model.ComputeTaskAvailableActions(task)
 		task.Version++
 		task.UpdatedAt = now
-		if err := putJSON(bt, []byte(task.ID), task); err != nil {
+		if err := s.putTask(bt, &task); err != nil {
 			return err
 		}
 
@@ -621,7 +621,7 @@ func (s *Store) ResolveTaskPendingOpAtomic(
 		}
 		task.Version++
 		task.UpdatedAt = now
-		if err := putJSON(bt, []byte(task.ID), task); err != nil {
+		if err := s.putTask(bt, &task); err != nil {
 			return err
 		}
 		outTask = task
@@ -659,7 +659,7 @@ func (s *Store) RecordStaleReceiptAtomic(taskID string, receipt model.StaleRecei
 		}
 		task.StaleReceipts = append(task.StaleReceipts, receipt)
 		task.UpdatedAt = now
-		if err := putJSON(bt, []byte(task.ID), task); err != nil {
+		if err := s.putTask(bt, &task); err != nil {
 			return err
 		}
 		out = task

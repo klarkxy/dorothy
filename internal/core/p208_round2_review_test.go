@@ -129,7 +129,10 @@ func TestP208_Round2_DreamRevocationCancelsInFlight(t *testing.T) {
 	}
 
 	select {
-	case <-dreamDone:
+	case err := <-dreamDone:
+		if err != nil {
+			t.Logf("dream ended: %v", err)
+		}
 	case <-time.After(3 * time.Second):
 		t.Fatal("timed out waiting for TriggerDream to stop after AllowAutonomous revocation")
 	}

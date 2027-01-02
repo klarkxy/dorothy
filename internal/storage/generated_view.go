@@ -1,11 +1,11 @@
 package storage
 
 import (
+	"cmp"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"slices"
-	"sort"
 	"strconv"
 	"strings"
 
@@ -109,7 +109,7 @@ func stableControlIDs(controls []model.ControlDescriptor) []string {
 			out = append(out, c.ControlID)
 		}
 	}
-	sort.Strings(out)
+	slices.Sort(out)
 	return out
 }
 
@@ -954,7 +954,9 @@ func (s *Store) ListGeneratedViewDefinitionRevisions(defID string) ([]model.Gene
 		}
 		return nil
 	})
-	sort.Slice(out, func(i, j int) bool { return out[i].Revision < out[j].Revision })
+	slices.SortFunc(out, func(a, b model.GeneratedViewDefinitionRevision) int {
+		return cmp.Compare(a.Revision, b.Revision)
+	})
 	return out, err
 }
 
@@ -1012,8 +1014,8 @@ func (s *Store) ListGeneratedViewSnapshots(defID string) ([]model.GeneratedViewR
 			return nil
 		})
 	})
-	sort.Slice(out, func(i, j int) bool {
-		return comparePrefixedID(out[i].SnapshotID, out[j].SnapshotID, "gvsnap-") < 0
+	slices.SortFunc(out, func(a, b model.GeneratedViewResultSnapshot) int {
+		return comparePrefixedID(a.SnapshotID, b.SnapshotID, "gvsnap-")
 	})
 	return out, err
 }
@@ -1044,8 +1046,8 @@ func (s *Store) ListGeneratedViewsByWorkspace(workspaceID string) ([]model.Gener
 			return nil
 		})
 	})
-	sort.Slice(out, func(i, j int) bool {
-		return comparePrefixedID(out[i].DefinitionID, out[j].DefinitionID, "gvdef-") < 0
+	slices.SortFunc(out, func(a, b model.GeneratedViewActivePointer) int {
+		return comparePrefixedID(a.DefinitionID, b.DefinitionID, "gvdef-")
 	})
 	return out, err
 }
@@ -1232,7 +1234,7 @@ func extractStepProjection(data any) ([]map[string]model.ProjectedValue, []strin
 	for f := range fieldSet {
 		fields = append(fields, f)
 	}
-	sort.Strings(fields)
+	slices.Sort(fields)
 	return rows, fields, wsID, objects
 }
 

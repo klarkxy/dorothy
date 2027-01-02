@@ -2,6 +2,7 @@ package acpclient
 
 import (
 	"bytes"
+	"cmp"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -10,7 +11,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"runtime"
-	"sort"
+	"slices"
 	"strings"
 	"unicode/utf8"
 
@@ -312,7 +313,7 @@ func loadAgentRegistryForPlatform(agentsDir, goos, goarch string) RegistryLoadRe
 					peers = append(peers, filepath.Base(other.SourceFile))
 				}
 			}
-			sort.Strings(peers)
+			slices.Sort(peers)
 			dupErr := fmt.Errorf("duplicate agent id %q conflicts with %s", m.ID, strings.Join(peers, ", "))
 			res.Errors = append(res.Errors, RegistryError{
 				File:    m.SourceFile,
@@ -1011,10 +1012,10 @@ func isReservedDorothyEnvKey(key string) bool {
 	if upper == "" {
 		return true
 	}
-	if strings.HasPrefix(upper, "DORO_") {
+	if model.IsForbiddenCapabilityCredentialEnv(upper) {
 		return true
 	}
-	if strings.HasPrefix(upper, "DOROTHY_LOCAL_") {
+	if strings.HasPrefix(upper, "DOROTHY_LOCAL_") || strings.HasPrefix(upper, "DOROTHY_INTERNAL") {
 		return true
 	}
 	return false
@@ -1033,8 +1034,8 @@ func MergeCatalog(builtins []CatalogAgent, manifests []AgentManifest) []CatalogA
 
 	sorted := make([]AgentManifest, len(manifests))
 	copy(sorted, manifests)
-	sort.Slice(sorted, func(i, j int) bool {
-		return strings.ToLower(sorted[i].ID) < strings.ToLower(sorted[j].ID)
+	slices.SortFunc(sorted, func(a, b AgentManifest) int {
+		return cmp.Compare(strings.ToLower(a.ID), strings.ToLower(b.ID))
 	})
 
 	for _, m := range sorted {

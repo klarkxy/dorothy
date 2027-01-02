@@ -344,14 +344,19 @@ func TestRemindersCRUDAndDueReminders(t *testing.T) {
 		t.Fatalf("expected due [r2 r1], got %+v", due)
 	}
 
+	prevUpdatedAt := r1.UpdatedAt
 	r1.Status = model.ReminderFired
 	r1.LastFiredAt = base.Add(10 * time.Minute)
-	if err := s.UpdateReminder(r1); err != nil {
+	updated, err := s.UpdateReminder(r1)
+	if err != nil {
 		t.Fatalf("UpdateReminder: %v", err)
 	}
 	got, ok, err := s.GetReminder(r1.ID)
 	if err != nil || !ok || got.Status != model.ReminderFired {
 		t.Fatalf("GetReminder mismatch: ok=%v err=%v got=%+v", ok, err, got)
+	}
+	if updated.Status != model.ReminderFired || updated.UpdatedAt.IsZero() || !updated.UpdatedAt.Equal(got.UpdatedAt) || updated.UpdatedAt.Before(prevUpdatedAt) {
+		t.Fatalf("UpdateReminder returned stale or mismatched copy: updated=%+v got=%+v prevUpdatedAt=%v", updated, got, prevUpdatedAt)
 	}
 }
 
@@ -655,7 +660,7 @@ func TestHistoryLogRichMetadataAndLegacyCompatibility(t *testing.T) {
 		"旧格式消息\n\n" +
 		"## [msg:2026-12-16#002] 2026-12-16T09:00:05Z dot\n" +
 		"<!-- segment:seg-001 -->\n" +
-		"<!-- summary:tools: doro status -->\n" +
+		"<!-- summary:tools: dorothy status -->\n" +
 		"旧格式回复\n\n"
 	if err := os.WriteFile(filepath.Join(dir, "2026-12-16.md"), []byte(legacyMD), 0o644); err != nil {
 		t.Fatalf("write legacy md: %v", err)
@@ -673,16 +678,16 @@ func TestHistoryLogRichMetadataAndLegacyCompatibility(t *testing.T) {
 		Speaker:        model.SpeakerDot,
 		Text:           "检查完毕，状态正常。",
 		SegmentID:      "seg-002",
-		ResultSummary:  "tools: doro status",
+		ResultSummary:  "tools: dorothy status",
 		Thought:        "先看状态 --> 再总结\n第二行思考",
 		ThoughtSeconds: 4,
 		Tools: []model.ToolStep{
 			{
 				ID:         "tc-1",
-				Title:      "doro status",
+				Title:      "dorothy status",
 				Kind:       "execute",
 				Status:     "completed",
-				Input:      `{"cmd":"doro status"}`,
+				Input:      `{"cmd":"dorothy status"}`,
 				Output:     "ok --> done",
 				StartedAt:  cur,
 				FinishedAt: cur.Add(2 * time.Second),
@@ -749,7 +754,7 @@ func TestHistoryLogRichMetadataAndLegacyCompatibility(t *testing.T) {
 	if all[0].ID != "2026-12-16#001" || all[0].Kind != model.MessageKindChat || all[0].Text != "旧格式消息" {
 		t.Fatalf("legacy msg 0 mismatch: %+v", all[0])
 	}
-	if all[1].ID != "2026-12-16#002" || all[1].ResultSummary != "tools: doro status" || len(all[1].Tools) != 0 {
+	if all[1].ID != "2026-12-16#002" || all[1].ResultSummary != "tools: dorothy status" || len(all[1].Tools) != 0 {
 		t.Fatalf("legacy msg 1 mismatch: %+v", all[1])
 	}
 

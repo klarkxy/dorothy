@@ -23,6 +23,12 @@
 
 各项按依赖排期，不预设日历工期。开发者可在前置任务完成后并行推进不同模块。**P4 是交付终点，不预留原生跨设备执行。** 新增范围只补足实际交付需要的能力。继续复用底座工具、标准 MCP 和 CLI，不新增插件体系、第二个调度器、全量编辑器或模型自动路由。
 
+## 统一输入、触发与反射
+
+[设计稿与候选决策 D172–D175](trigger-and-reflex/README.md) · [入口及数据契约](trigger-and-reflex/interfaces.md) · [验收场景](trigger-and-reflex/acceptance.md)
+
+生命循环根据已核实的来源、当前责任与对象状态作出回应。回应可以是确定动作、等待、保留参考或发起一次思考。主人本人说过的话、是否交给 Dorothy、是否允许执行要分别判断。外部 IM、群聊及 GitHub 本人评论仅用作未来入口的设计案例。
+
 ## 生成式界面补充计划
 
 [设计与决策 D166–D171](p2-app-runtime/generated-views.md) · [施工总表 #80](https://github.com/klarkxy/dorothy/issues/80)

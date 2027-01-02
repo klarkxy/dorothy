@@ -267,7 +267,7 @@ func BuildBackgroundForkItems(branches []model.BranchRefState, tasks []model.Man
 			Title:       ref,
 			StatusLabel: "运行中",
 		}
-		if item.SegmentID == "" && len(b.BackgroundSegments) > 0 {
+		if (item.SegmentID == "" || ref == "main") && len(b.BackgroundSegments) > 0 {
 			item.SegmentID = strings.TrimSpace(b.BackgroundSegments[0])
 		}
 		if item.ID == "" {
@@ -354,6 +354,7 @@ func (s *State) SteeringForkTarget() (id, title string) {
 // ClearSteeringFork clears the composer steering target chip.
 func (s *State) ClearSteeringFork() {
 	s.mu.Lock()
+	s.steeringTarget = BackgroundForkItem{}
 	s.steeringForkID = ""
 	s.steeringForkTitle = ""
 	s.mu.Unlock()
@@ -393,13 +394,10 @@ func (s *State) renderOfflineResilienceBanner(c *ui.Context, colors palette, sb 
 						controls := s.windowControls
 						sidebar := s.sidebar
 						deferAction(func() {
-							if controls != nil && controls.Size != nil && controls.Resize != nil {
-								curW, curH := controls.Size()
-								if newW, newH, ok := sidebar.PlanWindowExpand(curW, curH); ok {
-									controls.Resize(newW, newH)
-								}
-							}
-							_, _ = s.OpenSystemApp(SystemAppSettingsID)
+							_ = expandAndOpenPanel(sidebar, controls, func() error {
+								_, err := s.OpenSystemApp(SystemAppSettingsID)
+								return err
+							})
 						})
 					} else {
 						s.activeOverlay = OverlaySettings
@@ -468,20 +466,17 @@ func (s *State) renderBackgroundForkStrip(c *ui.Context, colors palette, sb Side
 						controls := s.windowControls
 						sidebar := s.sidebar
 						deferAction(func() {
-							if controls != nil && controls.Size != nil && controls.Resize != nil {
-								curW, curH := controls.Size()
-								if newW, newH, ok := sidebar.PlanWindowExpand(curW, curH); ok {
-									controls.Resize(newW, newH)
-								}
-							}
-							_, _ = s.OpenSystemApp(SystemAppBoardID)
-							if taskID != "" {
+							if err := expandAndOpenPanel(sidebar, controls, func() error {
+								_, openErr := s.OpenSystemApp(SystemAppBoardID)
+								return openErr
+							}); err == nil && taskID != "" {
 								_ = sidebar.SetPanelObject(SystemAppBoardID, taskID)
 							}
 						})
 					}
 				}
 				if uiChipButton(c, "fork-strip-steer", "插话引导", false, colors).Clicked() {
+					s.steeringTarget = top
 					s.steeringForkID = top.ID
 					s.steeringForkTitle = top.Title
 					s.restoreComposerFocus = true
@@ -558,6 +553,7 @@ func (s *State) renderSteeringTargetChip(c *ui.Context, colors palette) {
 		ui.Row(c).FillWidth().AlignItems(ui.Center).Justify(ui.SpaceBetween).Gap(6).Children(func() {
 			ui.Text(c, label).FontSize(11.5).FontWeight(500).TextColor(colors.OnAccentSoft).MaxLines(1).Ellipsis("…").Grow(1).MinWidth(0)
 			if uiIconButton(c, "steering-fork-clear", "取消插话引导", iconX, iconBtnSmall, colors, false).Clicked() {
+				s.steeringTarget = BackgroundForkItem{}
 				s.steeringForkID = ""
 				s.steeringForkTitle = ""
 			}
@@ -601,18 +597,14 @@ func (s *State) renderStreamSummaryCards(c *ui.Context, colors palette, sb Sideb
 				objID := target.ObjectID
 				controls := s.windowControls
 				deferAction(func() {
-					if controls != nil && controls.Size != nil && controls.Resize != nil {
-						curW, curH := controls.Size()
-						if newW, newH, ok := s.sidebar.PlanWindowExpand(curW, curH); ok {
-							controls.Resize(newW, newH)
+					if err := expandAndOpenPanel(s.sidebar, controls, func() error {
+						if _, isSys := LookupSystemAppSpec(appID); isSys {
+							_, openErr := s.OpenSystemApp(appID)
+							return openErr
 						}
-					}
-					if _, isSys := LookupSystemAppSpec(appID); isSys {
-						_, _ = s.OpenSystemApp(appID)
-					} else {
-						_, _ = s.OpenSideApp(appID)
-					}
-					if objID != "" {
+						_, openErr := s.OpenSideApp(appID)
+						return openErr
+					}); err == nil && objID != "" {
 						_ = s.sidebar.SetPanelObject(appID, objID)
 					}
 				})

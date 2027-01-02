@@ -2,7 +2,7 @@ package deepui
 
 import (
 	"fmt"
-	"sort"
+	"slices"
 )
 
 func (l *lowerer) lowerItems(itemName string, e *expr, line int, valueKey string) res {
@@ -268,7 +268,7 @@ func (l *lowerer) collectLets() map[string]string {
 		if len(next) == 0 {
 			return lets
 		}
-		sort.Strings(next)
+		slices.Sort(next)
 		for _, name := range next {
 			seen[name] = true
 			s := l.prog.stmts[name]
