@@ -108,7 +108,7 @@ func TestP208_ExternalAgentJSONPolicyLoginFingerprintAndSecretProtection(t *test
 	if err := eng.Start(context.Background()); err != nil {
 		t.Fatalf("Start: %v", err)
 	}
-	defer eng.Close()
+	defer func() { _ = eng.Close() }()
 
 	// 1. Discovery includes all 23 built-ins + 3 valid external agent.json entries (broken.json isolated).
 	agents := eng.listAgents()

@@ -180,7 +180,7 @@ func TestGV05_StoragePinAtomicAndIdempotent(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Reopen: %v", err)
 	}
-	defer st2.Close()
+	defer func() { _ = st2.Close() }()
 
 	list, corrupted, err := st2.ListPinnedGeneratedViews("ws-alpha")
 	if err != nil {
@@ -280,7 +280,7 @@ func TestGV05_StorageCrossWorkspaceDuplicateTitlesAndVersionConflict(t *testing.
 	if err != nil {
 		t.Fatalf("Open: %v", err)
 	}
-	defer st.Close()
+	defer func() { _ = st.Close() }()
 
 	v1 := seedGV05TestView(t, st, "ws-a", "seg-a", "seg-a#001", "dv-0", "失败任务看板", "")
 	v2 := seedGV05TestView(t, st, "ws-a", "seg-a", "seg-a#002", "dv-0", "失败任务看板", "")
@@ -353,7 +353,7 @@ func TestGV05_StorageCorruptedEntryIsolatedAndRemovable(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Open: %v", err)
 	}
-	defer st.Close()
+	defer func() { _ = st.Close() }()
 
 	v1 := seedGV05TestView(t, st, "ws-a", "seg-a", "seg-a#001", "dv-0", "健康卡", "")
 	v2 := seedGV05TestView(t, st, "ws-a", "seg-a", "seg-a#002", "dv-0", "即将损坏卡", "")
@@ -395,7 +395,7 @@ func TestGV05_StorageOrphanCleanupProtectsHistoryPinnedAndEvidence(t *testing.T)
 	if err != nil {
 		t.Fatalf("Open: %v", err)
 	}
-	defer st.Close()
+	defer func() { _ = st.Close() }()
 
 	// rev1/snap1 = historical binding (protected!)
 	v := seedGV05TestView(t, st, "ws-a", "seg-a", "seg-a#001", "dv-0", "版本清理测试", "run-ev-1")
@@ -495,7 +495,7 @@ func TestGV05_StorageUnpinPreservesHistoryAndReflexRules(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Open: %v", err)
 	}
-	defer st.Close()
+	defer func() { _ = st.Close() }()
 
 	v := seedGV05TestView(t, st, "ws-a", "seg-a", "seg-a#001", "dv-0", "保留历史与规则", "")
 	rule, err := st.CreateReflexRule(model.ReflexRule{

@@ -1,8 +1,9 @@
 package persona
 
 import (
+	"cmp"
 	"fmt"
-	"sort"
+	"slices"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -202,19 +203,18 @@ func writeRecentMessagesExcluding(b *strings.Builder, msgs []model.HistoryMessag
 		b.WriteString("无\n")
 		return
 	}
-	sort.SliceStable(ordered, func(i, j int) bool {
-		ti, tj := ordered[i].Timestamp, ordered[j].Timestamp
-		if !ti.IsZero() && !tj.IsZero() && !ti.Equal(tj) {
-			return ti.Before(tj)
+	slices.SortStableFunc(ordered, func(a, b model.HistoryMessage) int {
+		if !a.Timestamp.IsZero() && !b.Timestamp.IsZero() {
+			return a.Timestamp.Compare(b.Timestamp)
 		}
-		return false
+		return 0
 	})
 	for _, m := range ordered {
 		speaker := speakerLabelZH(m.Speaker, masterLabel)
 		if id := strings.TrimSpace(m.ID); id != "" {
-			fmt.Fprintf(b, "- [msg:%s] %s：%s\n", id, speaker, m.Text)
+			fmt.Fprintf(b, "- [msg:%s] %s：%s\n", id, speaker, MessageForReasoning(m))
 		} else {
-			fmt.Fprintf(b, "- %s：%s\n", speaker, m.Text)
+			fmt.Fprintf(b, "- %s：%s\n", speaker, MessageForReasoning(m))
 		}
 	}
 }
@@ -250,6 +250,9 @@ func writeActiveReminders(b *strings.Builder, reminders []model.Reminder) {
 		count++
 		var meta []string
 		meta = append(meta, r.Status.NaturalZH())
+		if r.UnlessReply != "" {
+			meta = append(meta, fmt.Sprintf("若此前未收到主人回复 %q 才提醒", r.UnlessReply))
+		}
 		if !r.FireAt.IsZero() {
 			meta = append(meta, "时间："+r.FireAt.Format("2006-01-02 15:04"))
 		}
@@ -288,19 +291,20 @@ func writeTopCognitions(b *strings.Builder, cognitions []model.Cognition, limit 
 		b.WriteString("无\n")
 		return
 	}
-	sort.SliceStable(active, func(i, j int) bool {
-		if active[i].Pinned != active[j].Pinned {
-			return active[i].Pinned
+	slices.SortStableFunc(active, func(a, b model.Cognition) int {
+		if a.Pinned != b.Pinned {
+			if a.Pinned {
+				return -1
+			}
+			return 1
 		}
-		ci, cj := active[i].ConfirmedAt, active[j].ConfirmedAt
-		if !ci.Equal(cj) {
-			return ci.After(cj)
+		if c := b.ConfirmedAt.Compare(a.ConfirmedAt); c != 0 {
+			return c
 		}
-		ui, uj := active[i].UpdatedAt, active[j].UpdatedAt
-		if !ui.Equal(uj) {
-			return ui.After(uj)
+		if c := b.UpdatedAt.Compare(a.UpdatedAt); c != 0 {
+			return c
 		}
-		return active[i].ID < active[j].ID
+		return cmp.Compare(a.ID, b.ID)
 	})
 	if limit > 0 && len(active) > limit {
 		active = active[:limit]

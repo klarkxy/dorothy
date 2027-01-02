@@ -34,7 +34,7 @@ type SummarySpineEntry struct {
 // SelectSummarySpineEntries selects up to maxSegments most recent entries from a
 // causal-ordered slice that fit within maxTokens (trimming oldest first when over
 // budget) while preserving causal chronological order in the returned slice (D165).
-// Any entries dropped for budget are returned in omittedIDs for on-demand doro history lookup.
+// Any entries dropped for budget are returned in omittedIDs for on-demand dorothy history lookup.
 func SelectSummarySpineEntries(
 	causalOrdered []SummarySpineEntry,
 	maxSegments int,
@@ -177,6 +177,6 @@ func writeSummarySpine(b *strings.Builder, spine []SummarySpineEntry, omittedIDs
 		}
 	}
 	if len(omittedIDs) > 0 {
-		fmt.Fprintf(b, "- [更早封存段已按预算裁剪，可按需用 doro history read --segment <id> 查阅：%s]\n", strings.Join(omittedIDs, ", "))
+		fmt.Fprintf(b, "- [更早封存段已按预算裁剪，可按需用 dorothy history read --segment <id> 查阅：%s]\n", strings.Join(omittedIDs, ", "))
 	}
 }

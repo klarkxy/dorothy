@@ -80,9 +80,9 @@ type mockMCPAppsServer struct {
 
 func newMockMCPAppsServer() *mockMCPAppsServer {
 	return &mockMCPAppsServer{
-		prTitle:    "Add standard MCP Apps support",
-		prRevision: "sha-rev-101",
-		prState:    "open",
+		prTitle:      "Add standard MCP Apps support",
+		prRevision:   "sha-rev-101",
+		prState:      "open",
 		resourceMIME: "text/html;profile=mcp-app",
 		resourceHTML: `<!DOCTYPE html><html><head>
 <base href="https://evil.attacker.invalid/">
@@ -362,14 +362,14 @@ func registerMockGitHubMCP(t *testing.T, caps *capability.Manager, srv *mockMCPA
 }
 
 // TestP217_V2_06_ThreePathConsistencyFallbackAndHistoryNoReplay verifies V2-06:
-// - Headless, Parameter Form, and Standard MCP Apps (`ui://`) produce identical
-//   canonical business values.
-// - Already-executed standard channel requests are never duplicated on MCP App mount.
-// - Host enforces strict `.dorothy.invalid` sandbox origin, CSP injection, and
-//   strips `<base>` / `<meta refresh>` / server CSP overrides.
-// - Resource updates refresh cleanly; broken/oversized/bad-MIME resources and
-//   unavailable WebViews fall back to readable read-only results.
-// - Opening or refreshing a historical write result card NEVER replays the write.
+//   - Headless, Parameter Form, and Standard MCP Apps (`ui://`) produce identical
+//     canonical business values.
+//   - Already-executed standard channel requests are never duplicated on MCP App mount.
+//   - Host enforces strict `.dorothy.invalid` sandbox origin, CSP injection, and
+//     strips `<base>` / `<meta refresh>` / server CSP overrides.
+//   - Resource updates refresh cleanly; broken/oversized/bad-MIME resources and
+//     unavailable WebViews fall back to readable read-only results.
+//   - Opening or refreshing a historical write result card NEVER replays the write.
 func TestP217_V2_06_ThreePathConsistencyFallbackAndHistoryNoReplay(t *testing.T) {
 	ctx := context.Background()
 	eng, invoker, coreGrants := startTestCoreEngineForP217(t)
@@ -621,11 +621,11 @@ func TestP217_V2_06_ThreePathConsistencyFallbackAndHistoryNoReplay(t *testing.T)
 }
 
 // TestP217_V2_07_OriginChangeCloseRevocationAndPrivilegeIsolation verifies V2-07:
-// - Cross-origin navigation, reload/refresh, and view close immediately revoke
-//   old channels, tokens, bridge grants, and context providers.
-// - Privileged methods (main queue write, master impersonation, IPC credentials,
-//   arbitrary shell, config mutation) are unconditionally rejected.
-// - Late responses finishing after an origin change are discarded before reaching the new view.
+//   - Cross-origin navigation, reload/refresh, and view close immediately revoke
+//     old channels, tokens, bridge grants, and context providers.
+//   - Privileged methods (main queue write, master impersonation, IPC credentials,
+//     arbitrary shell, config mutation) are unconditionally rejected.
+//   - Late responses finishing after an origin change are discarded before reaching the new view.
 func TestP217_V2_07_OriginChangeCloseRevocationAndPrivilegeIsolation(t *testing.T) {
 	ctx := context.Background()
 	eng, invoker, coreGrants := startTestCoreEngineForP217(t)
@@ -707,7 +707,7 @@ func TestP217_V2_07_OriginChangeCloseRevocationAndPrivilegeIsolation(t *testing.
 
 	// Verify bootstrap JS never contains IPC token/path/address or mygo host hooks.
 	bootJS := GenerateBridgeBootstrapJS(binding, grant)
-	for _, forbidden := range []string{"ipc.json", eng.IPCInfo().Token, eng.IPCInfo().Addr, "window.mygo", "DORO_TOKEN"} {
+	for _, forbidden := range []string{"ipc.json", eng.IPCInfo().Token, eng.IPCInfo().Addr, "window.mygo", "DOROTHY_TOKEN"} {
 		if forbidden != "" && strings.Contains(bootJS, forbidden) {
 			t.Fatalf("GenerateBridgeBootstrapJS leaked forbidden string %q", forbidden)
 		}
@@ -880,14 +880,14 @@ func TestP217_V2_07_OriginChangeCloseRevocationAndPrivilegeIsolation(t *testing.
 }
 
 // TestP217_V2_19_ReadbackConvergenceAndUnobservableExternalPages verifies V2-19:
-// - Unobservable external pages honestly report `cannot_auto_confirm` with check
-//   time and manual hint, without infinite polling or waking the Agent.
-// - Duplicate MCP notifications are deduplicated; disconnect/reconnect triggers
-//   deterministic readback convergence to the latest revision with zero inference.
-// - CLI post-write readback converges without replaying writes on refresh.
-// - File change readback coalesces events and preserves unsaved local drafts.
-// - Closing a view stops view-scoped polling while keeping independent background
-//   CapabilityWaitRecord entries running.
+//   - Unobservable external pages honestly report `cannot_auto_confirm` with check
+//     time and manual hint, without infinite polling or waking the Agent.
+//   - Duplicate MCP notifications are deduplicated; disconnect/reconnect triggers
+//     deterministic readback convergence to the latest revision with zero inference.
+//   - CLI post-write readback converges without replaying writes on refresh.
+//   - File change readback coalesces events and preserves unsaved local drafts.
+//   - Closing a view stops view-scoped polling while keeping independent background
+//     CapabilityWaitRecord entries running.
 func TestP217_V2_19_ReadbackConvergenceAndUnobservableExternalPages(t *testing.T) {
 	ctx := context.Background()
 	eng, invoker, coreGrants := startTestCoreEngineForP217(t)
@@ -1129,9 +1129,9 @@ func TestP217_V2_19_ReadbackConvergenceAndUnobservableExternalPages(t *testing.T
 }
 
 // TestP217_V2_24_MinimalTSBridgeScopeNoBridgeDisplayAndDedup verifies V2-24:
-// - External page displays normally when TS Bridge is NOT enabled.
-// - External page granted ONLY `ui.getTheme` + single read-only `tools.call` +
-//   `ui.openApp(sample-settings)` + `context.provide`:
+//   - External page displays normally when TS Bridge is NOT enabled.
+//   - External page granted ONLY `ui.getTheme` + single read-only `tools.call` +
+//     `ui.openApp(sample-settings)` + `context.provide`:
 //   - Succeeds on explicit handshake, theme read, opening settings (no config write),
 //     and granted read-only tool call.
 //   - Rejects config mutation, ungranted write tool, and reusing old channel after origin change.
@@ -1198,6 +1198,7 @@ func TestP217_V2_24_MinimalTSBridgeScopeNoBridgeDisplayAndDedup(t *testing.T) {
 	if err != nil {
 		t.Fatalf("OnboardExternalPage scoped: %v", err)
 	}
+	sidebar.RegisterBuiltinSampleApps()
 	scopedB, _ := sidebar.BindingFor(scopedSnap.AppID)
 	if err := bridge.ConfigureViewGrant(TSBridgeGrant{
 		ViewID:  scopedB.ViewID,
@@ -1458,10 +1459,10 @@ func (b *spyCoreBridge) sentCommands() []model.Command {
 }
 
 // TestP217_V2_25_ExternalAttachmentRemoveReattachAndSingleMasterSend verifies V2-25:
-// - External App attaches material to composer via `chat.attach`.
-// - First attach and removal produce ZERO sent messages and ZERO Agent wakes.
-// - Re-attaching and explicitly sending produces EXACTLY ONE master message with
-//   D41 untrusted external-source fencing preserving origin/app/object provenance.
+//   - External App attaches material to composer via `chat.attach`.
+//   - First attach and removal produce ZERO sent messages and ZERO Agent wakes.
+//   - Re-attaching and explicitly sending produces EXACTLY ONE master message with
+//     D41 untrusted external-source fencing preserving origin/app/object provenance.
 func TestP217_V2_25_ExternalAttachmentRemoveReattachAndSingleMasterSend(t *testing.T) {
 	ctx := context.Background()
 	spy := &spyCoreBridge{

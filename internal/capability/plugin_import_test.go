@@ -377,8 +377,8 @@ func TestInspectAgentPluginDirSecurityBoundaries(t *testing.T) {
 		}
 	})
 
-	t.Run("forbidden DORO_* env vars rejected", func(t *testing.T) {
-		for _, envName := range []string{"DORO_TOKEN", "DORO_OWNER_TOKEN", "DOROTHY_HOME", "DORO_INTERNAL"} {
+	t.Run("forbidden DOROTHY_* env vars rejected", func(t *testing.T) {
+		for _, envName := range []string{"DOROTHY_TOKEN", "DOROTHY_OWNER_TOKEN", "DOROTHY_HOME", "DOROTHY_INTERNAL"} {
 			dir := t.TempDir()
 			writePluginFile(t, dir, "plugin.json", basePluginJSON)
 			writePluginFile(t, dir, "mcp.json", `{

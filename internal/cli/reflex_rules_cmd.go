@@ -215,6 +215,49 @@ func handleReflexRuleSubcommand(ctx context.Context, sub string, args []string, 
 		}
 		return callAndPrint(ctx, global, http.MethodPost, "/v1/reflex/events", ev, stdout, stderr)
 
+	case "watch-pr":
+		raw, ok, code := parseReflexJSONInput(args, "reflex watch-pr", &global, stdin, stdout, stderr)
+		if !ok {
+			return code
+		}
+		var req model.PRTrackingSpec
+		if err := json.Unmarshal(raw, &req); err != nil {
+			return usageErr(stderr, fmt.Errorf("invalid PR watch JSON: %w", err))
+		}
+		return callAndPrint(ctx, global, http.MethodPost, "/v1/reflex/pr", req, stdout, stderr)
+	case "poll-pr", "show-pr":
+		pf, help, err := parseFlags(args, nil, map[string]bool{"id": true}, &global)
+		if err != nil {
+			return usageErr(stderr, err)
+		}
+		if help {
+			_, _ = io.WriteString(stdout, helpText)
+			return 0
+		}
+		id := strings.TrimSpace(pf.strVal("id"))
+		if id == "" || len(pf.positionals) != 0 {
+			return usageErr(stderr, fmt.Errorf("reflex %s requires --id <rule-id>", sub))
+		}
+		path := "/v1/reflex/pr/" + url.PathEscape(id)
+		if sub == "poll-pr" {
+			return callAndPrint(ctx, global, http.MethodPost, path+"/poll", nil, stdout, stderr)
+		}
+		return callAndPrint(ctx, global, http.MethodGet, path, nil, stdout, stderr)
+	case "resolve":
+		pf, help, err := parseFlags(args, nil, map[string]bool{"id": true, "answer": true}, &global)
+		if err != nil {
+			return usageErr(stderr, err)
+		}
+		if help {
+			_, _ = io.WriteString(stdout, helpText)
+			return 0
+		}
+		id, answer := strings.TrimSpace(pf.strVal("id")), strings.TrimSpace(pf.strVal("answer"))
+		if id == "" || answer == "" || len(pf.positionals) != 0 {
+			return usageErr(stderr, errors.New("reflex resolve requires --id <judgment-id> --answer <text>"))
+		}
+		return callAndPrint(ctx, global, http.MethodPost, "/v1/reflex/judgments/"+url.PathEscape(id)+"/resolve", map[string]string{"answer": answer}, stdout, stderr)
+
 	case "judgments":
 		pf, help, err := parseFlags(args, nil, map[string]bool{"rule": true}, &global)
 		if err != nil {

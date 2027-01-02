@@ -86,15 +86,13 @@ func (s *State) Render(c *ui.Context) {
 			sb := s.sidebar
 			controls := s.windowControls
 			deferAction(func() {
-				if controls != nil && controls.Size != nil && controls.Resize != nil {
-					curW, curH := controls.Size()
-					if newW, newH, ok := sb.PlanWindowExpand(curW, curH); ok {
-						controls.Resize(newW, newH)
+				_ = expandAndOpenPanel(sb, controls, func() error {
+					if _, err := s.ExpandDeepViewCard(cardKey); err != nil {
+						_, err = sb.OpenReadOnlyDetail(cardKey, title, summary, proj, dark)
+						return err
 					}
-				}
-				if _, err := s.ExpandDeepViewCard(cardKey); err != nil {
-					_, _ = sb.OpenReadOnlyDetail(cardKey, title, summary, proj, dark)
-				}
+					return nil
+				})
 			})
 		}
 		s.md.Code = nil
@@ -223,156 +221,6 @@ func (s *State) Render(c *ui.Context) {
 	}
 }
 
-func (s *State) renderHeaderBar(c *ui.Context, colors palette, sb SidebarSnapshot, proj ViewSnapshotProjection, dark bool, deferAction func(func())) {
-	busy := s.status.Busy || s.streamingActive || s.status.AgentStarting
-	remCount := s.activeReminderCountLocked()
-
-	presenceText := "已连接 · " + s.activeAgentDisplayNameLocked()
-	presenceDot := colors.Success
-	if !s.status.AgentConnected && !s.activeAgentInstalledLocked() {
-		presenceText = "需要选择 Agent"
-		presenceDot = colors.Danger
-	} else if !s.status.AgentConnected {
-		presenceText = "待连接 · " + s.activeAgentDisplayNameLocked()
-		presenceDot = colors.Text3
-	}
-	if busy {
-		presenceDot = colors.Accent
-		switch {
-		case strings.TrimSpace(s.ActiveToolTitle) != "":
-			presenceText = strings.TrimSpace(s.ActiveToolTitle)
-		case s.status.AgentStarting:
-			presenceText = "正在连接…"
-		default:
-			presenceText = "桃乐丝思考中…"
-		}
-	}
-
-	ui.Row(c).
-		FillWidth().
-		Height(52).
-		Background(colors.Canvas).
-		BorderWidth(0, 0, 1, 0).
-		BorderColor(colors.Line).
-		DragWindow().
-		Padding(0, 8, 0, 16).
-		Gap(4).
-		AlignItems(ui.Center).
-		Shrink(0).
-		Children(func() {
-			// Left: pink whale avatar + serif "桃乐丝" + presence line
-			ui.Row(c).Grow(1).MinWidth(0).Gap(10).AlignItems(ui.Center).Children(func() {
-				uiDotAvatar(c, 32)
-				ui.Column(c).Grow(1).MinWidth(0).Gap(1).Children(func() {
-					ui.Text(c, "桃乐丝").
-						Font(fontDisplay).
-						FontSize(15).
-						FontWeight(600).
-						LineHeight(1.25).
-						TextColor(colors.Text).
-						NoWrap()
-					ui.Row(c).Gap(5).AlignItems(ui.Center).Children(func() {
-						uiDot(c, presenceDot, 6)
-						ui.Text(c, presenceText).MinWidth(0).Grow(1).
-							FontSize(11.5).
-							LineHeight(1.3).
-							TextColor(colors.Text2).
-							MaxLines(1).
-							Ellipsis("…")
-					})
-				})
-			})
-
-			// Right: icon buttons (侧边 App / 记忆 / 提醒 with count badge / 设置) + vsep + window controls
-			appsActive := sb.DrawerOpen || sb.ActivePanel != nil
-			if uiIconButton(c, "hdr-apps", "侧边 App", iconGlobe, iconBtnBar, colors, appsActive).Clicked() && s.sidebar != nil {
-				s.sidebar.SetDrawerOpen(!sb.DrawerOpen)
-			}
-
-			// Redirect legacy Settings, Memory, and Schedule entries into their
-			// built-in local System WebView Apps when WebView is available (Issue #17, D105, V2-44).
-			// When WebView is unavailable, preserve the minimal native fallback recovery path.
-			openOrFallback := func(systemAppID string, fallbackOverlay OverlayKind) {
-				if sb.BackendAvailable && s.sidebar != nil {
-					controls := s.windowControls
-					sysApps := s.systemApps
-					sidebar := s.sidebar
-					deferAction(func() {
-						if controls != nil && controls.Size != nil && controls.Resize != nil {
-							curW, curH := controls.Size()
-							if newW, newH, ok := sidebar.PlanWindowExpand(curW, curH); ok {
-								controls.Resize(newW, newH)
-							}
-						}
-						var openErr error
-						if sysApps != nil {
-							_, openErr = sysApps.OpenSystemApp(systemAppID, proj, dark)
-						} else {
-							_, openErr = sidebar.OpenApp(systemAppID, proj, dark)
-						}
-						if openErr != nil {
-							s.mu.Lock()
-							s.errorBanner = fmt.Sprintf("打开系统 App (%s) 失败：%v", systemAppID, openErr)
-							s.mu.Unlock()
-						}
-					})
-					return
-				}
-				s.activeOverlay = fallbackOverlay
-				if fallbackOverlay == OverlaySettings {
-					s.settingsSaved = ""
-				}
-			}
-
-			memActive := sb.ActiveAppID == SystemAppMemoryID
-			if uiIconButton(c, "hdr-memory", "记忆", iconBookOpen, iconBtnBar, colors, memActive).Clicked() {
-				openOrFallback(SystemAppMemoryID, OverlayMemory)
-			}
-
-			schedActive := sb.ActiveAppID == SystemAppScheduleID
-			ui.Box(c).Size(32, 32).Shrink(0).Children(func() {
-				if uiIconButton(c, "hdr-reminders", "提醒", iconBell, iconBtnBar, colors, schedActive).Clicked() {
-					openOrFallback(SystemAppScheduleID, OverlayReminders)
-				}
-				if remCount > 0 {
-					badgeText := fmt.Sprintf("%d", remCount)
-					if remCount > 99 {
-						badgeText = "99+"
-					}
-					ui.Box(c).
-						Absolute().
-						Top(1).
-						Right(0).
-						MinWidth(15).
-						Height(15).
-						Padding(0, 4).
-						Radius(7.5).
-						Background(colors.Accent).
-						Shadow(0, 0, 0, 2, colors.Canvas).
-						Center().
-						PassThrough().
-						Children(func() {
-							ui.Text(c, badgeText).
-								FontSize(10).
-								FontWeight(600).
-								LineHeight(1).
-								TextColor(colors.OnAccent).
-								FontFeatures("tnum").
-								NoWrap()
-						})
-				}
-			})
-
-			setActive := sb.ActiveAppID == SystemAppSettingsID
-			if uiIconButton(c, "hdr-settings", "设置", iconSettings, iconBtnBar, colors, setActive).Clicked() {
-				openOrFallback(SystemAppSettingsID, OverlaySettings)
-			}
-
-			uiVSep(c, colors)
-			uiWindowButtons(c, s.windowControls, colors)
-		})
-}
-
 func (s *State) renderInlineBanners(c *ui.Context, colors palette, enqueue func(model.Command)) {
 	if s.reminderBanner != "" {
 		whenLabel := "提醒"
@@ -464,7 +312,11 @@ func (s *State) renderInlineBanners(c *ui.Context, colors palette, enqueue func(
 				Border(1, colors.Danger.Alpha(0.18)).
 				Children(func() {
 					ui.Scroll(c.Key("error-body")).Grow(1).MinWidth(0).MaxHeight(56).Children(func() {
-						ui.Text(c, s.errorBanner).FontSize(12.5).LineHeight(1.45).TextColor(colors.Danger).Selectable()
+						message := s.errorBanner
+						if strings.HasPrefix(message, "core_offline:") {
+							message = "与本地 Core 的连接已断开，正在重连。草稿保留在当前窗口。"
+						}
+						ui.Text(c, message).FontSize(12.5).LineHeight(1.45).TextColor(colors.Danger).Selectable()
 					})
 					if uiButton(c, "dismiss-error", "关闭", nil, btnGhost, colors, false).Clicked() {
 						s.errorBanner = ""
@@ -763,13 +615,10 @@ func (s *State) renderComposer(c *ui.Context, colors palette, sb SidebarSnapshot
 					Shadow(0, 6, 18, 0, colors.ShadowSoft)
 			}
 
-			borderCol := colors.LineStrong
 			if dropped := card.DroppedFiles(); len(dropped) > 0 {
 				s.addAttachmentsLocked(dropped, "")
 			}
-			if card.FileDragOver() {
-				borderCol = colors.Accent
-			}
+			borderCol := composerCardBorderColor(false, card.FileDragOver(), colors)
 			card.Children(func() {
 				if sb.ActiveSelection != nil || sb.PendingDraftQuote != nil {
 					s.renderWorkbenchSelectionChip(c, colors, sb)
@@ -877,7 +726,7 @@ func (s *State) renderComposer(c *ui.Context, colors palette, sb SidebarSnapshot
 					}
 				}
 				area := ui.TextAreaBase(c.Key("chat-composer"), &s.chatInput).
-					Label("给 Dorothy 的消息").
+					Label("给桃乐丝的消息").
 					Placeholder(placeholder).
 					FillWidth().
 					Padding(0, 6, 0, 2).
@@ -891,15 +740,13 @@ func (s *State) renderComposer(c *ui.Context, colors palette, sb SidebarSnapshot
 					s.restoreComposerFocus = false
 					area.Focus()
 				}
-				if area.Focused() && !card.FileDragOver() {
-					borderCol = colors.Accent.Alpha(0.52)
-				}
+				borderCol = composerCardBorderColor(area.Focused(), card.FileDragOver(), colors)
 
 				area.OnTextKey(func(k ui.TextKey) bool {
 					if k.Key != ui.KeyEnter || k.Mods != 0 {
 						return false
 					}
-					if s.executeDesktopSubmit(k.Text(), true) {
+					if s.executeDesktopSubmit(k.Text()) {
 						k.SetText("")
 					}
 					return true
@@ -1018,13 +865,16 @@ func (s *State) renderComposer(c *ui.Context, colors palette, sb SidebarSnapshot
 								ui.Icon(c, iconSquare).FontSize(12).TextColor(colors.Canvas)
 							})
 							if stopBtn.Clicked() {
-								enqueue(model.Command{Kind: model.CmdCancelTurn})
+								enqueue(model.Command{Kind: model.CmdCancelTurn, BranchRef: s.activeBranchRef})
 							}
 						}
 						if !busy || canSend {
 							sendLabel := "发送"
 							if busy {
 								sendLabel = "排队发送"
+							}
+							if s.composerSending {
+								sendLabel = "正在发送"
 							}
 							sendBtn := ui.ButtonBase(c.Key("chat-send")).
 								Size(32, 32).
@@ -1034,10 +884,10 @@ func (s *State) renderComposer(c *ui.Context, colors palette, sb SidebarSnapshot
 								Tooltip(sendLabel + " (Enter) · Shift+Enter 换行").
 								Cursor(ui.CursorPointer).
 								Transition(uiColorTransition).
-								Disabled(!canSend).
+								Disabled(!canSend || s.composerSending).
 								Shrink(0)
 							bg, fg := colors.Surface2, colors.Text3
-							if canSend {
+							if canSend && !s.composerSending {
 								bg, fg = colors.Accent, colors.OnAccent
 								if sendBtn.Hovered() || sendBtn.Pressed() {
 									bg = colors.AccentHover
@@ -1046,10 +896,10 @@ func (s *State) renderComposer(c *ui.Context, colors palette, sb SidebarSnapshot
 							sendBtn.Background(bg).Children(func() {
 								ui.Icon(c, iconArrowUp).FontSize(16).TextColor(fg)
 							})
-							if sendBtn.Clicked() && canSend {
+							if sendBtn.Clicked() && canSend && !s.composerSending {
 								draft := s.chatInput
 								deferAction(func() {
-									s.executeDesktopSubmit(draft, true)
+									s.executeDesktopSubmit(draft)
 								})
 							}
 						}
@@ -1059,44 +909,13 @@ func (s *State) renderComposer(c *ui.Context, colors palette, sb SidebarSnapshot
 		})
 }
 
-// Both Enter and the toolbar submit the same draft, including path-only messages
-// and explicitly attached provenance-tagged side-view quotes.
-// The core serializes new messages behind an active turn.
-func (s *State) takeMessageLocked(text string) (model.Command, bool) {
-	if s.activeOverlay != OverlayNone {
-		return model.Command{}, false
+// composerCardBorderColor resolves the accessible border color for the chat
+// composer card across default, focused, and drag-over states.
+func composerCardBorderColor(focused, dragOver bool, colors palette) ui.Color {
+	if dragOver || focused {
+		return colors.Accent
 	}
-	text = strings.TrimSpace(text)
-	var quote *ViewSelectionRef
-	if s.sidebar != nil {
-		quote = s.sidebar.TakePendingDraftQuote()
-	}
-	if text == "" && len(s.attachments) == 0 && quote == nil {
-		return model.Command{}, false
-	}
-	composed := s.composeOutgoingMessageLocked(text)
-	if strings.TrimSpace(s.steeringForkID) != "" && composed != "" {
-		composed = fmt.Sprintf("[插话引导 · %s] %s", strings.TrimSpace(s.steeringForkID), composed)
-	}
-	if quote != nil {
-		if composed != "" {
-			composed = quote.FormatQuote() + "\n\n" + composed
-		} else {
-			composed = quote.FormatQuote()
-		}
-	}
-	cmd := model.Command{Kind: model.CmdSendMessage, Text: composed}
-	s.chatInput = ""
-	s.steeringForkID = ""
-	s.steeringForkTitle = ""
-	s.pendingDeepViewDraft = nil
-	s.attachments = nil
-	s.dismissedWelcome = true
-	s.chatFollowEnd = true
-	s.chatScrollSavedRow = -1
-	s.chatList.FollowEnd = true
-	s.chatList.ScrollToEnd()
-	return cmd, true
+	return colors.ControlBorder
 }
 
 func (s *State) activeAgreementsLocked() []model.Agreement {

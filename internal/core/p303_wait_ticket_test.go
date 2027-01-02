@@ -382,7 +382,7 @@ func TestP303_V303_SingleBackgroundSlotYieldAndDoubleDelivery(t *testing.T) {
 	concCfg.MaxIdleResidentProcesses = 2
 
 	eng := startP303Engine(t, dataDir, filepath.Join(base, "ws-main"), spec, clock, concCfg)
-	defer eng.Close()
+	defer func() { _ = eng.Close() }()
 
 	delA := delegateP303Task(t, eng, wsA, "task-a", "Task A (Yielder)")
 	delB := delegateP303Task(t, eng, wsB, "task-b", "Task B (Runner)")
@@ -632,7 +632,7 @@ func TestP303_ProcessReclaimAndCheckpointFallbackResume(t *testing.T) {
 	concCfg.MaxIdleResidentProcesses = 2
 
 	eng := startP303Engine(t, filepath.Join(base, "data"), filepath.Join(base, "ws-main"), spec, clock, concCfg)
-	defer eng.Close()
+	defer func() { _ = eng.Close() }()
 
 	delA := delegateP303Task(t, eng, filepath.Join(base, "ws-a"), "task-ckpt", "Checkpoint Fallback Task")
 	segA := delA.Segment.SegmentID
@@ -723,7 +723,7 @@ func TestP303_ResultBeforeRegistrationRace(t *testing.T) {
 		concCfg := DefaultConcurrencyConfig()
 		concCfg.MaxBackgroundActiveTurns = 1
 		eng := startP303Engine(t, filepath.Join(base, "data"), filepath.Join(base, "ws-main"), spec, clock, concCfg)
-		defer eng.Close()
+		defer func() { _ = eng.Close() }()
 
 		delA := delegateP303Task(t, eng, filepath.Join(base, "ws-a"), "task-early-key", "Early Key Waiter")
 		segA := delA.Segment.SegmentID
@@ -806,7 +806,7 @@ func TestP303_ResultBeforeRegistrationRace(t *testing.T) {
 		spec := newP303DriverSpec(true, true)
 
 		eng := startP303Engine(t, filepath.Join(base, "data"), filepath.Join(base, "ws-main"), spec, clock, DefaultConcurrencyConfig())
-		defer eng.Close()
+		defer func() { _ = eng.Close() }()
 
 		delA := delegateP303Task(t, eng, filepath.Join(base, "ws-a"), "task-early-pre", "Pre-Allocated Waiter")
 		segA := delA.Segment.SegmentID
@@ -898,7 +898,7 @@ func TestP303_CompetitionArbitration_CompletionTimeoutCancelStale(t *testing.T) 
 	spec := newP303DriverSpec(true, true)
 
 	eng := startP303Engine(t, filepath.Join(base, "data"), filepath.Join(base, "ws-main"), spec, clock, DefaultConcurrencyConfig())
-	defer eng.Close()
+	defer func() { _ = eng.Close() }()
 
 	// --- Case A: Stale version & unmet condition ignored; valid completion wins over subsequent timeout & cancel ---
 	del1 := delegateP303Task(t, eng, filepath.Join(base, "ws-1"), "task-comp-1", "Competition Completion Wins")
@@ -1216,7 +1216,7 @@ func TestP303_ModelFreePendingJudgmentAndRecovery(t *testing.T) {
 	if err := eng2.Start(context.Background()); err != nil {
 		t.Fatalf("eng2.Start: %v", err)
 	}
-	defer eng2.Close()
+	defer func() { _ = eng2.Close() }()
 
 	eng2.RecordHarnessAvailability(string(model.HarnessClaude), model.AvailabilityAvailable, "")
 
@@ -1427,7 +1427,7 @@ func TestP303_CrashAndRestartDurability_AllFourBreakpoints(t *testing.T) {
 	spec2 := newP303DriverSpec(true, true)
 	bp3Entered := spec2.setAction("BP3_WAKEUP_RESUME", p303PromptAction{replyText: "bp3-finished-after-restart"})
 	eng2 := startP303Engine(t, dataDir, wsMain, spec2, clock, DefaultConcurrencyConfig())
-	defer eng2.Close()
+	defer func() { _ = eng2.Close() }()
 
 	// Verify BP3 (woken before crash) automatically resumed ONCE on startup!
 	select {
@@ -1650,7 +1650,7 @@ func TestP303_RestartAfterDiskReplyBeforeTicketComplete_ZeroDuplicateTurns(t *te
 	// ResumeStatus=completed, and run ZERO duplicate model turns!
 	spec2 := newP303DriverSpec(true, true)
 	eng2 := startP303Engine(t, dataDir, wsMain, spec2, clock, DefaultConcurrencyConfig())
-	defer eng2.Close()
+	defer func() { _ = eng2.Close() }()
 
 	reconciled, found, err := eng2.GetWaitTicket(reg.Ticket.TicketID)
 	if err != nil || !found {
@@ -1675,7 +1675,7 @@ func TestP303_CancelTaskManaged_CancelsBoundWaitTickets(t *testing.T) {
 	spec := newP303DriverSpec(true, true)
 
 	eng := startP303Engine(t, filepath.Join(base, "data"), filepath.Join(base, "ws-main"), spec, clock, DefaultConcurrencyConfig())
-	defer eng.Close()
+	defer func() { _ = eng.Close() }()
 
 	del := delegateP303Task(t, eng, filepath.Join(base, "ws-cancel"), "task-cancel-wt", "Task Cancel Waiter")
 	reg, err := eng.RegisterAndYieldWait(context.Background(), model.WaitTicketRegisterRequest{
@@ -1727,7 +1727,7 @@ func TestP303_ReviewRegressions_GeminiApp(t *testing.T) {
 		clock := newP303Clock(time.Date(2026, 12, 20, 18, 0, 0, 0, time.UTC))
 		spec := newP303DriverSpec(true, true)
 		eng := startP303Engine(t, filepath.Join(base, "data"), filepath.Join(base, "ws-main"), spec, clock, DefaultConcurrencyConfig())
-		defer eng.Close()
+		defer func() { _ = eng.Close() }()
 
 		del := delegateP303Task(t, eng, filepath.Join(base, "ws-fields"), "task-fields-early", "Early Fields Waiter")
 
@@ -1860,7 +1860,7 @@ func TestP303_ReviewRegressions_GeminiApp(t *testing.T) {
 		}
 		spec2 := newP303DriverSpec(true, true)
 		eng2 := startP303Engine(t, dataDir, wsMain, spec2, clock, concCfg)
-		defer eng2.Close()
+		defer func() { _ = eng2.Close() }()
 
 		if spec2.countContaining("CHAIN_RESUME_STEP1") != 0 {
 			t.Fatalf("re-yielded old ticket 1 must NOT re-dispatch after restart, got %d prompts", spec2.countContaining("CHAIN_RESUME_STEP1"))
@@ -1951,7 +1951,7 @@ func TestP303_ReviewRegressions_GeminiApp(t *testing.T) {
 		spec2 := newP303DriverSpec(true, true)
 		entered := spec2.setAction("BOUND_WAKEUP_MUST_RUN", p303PromptAction{replyText: "real-bound-wakeup-reply"})
 		eng2 := startP303Engine(t, dataDir, wsMain, spec2, clock, DefaultConcurrencyConfig())
-		defer eng2.Close()
+		defer func() { _ = eng2.Close() }()
 
 		select {
 		case <-entered:
@@ -1999,7 +1999,7 @@ func TestP303_ReviewRegressions_GeminiApp(t *testing.T) {
 		// Restart -> pending_arm promotes to armed AND syncs SegmentNode + ManagedTask WaitingReason!
 		spec2 := newP303DriverSpec(true, true)
 		eng2 := startP303Engine(t, dataDir, wsMain, spec2, clock, DefaultConcurrencyConfig())
-		defer eng2.Close()
+		defer func() { _ = eng2.Close() }()
 
 		segAfterPromo, ok, _ := eng2.store.GetSegmentNode(segID)
 		if !ok || !strings.Contains(segAfterPromo.WaitingReason, prep.TicketID) || segAfterPromo.Checkpoint == nil {
@@ -2038,7 +2038,7 @@ func TestP303_ReviewRegressions_Margo(t *testing.T) {
 		concCfg := DefaultConcurrencyConfig()
 		concCfg.MaxBackgroundActiveTurns = 1
 		eng := startP303Engine(t, filepath.Join(base, "data"), filepath.Join(base, "ws-main"), spec, clock, concCfg)
-		defer eng.Close()
+		defer func() { _ = eng.Close() }()
 
 		delA := delegateP303Task(t, eng, filepath.Join(base, "ws-a"), "task-caller-ctx-a", "Caller Ctx Waiter")
 		delB := delegateP303Task(t, eng, filepath.Join(base, "ws-b"), "task-caller-ctx-b", "Slot Blocker")
@@ -2197,7 +2197,7 @@ func TestP303_ReviewRegressions_Margo(t *testing.T) {
 		// Restart Core -> MUST NEVER resurrect!
 		spec2 := newP303DriverSpec(true, true)
 		eng2 := startP303Engine(t, dataDir, wsMain, spec2, clock, concCfg)
-		defer eng2.Close()
+		defer func() { _ = eng2.Close() }()
 
 		afterRestart, _, _ := eng2.GetWaitTicket(reg.Ticket.TicketID)
 		if afterRestart.ResumeStatus != model.WaitResumeSkipped {
@@ -2214,7 +2214,7 @@ func TestP303_ReviewRegressions_Margo(t *testing.T) {
 		clock := newP303Clock(time.Date(2026, 12, 20, 19, 20, 0, 0, time.UTC))
 		spec := newP303DriverSpec(true, true)
 		eng := startP303Engine(t, filepath.Join(base, "data"), filepath.Join(base, "ws-main"), spec, clock, DefaultConcurrencyConfig())
-		defer eng.Close()
+		defer func() { _ = eng.Close() }()
 
 		del := delegateP303Task(t, eng, filepath.Join(base, "ws-paused"), "task-paused-resume", "Paused Segment Waiter")
 		segID := del.Segment.SegmentID
@@ -2326,7 +2326,7 @@ func TestP303_ReviewRegressions_Margo(t *testing.T) {
 		spec2 := newP303DriverSpec(true, true)
 		entered := spec2.setAction("ROT_CRASH_RECOVERED_ON_SUCC", p303PromptAction{replyText: "recovered-on-rotated-successor"})
 		eng2 := startP303Engine(t, dataDir, wsMain, spec2, clock, DefaultConcurrencyConfig())
-		defer eng2.Close()
+		defer func() { _ = eng2.Close() }()
 
 		select {
 		case <-entered:
@@ -2392,7 +2392,7 @@ func TestP303_ReviewRegressions_Margo(t *testing.T) {
 		// Restart -> zero retry loops on ErrSegmentSealed!
 		spec2 := newP303DriverSpec(true, true)
 		eng2 := startP303Engine(t, dataDir, wsMain, spec2, clock, DefaultConcurrencyConfig())
-		defer eng2.Close()
+		defer func() { _ = eng2.Close() }()
 		if spec2.countContaining("SEALED_SEG_MUST_NEVER_RUN") != 0 {
 			t.Fatalf("explicitly sealed segment ticket must not execute on restart")
 		}
@@ -2404,7 +2404,7 @@ func TestP303_ReviewRegressions_Margo(t *testing.T) {
 		clock := newP303Clock(time.Date(2026, 12, 20, 19, 50, 0, 0, time.UTC))
 		spec := newP303DriverSpec(true, true)
 		eng := startP303Engine(t, filepath.Join(base, "data"), filepath.Join(base, "ws-main"), spec, clock, DefaultConcurrencyConfig())
-		defer eng.Close()
+		defer func() { _ = eng.Close() }()
 
 		del1 := delegateP303Task(t, eng, filepath.Join(base, "ws-v1"), "task-ver-1", "V1 Waiter")
 		del2 := delegateP303Task(t, eng, filepath.Join(base, "ws-v2"), "task-ver-2", "V2 Waiter")
@@ -2464,7 +2464,7 @@ func TestP303_ReviewRegressions_Margo(t *testing.T) {
 		clock := newP303Clock(time.Date(2026, 12, 20, 20, 0, 0, 0, time.UTC))
 		spec := newP303DriverSpec(true, true)
 		eng := startP303Engine(t, filepath.Join(base, "data"), filepath.Join(base, "ws-main"), spec, clock, DefaultConcurrencyConfig())
-		defer eng.Close()
+		defer func() { _ = eng.Close() }()
 
 		del := delegateP303Task(t, eng, filepath.Join(base, "ws-clear"), "task-clear-pj", "Clear Pending Judgment")
 		reg, err := eng.RegisterAndYieldWait(context.Background(), model.WaitTicketRegisterRequest{
@@ -2512,7 +2512,7 @@ func TestP303_ReviewRegressions_Margo(t *testing.T) {
 		clock := newP303Clock(time.Date(2026, 12, 20, 20, 10, 0, 0, time.UTC))
 		spec := newP303DriverSpec(true, true)
 		eng := startP303Engine(t, filepath.Join(base, "data"), filepath.Join(base, "ws-main"), spec, clock, DefaultConcurrencyConfig())
-		defer eng.Close()
+		defer func() { _ = eng.Close() }()
 
 		del := delegateP303Task(t, eng, filepath.Join(base, "ws-dup1"), "task-dup-once", "Dup Once Waiter")
 		prep, err := eng.PrepareWaitTicket(model.WaitTicketRegisterRequest{

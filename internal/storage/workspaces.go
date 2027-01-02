@@ -1,12 +1,12 @@
 package storage
 
 import (
+	"cmp"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"path/filepath"
 	"slices"
-	"sort"
 	"strings"
 	"time"
 
@@ -223,8 +223,8 @@ func (s *Store) ListWorkspaces() ([]model.Workspace, error) {
 			return nil
 		})
 	})
-	sort.Slice(out, func(i, j int) bool {
-		return comparePrefixedID(out[i].ID, out[j].ID, "ws-") < 0
+	slices.SortFunc(out, func(a, b model.Workspace) int {
+		return comparePrefixedID(a.ID, b.ID, "ws-")
 	})
 	return out, err
 }
@@ -405,7 +405,7 @@ func (s *Store) MarkWorktreeLeaseNeedsVerification(workspaceID string, req model
 				}
 				t.Version++
 				t.UpdatedAt = now
-				if err := putJSON(bt, []byte(t.ID), t); err != nil {
+				if err := s.putTask(bt, &t); err != nil {
 					return err
 				}
 				tCopy := t
@@ -478,7 +478,7 @@ func (s *Store) VerifyWorktreeLease(workspaceID string, req model.WorktreeLeaseV
 				}
 				t.Version++
 				t.UpdatedAt = now
-				if err := putJSON(bt, []byte(t.ID), t); err != nil {
+				if err := s.putTask(bt, &t); err != nil {
 					return err
 				}
 				tCopy := t
@@ -615,14 +615,14 @@ func (s *Store) ListBranches() ([]model.BranchRefState, error) {
 			return nil
 		})
 	})
-	sort.Slice(out, func(i, j int) bool {
-		if out[i].Ref == "main" {
-			return true
+	slices.SortFunc(out, func(a, b model.BranchRefState) int {
+		if (a.Ref == "main") != (b.Ref == "main") {
+			if a.Ref == "main" {
+				return -1
+			}
+			return 1
 		}
-		if out[j].Ref == "main" {
-			return false
-		}
-		return out[i].Ref < out[j].Ref
+		return cmp.Compare(a.Ref, b.Ref)
 	})
 	return out, err
 }
@@ -720,7 +720,7 @@ func (s *Store) CreateTask(task model.ManagedTask) (model.ManagedTask, error) {
 	if task.Version <= 0 {
 		task.Version = 1
 	}
-	now := time.Now().UTC()
+	now := s.now()
 	if task.CreatedAt.IsZero() {
 		task.CreatedAt = now
 	}
@@ -739,7 +739,7 @@ func (s *Store) CreateTask(task model.ManagedTask) (model.ManagedTask, error) {
 		} else if bt.Get([]byte(task.ID)) != nil {
 			return ErrAlreadyExists
 		}
-		if err := putJSON(bt, []byte(task.ID), task); err != nil {
+		if err := s.putTask(bt, &task); err != nil {
 			return err
 		}
 		out = task
@@ -758,7 +758,7 @@ func (s *Store) SaveTask(task model.ManagedTask) (model.ManagedTask, error) {
 	if task.Version <= 0 {
 		task.Version = 1
 	}
-	now := time.Now().UTC()
+	now := s.now()
 	if task.CreatedAt.IsZero() {
 		task.CreatedAt = now
 	}
@@ -775,7 +775,7 @@ func (s *Store) SaveTask(task model.ManagedTask) (model.ManagedTask, error) {
 			}
 			task.ID = fmt.Sprintf("task-%03d", seq)
 		}
-		if err := putJSON(bt, []byte(task.ID), task); err != nil {
+		if err := s.putTask(bt, &task); err != nil {
 			return err
 		}
 		out = task
@@ -821,8 +821,8 @@ func (s *Store) ListTasks(workspaceID string) ([]model.ManagedTask, error) {
 			return nil
 		})
 	})
-	sort.Slice(out, func(i, j int) bool {
-		return comparePrefixedID(out[i].ID, out[j].ID, "task-") < 0
+	slices.SortFunc(out, func(a, b model.ManagedTask) int {
+		return comparePrefixedID(a.ID, b.ID, "task-")
 	})
 	return out, err
 }
@@ -861,8 +861,8 @@ func (s *Store) UpdateTaskWithVersion(id string, expectedVersion *int, updatedBy
 		}
 		t.UpdatedBy = updatedBy
 		t.Version++
-		t.UpdatedAt = time.Now().UTC()
-		if err := putJSON(bt, []byte(t.ID), t); err != nil {
+		t.UpdatedAt = s.now()
+		if err := s.putTask(bt, &t); err != nil {
 			return err
 		}
 		out = t
@@ -990,8 +990,8 @@ func (s *Store) ListPendingNotifications(pendingOnly bool) ([]model.PendingNotif
 			return nil
 		})
 	})
-	sort.Slice(out, func(i, j int) bool {
-		return comparePrefixedID(out[i].ID, out[j].ID, "notif-") < 0
+	slices.SortFunc(out, func(a, b model.PendingNotification) int {
+		return comparePrefixedID(a.ID, b.ID, "notif-")
 	})
 	return out, err
 }

@@ -8,6 +8,7 @@ import (
 )
 
 func TestP218_Round2_SnapshotProbeUsesDirectTextNodesAndLayoutCatchIsFailClosed(t *testing.T) {
+	t.Setenv("DOROTHY_ENABLE_SAMPLE_APPS", "1")
 	snapJS := BuildSnapshotProbeJS(SnapshotScopeViewport, "", SnapshotLimits{})
 	if strings.Contains(snapJS, "el.innerText") {
 		t.Fatalf("BuildSnapshotProbeJS must not read container el.innerText (leaks sensitive/deep descendants)")
@@ -57,6 +58,7 @@ func TestP218_Round2_SnapshotProbeUsesDirectTextNodesAndLayoutCatchIsFailClosed(
 }
 
 func TestP218_Round2_ExplicitQuoteFocusAndClearPendingDraftQuoteSync(t *testing.T) {
+	t.Setenv("DOROTHY_ENABLE_SAMPLE_APPS", "1")
 	bridge := newFakeBridge(sampleSnapshot())
 	st := NewState(bridge)
 	fake := NewFakeWebViewBackend()
@@ -117,6 +119,7 @@ func TestP218_Round2_ExplicitQuoteFocusAndClearPendingDraftQuoteSync(t *testing.
 }
 
 func TestP218_Round2_WideAndNarrowVisibilityBinding(t *testing.T) {
+	t.Setenv("DOROTHY_ENABLE_SAMPLE_APPS", "1")
 	bridge := newFakeBridge(sampleSnapshot())
 	st := NewState(bridge)
 	fake := NewFakeWebViewBackend()
@@ -139,11 +142,11 @@ func TestP218_Round2_WideAndNarrowVisibilityBinding(t *testing.T) {
 	obs := sb.Observer()
 
 	if _, err := obs.RecordLocalFocus(SampleAppExternalID, LocalFocusInput{
-		ControlKind:      ControlTextarea,
-		NodeID:           "editor-1",
-		SelectionKind:    SelectionRange,
-		StartOffset:      0,
-		EndOffset:        4,
+		ControlKind:   ControlTextarea,
+		NodeID:        "editor-1",
+		SelectionKind: SelectionRange,
+		StartOffset:   0,
+		EndOffset:     4,
 	}); err != nil {
 		t.Fatalf("RecordLocalFocus: %v", err)
 	}

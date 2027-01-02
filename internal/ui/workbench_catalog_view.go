@@ -110,7 +110,7 @@ func (s *State) renderWorkbenchCatalogShelf(c *ui.Context, colors palette, sb Si
 							Border(1, colors.Line).
 							Shrink(0).
 							Children(func() {
-								ui.Text(c, "⌘K").FontSize(10.5).TextColor(colors.Text3).NoWrap()
+								ui.Text(c, catalogSearchShortcutLabel()).FontSize(10.5).TextColor(colors.Text3).NoWrap()
 							})
 					})
 					searchBox.Border(1, searchBorder)
@@ -191,16 +191,16 @@ func (s *State) renderWorkbenchCatalogShelf(c *ui.Context, colors palette, sb Si
 					}
 
 					// Group 3: 系统 App (N)
-					s.renderCatalogCategoryGroup(c, colors, catalogGroupSystem, "系统 App", cat.SystemItems, cat.Query != "", openEntry)
+					s.renderCatalogCategoryGroup(c, colors, catalogGroupSystem, "系统 App", cat.SystemItems, cat.OpenItems, cat.Query != "", openEntry)
 
 					// Group 4: MCP Apps (N)
 					if len(cat.MCPItems) > 0 {
-						s.renderCatalogCategoryGroup(c, colors, catalogGroupMCP, "MCP Apps", cat.MCPItems, cat.Query != "", openEntry)
+						s.renderCatalogCategoryGroup(c, colors, catalogGroupMCP, "MCP Apps", cat.MCPItems, cat.OpenItems, cat.Query != "", openEntry)
 					}
 
 					// Group 5: 外部网页与详情 (N)
 					if len(cat.ExternalItems) > 0 {
-						s.renderCatalogCategoryGroup(c, colors, catalogGroupExternal, "外部网页与详情", cat.ExternalItems, cat.Query != "", openEntry)
+						s.renderCatalogCategoryGroup(c, colors, catalogGroupExternal, "外部网页与详情", cat.ExternalItems, cat.OpenItems, cat.Query != "", openEntry)
 					}
 				})
 
@@ -341,7 +341,7 @@ func (s *State) renderCatalogOpenGroup(c *ui.Context, colors palette, cat Workbe
 				row.Background(colors.Surface2)
 			}
 			row.Children(func() {
-				mainBtn := ui.ButtonBase(c.Key("cat-open-sel-"+entry.AppID)).
+				mainBtn := ui.ButtonBase(c.Key("cat-open-sel-" + entry.AppID)).
 					Grow(1).
 					MinWidth(0).
 					Gap(6).
@@ -460,8 +460,28 @@ func (s *State) renderCatalogPinnedGroup(c *ui.Context, colors palette, items []
 	})
 }
 
-func (s *State) renderCatalogCategoryGroup(c *ui.Context, colors palette, groupKey, heading string, items []WorkbenchCatalogEntry, searching bool, openEntry func(string)) {
+func catalogActiveShownInOpenGroup(openItems []WorkbenchCatalogEntry, openGroupExpanded bool, appID string) bool {
+	if !openGroupExpanded || appID == "" {
+		return false
+	}
+	for _, item := range openItems {
+		if item.AppID == appID && item.IsActive {
+			return true
+		}
+	}
+	return false
+}
+
+func catalogCategoryRowHighlighted(entry WorkbenchCatalogEntry, activeShownInOpenGroup bool) bool {
+	if !entry.IsActive {
+		return false
+	}
+	return !activeShownInOpenGroup
+}
+
+func (s *State) renderCatalogCategoryGroup(c *ui.Context, colors palette, groupKey, heading string, items []WorkbenchCatalogEntry, openItems []WorkbenchCatalogEntry, searching bool, openEntry func(string)) {
 	expanded := s.sidebar.IsCatalogGroupExpanded(groupKey)
+	openGroupExpanded := s.sidebar.IsCatalogGroupExpanded(catalogGroupOpen)
 	showAll := searching || groupKey == catalogGroupSystem || s.sidebar.isCatalogGroupShowAll(groupKey)
 
 	ui.Column(c.Key("catalog-group-" + groupKey)).FillWidth().Gap(3).Children(func() {
@@ -505,11 +525,17 @@ func (s *State) renderCatalogCategoryGroup(c *ui.Context, colors palette, groupK
 				Cursor(ui.CursorPointer).
 				Transition(uiColorTransition)
 			fg := colors.Text
-			if entry.IsActive {
+			shownInOpen := catalogActiveShownInOpenGroup(openItems, openGroupExpanded, entry.AppID)
+			if catalogCategoryRowHighlighted(entry, shownInOpen) {
 				row.Background(colors.AccentSoft)
 				fg = colors.OnAccentSoft
-			} else if row.Hovered() {
-				row.Background(colors.Surface2)
+			} else {
+				if entry.IsActive && shownInOpen {
+					fg = colors.Text2
+				}
+				if row.Hovered() {
+					row.Background(colors.Surface2)
+				}
 			}
 			row.Children(func() {
 				tok := trustDomainTokensForPalette(entry.TrustDomain, colors)
@@ -545,7 +571,7 @@ func (s *State) renderCatalogCategoryGroup(c *ui.Context, colors palette, groupK
 			}
 		}
 		if hiddenCount > 0 {
-			moreBtn := ui.ButtonBase(c.Key("cat-more-" + groupKey)).
+			moreBtn := ui.ButtonBase(c.Key("cat-more-"+groupKey)).
 				FillWidth().
 				Padding(4, 8).
 				Gap(6).
@@ -569,79 +595,82 @@ func (s *State) renderCloseDraftConfirmModal(c *ui.Context, colors palette, pend
 	if pending == nil || s.sidebar == nil {
 		return
 	}
-	scrim := ui.Box(c.Key("close-draft-scrim")).
-		Absolute().
-		Top(0).Right(0).Bottom(0).Left(0).
-		Background(colors.Scrim).
-		Center()
-	if scrim.OverlayShortcut(0, ui.KeyEscape) {
-		s.sidebar.CancelCloseConfirm()
-		return
-	}
-	scrim.Children(func() {
-		ui.Column(c.Key("close-draft-dialog")).
-			Width(360).
-			Padding(18).
-			Gap(12).
-			Radius(WorkbenchRadiusMD).
-			Background(colors.Surface).
-			Border(1, colors.LineStrong).
-			Shadow(0, 12, 32, 0, colors.ShadowPop).
-			Role(ui.RoleAlertDialog).
-			Label("关闭前确认未保存草稿").
-			Children(func() {
-				ui.Row(c).FillWidth().Gap(8).AlignItems(ui.Center).Children(func() {
-					ui.Icon(c, iconTriangleAlert).FontSize(18).TextColor(colors.Warning).Shrink(0)
-					ui.Text(c, "视图存在未保存草稿").FontSize(14).FontWeight(600).TextColor(colors.Text)
+	uiModalOverlay(
+		c,
+		colors,
+		"close-draft-dialog",
+		ui.RoleAlertDialog,
+		"关闭前确认未保存草稿",
+		func() {
+			s.sidebar.CancelCloseConfirm()
+		},
+		modalOverlayOptions{
+			ScrimKey:              "close-draft-scrim",
+			Placement:             modalPlacementCenter,
+			DismissOnOutsideClick: false,
+			StylePanel: func(panel ui.Element) {
+				panel.Width(360).
+					Padding(18).
+					Gap(12).
+					Radius(WorkbenchRadiusMD).
+					Background(colors.Surface).
+					Border(1, colors.LineStrong).
+					Shadow(0, 12, 32, 0, colors.ShadowPop)
+			},
+		},
+		func() {
+			ui.Row(c).FillWidth().Gap(8).AlignItems(ui.Center).Children(func() {
+				ui.Icon(c, iconTriangleAlert).FontSize(18).TextColor(colors.Warning).Shrink(0)
+				ui.Text(c, "视图存在未保存草稿").FontSize(14).FontWeight(600).TextColor(colors.Text)
+			})
+			ui.Text(c, fmt.Sprintf("「%s」包含尚未保存的本地草稿，关闭前请选择处理方式：", pending.Title)).
+				FontSize(12.5).LineHeight(1.5).TextColor(colors.Text2)
+			if pending.DraftPreview != "" {
+				ui.Box(c).FillWidth().Padding(8, 10).Radius(WorkbenchRadiusDefault).Background(colors.Canvas).Border(1, colors.Line).Children(func() {
+					ui.Text(c, pending.DraftPreview).Font(fontMono).FontSize(11.5).TextColor(colors.Text2).MaxLines(2).Ellipsis("…")
 				})
-				ui.Text(c, fmt.Sprintf("「%s」包含尚未保存的本地草稿，关闭前请选择处理方式：", pending.Title)).
-					FontSize(12.5).LineHeight(1.5).TextColor(colors.Text2)
-				if pending.DraftPreview != "" {
-					ui.Box(c).FillWidth().Padding(8, 10).Radius(WorkbenchRadiusDefault).Background(colors.Canvas).Border(1, colors.Line).Children(func() {
-						ui.Text(c, pending.DraftPreview).Font(fontMono).FontSize(11.5).TextColor(colors.Text2).MaxLines(2).Ellipsis("…")
+			}
+			ui.Column(c).FillWidth().Gap(6).Children(func() {
+				if uiButton(c, "draft-confirm-continue", "继续编辑", nil, btnPrimary, colors, false).FillWidth().Center().Clicked() {
+					s.sidebar.CancelCloseConfirm()
+				}
+				if uiButton(c, "draft-confirm-cache", "保留草稿缓存并关闭视图", nil, btnQuiet, colors, false).FillWidth().Center().Clicked() {
+					appID := pending.AppID
+					controls := s.windowControls
+					deferAction(func() {
+						s.sidebar.ConfirmCloseKeepDraftCache(appID)
+						if controls != nil && controls.Resize != nil {
+							if w, h, ok := s.sidebar.PlanWindowRestore(); ok {
+								controls.Resize(w, h)
+							}
+						}
 					})
 				}
-				ui.Column(c).FillWidth().Gap(6).Children(func() {
-					if uiButton(c, "draft-confirm-continue", "继续编辑", nil, btnPrimary, colors, false).FillWidth().Center().Clicked() {
-						s.sidebar.CancelCloseConfirm()
-					}
-					if uiButton(c, "draft-confirm-cache", "保留草稿缓存并关闭视图", nil, btnQuiet, colors, false).FillWidth().Center().Clicked() {
-						appID := pending.AppID
-						controls := s.windowControls
-						deferAction(func() {
-							s.sidebar.ConfirmCloseKeepDraftCache(appID)
-							if controls != nil && controls.Resize != nil {
-								if w, h, ok := s.sidebar.PlanWindowRestore(); ok {
-									controls.Resize(w, h)
-								}
-							}
-						})
-					}
-					discard := ui.ButtonBase(c.Key("draft-confirm-discard")).
-						FillWidth().
-						Height(32).
-						Center().
-						Radius(9).
-						Background(colors.DangerSoft).
-						Border(1, colors.Danger.Alpha(0.32)).
-						Label("放弃未保存草稿并关闭").
-						Cursor(ui.CursorPointer)
-					discard.Children(func() {
-						ui.Text(c, "放弃未保存草稿并关闭").FontSize(12.5).FontWeight(500).TextColor(colors.Danger).NoWrap()
-					})
-					if discard.Clicked() {
-						appID := pending.AppID
-						controls := s.windowControls
-						deferAction(func() {
-							s.sidebar.ConfirmCloseDiscardDraft(appID)
-							if controls != nil && controls.Resize != nil {
-								if w, h, ok := s.sidebar.PlanWindowRestore(); ok {
-									controls.Resize(w, h)
-								}
-							}
-						})
-					}
+				discard := ui.ButtonBase(c.Key("draft-confirm-discard")).
+					FillWidth().
+					Height(32).
+					Center().
+					Radius(9).
+					Background(colors.DangerSoft).
+					Border(1, colors.Danger.Alpha(0.32)).
+					Label("放弃未保存草稿并关闭").
+					Cursor(ui.CursorPointer)
+				discard.Children(func() {
+					ui.Text(c, "放弃未保存草稿并关闭").FontSize(12.5).FontWeight(500).TextColor(colors.Danger).NoWrap()
 				})
+				if discard.Clicked() {
+					appID := pending.AppID
+					controls := s.windowControls
+					deferAction(func() {
+						s.sidebar.ConfirmCloseDiscardDraft(appID)
+						if controls != nil && controls.Resize != nil {
+							if w, h, ok := s.sidebar.PlanWindowRestore(); ok {
+								controls.Resize(w, h)
+							}
+						}
+					})
+				}
 			})
-	})
+		},
+	)
 }

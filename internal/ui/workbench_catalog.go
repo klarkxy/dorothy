@@ -3,8 +3,20 @@ package ui
 import (
 	"errors"
 	"fmt"
+	"runtime"
 	"strings"
 )
+
+func catalogSearchShortcutLabel() string {
+	return catalogSearchShortcutLabelForOS(runtime.GOOS)
+}
+
+func catalogSearchShortcutLabelForOS(goos string) string {
+	if goos == "darwin" {
+		return "⌘K"
+	}
+	return "Ctrl+K"
+}
 
 // WorkbenchCatalogScope switches the 236px App Directory between workspace-local
 // entries and the full registered catalog (README.md §2.2).

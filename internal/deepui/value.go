@@ -26,10 +26,10 @@ type Value struct {
 	List []Value
 }
 
-func NumberValue(f float64) Value  { return Value{Kind: ValNumber, Num: f} }
-func StringValue(s string) Value   { return Value{Kind: ValString, Str: s} }
-func BoolValue(b bool) Value       { return Value{Kind: ValBool, Bool: b} }
-func ListValue(vs ...Value) Value  { return Value{Kind: ValList, List: append([]Value{}, vs...)} }
+func NumberValue(f float64) Value { return Value{Kind: ValNumber, Num: f} }
+func StringValue(s string) Value  { return Value{Kind: ValString, Str: s} }
+func BoolValue(b bool) Value      { return Value{Kind: ValBool, Bool: b} }
+func ListValue(vs ...Value) Value { return Value{Kind: ValList, List: append([]Value{}, vs...)} }
 
 // String shows a value as text. A number loses float noise: 0.1 + 0.2 shows
 // 0.3.

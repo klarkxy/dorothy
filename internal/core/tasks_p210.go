@@ -55,15 +55,15 @@ type ExternalWriteVerifier interface {
 // DotTakeoverJudgmentInput carries verified failure evidence, standing agreements, and
 // Core-filtered eligible candidates to Dot for cross-harness takeover judgment (D121, V2-53, V2-54).
 type DotTakeoverJudgmentInput struct {
-	Task             model.ManagedTask
-	PriorAttempt     *model.TaskAttempt
-	Reason           string
-	Agreements       []model.Agreement
-	EligibleCombos   []model.HarnessModelCombo
-	AllEvaluations   []model.TakeoverCandidateEvaluation
-	ReusedArtifacts  []string
-	MainHarness      model.HarnessKind
-	MainModel        string
+	Task            model.ManagedTask
+	PriorAttempt    *model.TaskAttempt
+	Reason          string
+	Agreements      []model.Agreement
+	EligibleCombos  []model.HarnessModelCombo
+	AllEvaluations  []model.TakeoverCandidateEvaluation
+	ReusedArtifacts []string
+	MainHarness     model.HarnessKind
+	MainModel       string
 }
 
 // DotTakeoverDecision is Dot's explicit choice among eligible combos (or decision to wait/hold).
@@ -96,12 +96,12 @@ type TakeoverEnvInspector interface {
 
 // ExternalTaskEvent models an inbound remote progress/completion/cancellation callback (V2-13).
 type ExternalTaskEvent struct {
-	EventID    string
-	RemoteSeq  uint64
-	Status     string // "in_progress" | "completed" | "cancelled" | "failed"
-	Summary    string
-	Evidence   string
-	ResultRef  string
+	EventID   string
+	RemoteSeq uint64
+	Status    string // "in_progress" | "completed" | "cancelled" | "failed"
+	Summary   string
+	Evidence  string
+	ResultRef string
 }
 
 // AttemptCallback models an inbound progress/completion/write receipt from a task attempt (V2-53, V2-67).
@@ -296,7 +296,7 @@ func sanitizeTaskError(msg string) string {
 		return "unknown error"
 	}
 	// Strip obvious bearer/API key fragments so secrets never leak into checkpoints/events.
-	for _, marker := range []string{"Bearer ", "sk-", "doro_", "seg_"} {
+	for _, marker := range []string{"Bearer ", "sk-", "dorothy_", "doro_", "seg_"} {
 		if idx := strings.Index(s, marker); idx >= 0 {
 			end := idx + len(marker)
 			for end < len(s) && s[end] != ' ' && s[end] != '"' && s[end] != '\'' && s[end] != '\n' {
@@ -425,7 +425,6 @@ func (e *Engine) HandleTaskAttemptFailure(
 		}
 		task = createdTask
 		att = createdAtt
-		attID = att.ID
 		req.ExpectedVersion = nil
 	}
 
@@ -996,6 +995,12 @@ func (e *Engine) ProcessTaskAttemptCallback(
 	if err := e.ensureRunning(); err != nil {
 		return AttemptCallbackResult{}, &ActionExecError{Status: http.StatusServiceUnavailable, Code: "engine_not_running", Message: err.Error()}
 	}
+	in := taskCallback{task: taskID, attempt: attemptID, segment: segmentID, epoch: epoch, callback: cb}
+	err := e.lifeLoop(context.Background(), &in)
+	return in.result, mapContextOrActionError(err)
+}
+
+func (e *Engine) onTaskCallback(taskID, attemptID, segmentID string, epoch uint64, cb AttemptCallback) (AttemptCallbackResult, *ActionExecError) {
 	task, found, err := e.loadTaskAuthoritative(taskID)
 	if err != nil {
 		return AttemptCallbackResult{}, translateStorageError(err)
@@ -1389,6 +1394,12 @@ func (e *Engine) ReceiveExternalTaskEvent(
 	if err := e.ensureRunning(); err != nil {
 		return AttemptCallbackResult{}, &ActionExecError{Status: http.StatusServiceUnavailable, Code: "engine_not_running", Message: err.Error()}
 	}
+	in := externalTaskInput{connection: connection, remoteID: remoteID, event: ev}
+	err := e.lifeLoop(context.Background(), &in)
+	return in.result, mapContextOrActionError(err)
+}
+
+func (e *Engine) onExternalTask(connection, remoteID string, ev ExternalTaskEvent) (AttemptCallbackResult, *ActionExecError) {
 	task, found, err := e.store.FindTaskByExternalRef(connection, remoteID)
 	if err != nil {
 		return AttemptCallbackResult{}, translateStorageError(err)
@@ -1609,6 +1620,10 @@ func (e *Engine) GetTaskAttempts(taskID string) (model.TaskAttemptsResponse, *Ac
 }
 
 func (e *Engine) broadcastTaskChanged(task model.ManagedTask) {
+	_ = e.lifeLoop(context.Background(), task)
+}
+
+func (e *Engine) publishTaskChange(task model.ManagedTask) {
 	tCopy := task
 	e.broadcast(model.Event{
 		Kind:        model.EventTaskChanged,

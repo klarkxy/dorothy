@@ -59,19 +59,19 @@ func TestP402HelperProcess(t *testing.T) {
 		os.Exit(spec.ExitCode)
 	}
 	if spec.RawOut != "" {
-		fmt.Fprint(os.Stdout, spec.RawOut)
+		_, _ = fmt.Fprint(os.Stdout, spec.RawOut)
 		os.Exit(0)
 	}
 	// Record Dorothy credential-isolation env signals in output so tests can assert
-	// DORO_OWNER_TOKEN/DORO_TOKEN/DORO_HOME are never leaked into external CLI tools.
+	// DOROTHY_OWNER_TOKEN/DOROTHY_TOKEN/DOROTHY_HOME are never leaked into external CLI tools.
 	out := make(map[string]any, len(spec.Payload)+4)
 	for k, v := range spec.Payload {
 		out[k] = v
 	}
-	out["env_doro_owner"] = os.Getenv("DORO_OWNER_TOKEN")
-	out["env_doro_token"] = os.Getenv("DORO_TOKEN")
-	out["env_doro_home"] = os.Getenv("DORO_HOME")
-	out["env_doro_restricted"] = os.Getenv("DORO_RESTRICTED")
+	out["env_dorothy_owner"] = os.Getenv("DOROTHY_OWNER_TOKEN")
+	out["env_dorothy_token"] = os.Getenv("DOROTHY_TOKEN")
+	out["env_dorothy_home"] = os.Getenv("DOROTHY_HOME")
+	out["env_dorothy_restricted"] = os.Getenv("DOROTHY_RESTRICTED")
 	_ = json.NewEncoder(os.Stdout).Encode(out)
 	os.Exit(0)
 }
@@ -543,7 +543,7 @@ func TestP402_V402_CoreScenarioUnifiedReflexStaleApprovalNewCommitDedupZeroModel
 		t.Fatalf("Close 1: %v", err)
 	}
 	eng2 := newP402ModelFreeEngine(t, dataDir, clk, acp)
-	defer eng2.Close()
+	defer func() { _ = eng2.Close() }()
 	fixture.Attach(eng2)
 
 	clk.Advance(time.Minute)
@@ -595,7 +595,7 @@ func TestP402_V402_CoreScenarioUnifiedReflexStaleApprovalNewCommitDedupZeroModel
 
 // TestP402_MissingFieldAutomaticReadbackAndUnconfirmedNeedsVerification verifies:
 //  1. Real Windows-compatible CLI capability runner (`TestP402HelperProcess`) strips
-//     DORO_OWNER_TOKEN/DORO_TOKEN/DORO_HOME while parsing canonical `gh pr view --json` output.
+//     DOROTHY_OWNER_TOKEN/DOROTHY_TOKEN/DOROTHY_HOME while parsing canonical `gh pr view --json` output.
 //  2. Incoming event missing critical fields (`head_sha`, `review_state`) automatically
 //     triggers read-only readback via the unified reflex pipeline.
 //  3. Unconfirmed readback (`missing_expected_fields` / `unknown` / `empty` / `accepted`)
@@ -607,12 +607,12 @@ func TestP402_MissingFieldAutomaticReadbackAndUnconfirmedNeedsVerification(t *te
 	acp := &p212CountingACPFactory{}
 
 	// Inject Dorothy owner env vars into host process to prove CLI sanitizer strips them!
-	t.Setenv("DORO_OWNER_TOKEN", "owner.super-secret-must-not-leak")
-	t.Setenv("DORO_TOKEN", "ipc.super-secret-must-not-leak")
-	t.Setenv("DORO_HOME", dataDir)
+	t.Setenv("DOROTHY_OWNER_TOKEN", "owner.super-secret-must-not-leak")
+	t.Setenv("DOROTHY_TOKEN", "ipc.super-secret-must-not-leak")
+	t.Setenv("DOROTHY_HOME", dataDir)
 
 	eng := newP402ModelFreeEngine(t, dataDir, clk, acp)
-	defer eng.Close()
+	defer func() { _ = eng.Close() }()
 	owner := p212OwnerCaller()
 
 	fixturePath := filepath.Join(dataDir, "gh_replay_fixture.json")
@@ -688,7 +688,7 @@ func TestP402_MissingFieldAutomaticReadbackAndUnconfirmedNeedsVerification(t *te
 		t.Fatalf("expected CLI snapshot parsed with bob's old review in StaleReviews: %+v", qRep.Snapshot)
 	}
 	capRes, _ := decodeCapabilityInvokeResult(qRep.UnifiedReflexRun.Steps[0].Data)
-	if capRes.Structured["env_doro_owner"] != "" || capRes.Structured["env_doro_token"] != "" || capRes.Structured["env_doro_home"] != "" || capRes.Structured["env_doro_restricted"] != "1" {
+	if capRes.Structured["env_dorothy_owner"] != "" || capRes.Structured["env_dorothy_token"] != "" || capRes.Structured["env_dorothy_home"] != "" || capRes.Structured["env_dorothy_restricted"] != "1" {
 		t.Fatalf("CLI child env leaked Dorothy credentials: %+v", capRes.Structured)
 	}
 
@@ -803,7 +803,7 @@ func TestP402_DisconnectBoundedBackoffAndRecovery(t *testing.T) {
 	acp := &p212CountingACPFactory{}
 
 	eng := newP402ModelFreeEngine(t, dataDir, clk, acp)
-	defer eng.Close()
+	defer func() { _ = eng.Close() }()
 	owner := p212OwnerCaller()
 
 	fixture := newP402ReplayMCPFixture("gh-backoff-mcp")
@@ -957,7 +957,7 @@ func TestP402_StrictReadOnlyNotifyOnlyPermissionBoundaryDeniesCommentPushMerge(t
 	acp := &p212CountingACPFactory{}
 
 	eng := newP402ModelFreeEngine(t, dataDir, clk, acp)
-	defer eng.Close()
+	defer func() { _ = eng.Close() }()
 	owner := p212OwnerCaller()
 
 	fixture := newP402ReplayMCPFixture("gh-boundary-mcp")
@@ -1107,7 +1107,7 @@ func TestP402_PauseAndRevokeGuaranteeZeroSubsequentCapabilityCallsAndNotificatio
 	acp := &p212CountingACPFactory{}
 
 	eng := newP402ModelFreeEngine(t, dataDir, clk, acp)
-	defer eng.Close()
+	defer func() { _ = eng.Close() }()
 	owner := p212OwnerCaller()
 
 	fixture := newP402ReplayMCPFixture("gh-pause-mcp")
@@ -1230,7 +1230,7 @@ func TestP402_AmbiguousCommentDeferralToDotPendingWhenModelFreeAndIsolation(t *t
 	acp := &p212CountingACPFactory{}
 
 	eng := newP402ModelFreeEngine(t, dataDir, clk, acp)
-	defer eng.Close()
+	defer func() { _ = eng.Close() }()
 	owner := p212OwnerCaller()
 
 	fixture := newP402ReplayMCPFixture("gh-ambig-mcp")
@@ -1399,7 +1399,7 @@ func TestP402_D158RealVsMockBoundaryExplicitlyRecorded(t *testing.T) {
 		t.Fatalf("Close: %v", err)
 	}
 	eng2 := newP402ModelFreeEngine(t, dataDir, clk, acp)
-	defer eng2.Close()
+	defer func() { _ = eng2.Close() }()
 
 	reloaded, found, err := eng2.GetPRTrackingRecord(rule.ID)
 	if err != nil || !found {
@@ -1433,7 +1433,7 @@ func TestP402_ReviewRegressions_GeminiApp(t *testing.T) {
 		clk := newFakeClock(time.Date(2026, 12, 20, 17, 0, 0, 0, time.UTC))
 		acp := &p212CountingACPFactory{}
 		eng := newP402ModelFreeEngine(t, dataDir, clk, acp)
-		defer eng.Close()
+		defer func() { _ = eng.Close() }()
 		owner := p212OwnerCaller()
 
 		fixture := newP402ReplayMCPFixture("gh-camel-mcp")
@@ -1499,7 +1499,7 @@ func TestP402_ReviewRegressions_GeminiApp(t *testing.T) {
 		clk := newFakeClock(time.Date(2026, 12, 20, 17, 10, 0, 0, time.UTC))
 		acp := &p212CountingACPFactory{}
 		eng := newP402ModelFreeEngine(t, dataDir, clk, acp)
-		defer eng.Close()
+		defer func() { _ = eng.Close() }()
 		owner := p212OwnerCaller()
 
 		fixture := newP402ReplayMCPFixture("gh-cli-args-mcp")
@@ -1558,7 +1558,7 @@ func TestP402_ReviewRegressions_GeminiApp(t *testing.T) {
 		clk := newFakeClock(startTime)
 		acp := &p212CountingACPFactory{}
 		eng := newP402ModelFreeEngine(t, dataDir, clk, acp)
-		defer eng.Close()
+		defer func() { _ = eng.Close() }()
 		owner := p212OwnerCaller()
 
 		fixture := newP402ReplayMCPFixture("gh-cooldown-mcp")
@@ -1636,7 +1636,7 @@ func TestP402_ReviewRegressions_GeminiApp(t *testing.T) {
 		clk := newFakeClock(time.Date(2026, 12, 20, 17, 30, 0, 0, time.UTC))
 		acp := &p212CountingACPFactory{}
 		eng := newP402ModelFreeEngine(t, dataDir, clk, acp)
-		defer eng.Close()
+		defer func() { _ = eng.Close() }()
 		owner := p212OwnerCaller()
 
 		fixture := newP402ReplayMCPFixture("gh-rollback-mcp")
@@ -1726,7 +1726,7 @@ func TestP402_ReviewRegressions_GeminiApp(t *testing.T) {
 		clk := newFakeClock(time.Date(2026, 12, 20, 17, 40, 0, 0, time.UTC))
 		acp := &p212CountingACPFactory{}
 		eng := newP402ModelFreeEngine(t, dataDir, clk, acp)
-		defer eng.Close()
+		defer func() { _ = eng.Close() }()
 		owner := p212OwnerCaller()
 
 		fixture := newP402ReplayMCPFixture("gh-sync-ambig-mcp")
@@ -1803,7 +1803,7 @@ func TestP402_ReviewRegressions_Margo(t *testing.T) {
 		clk := newFakeClock(time.Date(2026, 12, 20, 18, 0, 0, 0, time.UTC))
 		acp := &p212CountingACPFactory{}
 		eng := newP402ModelFreeEngine(t, dataDir, clk, acp)
-		defer eng.Close()
+		defer func() { _ = eng.Close() }()
 		owner := p212OwnerCaller()
 
 		fixture := newP402ReplayMCPFixture("gh-auth-replace-mcp")
@@ -1864,7 +1864,7 @@ func TestP402_ReviewRegressions_Margo(t *testing.T) {
 		clk := newFakeClock(time.Date(2026, 12, 20, 18, 10, 0, 0, time.UTC))
 		acp := &p212CountingACPFactory{}
 		eng := newP402ModelFreeEngine(t, dataDir, clk, acp)
-		defer eng.Close()
+		defer func() { _ = eng.Close() }()
 		owner := p212OwnerCaller()
 
 		fixture := newP402ReplayMCPFixture("gh-ambig-nofire-mcp")
@@ -1942,7 +1942,7 @@ func TestP402_ReviewRegressions_Margo(t *testing.T) {
 		clk := newFakeClock(time.Date(2026, 12, 20, 18, 20, 0, 0, time.UTC))
 		acp := &p212CountingACPFactory{}
 		eng := newP402ModelFreeEngine(t, dataDir, clk, acp)
-		defer eng.Close()
+		defer func() { _ = eng.Close() }()
 		owner := p212OwnerCaller()
 
 		fixture := newP402ReplayMCPFixture("gh-retry-key-mcp")
@@ -2027,7 +2027,7 @@ func TestP402_ReviewRegressions_Margo(t *testing.T) {
 		clk := newFakeClock(time.Date(2026, 12, 20, 18, 30, 0, 0, time.UTC))
 		acp := &p212CountingACPFactory{}
 		eng := newP402ModelFreeEngine(t, dataDir, clk, acp)
-		defer eng.Close()
+		defer func() { _ = eng.Close() }()
 		owner := p212OwnerCaller()
 
 		fixture := newP402ReplayMCPFixture("gh-replay-sec-mcp")
@@ -2067,7 +2067,7 @@ func TestP402_ReviewRegressions_Margo(t *testing.T) {
 		clk := newFakeClock(time.Date(2026, 12, 20, 18, 40, 0, 0, time.UTC))
 		acp := &p212CountingACPFactory{}
 		eng := newP402ModelFreeEngine(t, dataDir, clk, acp)
-		defer eng.Close()
+		defer func() { _ = eng.Close() }()
 		owner := p212OwnerCaller()
 
 		fixture := newP402ReplayMCPFixture("gh-edge-mcp")

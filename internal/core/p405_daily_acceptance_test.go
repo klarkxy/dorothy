@@ -19,7 +19,7 @@ import (
 	"testing"
 	"time"
 
-	"go.etcd.io/bbolt"
+	bbolterrors "go.etcd.io/bbolt/errors"
 
 	"dorothy/internal/acpclient"
 	"dorothy/internal/model"
@@ -147,7 +147,7 @@ func p405HTTPDo(t *testing.T, addr, token, method, path string, headers map[stri
 	if err != nil {
 		t.Fatalf("http %s %s: %v", method, path, err)
 	}
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 	raw, err := io.ReadAll(resp.Body)
 	if err != nil {
 		t.Fatalf("read response %s %s: %v", method, path, err)
@@ -180,7 +180,7 @@ func p405NewOwnerToken(t *testing.T) string {
 // verifies the P4-05 / V4-05 first-boot and model-free local daily-use gate:
 //   - Empty data directory initializes Core without P1 migration or any model.
 //   - Standalone CLI Core holds exclusive bbolt ownership; a competing StartLocal
-//     fails with bbolt.ErrTimeout and never overwrites ipc.json.
+//     fails with bbolt/errors.ErrTimeout and never overwrites ipc.json.
 //   - CLI and Desktop clients attach to the exact same single Core instance.
 //   - Model-free reminder creation, idempotent owner messaging, history readback,
 //     and offline settings repair + rollback work with zero model calls.
@@ -191,7 +191,7 @@ func TestP405_V405_EmptyDirFirstBootSingleCoreModelFreeRemindersAndSettingsRepai
 	dataDir := t.TempDir()
 	ownerToken := p405NewOwnerToken(t)
 
-	// 1. Empty-dir first boot in standalone mode (matches `doro serve`).
+	// 1. Empty-dir first boot in standalone mode (matches `dorothy serve`).
 	eng1, cfg1, err := StartLocal(ctx, LocalOptions{
 		DataDir:    dataDir,
 		Standalone: true,
@@ -225,13 +225,13 @@ func TestP405_V405_EmptyDirFirstBootSingleCoreModelFreeRemindersAndSettingsRepai
 		t.Fatal("security violation: standalone ownerToken leaked into ipc.json")
 	}
 
-	// 2. Single-Core lock: competing StartLocal MUST fail with bbolt.ErrTimeout and leave ipc.json untouched.
+	// 2. Single-Core lock: competing StartLocal MUST fail with bbolt/errors.ErrTimeout and leave ipc.json untouched.
 	if _, _, dupErr := StartLocal(ctx, LocalOptions{
 		DataDir:    dataDir,
 		Standalone: true,
 		OwnerToken: p405NewOwnerToken(t),
-	}); !errors.Is(dupErr, bbolt.ErrTimeout) {
-		t.Fatalf("expected bbolt.ErrTimeout on duplicate StartLocal, got %v", dupErr)
+	}); !errors.Is(dupErr, bbolterrors.ErrTimeout) {
+		t.Fatalf("expected bbolt/errors.ErrTimeout on duplicate StartLocal, got %v", dupErr)
 	}
 	ipcBytesAfter, err := os.ReadFile(filepath.Join(dataDir, "ipc.json"))
 	if err != nil {
@@ -269,8 +269,8 @@ func TestP405_V405_EmptyDirFirstBootSingleCoreModelFreeRemindersAndSettingsRepai
 
 	// 4. Model-free owner message with idempotent retry (zero duplicate writes) + reminder creation.
 	msgHeaders := map[string]string{
-		"X-Doro-Client-ID":  "cli-p405-primary",
-		"X-Doro-Request-ID": "req-p405-note-1",
+		"X-Dorothy-Client-ID":  "cli-p405-primary",
+		"X-Dorothy-Request-ID": "req-p405-note-1",
 	}
 	for attempt := 1; attempt <= 2; attempt++ {
 		mResp, mRaw := p405HTTPDo(t, ipc1.Addr, ownerToken, http.MethodPost, "/v1/local/messages", msgHeaders, map[string]string{
@@ -289,8 +289,8 @@ func TestP405_V405_EmptyDirFirstBootSingleCoreModelFreeRemindersAndSettingsRepai
 
 	// Create deterministic model-free reminder.
 	remResp, remRaw := p405HTTPDo(t, ipc1.Addr, ipc1.Token, http.MethodPost, "/v1/reminders", map[string]string{
-		"X-Doro-Client-ID":  "cli-p405-primary",
-		"X-Doro-Request-ID": "req-p405-rem-1",
+		"X-Dorothy-Client-ID":  "cli-p405-primary",
+		"X-Dorothy-Request-ID": "req-p405-rem-1",
 	}, model.ReminderAddRequest{
 		Text: "P4-05 无模型日常提醒",
 		When: "+3h",
@@ -300,8 +300,8 @@ func TestP405_V405_EmptyDirFirstBootSingleCoreModelFreeRemindersAndSettingsRepai
 	}
 	// Duplicate reminder with same RequestID must be deduplicated cleanly.
 	remDupResp, _ := p405HTTPDo(t, ipc1.Addr, ipc1.Token, http.MethodPost, "/v1/reminders", map[string]string{
-		"X-Doro-Client-ID":  "cli-p405-primary",
-		"X-Doro-Request-ID": "req-p405-rem-1",
+		"X-Dorothy-Client-ID":  "cli-p405-primary",
+		"X-Dorothy-Request-ID": "req-p405-rem-1",
 	}, model.ReminderAddRequest{
 		Text: "P4-05 无模型日常提醒",
 		When: "+3h",
@@ -423,7 +423,7 @@ func TestP405_V405_EmptyDirFirstBootSingleCoreModelFreeRemindersAndSettingsRepai
 	if err != nil {
 		t.Fatalf("StartLocal restart eng2: %v", err)
 	}
-	defer eng2.Close()
+	defer func() { _ = eng2.Close() }()
 
 	if eng2.InstanceID() == firstInstanceID {
 		t.Fatalf("expected fresh InstanceID after restart, still %q", firstInstanceID)
@@ -681,7 +681,7 @@ func TestP405_V405_DailyUseSimulatedHarnessTasksDeliverablesRestartAndExitBounda
 
 	clk.Advance(18 * time.Hour)
 	eng2 := startEng()
-	defer eng2.Close()
+	defer func() { _ = eng2.Close() }()
 	ipc2 := eng2.IPCInfo()
 
 	if eng2.InstanceID() == firstInstanceID {
@@ -744,7 +744,7 @@ func TestP405_V405_DailyUseSimulatedHarnessTasksDeliverablesRestartAndExitBounda
 	if err != nil {
 		t.Fatalf("open rebuild store: %v", err)
 	}
-	defer rebuildStore.Close()
+	defer func() { _ = rebuildStore.Close() }()
 	docStore, err := storage.NewSegmentDocStore(dataDir)
 	if err != nil {
 		t.Fatalf("NewSegmentDocStore: %v", err)

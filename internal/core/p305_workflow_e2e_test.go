@@ -373,10 +373,10 @@ func TestP305_IndependentReviewBindingReworkInvalidationAndBoundedMainlineMerge(
 	if revStart1.Segment.SegmentID == workerSegV1 {
 		t.Fatalf("independent review MUST fork a separate segment, not reuse worker segment %s", workerSegV1)
 	}
-	if slices.Contains(revStart1.VisibleDoroActions, model.ActionTaskComplete) ||
-		slices.Contains(revStart1.VisibleDoroActions, model.ActionConfigSet) ||
-		slices.Contains(revStart1.VisibleDoroActions, model.ActionSegmentFork) {
-		t.Fatalf("independent review scope must be read-only, got actions: %v", revStart1.VisibleDoroActions)
+	if slices.Contains(revStart1.VisibleDorothyActions, model.ActionTaskComplete) ||
+		slices.Contains(revStart1.VisibleDorothyActions, model.ActionConfigSet) ||
+		slices.Contains(revStart1.VisibleDorothyActions, model.ActionSegmentFork) {
+		t.Fatalf("independent review scope must be read-only, got actions: %v", revStart1.VisibleDorothyActions)
 	}
 	if strings.Contains(revStart1.ReviewBrief, "RAW_INTERMEDIATE_WORKER_DUMP_DO_NOT_MERGE_TO_MAIN") {
 		t.Fatalf("independent review brief must not receive raw intermediate worker dump")

@@ -966,7 +966,7 @@ func TestP302_SingleSlotHarnessQueuingAndOrthogonalLocalCapacity(t *testing.T) {
 	if !slices.Contains(fgQueuedInfo.BlockingSegmentIDs, bClaude1.SegmentID) {
 		t.Fatalf("expected blocking segment %q, got %v", bClaude1.SegmentID, fgQueuedInfo.BlockingSegmentIDs)
 	}
-	wantSteerHint := "doro segment steer --interrupt " + bClaude1.SegmentID
+	wantSteerHint := "dorothy segment steer --interrupt " + bClaude1.SegmentID
 	if !slices.Contains(fgQueuedInfo.SuggestedActions, wantSteerHint) {
 		t.Fatalf("expected suggested action %q, got %v", wantSteerHint, fgQueuedInfo.SuggestedActions)
 	}
@@ -1677,7 +1677,7 @@ func TestP302_ReviewRegressions_ReleaseReasonsReminderHOLRotateCancelAndSegmentB
 		eng.acpMu.Lock()
 		remErrCh := make(chan error, 1)
 		go func() {
-			remErrCh <- eng.deliverTurn(context.Background(), "reminder", "", "REM_WAIT_ACPMU", 0, 1)
+			remErrCh <- eng.deliverTurn(context.Background(), "reminder", "", "REM_WAIT_ACPMU", "", 0, 1)
 		}()
 		time.Sleep(50 * time.Millisecond)
 		if bg := eng.ConcurrencySnapshot().BackgroundActive; bg != 0 {

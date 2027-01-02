@@ -27,7 +27,7 @@ func TestP213_Round2ReviewRegressions(t *testing.T) {
 	if err := eng.Start(context.Background()); err != nil {
 		t.Fatalf("Start: %v", err)
 	}
-	defer eng.Close()
+	defer func() { _ = eng.Close() }()
 
 	ctx := context.Background()
 	regConn := func(name, workspace string) {
@@ -107,7 +107,7 @@ func TestP213_ReflexPreAuthorizeCapabilityParity(t *testing.T) {
 	if err := eng.Start(context.Background()); err != nil {
 		t.Fatalf("Start: %v", err)
 	}
-	defer eng.Close()
+	defer func() { _ = eng.Close() }()
 
 	// Attach deterministic in-memory MCP server for conn-a so app.invoke succeeds end-to-end.
 	srv := mcp.NewServer(&mcp.Implementation{Name: "r2-test-mcp", Version: "1.0.0"}, nil)

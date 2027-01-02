@@ -4,13 +4,15 @@
 package storage
 
 import (
+	"bytes"
+	"cmp"
 	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
-	"sort"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -84,28 +86,28 @@ var (
 )
 
 var (
-	bucketAgreements       = []byte("agreements")
-	bucketCognitions       = []byte("cognitions")
-	bucketReminders        = []byte("reminders")
-	bucketReminderTriggers = []byte("reminder_triggers")
-	bucketQueue            = []byte("queue")
-	bucketIntents          = []byte("intents")
-	bucketReflexRuns       = []byte("reflex_runs")
-	bucketReflexGrants     = []byte("reflex_grants")
-	bucketReflexCandidates = []byte("reflex_candidates")
-	bucketReflexRules      = []byte("reflex_rules")
-	bucketReflexRuleRuns   = []byte("reflex_rule_runs")
-	bucketReflexJudgments  = []byte("reflex_judgments")
-	bucketSegment          = []byte("segment")
-	bucketSegments         = []byte("segments")
-	bucketDream            = []byte("dream")
-	bucketMeta             = []byte("meta")
-	bucketWorkspaces       = []byte("workspaces")
-	bucketBranches         = []byte("branches")
-	bucketTasks            = []byte("tasks")
-	bucketTaskAttempts     = []byte("task_attempts")
-	bucketRequestLedger    = []byte("request_ledger")
-	bucketNotifications    = []byte("notifications")
+	bucketAgreements             = []byte("agreements")
+	bucketCognitions             = []byte("cognitions")
+	bucketReminders              = []byte("reminders")
+	bucketReminderTriggers       = []byte("reminder_triggers")
+	bucketQueue                  = []byte("queue")
+	bucketIntents                = []byte("intents")
+	bucketReflexRuns             = []byte("reflex_runs")
+	bucketReflexGrants           = []byte("reflex_grants")
+	bucketReflexCandidates       = []byte("reflex_candidates")
+	bucketReflexRules            = []byte("reflex_rules")
+	bucketReflexRuleRuns         = []byte("reflex_rule_runs")
+	bucketReflexJudgments        = []byte("reflex_judgments")
+	bucketSegment                = []byte("segment")
+	bucketSegments               = []byte("segments")
+	bucketDream                  = []byte("dream")
+	bucketMeta                   = []byte("meta")
+	bucketWorkspaces             = []byte("workspaces")
+	bucketBranches               = []byte("branches")
+	bucketTasks                  = []byte("tasks")
+	bucketTaskAttempts           = []byte("task_attempts")
+	bucketRequestLedger          = []byte("request_ledger")
+	bucketNotifications          = []byte("notifications")
 	bucketCapabilities           = []byte("capabilities")
 	bucketCapabilityWaits        = []byte("capability_waits")
 	bucketWaitTickets            = []byte("wait_tickets")
@@ -177,6 +179,12 @@ var allBuckets = [][]byte{
 	bucketGeneratedViewBindings,
 	bucketGeneratedViewPointers,
 	bucketGeneratedViewStreamMap,
+	bucketIdxRemindersDue,
+	bucketIdxReminderTriggersIncomp,
+	bucketIdxReflexRulesDue,
+	bucketIdxReflexRuleRunsIncomplete,
+	bucketIdxWaitTicketsDeadline,
+	bucketIdxWaitTicketsPendingResume,
 }
 
 // Store wraps a single-file bbolt database for Dorothy's structured state,
@@ -209,7 +217,7 @@ func Open(dbPath string) (*Store, error) {
 				return fmt.Errorf("create bucket %q: %w", string(name), err)
 			}
 		}
-		return nil
+		return ensureSchedulerIndexesTx(tx)
 	}); err != nil {
 		_ = db.Close()
 		return nil, fmt.Errorf("storage: init buckets: %w", err)
@@ -462,8 +470,8 @@ func (s *Store) ListAgreements(includeInactive bool) ([]model.Agreement, error) 
 	if err != nil {
 		return nil, err
 	}
-	sort.Slice(out, func(i, j int) bool {
-		return comparePrefixedID(out[i].ID, out[j].ID, "a") < 0
+	slices.SortFunc(out, func(a, b model.Agreement) int {
+		return comparePrefixedID(a.ID, b.ID, "a")
 	})
 	return out, nil
 }
@@ -706,8 +714,8 @@ func (s *Store) ListCognitions(includeInactive bool) ([]model.Cognition, error) 
 	if err != nil {
 		return nil, err
 	}
-	sort.Slice(out, func(i, j int) bool {
-		return comparePrefixedID(out[i].ID, out[j].ID, "c") < 0
+	slices.SortFunc(out, func(a, b model.Cognition) int {
+		return comparePrefixedID(a.ID, b.ID, "c")
 	})
 	return out, nil
 }
@@ -722,18 +730,20 @@ func (s *Store) TopCognitions(limit int) ([]model.Cognition, error) {
 	if err != nil {
 		return nil, err
 	}
-	sort.Slice(active, func(i, j int) bool {
-		a, b := active[i], active[j]
+	slices.SortFunc(active, func(a, b model.Cognition) int {
 		if a.Pinned != b.Pinned {
-			return a.Pinned
+			if a.Pinned {
+				return -1
+			}
+			return 1
 		}
-		if !a.ConfirmedAt.Equal(b.ConfirmedAt) {
-			return a.ConfirmedAt.After(b.ConfirmedAt)
+		if c := b.ConfirmedAt.Compare(a.ConfirmedAt); c != 0 {
+			return c
 		}
-		if !a.UpdatedAt.Equal(b.UpdatedAt) {
-			return a.UpdatedAt.After(b.UpdatedAt)
+		if c := b.UpdatedAt.Compare(a.UpdatedAt); c != 0 {
+			return c
 		}
-		return comparePrefixedID(a.ID, b.ID, "c") < 0
+		return comparePrefixedID(a.ID, b.ID, "c")
 	})
 	if len(active) > limit {
 		active = active[:limit]
@@ -938,6 +948,10 @@ func (s *Store) AddReminder(text string, fireAt time.Time, cronExpr string) (mod
 // AddReminderWithOptions creates a new active Reminder preserving optional
 // Timezone, MissedPolicy, and NeedsInference settings (P2-05).
 func (s *Store) AddReminderWithOptions(r model.Reminder) (model.Reminder, error) {
+	phrase, replyErr := model.NormalizeReplyCondition(r.UnlessReply, r.CronExpr)
+	if replyErr != nil {
+		return model.Reminder{}, replyErr
+	}
 	if strings.TrimSpace(r.Text) == "" {
 		return model.Reminder{}, errors.New("storage: reminder text must not be empty")
 	}
@@ -964,11 +978,12 @@ func (s *Store) AddReminderWithOptions(r model.Reminder) (model.Reminder, error)
 			Timezone:       strings.TrimSpace(r.Timezone),
 			MissedPolicy:   policy,
 			NeedsInference: r.NeedsInference,
+			UnlessReply:    phrase,
 			Status:         model.ReminderActive,
 			CreatedAt:      now,
 			UpdatedAt:      now,
 		}
-		return putJSON(tx.Bucket(bucketReminders), []byte(out.ID), out)
+		return putReminderTx(tx, out)
 	})
 	return out, err
 }
@@ -994,8 +1009,8 @@ func (s *Store) ListReminders(includeAll bool) ([]model.Reminder, error) {
 	if err != nil {
 		return nil, err
 	}
-	sort.Slice(out, func(i, j int) bool {
-		return comparePrefixedID(out[i].ID, out[j].ID, "r") < 0
+	slices.SortFunc(out, func(a, b model.Reminder) int {
+		return comparePrefixedID(a.ID, b.ID, "r")
 	})
 	return out, nil
 }
@@ -1016,12 +1031,13 @@ func (s *Store) GetReminder(id string) (model.Reminder, bool, error) {
 	return out, found, err
 }
 
-// UpdateReminder persists updated fields for an existing Reminder.
-func (s *Store) UpdateReminder(r model.Reminder) error {
+// UpdateReminder persists updated fields for an existing Reminder and returns the stored copy.
+func (s *Store) UpdateReminder(r model.Reminder) (model.Reminder, error) {
 	if strings.TrimSpace(r.ID) == "" {
-		return errors.New("storage: reminder ID must not be empty")
+		return model.Reminder{}, errors.New("storage: reminder ID must not be empty")
 	}
-	return s.db.Update(func(tx *bbolt.Tx) error {
+	var out model.Reminder
+	err := s.db.Update(func(tx *bbolt.Tx) error {
 		b := tx.Bucket(bucketReminders)
 		if b.Get([]byte(r.ID)) == nil {
 			return ErrNotFound
@@ -1033,8 +1049,13 @@ func (s *Store) UpdateReminder(r model.Reminder) error {
 			r.LastFiredAt = r.LastFiredAt.UTC()
 		}
 		r.UpdatedAt = s.now()
-		return putJSON(b, []byte(r.ID), r)
+		if err := putReminderTx(tx, r); err != nil {
+			return err
+		}
+		out = r
+		return nil
 	})
+	return out, err
 }
 
 // SetReminderStatus transitions a Reminder's status.
@@ -1054,9 +1075,12 @@ func (s *Store) SetReminderStatus(id string, st model.ReminderStatus) (model.Rem
 		if !ok {
 			return ErrNotFound
 		}
+		if r.Status == model.ReminderSatisfied && st != model.ReminderCancelled {
+			return ErrReminderSettled
+		}
 		r.Status = st
 		r.UpdatedAt = s.now()
-		if err := putJSON(b, []byte(id), r); err != nil {
+		if err := putReminderTx(tx, r); err != nil {
 			return err
 		}
 		out = r
@@ -1068,29 +1092,45 @@ func (s *Store) SetReminderStatus(id string, st model.ReminderStatus) (model.Rem
 // DueReminders returns all active reminders whose FireAt is at or before now,
 // sorted earliest FireAt first.
 func (s *Store) DueReminders(now time.Time) ([]model.Reminder, error) {
+	cutoff := encodeTimeKey(now.UTC())
 	var out []model.Reminder
 	err := s.db.View(func(tx *bbolt.Tx) error {
-		b := tx.Bucket(bucketReminders)
-		return b.ForEach(func(_, v []byte) error {
+		idx := tx.Bucket(bucketIdxRemindersDue)
+		rb := tx.Bucket(bucketReminders)
+		if idx == nil || rb == nil {
+			return nil
+		}
+		c := idx.Cursor()
+		for k, _ := c.First(); k != nil; k, _ = c.Next() {
+			if len(k) < timeKeyLen {
+				continue
+			}
+			if bytes.Compare(k[:timeKeyLen], cutoff[:]) > 0 {
+				break
+			}
+			v := rb.Get(k[timeKeyLen:])
+			if v == nil {
+				continue
+			}
 			var r model.Reminder
 			if err := json.Unmarshal(v, &r); err != nil {
 				return fmt.Errorf("storage: unmarshal reminder: %w", err)
 			}
 			if r.Status != model.ReminderActive || r.FireAt.IsZero() || r.FireAt.After(now) {
-				return nil
+				continue
 			}
 			out = append(out, r)
-			return nil
-		})
+		}
+		return nil
 	})
 	if err != nil {
 		return nil, err
 	}
-	sort.Slice(out, func(i, j int) bool {
-		if !out[i].FireAt.Equal(out[j].FireAt) {
-			return out[i].FireAt.Before(out[j].FireAt)
+	slices.SortFunc(out, func(a, b model.Reminder) int {
+		if c := a.FireAt.Compare(b.FireAt); c != 0 {
+			return c
 		}
-		return comparePrefixedID(out[i].ID, out[j].ID, "r") < 0
+		return comparePrefixedID(a.ID, b.ID, "r")
 	})
 	return out, nil
 }
@@ -1176,6 +1216,10 @@ func (s *Store) RecordCommandDedup(cmdID, resultID string) error {
 // wakeup role, segment ID, and driver epoch metadata. For QueueMasterMessage with
 // a non-empty refID, duplicate enqueues return the existing item idempotently.
 func (s *Store) EnqueueWithMeta(kind model.QueueItemKind, payload any, refID string, role model.WakeupRole, segmentID string, epoch uint64) (model.QueueItem, error) {
+	return s.enqueueWithMeta(kind, payload, refID, role, segmentID, epoch, "", nil)
+}
+
+func (s *Store) enqueueWithMeta(kind model.QueueItemKind, payload any, refID string, role model.WakeupRole, segmentID string, epoch uint64, branch string, accepted func(*bbolt.Tx) error) (model.QueueItem, error) {
 	payloadStr, err := encodeQueuePayload(payload)
 	if err != nil {
 		return model.QueueItem{}, err
@@ -1219,6 +1263,7 @@ func (s *Store) EnqueueWithMeta(kind model.QueueItemKind, payload any, refID str
 		key := queueKey(seq)
 		now := time.Now().UTC()
 		out = model.QueueItem{
+			BranchRef:    branch,
 			ID:           string(key),
 			Kind:         kind,
 			Status:       model.QueuePending,
@@ -1229,6 +1274,11 @@ func (s *Store) EnqueueWithMeta(kind model.QueueItemKind, payload any, refID str
 			AttemptEpoch: epoch,
 			CreatedAt:    now,
 			UpdatedAt:    now,
+		}
+		if accepted != nil {
+			if err := accepted(tx); err != nil {
+				return err
+			}
 		}
 		return putJSON(bq, key, out)
 	})
@@ -1476,6 +1526,17 @@ func (s *Store) ClaimNext() (model.QueueItem, bool, error) {
 // ClaimNextMatching atomically claims the oldest QueuePending item matching
 // predicate (or any QueuePending item if match is nil).
 func (s *Store) ClaimNextMatching(match func(model.QueueItem) bool) (model.QueueItem, bool, error) {
+	return s.claimNextPending(match, false)
+}
+
+// ClaimBranchTurn leaves a branch parked until its earlier driver wait is
+// resolved. A different project's model may still be available.
+func (s *Store) ClaimBranchTurn(match func(model.QueueItem) bool) (model.QueueItem, bool, error) {
+	return s.claimNextPending(match, true)
+}
+
+func (s *Store) claimNextPending(match func(model.QueueItem) bool, branchFIFO bool) (model.QueueItem, bool, error) {
+	blocked := make(map[string]bool)
 	var out model.QueueItem
 	var claimed bool
 	err := s.db.Update(func(tx *bbolt.Tx) error {
@@ -1485,6 +1546,12 @@ func (s *Store) ClaimNextMatching(match func(model.QueueItem) bool) (model.Queue
 			var item model.QueueItem
 			if err := json.Unmarshal(v, &item); err != nil {
 				return fmt.Errorf("storage: unmarshal queue item %q: %w", string(k), err)
+			}
+			if branchFIFO && item.Status == model.QueueWaitingDriver && item.Kind == model.QueueMasterMessage {
+				blocked[item.BranchRef] = true
+			}
+			if branchFIFO && blocked[item.BranchRef] {
+				continue
 			}
 			if item.Status != model.QueuePending {
 				continue
@@ -1632,6 +1699,33 @@ func (s *Store) ParkQueueItem(seq uint64, reason string) error {
 // ResumeWaitingQueueItems transitions all QueueWaitingDriver items back to
 // QueuePending in FIFO order without ever resurrecting QueueCancelled items.
 func (s *Store) ResumeWaitingQueueItems() (int, error) {
+	return s.ResumeWaitingMatching(nil)
+}
+
+func (s *Store) ResumeWaitingMatching(match func(model.QueueItem) bool) (int, error) {
+	return s.resumeWaiting(func(_ *bbolt.Tx, item model.QueueItem) (bool, error) { return match == nil || match(item), nil })
+}
+
+// Resume only the branches that use the recovered harness. Check the segment
+// binding in the same transaction as the status change.
+func (s *Store) ResumeBranchDriver(harness string, fallback model.HarnessKind) (int, error) {
+	return s.resumeWaiting(func(tx *bbolt.Tx, item model.QueueItem) (bool, error) {
+		if item.Kind != model.QueueMasterMessage || model.NormalizeBranchRef(item.BranchRef) == "main" {
+			return false, nil
+		}
+		node, ok, err := getJSON[model.SegmentNode](tx.Bucket(bucketSegments), []byte(item.SegmentID))
+		if err != nil || !ok {
+			return false, err
+		}
+		kind := node.Harness
+		if kind == "" {
+			kind = fallback
+		}
+		return model.NormalizeHarnessID(string(kind)) == harness, nil
+	})
+}
+
+func (s *Store) resumeWaiting(eligible func(*bbolt.Tx, model.QueueItem) (bool, error)) (int, error) {
 	var resumed int
 	err := s.db.Update(func(tx *bbolt.Tx) error {
 		b := tx.Bucket(bucketQueue)
@@ -1643,6 +1737,13 @@ func (s *Store) ResumeWaitingQueueItems() (int, error) {
 				return fmt.Errorf("storage: unmarshal queue item %q: %w", string(k), err)
 			}
 			if item.Status != model.QueueWaitingDriver {
+				continue
+			}
+			matched, err := eligible(tx, item)
+			if err != nil {
+				return err
+			}
+			if !matched {
 				continue
 			}
 			item.Status = model.QueuePending
@@ -1684,9 +1785,19 @@ func (s *Store) CancelQueueItem(seq uint64, reason string) error {
 // QueueCancelled and cancels any pending turn_reply write intent for that refID
 // without cancelling unrelated external write intents (V2-12, V2-36).
 func (s *Store) CancelQueueItemByRef(refID, reason string) (int, error) {
+	cancelled, _, err := s.cancelQueueItemByRef(refID, reason, false)
+	return cancelled, err
+}
+
+func (s *Store) WithdrawOwnerMessage(refID string) (int, []model.Reminder, error) {
+	return s.cancelQueueItemByRef(refID, "withdrawn_by_master", true)
+}
+
+func (s *Store) cancelQueueItemByRef(refID, reason string, withdraw bool) (int, []model.Reminder, error) {
+	var changed []model.Reminder
 	refID = strings.TrimSpace(refID)
 	if refID == "" {
-		return 0, nil
+		return 0, nil, nil
 	}
 	var cancelled int
 	err := s.db.Update(func(tx *bbolt.Tx) error {
@@ -1736,9 +1847,14 @@ func (s *Store) CancelQueueItemByRef(refID, reason string) (int, error) {
 				}
 			}
 		}
+		if withdraw && cancelled > 0 {
+			var err error
+			changed, err = s.withdrawReply(tx, refID)
+			return err
+		}
 		return nil
 	})
-	return cancelled, err
+	return cancelled, changed, err
 }
 
 // RequeueItem resets a QueueProcessing item back to QueuePending (e.g. when a
@@ -2070,11 +2186,11 @@ func (s *Store) ListWriteIntents() ([]model.WriteIntentRecord, error) {
 			return nil
 		})
 	})
-	sort.Slice(out, func(i, j int) bool {
-		if !out[i].CreatedAt.Equal(out[j].CreatedAt) {
-			return out[i].CreatedAt.Before(out[j].CreatedAt)
+	slices.SortFunc(out, func(a, b model.WriteIntentRecord) int {
+		if c := a.CreatedAt.Compare(b.CreatedAt); c != 0 {
+			return c
 		}
-		return out[i].Key < out[j].Key
+		return cmp.Compare(a.Key, b.Key)
 	})
 	return out, err
 }

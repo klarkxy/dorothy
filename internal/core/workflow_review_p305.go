@@ -373,22 +373,22 @@ func (e *Engine) StartIndependentStepReview(
 
 	now := e.now().UTC()
 	rec := StepReviewRecord{
-		ReviewID:           reviewID,
-		StepID:             step.StepID,
-		TaskID:             step.TaskID,
-		ArtifactVersion:    curArt.Version,
-		ArtifactID:         curArt.ArtifactID,
-		CommitSHA:          curArt.CommitSHA,
-		ContentDigest:      curArt.ContentDigest,
-		AcceptanceVersion:  step.AcceptanceVersion,
-		ReviewSegmentID:    revNode.SegmentID,
-		ReviewBranchRef:    revBr.Ref,
-		ReviewAttemptID:    revGrant.AttemptID,
-		ReviewerHarness:    revHarness,
-		ReviewerModel:      revModel,
-		VisibleDoroActions: visibleActions,
-		Verdict:            ReviewVerdictPending,
-		CreatedAt:          now,
+		ReviewID:              reviewID,
+		StepID:                step.StepID,
+		TaskID:                step.TaskID,
+		ArtifactVersion:       curArt.Version,
+		ArtifactID:            curArt.ArtifactID,
+		CommitSHA:             curArt.CommitSHA,
+		ContentDigest:         curArt.ContentDigest,
+		AcceptanceVersion:     step.AcceptanceVersion,
+		ReviewSegmentID:       revNode.SegmentID,
+		ReviewBranchRef:       revBr.Ref,
+		ReviewAttemptID:       revGrant.AttemptID,
+		ReviewerHarness:       revHarness,
+		ReviewerModel:         revModel,
+		VisibleDorothyActions: visibleActions,
+		Verdict:               ReviewVerdictPending,
+		CreatedAt:             now,
 	}
 
 	step.Reviews = append(step.Reviews, rec)
@@ -400,12 +400,12 @@ func (e *Engine) StartIndependentStepReview(
 
 	grantCopy := revGrant
 	return StepReviewStartResult{
-		Review:             rec,
-		Segment:            revNode,
-		Branch:             revBr,
-		Grant:              &grantCopy,
-		VisibleDoroActions: visibleActions,
-		ReviewBrief:        reviewBrief,
+		Review:                rec,
+		Segment:               revNode,
+		Branch:                revBr,
+		Grant:                 &grantCopy,
+		VisibleDorothyActions: visibleActions,
+		ReviewBrief:           reviewBrief,
 	}, nil
 }
 

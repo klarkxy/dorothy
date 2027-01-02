@@ -19,120 +19,123 @@ import (
 
 const helpText = `Tip: For text containing quotes, newlines, backslashes, or JSON on Windows, prefer --stdin, --json-stdin, or --file <path>.
 
-doro - Dorothy Core CLI (localhost HTTP IPC)
+dorothy - Dorothy Core CLI (localhost HTTP IPC)
 
 Global Flags:
-  --data-dir <dir>         Dorothy data directory (default: $DORO_HOME, $DOROTHY_HOME, or ~/.dorothy)
-  --addr <url>             Override Core IPC address (default: $DORO_ADDR or <data-dir>/ipc.json)
-  --token <token>          Override Bearer token (default: $DORO_TOKEN or <data-dir>/ipc.json)
-  --workspace <ws-id>      Target workspace ID header (X-Doro-Workspace)
-  --client-id <id>         Stable local client ID for idempotency/tracking (X-Doro-Client-ID)
-  --request-id <id>        Idempotent request key paired with --client-id (X-Doro-Request-ID)
-  --expected-version <n>   Optimistic lock version for updates (X-Doro-Expected-Version)
+  --data-dir <dir>         Dorothy data directory (default: $DOROTHY_HOME or ~/.dorothy)
+  --addr <url>             Override Core IPC address (default: $DOROTHY_ADDR or <data-dir>/ipc.json)
+  --token <token>          Override Bearer token (default: $DOROTHY_TOKEN or <data-dir>/ipc.json)
+  --workspace <ws-id>      Target workspace ID header (X-Dorothy-Workspace)
+  --client-id <id>         Stable local client ID for idempotency/tracking (X-Dorothy-Client-ID)
+  --request-id <id>        Idempotent request key paired with --client-id (X-Dorothy-Request-ID)
+  --expected-version <n>   Optimistic lock version for updates (X-Dorothy-Expected-Version)
   -h, --help               Show this help message
 
 Commands:
-  doro serve
-  doro status
-  doro clients
-  doro events [--after-seq N] [--limit N] [--branch <ref>] [--segment <id>] [--instance-id <id>]
-  doro notifications list [--all]
-  doro notifications ack --id <id>
-  doro actions
-  doro config list|describe|get|set|reset|history|rollback
-  doro harness list|status|probe|use|policy get|policy set
-  doro model list|use|policy set
-  doro stop
-  doro settings [list|describe|get|set|reset|history|rollback]
-  doro message (--text <text> | --stdin | --file <path>)
-  doro message withdraw --id <msg-id>
-  doro workspace list
-  doro workspace get --id <ws-id>
-  doro workspace resolve --path <dir> [--name <name>] [--repo-hint <hint>]
-  doro branch list
-  doro task list [--workspace <ws-id>]
-  doro task create --title <title> [--workspace <ws-id>] [--path <dir>] [--branch <ref>]
-  doro task get --id <task-id>
-  doro task update --id <task-id> [--expected-version <n>] [--title <t>] [--status <s>] [--note <n>] [--evidence <e>]
-  doro task report --id <task-id> [--expected-version <n>] --note <n> [--evidence <e>]
-  doro task complete --id <task-id> [--expected-version <n>]
-  doro task cancel --id <task-id> [--expected-version <n>]
-  doro agreement list [--all]
-  doro agreement add --source-msg <id> (--text <text> | --stdin | --file <path> | --json-stdin)
-  doro agreement remove --id <id>
+  dorothy serve
+  dorothy status
+  dorothy clients
+  dorothy events [--after-seq N] [--limit N] [--branch <ref>] [--segment <id>] [--instance-id <id>]
+  dorothy notifications list [--all]
+  dorothy notifications ack --id <id>
+  dorothy actions
+  dorothy config list|describe|get|set|reset|history|rollback
+  dorothy harness list|status|probe|use|policy get|policy set
+  dorothy model list|use|policy set
+  dorothy stop
+  dorothy settings [list|describe|get|set|reset|history|rollback]
+  dorothy message (--text <text> | --stdin | --file <path>)
+  dorothy message withdraw --id <msg-id>
+  dorothy workspace list
+  dorothy workspace get --id <ws-id>
+  dorothy workspace resolve --path <dir> [--name <name>] [--repo-hint <hint>]
+  dorothy branch list
+  dorothy task list [--workspace <ws-id>]
+  dorothy task create --title <title> [--workspace <ws-id>] [--path <dir>] [--branch <ref>]
+  dorothy task get --id <task-id>
+  dorothy task update --id <task-id> [--expected-version <n>] [--title <t>] [--status <s>] [--note <n>] [--evidence <e>]
+  dorothy task report --id <task-id> [--expected-version <n>] --note <n> [--evidence <e>]
+  dorothy task complete --id <task-id> [--expected-version <n>]
+  dorothy task cancel --id <task-id> [--expected-version <n>]
+  dorothy agreement list [--all]
+  dorothy agreement add --source-msg <id> (--text <text> | --stdin | --file <path> | --json-stdin)
+  dorothy agreement remove --id <id>
 
-  doro cognition list [--all]
-  doro cognition history --id <id>
-  doro cognition add (--text <text> | --stdin | --file <path> | --json-stdin) [--reason <r>] [--pinned]
-  doro cognition update --id <id> (--text <text> | --stdin | --file <path> | --json-stdin) [--reason <r>]
-  doro cognition remove --id <id>
+  dorothy cognition list [--all]
+  dorothy cognition history --id <id>
+  dorothy cognition add (--text <text> | --stdin | --file <path> | --json-stdin) [--reason <r>] [--pinned]
+  dorothy cognition update --id <id> (--text <text> | --stdin | --file <path> | --json-stdin) [--reason <r>]
+  dorothy cognition remove --id <id>
 
-  doro history recent [--limit N]
-  doro history search <query> [--limit N]
-  doro history get <msg-id>
-  doro history read --segment <id>
+  dorothy history recent [--limit N]
+  dorothy history search <query> [--limit N]
+  dorothy history get <msg-id>
+  dorothy history read --segment <id>
 
-  doro reminder list [--all]
-  doro reminder add (--when <time> | --cron <expr>) [--tz <iana>] [--missed-policy coalesce|skip|catch_up] (--text <text> | --stdin | --file <path> | --json-stdin)
-  doro reminder pause --id <id>
-  doro reminder resume --id <id>
-  doro reminder delete --id <id>
-  doro reminder triggers [--reminder <id>] [--pending-view]
-  doro reminder ack --id <trigger-id>
+  dorothy reminder list [--all]
+  dorothy reminder add (--when <time> | --cron <expr>) [--tz <iana>] [--missed-policy coalesce|skip|catch_up] [--unless-reply <exact-text>] (--text <text> | --stdin | --file <path> | --json-stdin)
+  dorothy reminder pause --id <id>
+  dorothy reminder resume --id <id>
+  dorothy reminder delete --id <id>
+  dorothy reminder triggers [--reminder <id>] [--pending-view]
+  dorothy reminder ack --id <trigger-id>
 
-  doro browser navigate <url>
-  doro browser snapshot
-  doro browser click --target <target>
-  doro browser type --target <target> (--text <text> | --stdin | --file <path>) [--submit]
-  doro browser press-key --key <key>
-  doro browser screenshot [--out <path>] [--full-page] [--scale css|device]
-  doro browser back
-  doro browser tabs
-  doro browser eval (--script <js> | --stdin | --file <path>)
-  doro browser close
+  dorothy browser navigate <url>
+  dorothy browser snapshot
+  dorothy browser click --target <target>
+  dorothy browser type --target <target> (--text <text> | --stdin | --file <path>) [--submit]
+  dorothy browser press-key --key <key>
+  dorothy browser screenshot [--out <path>] [--full-page] [--scale css|device]
+  dorothy browser back
+  dorothy browser tabs
+  dorothy browser eval (--script <js> | --stdin | --file <path>)
+  dorothy browser close
 
-  doro segment list
-  doro segment tree
-  doro segment read --segment <id>
-  doro segment fork [--parent <id>] [--branch <ref>] [--role <branch|task>] [--brief <text>]
-  doro segment message --segment <id> (--text <text> | --stdin | --file <path>) [--expected-version <v>]
-  doro segment steer --segment <id> (--text <text> | --stdin | --file <path>) [--interrupt]
-  doro segment takeover --segment <id> --expected-version <v> [--reason <r>]
-  doro segment release --segment <id> --expected-version <v> [--note <n>]
-  doro segment pause|resume|cancel --segment <id> [--expected-version <v>] [--reason <r>]
-  doro segment seal --segment <id> [--summary <s>]
-  doro segment merge --segment <id> [--target <ref>]
-  doro segment rotate [--reason <r>] [--force]
-  doro dream trigger
+  dorothy segment list
+  dorothy segment tree
+  dorothy segment read --segment <id>
+  dorothy segment fork [--parent <id>] [--branch <ref>] [--role <branch|task>] [--brief <text>]
+  dorothy segment message --segment <id> (--text <text> | --stdin | --file <path>) [--expected-version <v>]
+  dorothy segment steer --segment <id> (--text <text> | --stdin | --file <path>) [--interrupt]
+  dorothy segment takeover --segment <id> --expected-version <v> [--reason <r>]
+  dorothy segment release --segment <id> --expected-version <v> [--note <n>]
+  dorothy segment pause|resume|cancel --segment <id> [--expected-version <v>] [--reason <r>]
+  dorothy segment seal --segment <id> [--summary <s>]
+  dorothy segment merge --segment <id> [--target <ref>]
+  dorothy segment rotate [--reason <r>] [--force]
+  dorothy dream trigger
 
-  doro batch (--file <path> | --json-stdin | --stdin) [--request-id <id>] [--continue-independent] [--dry-run]
-  doro reflex run (--file <path> | --json-stdin | --stdin) [--request-id <id>] [--continue-independent] [--dry-run]
-  doro reflex status --request-id <id>
-  doro reflex list [--all]
-  doro reflex show --id <rule-id>
-  doro reflex save (--file <path> | --json-stdin | --stdin)
-  doro reflex test-run --id <rule-id> [--grant <grant-id>] [--file <path> | --json-stdin]
-  doro reflex enable --id <rule-id> [--grant <grant-id>]
-  doro reflex update --id <rule-id> (--file <path> | --json-stdin | --stdin)
-  doro reflex pause|resume|revoke --id <rule-id> [--reason <r>]
-  doro reflex rollback --id <rule-id> --version <n> [--reason <r>]
-  doro reflex runs [--rule <rule-id>]
-  doro reflex candidate (list | add | test-run | promote) ...
-  doro reflex grant (list | add | narrow | revoke) ...
-  doro reflex emit (--file <path> | --json-stdin | --stdin)
-  doro reflex judgments [--rule <rule-id>]
-  doro task list [--workspace <ws>] [--status <s>] [--page <n>] [--page-size <n>]
+  dorothy batch (--file <path> | --json-stdin | --stdin) [--request-id <id>] [--continue-independent] [--dry-run]
+  dorothy reflex run (--file <path> | --json-stdin | --stdin) [--request-id <id>] [--continue-independent] [--dry-run]
+  dorothy reflex status --request-id <id>
+  dorothy reflex list [--all]
+  dorothy reflex show --id <rule-id>
+  dorothy reflex save (--file <path> | --json-stdin | --stdin)
+  dorothy reflex test-run --id <rule-id> [--grant <grant-id>] [--file <path> | --json-stdin]
+  dorothy reflex enable --id <rule-id> [--grant <grant-id>]
+  dorothy reflex update --id <rule-id> (--file <path> | --json-stdin | --stdin)
+  dorothy reflex pause|resume|revoke --id <rule-id> [--reason <r>]
+  dorothy reflex rollback --id <rule-id> --version <n> [--reason <r>]
+  dorothy reflex runs [--rule <rule-id>]
+  dorothy reflex candidate (list | add | test-run | promote) ...
+  dorothy reflex grant (list | add | narrow | revoke) ...
+  dorothy reflex emit (--file <path> | --json-stdin | --stdin)
+  dorothy reflex watch-pr (--json-stdin | --file <path>)   create a draft read-only watch
+  dorothy reflex show-pr|poll-pr --id <rule-id>
+  dorothy reflex judgments [--rule <rule-id>]
+  dorothy reflex resolve --id <judgment-id> --answer <text>
+  dorothy task list [--workspace <ws>] [--status <s>] [--page <n>] [--page-size <n>]
 
-  doro app list [--all]
-  doro app register (--json-stdin | --file <path>)
-  doro app import-plugin <local-dir> [--dry-run] [--yes] [--json] [--overwrite] [--rename <server>=<alias>[,...]]
-  doro app probe <connection>
-  doro app revoke <connection> <operation> [--reason <r>]
-  doro app remove <connection>
-  doro app <connection> <operation> [--object <ref>] [--revision <rev>] [--stdin | --json-stdin | --file <path>] [-- <args...>]
+  dorothy app list [--all]
+  dorothy app register (--json-stdin | --file <path>)
+  dorothy app import-plugin <local-dir> [--dry-run] [--yes] [--json] [--overwrite] [--rename <server>=<alias>[,...]]
+  dorothy app probe <connection>
+  dorothy app revoke <connection> <operation> [--reason <r>]
+  dorothy app remove <connection>
+  dorothy app <connection> <operation> [--object <ref>] [--revision <rev>] [--stdin | --json-stdin | --file <path>] [-- <args...>]
 
-  doro view bind --execution <run-id> --step <step-id> --block <block-id> --fields <f1,f2,...> [--segment <seg-id>] [--turn <turn-id>] [--block-index <n>] [--window-days <n>] [--window-label <l>] [--time-field <f>] [--group-by <field>] [--unknown-label <l>] [--json-stdin | --file <path>]
-  doro view refresh --id <def-id> [--request-id <req-id>] [--segment <seg-id>] [--generation <n>] [--attempt-epoch <n>] [--presentation-rev <n>]
+  dorothy view bind --execution <run-id> --step <step-id> --block <block-id> --fields <f1,f2,...> [--segment <seg-id>] [--turn <turn-id>] [--block-index <n>] [--window-days <n>] [--window-label <l>] [--time-field <f>] [--group-by <field>] [--unknown-label <l>] [--json-stdin | --file <path>]
+  dorothy view refresh --id <def-id> [--request-id <req-id>] [--segment <seg-id>] [--generation <n>] [--attempt-epoch <n>] [--presentation-rev <n>]
 `
 
 type parsedFlags struct {
@@ -161,7 +164,7 @@ type textSource struct {
 	fromInline bool
 }
 
-// Run executes the doro CLI with the provided arguments and streams, returning
+// Run executes the dorothy CLI with the provided arguments and streams, returning
 // an OS exit code (0 on success, 1 on IPC/runtime error, 2 on usage error).
 func Run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	if stdin == nil {
@@ -177,7 +180,7 @@ func Run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	var global ClientConfig
 	rest, helpRequested, err := consumeLeadingGlobals(args, &global)
 	if err != nil {
-		fmt.Fprintf(stderr, "doro: %v\n", err)
+		_, _ = fmt.Fprintf(stderr, "dorothy: %v\n", err)
 		return 2
 	}
 	if helpRequested {
@@ -200,7 +203,7 @@ func Run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 		var subHelp bool
 		subArgs, subHelp, err = consumeLeadingGlobals(subArgs, &global)
 		if err != nil {
-			fmt.Fprintf(stderr, "doro: %v\n", err)
+			_, _ = fmt.Fprintf(stderr, "dorothy: %v\n", err)
 			return 2
 		}
 		if subHelp {
@@ -443,7 +446,7 @@ func dispatch(ctx context.Context, cmd string, args []string, global ClientConfi
 	case "view":
 		return handleViewCmd(ctx, args, global, stdin, stdout, stderr)
 	default:
-		fmt.Fprintf(stderr, "doro: unknown command %q (run `doro --help` for usage)\n", cmd)
+		_, _ = fmt.Fprintf(stderr, "dorothy: unknown command %q (run `dorothy --help` for usage)\n", cmd)
 		return 2
 	}
 }
@@ -833,7 +836,7 @@ func handleReminder(ctx context.Context, args []string, global ClientConfig, std
 	case "add":
 		pf, help, err := parseFlags(rest,
 			map[string]bool{"stdin": true, "json-stdin": true},
-			map[string]bool{"when": true, "cron": true, "text": true, "file": true, "tz": true, "timezone": true, "missed-policy": true},
+			map[string]bool{"when": true, "cron": true, "text": true, "file": true, "tz": true, "timezone": true, "missed-policy": true, "unless-reply": true},
 			&global,
 		)
 		if err != nil {
@@ -859,6 +862,12 @@ func handleReminder(ctx context.Context, args []string, global ClientConfig, std
 		} else {
 			body.Text = src.text
 		}
+		if pf.has("unless-reply") {
+			if body.UnlessReply != "" || strings.TrimSpace(pf.strVal("unless-reply")) == "" {
+				return usageErr(stderr, errors.New("supply one non-empty --unless-reply"))
+			}
+			body.UnlessReply = pf.strVal("unless-reply")
+		}
 		if pf.has("when") && pf.has("cron") {
 			return usageErr(stderr, errors.New("reminder add: --when and --cron are mutually exclusive"))
 		}
@@ -883,6 +892,9 @@ func handleReminder(ctx context.Context, args []string, global ClientConfig, std
 		}
 		if strings.TrimSpace(body.Text) == "" {
 			return usageErr(stderr, errors.New("reminder add requires non-empty text"))
+		}
+		if _, err := model.NormalizeReplyCondition(body.UnlessReply, body.CronExpr); err != nil {
+			return usageErr(stderr, err)
 		}
 		return callAndPrint(ctx, global, http.MethodPost, "/v1/reminders", body, stdout, stderr)
 
@@ -1314,16 +1326,16 @@ func parsePositiveInt(raw, name string) (int, error) {
 func callAndPrint(ctx context.Context, global ClientConfig, method, path string, reqBody any, stdout, stderr io.Writer) int {
 	client, err := DiscoverIPCClient(global)
 	if err != nil {
-		fmt.Fprintf(stderr, "doro: %v\n", err)
+		_, _ = fmt.Fprintf(stderr, "dorothy: %v\n", err)
 		return 1
 	}
 	raw, err := client.DoRaw(ctx, method, path, reqBody)
 	if err != nil {
-		fmt.Fprintf(stderr, "doro: %v\n", err)
+		_, _ = fmt.Fprintf(stderr, "dorothy: %v\n", err)
 		return 1
 	}
 	if err := writeFormattedJSON(stdout, raw); err != nil {
-		fmt.Fprintf(stderr, "doro: write output: %v\n", err)
+		_, _ = fmt.Fprintf(stderr, "dorothy: write output: %v\n", err)
 		return 1
 	}
 	return 0
@@ -1347,6 +1359,6 @@ func writeFormattedJSON(w io.Writer, raw []byte) error {
 }
 
 func usageErr(stderr io.Writer, err error) int {
-	fmt.Fprintf(stderr, "doro: %v\n", err)
+	_, _ = fmt.Fprintf(stderr, "dorothy: %v\n", err)
 	return 2
 }

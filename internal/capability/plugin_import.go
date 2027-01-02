@@ -2,6 +2,7 @@ package capability
 
 import (
 	"bytes"
+	"cmp"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -10,7 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
-	"sort"
+	"slices"
 	"strings"
 
 	"dorothy/internal/model"
@@ -487,7 +488,7 @@ func sortedRawKeys(m map[string]json.RawMessage) []string {
 	for k := range m {
 		keys = append(keys, k)
 	}
-	sort.Strings(keys)
+	slices.Sort(keys)
 	return keys
 }
 
@@ -768,8 +769,8 @@ func discoverPluginSkillHints(evalRoot string) ([]PluginSkillHint, []string) {
 	if err != nil {
 		return nil, []string{fmt.Sprintf("could not list skills/ directory: %v", err)}
 	}
-	sort.Slice(entries, func(i, j int) bool {
-		return entries[i].Name() < entries[j].Name()
+	slices.SortFunc(entries, func(a, b os.DirEntry) int {
+		return cmp.Compare(a.Name(), b.Name())
 	})
 
 	var hints []PluginSkillHint
@@ -967,7 +968,7 @@ func parseAndTranslateMCPConfig(
 			continue
 		}
 
-		// Validate through the EXACT same normalizer as manual `doro app register`.
+		// Validate through the EXACT same normalizer as manual `dorothy app register`.
 		norm, valErr := normalizeAndValidateConnection(cfg)
 		if valErr != nil {
 			issues = append(issues, PluginValidationIssue{
@@ -989,8 +990,8 @@ func parseAndTranslateMCPConfig(
 		return nil, warnings, issues
 	}
 
-	sort.Slice(planned, func(i, j int) bool {
-		return planned[i].Config.Name < planned[j].Config.Name
+	slices.SortFunc(planned, func(a, b PlannedPluginConnection) int {
+		return cmp.Compare(a.Config.Name, b.Config.Name)
 	})
 	return planned, warnings, nil
 }
@@ -1549,7 +1550,7 @@ func isForbiddenPluginEnvVar(name string) bool {
 	if model.IsForbiddenCapabilityCredentialEnv(upper) {
 		return true
 	}
-	return strings.HasPrefix(upper, "DORO_") || strings.HasPrefix(upper, "DOROTHY_")
+	return strings.HasPrefix(upper, "DOROTHY_")
 }
 
 func translatePluginEnvToCredentialRefs(fieldPath string, envMap map[string]string) ([]model.CredentialRef, []PluginValidationIssue) {
@@ -1560,7 +1561,7 @@ func translatePluginEnvToCredentialRefs(fieldPath string, envMap map[string]stri
 	for k := range envMap {
 		keys = append(keys, k)
 	}
-	sort.Strings(keys)
+	slices.Sort(keys)
 
 	var refs []model.CredentialRef
 	var issues []PluginValidationIssue
@@ -1695,7 +1696,7 @@ func validateRemoteMCPHeaders(fieldPath string, headers map[string]string) ([]st
 	for k := range headers {
 		keys = append(keys, k)
 	}
-	sort.Strings(keys)
+	slices.Sort(keys)
 
 	var warnings []string
 	var issues []PluginValidationIssue

@@ -57,7 +57,7 @@ func p405UIHTTPDo(t *testing.T, addr, token, method, path string, body any) (*ht
 	if err != nil {
 		t.Fatalf("http %s %s: %v", method, path, err)
 	}
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 	raw, err := io.ReadAll(resp.Body)
 	if err != nil {
 		t.Fatalf("read response %s %s: %v", method, path, err)
@@ -242,7 +242,7 @@ func TestP405_V405_DesktopOfflineSettingsHistoryArtifactsForegroundReturnAndExit
 	if err != nil {
 		t.Fatalf("NewRemoteBridge rb2: %v", err)
 	}
-	defer rb2.Close()
+	defer func() { _ = rb2.Close() }()
 	if rb2.InstanceID() != firstInstanceID {
 		t.Fatalf("re-attached desktop saw different InstanceID: got %q want %q", rb2.InstanceID(), firstInstanceID)
 	}
@@ -281,7 +281,7 @@ func TestP405_V405_DesktopOfflineSettingsHistoryArtifactsForegroundReturnAndExit
 	if err != nil {
 		t.Fatalf("StartLocal eng2: %v", err)
 	}
-	defer eng2.Close()
+	defer func() { _ = eng2.Close() }()
 
 	p405UIWaitCond(t, 4*time.Second, "desktop reconnects to restarted Core", func() bool {
 		return rb2.Connected() && rb2.InstanceID() == eng2.InstanceID() && rb2.InstanceID() != firstInstanceID
@@ -318,7 +318,7 @@ func TestP405_V405_BrowserFallbackDegradationAndOffscreenPNGLayoutMatrix(t *test
 		}, func(context.Context) (mcp.Transport, error) {
 			return nil, errors.New("playwright_mcp_unavailable_in_sandbox")
 		})
-		defer unavailableMgr.Close()
+		defer func() { _ = unavailableMgr.Close() }()
 
 		// Executing a browser action when Playwright is unavailable must return an error, never fabricate success.
 		if _, err := unavailableMgr.Execute(context.Background(), model.BrowserActionRequest{

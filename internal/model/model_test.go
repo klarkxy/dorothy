@@ -217,7 +217,7 @@ func TestProtocolRoundTripJSON(t *testing.T) {
 		Turn: &TurnEvent{
 			Type:       TurnEventToolStart,
 			ToolCallID: "tc-1",
-			ToolTitle:  "doro agreement add",
+			ToolTitle:  "dorothy agreement add",
 			ToolKind:   "bash",
 			ToolStatus: "running",
 		},
@@ -530,7 +530,7 @@ func TestRichHistoryMessageAndTurnPlanRoundTrip(t *testing.T) {
 		Timestamp:      now,
 		Speaker:        SpeakerDot,
 		Text:           "完成检查。",
-		ResultSummary:  "tools: doro status",
+		ResultSummary:  "tools: dorothy status",
 		SegmentID:      "seg-002",
 		Kind:           MessageKindChat,
 		Thought:        "先看状态再回答",
@@ -538,10 +538,10 @@ func TestRichHistoryMessageAndTurnPlanRoundTrip(t *testing.T) {
 		Tools: []ToolStep{
 			{
 				ID:         "tc-1",
-				Title:      "doro status",
+				Title:      "dorothy status",
 				Kind:       "execute",
 				Status:     "completed",
-				Input:      `{"cmd":"doro status"}`,
+				Input:      `{"cmd":"dorothy status"}`,
 				Output:     "ok",
 				StartedAt:  now,
 				FinishedAt: now.Add(2 * time.Second),
@@ -598,8 +598,8 @@ func TestConfigPersonaNormalizeAndRoundTrip(t *testing.T) {
 }
 
 func TestLocalOwnerTokenIsNotInherited(t *testing.T) {
-	got := WithoutLocalOwnerToken([]string{"DORO_TOKEN=agent", "DORO_OWNER_TOKEN=a", "doro_owner_token=b"})
-	if len(got) != 1 || got[0] != "DORO_TOKEN=agent" {
+	got := WithoutLocalOwnerToken([]string{"DOROTHY_TOKEN=agent", "DOROTHY_OWNER_TOKEN=a", "dorothy_owner_token=b"})
+	if len(got) != 1 || got[0] != "DOROTHY_TOKEN=agent" {
 		t.Fatalf("child environment contains unexpected entries: %v", got)
 	}
 }

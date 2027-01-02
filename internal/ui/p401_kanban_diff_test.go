@@ -38,10 +38,9 @@ type p401Harness struct {
 }
 
 type p401FakeToolLauncher struct {
-	mu          sync.Mutex
-	available   map[string]bool
-	openCalls   []string
-	failMessage string
+	mu        sync.Mutex
+	available map[string]bool
+	openCalls []string
 }
 
 func newP401FakeToolLauncher(avail map[string]bool) *p401FakeToolLauncher {
@@ -1214,7 +1213,8 @@ func TestP401_DesktopRuntimeWiring_SystemBoardAndComposerDiffRef(t *testing.T) {
 		t.Fatalf("OpenFileDiff: %v", err)
 	}
 	dlvHTML := h.latestKanbanHTML()
-	if !strings.Contains(dlvHTML, `data-offline="true"`) ||
+	if !strings.Contains(dlvHTML, `data-system-app="system-board"`) ||
+		!strings.Contains(dlvHTML, `data-offline="true"`) ||
 		!strings.Contains(dlvHTML, fmt.Sprintf(`data-view-id="%s"`, binding.ViewID)) ||
 		!strings.Contains(dlvHTML, `id="doro-app-root"`) ||
 		!strings.Contains(dlvHTML, `window.__dorothySystemApplyUpdate`) ||

@@ -53,7 +53,7 @@ func TestP404_CoreBrowserActionAntiSpoofAndBoundaryCodes(t *testing.T) {
 	if err := eng.Start(context.Background()); err != nil {
 		t.Fatalf("Start: %v", err)
 	}
-	defer eng.Close()
+	defer func() { _ = eng.Close() }()
 
 	info := eng.IPCInfo()
 	mainGrant, gErr := eng.Auth().IssueSegmentAttempt("seg-main", "att-1", model.DefaultSegmentScope(model.SegmentRoleMain, "", ""))
