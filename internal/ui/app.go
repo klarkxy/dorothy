@@ -149,6 +149,7 @@ func Run(bridge CoreBridge, opts RunOptions) error {
 			st.SetWebViewBackend(NewMyGoWebViewBackend(win, opts.DisableWebView))
 		}
 		st.Sidebar().SetInvalidateHook(win.Invalidate)
+		stopE2E := startE2EBridge(app, win, st, &quitting, &trayActive)
 
 		trayMenu := mygo.NewMenu([]*mygo.MenuItem{
 			{
@@ -259,6 +260,7 @@ func Run(bridge CoreBridge, opts RunOptions) error {
 
 		app.OnQuit(func() {
 			stopOnce.Do(func() {
+				stopE2E()
 				close(done)
 				st.Shutdown()
 				if tray != nil {

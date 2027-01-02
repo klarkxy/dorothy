@@ -86,15 +86,13 @@ func (s *State) Render(c *ui.Context) {
 			sb := s.sidebar
 			controls := s.windowControls
 			deferAction(func() {
-				if controls != nil && controls.Size != nil && controls.Resize != nil {
-					curW, curH := controls.Size()
-					if newW, newH, ok := sb.PlanWindowExpand(curW, curH); ok {
-						controls.Resize(newW, newH)
+				_ = expandAndOpenPanel(sb, controls, func() error {
+					if _, err := s.ExpandDeepViewCard(cardKey); err != nil {
+						_, err = sb.OpenReadOnlyDetail(cardKey, title, summary, proj, dark)
+						return err
 					}
-				}
-				if _, err := s.ExpandDeepViewCard(cardKey); err != nil {
-					_, _ = sb.OpenReadOnlyDetail(cardKey, title, summary, proj, dark)
-				}
+					return nil
+				})
 			})
 		}
 		s.md.Code = nil
@@ -728,7 +726,7 @@ func (s *State) renderComposer(c *ui.Context, colors palette, sb SidebarSnapshot
 					}
 				}
 				area := ui.TextAreaBase(c.Key("chat-composer"), &s.chatInput).
-					Label("给 Dorothy 的消息").
+					Label("给桃乐丝的消息").
 					Placeholder(placeholder).
 					FillWidth().
 					Padding(0, 6, 0, 2).

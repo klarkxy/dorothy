@@ -1198,6 +1198,7 @@ func TestP217_V2_24_MinimalTSBridgeScopeNoBridgeDisplayAndDedup(t *testing.T) {
 	if err != nil {
 		t.Fatalf("OnboardExternalPage scoped: %v", err)
 	}
+	sidebar.RegisterBuiltinSampleApps()
 	scopedB, _ := sidebar.BindingFor(scopedSnap.AppID)
 	if err := bridge.ConfigureViewGrant(TSBridgeGrant{
 		ViewID:  scopedB.ViewID,

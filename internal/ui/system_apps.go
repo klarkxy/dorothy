@@ -733,6 +733,7 @@ func (h *SystemAppHost) RecordLocalEdit(appID, draft string, scrollY float64) er
 	if scrollY >= 0 {
 		_ = h.sidebar.SetPanelScroll(appID, scrollY)
 	}
+	h.sidebar.notifyInvalidate()
 	h.mu.Lock()
 	h.metrics.LocalUIEditCount++
 	h.mu.Unlock()
@@ -1065,6 +1066,18 @@ func (h *SystemAppHost) InvokeSystemAction(ctx context.Context, req SystemAppAct
 	}
 	h.recordAuditLocked(spec.AppID, req.ViewID, req.NavEpoch, normOrigin, req.Action, req.TargetID, resp.Source, true, "ok")
 	h.mu.Unlock()
+
+	// Clear the Schedule reminder form draft once a new reminder is saved ONLY
+	// if the stored draft still matches what was submitted, so any newer text
+	// typed by the user while reminder.add was in flight is never lost.
+	if req.Action == model.ActionReminderAdd && resp.Changed {
+		if panel, okP := h.sidebar.PanelForViewID(req.ViewID); okP &&
+			reminderDraftMatchesSubmitted(panel.LocalDraft, req.UserDraft, rawParams) {
+			if err := h.sidebar.SetPanelDraft(spec.AppID, ""); err == nil {
+				h.sidebar.notifyInvalidate()
+			}
+		}
+	}
 
 	return SystemAppActionResult{
 		Allowed:            true,
@@ -1681,6 +1694,38 @@ func (h *SystemAppHost) recordAuditLocked(appID, viewID string, epoch uint64, or
 	} else {
 		h.auditLog = append(h.auditLog, entry)
 	}
+}
+
+func reminderDraftMatchesSubmitted(currentDraft, submittedDraft string, rawParams json.RawMessage) bool {
+	if currentDraft == "" {
+		return false
+	}
+	if submittedDraft != "" {
+		return currentDraft == submittedDraft
+	}
+	var addReq struct {
+		Text        string `json:"text"`
+		UnlessReply string `json:"unless_reply"`
+	}
+	if len(rawParams) == 0 || json.Unmarshal(rawParams, &addReq) != nil {
+		return false
+	}
+	if addReq.Text != "" && currentDraft == addReq.Text {
+		return true
+	}
+	if addReq.Text != "" || addReq.UnlessReply != "" {
+		encoded, err := json.Marshal(struct {
+			Text        string `json:"text"`
+			UnlessReply string `json:"unless_reply"`
+		}{
+			Text:        addReq.Text,
+			UnlessReply: addReq.UnlessReply,
+		})
+		if err == nil && currentDraft == "reminder-v1:"+string(encoded) {
+			return true
+		}
+	}
+	return false
 }
 
 func isVersionConflictErr(err error) bool {

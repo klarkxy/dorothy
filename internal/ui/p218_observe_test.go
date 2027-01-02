@@ -49,6 +49,7 @@ func openSimulatedAppWithFixture(t *testing.T, st *State, fake *FakeWebViewBacke
 }
 
 func TestP218_V222_ZeroPollingLocalEditingAndUnrelatedChitchat(t *testing.T) {
+	t.Setenv("DOROTHY_ENABLE_SAMPLE_APPS", "1")
 	bridge := newFakeBridge(sampleSnapshot())
 	st := NewState(bridge)
 	fake := NewFakeWebViewBackend()
@@ -149,6 +150,7 @@ func TestP218_V222_ZeroPollingLocalEditingAndUnrelatedChitchat(t *testing.T) {
 }
 
 func TestP218_V223_MinimalMaterialOrderAndRelease(t *testing.T) {
+	t.Setenv("DOROTHY_ENABLE_SAMPLE_APPS", "1")
 	bridge := newFakeBridge(sampleSnapshot())
 	st := NewState(bridge)
 	fake := NewFakeWebViewBackend()
@@ -310,6 +312,7 @@ func TestP218_V223_MinimalMaterialOrderAndRelease(t *testing.T) {
 }
 
 func TestP218_V226_TimeoutViewCloseAndBackgroundCompletionIsolation(t *testing.T) {
+	t.Setenv("DOROTHY_ENABLE_SAMPLE_APPS", "1")
 	bridge := newFakeBridge(sampleSnapshot())
 	st := NewState(bridge)
 	fake := NewFakeWebViewBackend()
@@ -410,6 +413,7 @@ func TestP218_V226_TimeoutViewCloseAndBackgroundCompletionIsolation(t *testing.T
 }
 
 func TestP218_V227_NoBridgePlainTextInputTextareaCaretVsRange(t *testing.T) {
+	t.Setenv("DOROTHY_ENABLE_SAMPLE_APPS", "1")
 	bridge := newFakeBridge(sampleSnapshot())
 	st := NewState(bridge)
 	fake := NewFakeWebViewBackend()
@@ -562,6 +566,7 @@ func TestP218_V227_NoBridgePlainTextInputTextareaCaretVsRange(t *testing.T) {
 }
 
 func TestP218_V228_InvalidationCancelDismissSwitchReloadReplaceAndFallback(t *testing.T) {
+	t.Setenv("DOROTHY_ENABLE_SAMPLE_APPS", "1")
 	bridge := newFakeBridge(sampleSnapshot())
 	st := NewState(bridge)
 	fake := NewFakeWebViewBackend()
@@ -743,6 +748,7 @@ func TestP218_V228_InvalidationCancelDismissSwitchReloadReplaceAndFallback(t *te
 }
 
 func TestP218_V229_SnapshotDuplicateActionsVirtualListAndBounds(t *testing.T) {
+	t.Setenv("DOROTHY_ENABLE_SAMPLE_APPS", "1")
 	bridge := newFakeBridge(sampleSnapshot())
 	st := NewState(bridge)
 	fake := NewFakeWebViewBackend()
@@ -894,6 +900,7 @@ func TestP218_V229_SnapshotDuplicateActionsVirtualListAndBounds(t *testing.T) {
 }
 
 func TestP218_V230_ProgressiveScreenshotCropZoomHiDPIAndTelemetry(t *testing.T) {
+	t.Setenv("DOROTHY_ENABLE_SAMPLE_APPS", "1")
 	bridge := newFakeBridge(sampleSnapshot())
 	st := NewState(bridge)
 	fake := NewFakeWebViewBackend()
@@ -1087,6 +1094,7 @@ func TestP218_V230_ProgressiveScreenshotCropZoomHiDPIAndTelemetry(t *testing.T) 
 }
 
 func TestP218_V231_SensitiveRedactionRestrictedSubpageNoVisionUnmaskableAndD41Fence(t *testing.T) {
+	t.Setenv("DOROTHY_ENABLE_SAMPLE_APPS", "1")
 	bridge := newFakeBridge(sampleSnapshot())
 	st := NewState(bridge)
 	fake := NewFakeWebViewBackend()
@@ -1357,6 +1365,7 @@ func TestP218_V231_SensitiveRedactionRestrictedSubpageNoVisionUnmaskableAndD41Fe
 }
 
 func TestP218_ConcurrentSafetyAndD158Report(t *testing.T) {
+	t.Setenv("DOROTHY_ENABLE_SAMPLE_APPS", "1")
 	bridge := newFakeBridge(sampleSnapshot())
 	st := NewState(bridge)
 	fake := NewFakeWebViewBackend()
@@ -1450,6 +1459,7 @@ func TestP218_ConcurrentSafetyAndD158Report(t *testing.T) {
 }
 
 func TestP218_HardeningRangeDriftOpaqueOriginAndScreenshotTTL(t *testing.T) {
+	t.Setenv("DOROTHY_ENABLE_SAMPLE_APPS", "1")
 	bridge := newFakeBridge(sampleSnapshot())
 	st := NewState(bridge)
 	fake := NewFakeWebViewBackend()
@@ -1545,6 +1555,7 @@ func TestP218_HardeningRangeDriftOpaqueOriginAndScreenshotTTL(t *testing.T) {
 }
 
 func TestP218_Verifier2Regressions(t *testing.T) {
+	t.Setenv("DOROTHY_ENABLE_SAMPLE_APPS", "1")
 	// Finding #1: JS probes cover blurred pinned inputs, missing around_target root,
 	// and sensitive/restricted/protected_media target & region detection.
 	t.Run("finding1_js_probes", func(t *testing.T) {

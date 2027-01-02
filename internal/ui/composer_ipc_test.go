@@ -102,7 +102,7 @@ func TestComposerLocalCoreReceipt(t *testing.T) {
 		if err := tt.Click("发送"); err != nil {
 			t.Fatal(err)
 		}
-		if err := tt.Click("给 Dorothy 的消息"); err != nil {
+		if err := tt.Click("给桃乐丝的消息"); err != nil {
 			t.Fatal(err)
 		}
 		tt.Type("，继续修改")

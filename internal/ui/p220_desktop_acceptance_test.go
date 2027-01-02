@@ -294,6 +294,7 @@ func TestP220_WritingCollabUniversalObserveAndAppContextIntegration(t *testing.T
 		t.Fatalf("V2-17 expected frozen doc:article-a, got %+v", frozen)
 	}
 	ed.SwitchActiveDoc("doc:article-b")
+	st.Sidebar().RegisterBuiltinSampleApps()
 	if _, err := st.OpenSideApp(SampleAppBoardID); err != nil {
 		t.Fatalf("OpenSideApp board: %v", err)
 	}

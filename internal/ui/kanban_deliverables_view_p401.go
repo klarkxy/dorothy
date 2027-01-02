@@ -373,7 +373,7 @@ func RenderKanbanDeliverablesDocument(
   }
 </style>
 </head>
-<body data-offline="true" data-theme="%s" data-view-id="%s" data-nav-epoch="%d" data-origin="%s">
+<body data-system-app="system-board" data-offline="true" data-theme="%s" data-trust-domain="system" data-view-id="%s" data-nav-epoch="%d" data-origin="%s">
 <div id="doro-app-root">%s</div>
 <script>
 (function(){

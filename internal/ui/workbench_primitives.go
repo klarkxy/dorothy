@@ -4,6 +4,8 @@ import (
 	"strings"
 
 	"github.com/egoist/mygo/ui"
+
+	"dorothy/internal/model"
 )
 
 // uiTopBarShell renders a shared 48px (TopBarHeight) continuous header baseline
@@ -80,6 +82,81 @@ func uiTrustDomainBadgeAdaptive(c *ui.Context, domain WorkbenchTrustDomain, deta
 			FontSize(11).
 			FontWeight(500).
 			TextColor(tok.Foreground).
+			NoWrap()
+	})
+	return pill
+}
+
+// deepViewSideBadgeLabels returns the short and full header badge labels for an
+// expanded DeepUI generated view panel.
+func deepViewSideBadgeLabels(trust model.GeneratedViewTrustLevel) (shortLabel, fullLabel string) {
+	shortLabel = "生成视图"
+	switch trust {
+	case model.ViewTrustHostVerified:
+		return shortLabel, "生成视图 · 动态刷新"
+	case model.ViewTrustDegraded:
+		return shortLabel, "生成视图 · 降级只读"
+	default:
+		return shortLabel, "生成视图 · 静态快照"
+	}
+}
+
+// uiDeepViewBadgeAdaptive renders the active-app header badge for an expanded
+// DeepUI generated view so it is clearly distinguished from built-in System Apps.
+func uiDeepViewBadgeAdaptive(c *ui.Context, trust model.GeneratedViewTrustLevel, mode trustBadgeDisplayMode, colors palette) ui.Element {
+	shortText, fullText := deepViewSideBadgeLabels(trust)
+	var fg, bg, border, dot ui.Color
+	switch trust {
+	case model.ViewTrustHostVerified:
+		fg = colors.Success
+		bg = colors.SuccessSoft
+		dot = colors.Success
+	case model.ViewTrustDegraded:
+		fg = colors.Warning
+		bg = colors.WarningSoft
+		border = colors.WarningLine
+		dot = colors.Warning
+	default:
+		fg = colors.Text2
+		bg = colors.Surface2
+		border = colors.Line
+		dot = colors.Text3
+	}
+	if mode == trustBadgeDot {
+		dotBox := ui.Box(c).
+			Size(16, 16).
+			Center().
+			Role(ui.RoleStatus).
+			Label(fullText).
+			Tooltip(fullText).
+			Shrink(0)
+		dotBox.Children(func() {
+			uiDot(c, dot, 8)
+		})
+		return dotBox
+	}
+	displayText := fullText
+	if mode == trustBadgeShort {
+		displayText = shortText
+	}
+	pill := ui.Row(c).
+		Padding(2, WorkbenchSpaceSM).
+		Gap(WorkbenchSpaceXS).
+		AlignItems(ui.Center).
+		Radius(WorkbenchRadiusFull).
+		Background(bg).
+		Role(ui.RoleStatus).
+		Label(fullText).
+		Tooltip(fullText).
+		Shrink(0)
+	if border.A > 0 {
+		pill.Border(1, border)
+	}
+	pill.Children(func() {
+		ui.Text(c, displayText).
+			FontSize(11).
+			FontWeight(500).
+			TextColor(fg).
 			NoWrap()
 	})
 	return pill

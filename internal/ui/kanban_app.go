@@ -641,7 +641,7 @@ func BuiltinKanbanDescriptor(appID, title string) SideAppDescriptor {
 	return SideAppDescriptor{
 		AppID:    id,
 		Title:    t,
-		Subtitle: "系统 App · 实时任务事实、接管与取消",
+		Subtitle: "系统 App · 实时任务进度、差异审阅与控制",
 		Trust:    AppTrustSystem,
 		Origin:   origin,
 		AllowedActions: map[ViewAction]bool{

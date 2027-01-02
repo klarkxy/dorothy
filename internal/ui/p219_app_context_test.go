@@ -367,6 +367,7 @@ func TestP219_V217_WritingSwitchDocNoDriftAndDraftVsSavedReceipt(t *testing.T) {
 
 	// 2. While queued / model thinking, master switches editor to doc:article-b AND switches side tab to Board!
 	ed.SwitchActiveDoc("doc:article-b")
+	st.Sidebar().RegisterBuiltinSampleApps()
 	if _, err := st.OpenSideApp(SampleAppBoardID); err != nil {
 		t.Fatalf("OpenSideApp board: %v", err)
 	}
@@ -727,6 +728,7 @@ func TestP219_V223_ReferenceOnlyAndUniversalObserveSkipAppContextAndRelease(t *t
 	sb := st.Sidebar()
 
 	// 1. Open Kanban Board, select task:sample-101, ask about selected task -> stops at reference only (0 body/context reads).
+	sb.RegisterBuiltinSampleApps()
 	if _, err := st.OpenSideApp(SampleAppBoardID); err != nil {
 		t.Fatalf("OpenSideApp board: %v", err)
 	}
@@ -928,6 +930,7 @@ func TestP219_V226_TimeoutCloseMidFlightAndBackgroundEventIsolation(t *testing.T
 	}
 
 	// 2. View closes mid-flight during context.provide -> returns ErrAppContextTargetInvalidated, never rebinds to Board.
+	sb.RegisterBuiltinSampleApps()
 	if _, err := st.OpenSideApp(SampleAppBoardID); err != nil {
 		t.Fatalf("OpenSideApp board: %v", err)
 	}

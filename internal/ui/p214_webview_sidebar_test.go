@@ -20,6 +20,7 @@ import (
 )
 
 func TestP214_V207_ViewChannelSecurityOriginEpochAndRevocation(t *testing.T) {
+	t.Setenv("DOROTHY_ENABLE_SAMPLE_APPS", "1")
 	snap := sampleSnapshot()
 	snap.Status.IPCAddr = "http://127.0.0.1:43210"
 	snap.Status.ACPSessionID = "acp-secret-42"
@@ -280,6 +281,7 @@ func TestP214_V207_ViewChannelSecurityOriginEpochAndRevocation(t *testing.T) {
 }
 
 func TestP214_V208_NarrowScreenPreserveDraftScrollFocusAndBackgroundReminder(t *testing.T) {
+	t.Setenv("DOROTHY_ENABLE_SAMPLE_APPS", "1")
 	// Part A: Narrow-screen open detail -> return to chat restores draft, attachments, scroll, focus.
 	snap := sampleSnapshot()
 	snap.Messages = nil
@@ -463,6 +465,7 @@ func TestP214_V208_NarrowScreenPreserveDraftScrollFocusAndBackgroundReminder(t *
 }
 
 func TestP214_V214_SettingsAndBoardPinSwitchNarrowBackCloseReopen(t *testing.T) {
+	t.Setenv("DOROTHY_ENABLE_SAMPLE_APPS", "1")
 	snap := sampleSnapshot()
 	bridge := newFakeBridge(snap)
 	st := NewState(bridge)
@@ -611,6 +614,7 @@ func TestP214_V214_SettingsAndBoardPinSwitchNarrowBackCloseReopen(t *testing.T) 
 }
 
 func TestP214_DegradedWebViewFallbackAndCoreCLIIndependence(t *testing.T) {
+	t.Setenv("DOROTHY_ENABLE_SAMPLE_APPS", "1")
 	// 1. Unavailable WebView backend degrades cleanly without breaking native overlays or Core.
 	dir := t.TempDir()
 	eng, _, err := core.StartLocal(context.Background(), core.LocalOptions{
@@ -710,6 +714,7 @@ func TestP214_DegradedWebViewFallbackAndCoreCLIIndependence(t *testing.T) {
 }
 
 func TestP214_RefreshVsWakeAndProvenanceTaggedDraftQuote(t *testing.T) {
+	t.Setenv("DOROTHY_ENABLE_SAMPLE_APPS", "1")
 	snap := sampleSnapshot()
 	bridge := newFakeBridge(snap)
 	st := NewState(bridge)
@@ -795,6 +800,7 @@ func TestP214_RefreshVsWakeAndProvenanceTaggedDraftQuote(t *testing.T) {
 }
 
 func TestP214_WindowExpandRestoreAndDeepViewSideDetail(t *testing.T) {
+	t.Setenv("DOROTHY_ENABLE_SAMPLE_APPS", "1")
 	snap := sampleSnapshot()
 	snap.Config.EnableDeepUI = true
 	snap.Messages = []model.HistoryMessage{
@@ -831,8 +837,8 @@ func TestP214_WindowExpandRestoreAndDeepViewSideDetail(t *testing.T) {
 	if sbSnap.ActivePanel == nil || !sbSnap.ActivePanel.ReadOnly || sbSnap.ActivePanel.Title != "任务进度表" {
 		t.Fatalf("expected read-only side detail panel opened, got %+v", sbSnap.ActivePanel)
 	}
-	if len(resizeLog) != 1 || resizeLog[0][0] != defaultWidth+sidePaneDefaultWidth {
-		t.Fatalf("expected window expanded to %d, got resizeLog=%v", defaultWidth+sidePaneDefaultWidth, resizeLog)
+	if len(resizeLog) != 1 || resizeLog[0][0] != WorkbenchExpandedWidth || resizeLog[0][1] != WorkbenchExpandedHeight {
+		t.Fatalf("expected window expanded to %dx%d, got resizeLog=%v", WorkbenchExpandedWidth, WorkbenchExpandedHeight, resizeLog)
 	}
 	if len(bridge.Commands()) != 0 {
 		t.Fatalf("opening historical deepui card in side detail must never replay writes: %+v", bridge.Commands())
@@ -851,6 +857,7 @@ func TestP214_WindowExpandRestoreAndDeepViewSideDetail(t *testing.T) {
 }
 
 func TestP214_OfflinePNGVerificationAndPlatformReport(t *testing.T) {
+	t.Setenv("DOROTHY_ENABLE_SAMPLE_APPS", "1")
 	outDir := t.TempDir()
 	snap := sampleSnapshot()
 
@@ -905,6 +912,7 @@ func TestP214_OfflinePNGVerificationAndPlatformReport(t *testing.T) {
 }
 
 func TestP214_ConcurrentLifecycleRaceSafety(t *testing.T) {
+	t.Setenv("DOROTHY_ENABLE_SAMPLE_APPS", "1")
 	sb := NewSidebarManager(NewFakeWebViewBackend())
 	defer sb.CloseAll()
 
@@ -956,6 +964,7 @@ func TestP214_ConcurrentLifecycleRaceSafety(t *testing.T) {
 }
 
 func TestP214_Verifier2Regressions(t *testing.T) {
+	t.Setenv("DOROTHY_ENABLE_SAMPLE_APPS", "1")
 	snap := sampleSnapshot()
 	proj := BuildSanitizedViewSnapshot(snap.Config, snap.Status, snap.Reminders, snap.Tasks, false, time.Now())
 
@@ -1217,6 +1226,7 @@ func TestP214_Verifier2Regressions(t *testing.T) {
 }
 
 func TestP214_GeminiAppReviewRegressions(t *testing.T) {
+	t.Setenv("DOROTHY_ENABLE_SAMPLE_APPS", "1")
 	snap := sampleSnapshot()
 	proj := BuildSanitizedViewSnapshot(snap.Config, snap.Status, snap.Reminders, snap.Tasks, false, time.Now())
 
