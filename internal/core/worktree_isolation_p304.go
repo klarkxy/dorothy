@@ -2,6 +2,7 @@ package core
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -16,14 +17,12 @@ import (
 	"path/filepath"
 	"runtime"
 	"slices"
-	"sort"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
 	"unicode/utf8"
 
-	"dorothy/internal/acpclient"
 	"dorothy/internal/model"
 	"dorothy/internal/storage"
 )
@@ -950,13 +949,13 @@ func (e *Engine) DetectWorkCopyConflicts(
 			overlapping = append(overlapping, p)
 		}
 	}
-	sort.Strings(overlapping)
+	slices.Sort(overlapping)
 
 	tmpDir, err := os.MkdirTemp("", "dorothy-p304-merge-*")
 	if err != nil {
 		return model.WorkCopyConflictReport{}, &ActionExecError{Status: http.StatusInternalServerError, Code: "conflict_check_failed", Message: err.Error()}
 	}
-	defer os.RemoveAll(tmpDir)
+	defer func() { _ = os.RemoveAll(tmpDir) }()
 
 	var conflicts []model.WorkCopyConflictEntry
 	var cleanAuto []string
@@ -1037,7 +1036,7 @@ func (e *Engine) DetectWorkCopyConflicts(
 				masterOverlaps = append(masterOverlaps, md.Path)
 			}
 		}
-		sort.Strings(masterOverlaps)
+		slices.Sort(masterOverlaps)
 	}
 	masterIntact, _ := verifyMasterDraftIntegrity(leftLease.SourceRootPath, leftLease.PreExistingDirtyFiles)
 
@@ -1162,7 +1161,7 @@ func (e *Engine) ReverifyWorkCopy(
 						}
 					}
 				}
-				sort.Strings(report.MasterChangedFiles)
+				slices.Sort(report.MasterChangedFiles)
 			}
 			if report.MasterEditedSinceBind {
 				report.Findings = append(report.Findings, fmt.Sprintf("master working copy edited since bind: %s", strings.Join(report.MasterChangedFiles, ", ")))
@@ -1180,7 +1179,7 @@ func (e *Engine) ReverifyWorkCopy(
 				for _, ch := range changes {
 					report.WorkCopyDirtyFiles = append(report.WorkCopyDirtyFiles, ch.Path)
 				}
-				sort.Strings(report.WorkCopyDirtyFiles)
+				slices.Sort(report.WorkCopyDirtyFiles)
 			}
 		}
 	} else if !report.DirectoryMissing {
@@ -1258,15 +1257,15 @@ func (e *Engine) CleanupOwnedWorkCopy(
 		// Fail closed on untracked/orphan worktree paths with no verified lease record.
 		target := strings.TrimSpace(req.TargetPath)
 		return model.WorkCopyCleanupResult{
-				WorkCopyPath: target,
-				Cleaned:      false,
-				RefusedCode:  "orphan_unverified_worktree",
-				Reason:       "refusing automatic cleanup of orphan/untracked directory without a verified Dorothy-owned lease record",
-			}, &ActionExecError{
-				Status:  http.StatusConflict,
-				Code:    "orphan_unverified_worktree",
-				Message: fmt.Sprintf("refusing cleanup of orphan/unverified path %q", target),
-			}
+			WorkCopyPath: target,
+			Cleaned:      false,
+			RefusedCode:  "orphan_unverified_worktree",
+			Reason:       "refusing automatic cleanup of orphan/untracked directory without a verified Dorothy-owned lease record",
+		}, &ActionExecError{
+			Status:  http.StatusConflict,
+			Code:    "orphan_unverified_worktree",
+			Message: fmt.Sprintf("refusing cleanup of orphan/unverified path %q", target),
+		}
 	}
 
 	lease, found, err := e.store.GetWorkCopyLease(leaseID)
@@ -1403,6 +1402,15 @@ func (e *Engine) DelegateTaskWithIsolatedWorkCopy(
 	}
 
 	delReq := req.Delegation
+
+	// Serialize concurrent delegations targeting the same TaskID so branch refs,
+	// work-copy leases, and attempt transitions cannot race or seal a newly created
+	// active attempt segment (aligned with DelegateTaskFork).
+	if tid := strings.TrimSpace(delReq.TaskID); tid != "" {
+		unlock := lockP301TaskDelegation(e.getConfig().DataDir, tid)
+		defer unlock()
+	}
+
 	parentRefOrID := strings.TrimSpace(delReq.ParentSegmentID)
 	if parentRefOrID == "" {
 		if caller.Kind == model.CallerSegmentAttempt && caller.SegmentID != "" {
@@ -1541,265 +1549,55 @@ func (e *Engine) DelegateTaskWithIsolatedWorkCopy(
 	parentModel := firstNonEmptyString(parentNode.ActualModel, parentNode.Model, cfg.Harness.Model)
 	targetHarness := firstNonEmptyHarness(delReq.Harness, parentHarness)
 	targetModel := firstNonEmptyString(strings.TrimSpace(delReq.Model), parentModel)
-	requestedEffort := firstNonEmptyString(strings.TrimSpace(delReq.Effort), cfg.Harness.Effort)
 
 	task, execErr := e.ensureDelegationTask(caller, delReq, parentNode, prep.WorkspaceID, prep.Lease.WorkCopyPath, anchorID, targetHarness, targetModel)
 	if execErr != nil {
 		rollbackWorkCopy()
 		return DelegateWithWorkCopyResult{}, execErr
 	}
+	var existingTaskPriorSegID string
+	if task.ActiveAttemptID != "" {
+		if prevAtt, okPrev, pErr := e.store.GetTaskAttempt(task.ActiveAttemptID); pErr == nil && okPrev && !prevAtt.Status.IsTerminal() {
+			existingTaskPriorSegID = strings.TrimSpace(prevAtt.SegmentID)
+		}
+	}
 	forkBrief := formatDelegationForkBrief(task, delReq, prep.WorkspaceID, prep.Lease.WorkCopyPath, anchorID, anchorText)
 
-	recordWaiting := func(waitCode, waitReason string) (DelegateWithWorkCopyResult, *ActionExecError) {
-		rollbackWorkCopy()
-		reason := strings.TrimSpace(waitReason)
-		if reason == "" {
-			reason = waitCode
-		}
-		fullWait := waitCode + ": " + reason
-		if strings.HasPrefix(reason, waitCode+":") {
-			fullWait = reason
-		}
-		if parked, uErr := e.store.UpdateTaskWithVersion(task.ID, nil, "core:delegation-wait", func(t *model.ManagedTask) error {
-			if t.Status != "completed" && t.Status != "cancelled" {
-				t.Status = "blocked"
+	delRes, delErr := e.executeDelegationPipeline(ctx, caller, delegationPipelineParams{
+		req:                    delReq,
+		parentNode:             parentNode,
+		task:                   task,
+		workspaceID:            prep.WorkspaceID,
+		workspaceDir:           prep.Lease.WorkCopyPath,
+		worktreeLeaseID:        prep.Lease.LeaseID,
+		anchorID:               anchorID,
+		anchorText:             anchorText,
+		forkFromID:             forkFromID,
+		forkBrief:              forkBrief,
+		targetHarness:          targetHarness,
+		targetModel:            targetModel,
+		boundary:               boundary,
+		existingTaskPriorSegID: existingTaskPriorSegID,
+		onRollback:             rollbackWorkCopy,
+		afterAttemptCreated: func(updatedTask model.ManagedTask, att model.TaskAttempt, childNode model.SegmentNode) (string, *ActionExecError) {
+			boundLease, uErr := e.store.RebindWorkCopyLeaseIdentityAtomic(
+				prep.Lease.LeaseID,
+				provisionalSeg,
+				updatedTask.ID,
+				att.ID,
+				childNode.SegmentID,
+			)
+			if uErr != nil {
+				// Fail closed: never return Delegated=true while the persisted work-copy lease
+				// remains orphaned on provisionalSeg.
+				return "workcopy_lease_rebind_failed", translateWorkCopyError(uErr)
 			}
-			t.WaitingReason = fullWait
-			t.FailureReason = reason
-			t.AvailableActions = model.ComputeTaskAvailableActions(*t)
-			return nil
-		}); uErr == nil {
-			task = parked
-			e.syncTaskCache(task)
-			e.broadcastTaskChanged(task)
-		}
-		return DelegateWithWorkCopyResult{
-			Delegation: TaskDelegationResult{
-				Delegated:         false,
-				Waiting:           true,
-				WaitingCode:       waitCode,
-				WaitingReason:     fullWait,
-				Registration:      DelegationRegistration{TaskID: task.ID},
-				Task:              task,
-				AnchorMasterMsgID: anchorID,
-				AnchorMasterText:  anchorText,
-				ForkBrief:         forkBrief,
-				Boundary:          boundary,
-			},
-			WorkCopy: prep,
-		}, nil
-	}
-
-	if avail, availReason, ok := e.GetHarnessAvailability(string(targetHarness)); ok {
-		switch avail {
-		case model.AvailabilityUnauthenticated:
-			return recordWaiting("harness_unauthenticated", firstNonEmptyString(availReason, fmt.Sprintf("harness %q is not authenticated", targetHarness)))
-		case model.AvailabilityNotInstalled, model.AvailabilityUnreachable:
-			return recordWaiting("driver_unavailable", firstNonEmptyString(availReason, fmt.Sprintf("harness %q is %s", targetHarness, avail)))
-		case model.AvailabilityQuotaExhausted:
-			return recordWaiting("quota_exhausted", firstNonEmptyString(availReason, fmt.Sprintf("harness %q quota exhausted", targetHarness)))
-		case model.AvailabilityPolicyBlocked:
-			return recordWaiting("combination_changed", firstNonEmptyString(availReason, fmt.Sprintf("harness %q blocked by policy", targetHarness)))
-		}
-	}
-
-	branchRef := strings.TrimSpace(delReq.BranchRef)
-	if branchRef == "" {
-		branchRef = fmt.Sprintf("task/%s-att-%d", task.ID, task.AttemptCount+1)
-	}
-	forkReq := model.SegmentForkRequest{
-		ParentSegmentID:     parentNode.SegmentID,
-		BranchRef:           branchRef,
-		Role:                model.SegmentRoleTask,
-		ForkFromMsgID:       forkFromID,
-		AnchorMasterMsgID:   anchorID,
-		Brief:               forkBrief,
-		WorkspaceID:         prep.WorkspaceID,
-		WorkspaceDir:        prep.Lease.WorkCopyPath,
-		TaskID:              task.ID,
-		Harness:             targetHarness,
-		Model:               targetModel,
-		ExplicitMasterGrant: delReq.ExplicitMasterGrant,
-		Constraints:         firstNonNilConstraints(delReq.ModelConstraints, task.ModelConstraints),
-		RequestedScope:      delReq.RequestedScope,
-		AllowFork:           delReq.AllowFork,
-	}
-
-	forkPurpose, oneShotGrant := e.resolveForkPolicy(caller, forkReq, model.SegmentRoleTask, targetHarness, targetModel)
-	preDec := e.EvaluateModelInvocation(string(targetHarness), targetModel, forkPurpose, oneShotGrant, "", task.ID, forkReq.Constraints)
-	if !preDec.Allowed {
-		waitCode := "combination_changed"
-		if preDec.Code == "model_autonomous_forbidden" || preDec.Code == "model_policy_blocked" {
-			waitCode = preDec.Code
-		}
-		return recordWaiting(waitCode, preDec.Reason)
-	}
-
-	prevBr, prevBrExisted, _ := e.store.GetBranch(model.NormalizeBranchRef(branchRef))
-	prevTask := task
-
-	e.syncAuthAttemptSeqFromStore()
-	forkRes, fErr := e.ForkSegmentLossless(ctx, caller, forkReq)
-	if fErr != nil {
-		waitCode, waitReason, isWaitable := e.classifyDelegationLaunchError(targetHarness, fErr)
-		if !isWaitable {
-			rollbackWorkCopy()
-			return DelegateWithWorkCopyResult{}, fErr
-		}
-		return recordWaiting(waitCode, waitReason)
-	}
-
-	childNode := forkRes.Fork.Segment
-	childBr := forkRes.Fork.Branch
-	childGrant := forkRes.Grant
-
-	var actualModel, actualEffort, loginFP string
-	var hasMeta bool
-	e.slotsMu.RLock()
-	childSlot := e.slots[childNode.SegmentID]
-	e.slotsMu.RUnlock()
-	if childSlot != nil {
-		childSlot.stateMu.RLock()
-		c := childSlot.acpClient
-		sessID := childSlot.acpSessionID
-		childSlot.stateMu.RUnlock()
-		if c != nil {
-			if strings.TrimSpace(delReq.Effort) != "" && sessID != "" {
-				if setter, ok := c.(interface {
-					SetEffort(context.Context, string, string) error
-				}); ok {
-					_ = setter.SetEffort(ctx, sessID, strings.TrimSpace(delReq.Effort))
-				}
-			}
-			if mp, ok := c.(interface {
-				SessionMetadata() acpclient.ProbeResult
-			}); ok {
-				hasMeta = true
-				meta := mp.SessionMetadata()
-				actualModel = strings.TrimSpace(meta.CurrentModel)
-				actualEffort = strings.TrimSpace(meta.CurrentEffort)
-				loginFP = strings.TrimSpace(meta.LoginEnvFingerprint)
-			}
-		}
-	}
-
-	vStatus, vReason, vErr := e.VerifyActualSessionModel(
-		string(targetHarness),
-		targetModel,
-		actualModel,
-		hasMeta,
-		forkPurpose,
-		oneShotGrant,
-		childNode.SegmentID,
-		task.ID,
-		forkReq.Constraints,
-	)
-	if vErr != nil {
-		e.rollbackFailedFork(childNode, childBr.Ref, prevBr, prevBrExisted, prevTask, true, "combination_changed")
-		return recordWaiting("combination_changed", firstNonEmptyString(vReason, vErr.Error()))
-	}
-	if expFP := strings.TrimSpace(delReq.ExpectedLoginFingerprint); expFP != "" && loginFP != "" && expFP != loginFP {
-		reason := fmt.Sprintf("login environment fingerprint changed for harness %q (expected %q, observed %q)", targetHarness, expFP, loginFP)
-		e.rollbackFailedFork(childNode, childBr.Ref, prevBr, prevBrExisted, prevTask, true, "combination_changed")
-		return recordWaiting("combination_changed", reason)
-	}
-
-	effectiveActualModel := firstNonEmptyString(actualModel, targetModel)
-	effectiveActualEffort := firstNonEmptyString(actualEffort, requestedEffort)
-	if savedNode, mErr := e.store.UpdateSegmentModelStateAtomic(childNode.SegmentID, storage.SegmentModelStatePatch{
-		SetRequested:            true,
-		RequestedHarness:        targetHarness,
-		RequestedModel:          targetModel,
-		RequestedEffort:         requestedEffort,
-		SetActual:               true,
-		ActualHarness:           targetHarness,
-		ActualModel:             effectiveActualModel,
-		ActualEffort:            effectiveActualEffort,
-		ModelVerificationStatus: vStatus,
-		ModelVerificationReason: vReason,
-	}); mErr == nil {
-		childNode = savedNode
-	}
-
-	if loginFP == "" {
-		if pol, ok := e.GetHarnessPolicy(string(targetHarness)); ok {
-			loginFP = strings.TrimSpace(pol.LoginEnvFingerprint)
-		}
-	}
-	updatedTask, att, aErr := e.store.CreateTaskAttemptAtomic(task.ID, model.TaskAttempt{
-		ID:                  childGrant.AttemptID,
-		SegmentID:           childNode.SegmentID,
-		ParentSegmentID:     parentNode.SegmentID,
-		BranchRef:           childBr.Ref,
-		Harness:             targetHarness,
-		Model:               effectiveActualModel,
-		WorktreePath:        prep.Lease.WorkCopyPath,
-		WorktreeLeaseID:     prep.Lease.LeaseID,
-		LoginEnvFingerprint: loginFP,
-		Status:              model.AttemptStatusActive,
-		MaxRetries:          storage.DefaultTaskMaxRetries,
-	}, model.AttemptStatusSuperseded, nil, caller.SourceLabel())
-	if aErr != nil {
-		e.rollbackFailedFork(childNode, childBr.Ref, prevBr, prevBrExisted, prevTask, true, "attempt_registration_failed")
-		rollbackWorkCopy()
-		return DelegateWithWorkCopyResult{}, translateStorageError(aErr)
-	}
-	e.syncTaskCache(updatedTask)
-	e.broadcastTaskChanged(updatedTask)
-
-	boundLease, uErr := e.store.RebindWorkCopyLeaseIdentityAtomic(
-		prep.Lease.LeaseID,
-		provisionalSeg,
-		updatedTask.ID,
-		att.ID,
-		childNode.SegmentID,
-	)
-	if uErr != nil {
-		// Fail closed: never return Delegated=true while the persisted work-copy lease
-		// remains orphaned on provisionalSeg.
-		e.rollbackFailedFork(childNode, childBr.Ref, prevBr, prevBrExisted, prevTask, true, "workcopy_lease_rebind_failed")
-		rollbackWorkCopy()
-		return DelegateWithWorkCopyResult{}, translateWorkCopyError(uErr)
-	}
-	prep.Lease = boundLease
-
-	slotInfo, _ := e.InspectDriverSlot(childNode.SegmentID)
-	slotInfo.AttemptID = att.ID
-	slotInfo.ForkMethod = forkRes.Method
-	slotInfo.ActualModel = effectiveActualModel
-	slotInfo.ActualEffort = effectiveActualEffort
-	slotInfo.LoginEnvFingerprint = loginFP
-	slotInfo.VerificationStatus = vStatus
-	slotInfo.VerificationReason = vReason
-
-	visibleActions := e.visibleActionsForSegmentScope(childNode.SegmentID, childGrant.AttemptID, childNode.Scope)
-	attCopy := att
-	segCopy := childNode
-	brCopy := childBr
-	grantCopy := childGrant
-	delRes := TaskDelegationResult{
-		Delegated: true,
-		Registration: DelegationRegistration{
-			TaskID:        updatedTask.ID,
-			AttemptID:     att.ID,
-			AttemptEpoch:  att.Epoch,
-			BranchRef:     childBr.Ref,
-			FullBranchRef: childBr.FullRef,
-			SegmentID:     childNode.SegmentID,
-			DriverSlot:    slotInfo,
+			prep.Lease = boundLease
+			return "", nil
 		},
-		Task:               updatedTask,
-		Attempt:            &attCopy,
-		Segment:            &segCopy,
-		Branch:             &brCopy,
-		Grant:              &grantCopy,
-		AnchorMasterMsgID:  anchorID,
-		AnchorMasterText:   anchorText,
-		ForkBrief:          forkBrief,
-		WakeupPrompt:       forkRes.WakeupPrompt,
-		VisibleDoroActions: visibleActions,
-		MarkdownPath:       childNode.MarkdownPath,
-		Boundary:           boundary,
+	})
+	if delErr != nil {
+		return DelegateWithWorkCopyResult{}, delErr
 	}
 
 	return DelegateWithWorkCopyResult{
@@ -1992,7 +1790,9 @@ func captureMasterDirtySnapshots(ctx context.Context, repoRoot string) ([]model.
 		}
 		snaps = append(snaps, snap)
 	}
-	sort.Slice(snaps, func(i, j int) bool { return snaps[i].Path < snaps[j].Path })
+	slices.SortFunc(snaps, func(a, b model.WorkCopyDirtySnapshot) int {
+		return cmp.Compare(a.Path, b.Path)
+	})
 	return snaps, nil
 }
 
@@ -2008,7 +1808,7 @@ func verifyMasterDraftIntegrity(sourceRoot string, baseline []model.WorkCopyDirt
 			modified = append(modified, snap.Path)
 		}
 	}
-	sort.Strings(modified)
+	slices.Sort(modified)
 	return len(modified) == 0, modified
 }
 
@@ -2055,8 +1855,10 @@ func collectGitWorkCopyDiff(
 		changes = append(changes, ch)
 		untrackedPaths = append(untrackedPaths, rel)
 	}
-	sort.Slice(changes, func(i, j int) bool { return changes[i].Path < changes[j].Path })
-	sort.Strings(untrackedPaths)
+	slices.SortFunc(changes, func(a, b model.WorkCopyFileChange) int {
+		return cmp.Compare(a.Path, b.Path)
+	})
+	slices.Sort(untrackedPaths)
 
 	diffOut, err := runGitCommand(ctx, wtDir, "diff", "--no-color", "--no-ext-diff", baseCommit)
 	if err != nil {
@@ -2122,7 +1924,7 @@ func collectNonGitWorkCopyDiff(
 	for p := range pathSet {
 		allPaths = append(allPaths, p)
 	}
-	sort.Strings(allPaths)
+	slices.Sort(allPaths)
 
 	var changes []model.WorkCopyFileChange
 	var patchBuf bytes.Buffer
@@ -2394,7 +2196,7 @@ func hashFile(path string) (int64, string, bool, error) {
 		}
 		return 0, "", false, err
 	}
-	defer f.Close()
+	defer func() { _ = f.Close() }()
 	info, err := f.Stat()
 	if err != nil {
 		return 0, "", false, err
@@ -2451,10 +2253,10 @@ func hashDirectoryTargets(rootDir string, targets []string) (map[string]string, 
 	for k := range hashes {
 		keys = append(keys, k)
 	}
-	sort.Strings(keys)
+	slices.Sort(keys)
 	fpHash := sha256.New()
 	for _, k := range keys {
-		fmt.Fprintf(fpHash, "%s=%s\n", k, hashes[k])
+		_, _ = fmt.Fprintf(fpHash, "%s=%s\n", k, hashes[k])
 	}
 	return hashes, hex.EncodeToString(fpHash.Sum(nil)), nil
 }
@@ -2473,7 +2275,7 @@ func diffHashMaps(base, cur map[string]string) []string {
 			changed = append(changed, k)
 		}
 	}
-	sort.Strings(changed)
+	slices.Sort(changed)
 	return changed
 }
 
@@ -2526,7 +2328,7 @@ func copyNonGitDirectorySafe(srcRoot, dstRoot string) error {
 			if oErr != nil {
 				return oErr
 			}
-			defer in.Close()
+			defer func() { _ = in.Close() }()
 			out, cErr := os.Create(target)
 			if cErr != nil {
 				return cErr
@@ -2551,7 +2353,7 @@ func copyNonGitDirectorySafe(srcRoot, dstRoot string) error {
 		if err != nil {
 			return err
 		}
-		defer in.Close()
+		defer func() { _ = in.Close() }()
 		out, err := os.Create(target)
 		if err != nil {
 			return err
@@ -2690,8 +2492,10 @@ func translateWorkCopyError(err error) *ActionExecError {
 	}
 	var wcErr *storage.WorkCopyConflictError
 	if errors.As(err, &wcErr) {
-		var details any = wcErr.BlockingLease
-		if details == nil {
+		var details any
+		if wcErr.BlockingLease != nil {
+			details = wcErr.BlockingLease
+		} else if wcErr.BlockingWorkspaceLease != nil {
 			details = wcErr.BlockingWorkspaceLease
 		}
 		return &ActionExecError{

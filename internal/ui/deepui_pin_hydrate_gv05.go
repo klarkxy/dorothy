@@ -33,8 +33,8 @@ func FormatPinnedViewFallbackSummary(reopened model.ReopenedPinnedViewResult, pr
 	var b strings.Builder
 	b.WriteString(FormatPinnedViewSubtitle(reopened))
 	b.WriteString("\n")
-	b.WriteString(fmt.Sprintf("固定入口：%s · 视图：%s · 快照：%s（零后台占用，重开不执行查询）\n",
-		reopened.Entry.PinID, reopened.Entry.DefinitionID, reopened.Entry.SnapshotID))
+	_, _ = fmt.Fprintf(&b, "固定入口：%s · 视图：%s · 快照：%s（零后台占用，重开不执行查询）\n",
+		reopened.Entry.PinID, reopened.Entry.DefinitionID, reopened.Entry.SnapshotID)
 	if cli := FormatDeepViewCLIFallback(proj); strings.TrimSpace(cli) != "" {
 		b.WriteString(cli)
 	} else if summary := strings.TrimSpace(reopened.Resolved.Presentation.RedactedSummary); summary != "" {

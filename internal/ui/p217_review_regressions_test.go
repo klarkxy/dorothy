@@ -14,12 +14,12 @@ import (
 
 // TestP217_Review6418784295Regressions locks in regression tests for all 5 blocking
 // findings from PR #61 review #6418784295:
-// 1. SanitizeMCPAppHTML HTML5 <head> CSP placement and quoted-'>' tag-stripping bypasses.
-// 2. Mounted MCP App (.dorothy.invalid) outbound top-level WebView navigation blocking.
-// 3. Revoked/disabled operation gating in SelectPresentationMode/MountMCPApp/ReadMCPAppResource
-//    and RefreshMCPAppView readback error & revocation degradation.
-// 4. CoreViewGrant workspace scoping and narrow cached refresh grant re-minting.
-// 5. TSBridgeHost.handleToolsCall MaxResponseBytes on unknown/timeout and non-timeout unknown read status.
+//  1. SanitizeMCPAppHTML HTML5 <head> CSP placement and quoted-'>' tag-stripping bypasses.
+//  2. Mounted MCP App (.dorothy.invalid) outbound top-level WebView navigation blocking.
+//  3. Revoked/disabled operation gating in SelectPresentationMode/MountMCPApp/ReadMCPAppResource
+//     and RefreshMCPAppView readback error & revocation degradation.
+//  4. CoreViewGrant workspace scoping and narrow cached refresh grant re-minting.
+//  5. TSBridgeHost.handleToolsCall MaxResponseBytes on unknown/timeout and non-timeout unknown read status.
 func TestP217_Review6418784295Regressions(t *testing.T) {
 	ctx := context.Background()
 

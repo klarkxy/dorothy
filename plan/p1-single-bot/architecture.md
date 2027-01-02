@@ -331,8 +331,8 @@ type CoreBridge interface {
 | `EventTurnTool` | `Turn` | 在当前轮次展示简洁工具调用状态（如“正在查提醒 / 操作浏览器”） |
 | `EventTurnDone` | `Turn` | 结束流式占位，随后由 `EventMessageAdded` 落盘最终消息 |
 | `EventStatusChanged` | `Status` | 刷新顶栏状态点（在线/忙碌/当前 Harness/模型/段号） |
-| `EventMemoryChanged` | `Snapshot`（或增量刷新） | 刷新记忆面板（约定、认知及版本历史、做梦状态） |
-| `EventReminderChanged` | `Reminder` / `Snapshot` | 刷新提醒面板 |
+| `EventMemoryChanged` | `Memory`（`MemorySnapshot`；兼容旧版 `Snapshot`，均缺失时回退全量水合） | 刷新记忆面板（约定、认知及版本历史、做梦与段状态） |
+| `EventReminderChanged` | `Reminder`、`Trigger`（可选；兼容旧版 `Snapshot`，均缺失时回退全量水合） | 刷新提醒面板 |
 | `EventReminderNotification` | `Reminder` | 在窗口最小化或托盘驻留时触发提醒高亮/托盘提示（同时 Dot 会在对话流中发出主动提醒消息） |
 | `EventConfigChanged` | `Config` | 刷新设置面板 |
 | `EventError` | `Error` | 在界面顶部展示可关闭的非阻断错误条 |

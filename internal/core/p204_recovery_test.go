@@ -298,7 +298,7 @@ func TestP204_D163WakeupRoleAndTurnPhaseTransitions(t *testing.T) {
 	if err := eng.Start(context.Background()); err != nil {
 		t.Fatalf("Start: %v", err)
 	}
-	defer eng.Close()
+	defer func() { _ = eng.Close() }()
 
 	evCh, unsub := eng.Subscribe()
 	defer unsub()
@@ -442,7 +442,7 @@ func TestP204_V212_FourStateIntentRecoveryAndDuplicateWriteGuard(t *testing.T) {
 	if err := eng.Start(context.Background()); err != nil {
 		t.Fatalf("Start: %v", err)
 	}
-	defer eng.Close()
+	defer func() { _ = eng.Close() }()
 
 	// Wait for item 3 to be delivered.
 	deadline := time.Now().Add(3 * time.Second)
@@ -522,7 +522,7 @@ func TestP204_V236_OfflineParkingWithdrawAndReconnectOrder(t *testing.T) {
 	if err := eng.Start(context.Background()); err != nil {
 		t.Fatalf("Start: %v", err)
 	}
-	defer eng.Close()
+	defer func() { _ = eng.Close() }()
 
 	// Also seed a reminder and a cognition while offline, then pause reminder and modify cognition (V2-36).
 	future := time.Now().Add(3 * time.Hour)
@@ -734,7 +734,7 @@ func TestP204_V237_MidTurnHarnessSwitchStaleCallbackAndDreamCursor(t *testing.T)
 	if err := eng.Start(context.Background()); err != nil {
 		t.Fatalf("Start: %v", err)
 	}
-	defer eng.Close()
+	defer func() { _ = eng.Close() }()
 
 	// Seed agreement, cognition, and reminder to verify continuity across harness switch (V2-37).
 	seedMsg, err := eng.history.Append(model.SpeakerMaster, "请始终保持中文回复", "seg-000", "")
@@ -945,7 +945,7 @@ func TestP204_PR47Review_InterleavedHistoryRecoveryAndTurnPhaseReset(t *testing.
 	if err := eng.Start(context.Background()); err != nil {
 		t.Fatalf("Start: %v", err)
 	}
-	defer eng.Close()
+	defer func() { _ = eng.Close() }()
 
 	// Wait for M2 (and ONLY M2) to be resumed and delivered.
 	deadline := time.Now().Add(3 * time.Second)

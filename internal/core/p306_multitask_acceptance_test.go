@@ -355,8 +355,8 @@ func TestP306_V306_EndToEndMultiTaskOverlapWaitReworkTakeoverRestart(t *testing.
 	pendingWaitCResp, err := eng1.RegisterAndYieldWait(ctx, model.WaitTicketRegisterRequest{
 		TaskID: dispC.Step.TaskID, AttemptID: dispC.Step.ActiveAttemptID, SegmentID: dispC.Step.ActiveSegmentID,
 		TargetKind: model.WaitTargetExternalCheck, TargetRef: "qa/signoff-checklist", ExpectedTargetVersion: "audit-v1",
-		DeadlineAt: clk.Now().Add(2 * time.Hour),
-		Condition:  model.WaitWakeupCondition{Kind: model.WaitTargetExternalCheck, ExpectedStatus: "approved", Summary: "await QA signoff"},
+		DeadlineAt:         clk.Now().Add(2 * time.Hour),
+		Condition:          model.WaitWakeupCondition{Kind: model.WaitTargetExternalCheck, ExpectedStatus: "approved", Summary: "await QA signoff"},
 		ResponsibilityNote: "Finalize docs/audit.md after QA signoff", ResumePromptTemplate: "RESUME_WAIT_C ticket={{ticket_id}}",
 	}, nil)
 	if err != nil {
@@ -366,8 +366,8 @@ func TestP306_V306_EndToEndMultiTaskOverlapWaitReworkTakeoverRestart(t *testing.
 	cancelledWaitCResp, err := eng1.RegisterAndYieldWait(ctx, model.WaitTicketRegisterRequest{
 		TaskID: dispC.Step.TaskID, AttemptID: dispC.Step.ActiveAttemptID, SegmentID: dispC.Step.ActiveSegmentID,
 		TargetKind: model.WaitTargetExternalCheck, TargetRef: "qa/obsolete-gate", ExpectedTargetVersion: "audit-v0",
-		DeadlineAt: clk.Now().Add(2 * time.Hour),
-		Condition:  model.WaitWakeupCondition{Kind: model.WaitTargetExternalCheck, ExpectedStatus: "approved", Summary: "obsolete gate"},
+		DeadlineAt:         clk.Now().Add(2 * time.Hour),
+		Condition:          model.WaitWakeupCondition{Kind: model.WaitTargetExternalCheck, ExpectedStatus: "approved", Summary: "obsolete gate"},
 		ResponsibilityNote: "Obsolete wait ticket",
 	}, nil)
 	if err != nil {
@@ -392,8 +392,8 @@ func TestP306_V306_EndToEndMultiTaskOverlapWaitReworkTakeoverRestart(t *testing.
 	managedWrites = append(managedWrites, "branch-a-ui:"+filepath.Base(wPathA))
 	artA, aErr := eng1.SubmitWorkflowStepArtifact(ctx, master, SubmitStepArtifactRequest{
 		WorkflowID: wf.WorkflowID, StepID: "branch-a-ui", Summary: "Settings model selector fixed cleanly on v1",
-		TestsPassed:  true,
-		TestEvidence: []model.WorkCopyTestEvidence{{Command: "go test ./internal/ui/...", Passed: true, Summary: "PASS v1"}},
+		TestsPassed:   true,
+		TestEvidence:  []model.WorkCopyTestEvidence{{Command: "go test ./internal/ui/...", Passed: true, Summary: "PASS v1"}},
 		ResidualRisks: []string{"real desktop WebView rendering 待实测"},
 	})
 	if aErr != nil {
@@ -542,7 +542,7 @@ func TestP306_V306_EndToEndMultiTaskOverlapWaitReworkTakeoverRestart(t *testing.
 	closedEng1 = true
 
 	eng2 := startP306Engine(t, dataDir, driver, clk)
-	defer eng2.Close()
+	defer func() { _ = eng2.Close() }()
 	eng2.SetDotTakeoverJudge(judge)
 
 	// Re-run reminder scan right after restart -> zero duplicate triggers for dueRem, futureRem intact!
@@ -858,7 +858,7 @@ func TestP306_V306_ConcurrencyHonestySingleHarnessCapSharedLoginAndCancelRace(t 
 	if err := engAlias.Start(ctx); err != nil {
 		t.Fatalf("Start alias honesty: %v", err)
 	}
-	defer engAlias.Close()
+	defer func() { _ = engAlias.Close() }()
 
 	for _, id := range []string{"alias-a", "alias-b", "alias-iso"} {
 		if _, err := engAlias.ProbeHarnessSync(ctx, id); err != nil {

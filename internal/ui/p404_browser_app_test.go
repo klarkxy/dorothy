@@ -352,11 +352,11 @@ func TestP404_UIVerifierRegressions(t *testing.T) {
 }
 
 // TestP404_ReviewFix_SameOriginOpenForTabLifecycleUnbindAndMasterSwitchTab verifies:
-// 1) Same-origin OpenForTab rebuilds a fresh panel (rotates ViewID, updates URL & GrantedObjects),
-// 2) "origin_changed" and "crash" lifecycle callbacks unbind ViewID on browser.Manager,
-//    and reopening OpenForTab rebuilds cleanly instead of reusing a revoked/crashed panel,
-// 3) MasterSwitchTab halts capture and degrades to read-only status on empty origin (about:blank)
-//    and on same-origin cross-tab switches.
+//  1. Same-origin OpenForTab rebuilds a fresh panel (rotates ViewID, updates URL & GrantedObjects),
+//  2. "origin_changed" and "crash" lifecycle callbacks unbind ViewID on browser.Manager,
+//     and reopening OpenForTab rebuilds cleanly instead of reusing a revoked/crashed panel,
+//  3. MasterSwitchTab halts capture and degrades to read-only status on empty origin (about:blank)
+//     and on same-origin cross-tab switches.
 func TestP404_ReviewFix_SameOriginOpenForTabLifecycleUnbindAndMasterSwitchTab(t *testing.T) {
 	mgr := newTestPlaywrightManager(t)
 	_, _ = mgr.Execute(context.Background(), model.BrowserActionRequest{Action: "navigate", URL: "https://docs.example/page-a"})

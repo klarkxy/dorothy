@@ -153,7 +153,7 @@ func TestGV07_UI_TrustedHostFlowUnpinnedAndSideAppCloseIndependence(t *testing.T
 	nowFn := func() time.Time { return curNow }
 
 	eng := startGV05UIEngine(t, dataDir, nowFn)
-	defer eng.Close()
+	defer func() { _ = eng.Close() }()
 	mainSeg := eng.Snapshot().Segment.SegmentID
 	if mainSeg == "" {
 		mainSeg = "seg-main"

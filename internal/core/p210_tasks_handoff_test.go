@@ -92,7 +92,6 @@ func (m *p210MockJudge) JudgeTakeover(_ context.Context, in DotTakeoverJudgmentI
 }
 
 func p210BoolPtr(v bool) *bool { return &v }
-func p210IntPtr(v int) *int    { return &v }
 
 func startP210Engine(t *testing.T, dataDir string, mutCfg func(*model.AppConfig), optsMut func(*EngineOptions)) *Engine {
 	t.Helper()
@@ -223,7 +222,7 @@ func TestP210_V212_WriteDisconnectRestartVerifyNoReplay(t *testing.T) {
 	eng2 := startP210Engine(t, dataDir, nil, func(o *EngineOptions) {
 		o.ExternalWriteVerifier = verifier
 	})
-	defer eng2.Close()
+	defer func() { _ = eng2.Close() }()
 
 	// After restart: target & request ref are preserved, duplicate write is blocked!
 	attResp, execErr := eng2.GetTaskAttempts("task-v212")
@@ -327,7 +326,7 @@ func TestP210_V213_InternalAndExternalA42B42CancelAndCompletionRace(t *testing.T
 	eng = startP210Engine(t, dataDir, nil, func(o *EngineOptions) {
 		o.ExternalTaskClient = extClient
 	})
-	defer eng.Close()
+	defer func() { _ = eng.Close() }()
 
 	// Create 1 internal task + 2 external tasks with colliding remote ID "42": A/42 and B/42.
 	for _, req := range []model.TaskCreateRequest{
@@ -452,17 +451,17 @@ func TestP210_V213_InternalAndExternalA42B42CancelAndCompletionRace(t *testing.T
 }
 
 // TestP210_V249_ClientDisconnectExecutorExitCoreStop verifies V2-49:
-// 1. Disconnecting local client does NOT cancel active tasks.
-// 2. Stopping local executor process transitions lease/task/attempt to needs_verification
-//    (blocks takeover/completion until verified, does NOT falsely cancel).
-// 3. Stopping/disconnecting Core never allows a second authoritative Core copy on the same DataDir.
+//  1. Disconnecting local client does NOT cancel active tasks.
+//  2. Stopping local executor process transitions lease/task/attempt to needs_verification
+//     (blocks takeover/completion until verified, does NOT falsely cancel).
+//  3. Stopping/disconnecting Core never allows a second authoritative Core copy on the same DataDir.
 func TestP210_V249_ClientDisconnectExecutorExitCoreStop(t *testing.T) {
 	dataDir := t.TempDir()
 	ctx := context.Background()
 	owner := p210OwnerCaller()
 
 	eng := startP210Engine(t, dataDir, nil, nil)
-	defer eng.Close()
+	defer func() { _ = eng.Close() }()
 
 	ws, _, err := eng.ResolveOrCreateWorkspace(model.WorkspaceResolveRequest{
 		RootPath: filepath.Join(dataDir, "wt-v249"),
@@ -603,7 +602,7 @@ func TestP210_V252_BoundedRetryRestartCancelAndPermissionDenied(t *testing.T) {
 		t.Fatalf("close eng1: %v", err)
 	}
 	eng2 := startP210Engine(t, dataDir, setupPolicies, nil)
-	defer eng2.Close()
+	defer func() { _ = eng2.Close() }()
 
 	// Retry #2 after restart -> count continues at 2 (NOT reset to 1!), still a-cli/Neon!
 	r2, execErr := eng2.HandleTaskAttemptFailure(ctx, owner, "task-v252-retry", model.TaskRetryRequest{
@@ -740,7 +739,7 @@ func TestP210_V253_CrossHarnessForkTakeoverSameNamedNeon(t *testing.T) {
 			}
 		}
 	})
-	defer eng.Close()
+	defer func() { _ = eng.Close() }()
 
 	ws, _, err := eng.ResolveOrCreateWorkspace(model.WorkspaceResolveRequest{RootPath: wt1, Name: "proj"})
 	if err != nil {
@@ -921,7 +920,7 @@ func TestP210_V254_DotJudgmentHardLimitsAndMissingJudge(t *testing.T) {
 	}, func(o *EngineOptions) {
 		o.DotTakeoverJudge = judge
 	})
-	defer eng.Close()
+	defer func() { _ = eng.Close() }()
 
 	// Seed verified master message & standing agreement: "普通施工优先 M4，额度用完可考虑 DS4.1".
 	masterMsg, err := eng.history.Append(model.SpeakerMaster, "普通施工优先 M4，额度用完可考虑 DS4.1", "", "")
@@ -1057,7 +1056,7 @@ func TestP210_V255_PRCreationDisconnectReuseAndLocalWriteFence(t *testing.T) {
 		o.ExternalWriteVerifier = verifier
 		o.DotTakeoverJudge = &p210MockJudge{}
 	})
-	defer eng.Close()
+	defer func() { _ = eng.Close() }()
 
 	_, _ = eng.ExecuteAction(ctx, owner, model.ActionInvokeRequest{
 		Action: model.ActionTaskCreate,
@@ -1155,7 +1154,7 @@ func TestP210_V256_WorktreeBranchToolsLoginAndNoImplicitSharing(t *testing.T) {
 	}, func(o *EngineOptions) {
 		o.DotTakeoverJudge = &p210MockJudge{}
 	})
-	defer eng.Close()
+	defer func() { _ = eng.Close() }()
 
 	_, _ = eng.ExecuteAction(ctx, owner, model.ActionInvokeRequest{
 		Action: model.ActionTaskCreate,
@@ -1200,7 +1199,7 @@ func TestP210_V256_WorktreeBranchToolsLoginAndNoImplicitSharing(t *testing.T) {
 	// 2. Implicit sharing of worktree AND login fingerprint across attempts -> MUST be blocked!
 	resImplicitShare, execErr := eng.TakeoverTask(ctx, owner, "task-v256", model.TaskTakeoverRequest{
 		CandidateCombos:     []model.HarnessModelCombo{{Harness: "b-cli", Model: "Neon"}},
-		WorktreePath:        wt1,        // same worktree as attempt 1 without explicit verification!
+		WorktreePath:        wt1,         // same worktree as attempt 1 without explicit verification!
 		LoginEnvFingerprint: "fp-shared", // same login env as attempt 1!
 		EnvCheck: &model.TakeoverEnvSnapshot{
 			ActualWorktreePath:  wt1,
@@ -1397,7 +1396,7 @@ func TestP210_V267_ExternalWriteCrashRestartLateOldInstanceAndTakeoverDisconnect
 
 	// --- Boot 3: Verify B2's pending op, cumulative retry count, reused PR#202, and B1 stale receipts all survived ---
 	eng3 := startP210Engine(t, dataDir, setupCfg, nil)
-	defer eng3.Close()
+	defer func() { _ = eng3.Close() }()
 
 	finalInfo, execErr := eng3.GetTaskAttempts("task-v267")
 	if execErr != nil {
@@ -1420,7 +1419,7 @@ func TestP210_HTTPActionsAndScopeEnforcement(t *testing.T) {
 			"a-cli": p210PolicyAllowAutonomous("a-cli", model.ModelPermissionRule{ModelID: "Neon", AllowUse: p210BoolPtr(true), AllowAutonomous: p210BoolPtr(true)}),
 		}
 	}, nil)
-	defer eng.Close()
+	defer func() { _ = eng.Close() }()
 
 	info := eng.IPCInfo()
 	ws, _, err := eng.ResolveOrCreateWorkspace(model.WorkspaceResolveRequest{

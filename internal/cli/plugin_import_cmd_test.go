@@ -75,11 +75,11 @@ func createSamplePluginDir(t *testing.T, withHooks bool, withSkills bool) string
 func TestAppImportPluginDryRunAndInteractiveConfirm(t *testing.T) {
 	pluginDir := createSamplePluginDir(t, true, true)
 
-	// Ensure offline --dry-run succeeds even without DORO_ADDR/DORO_TOKEN.
-	t.Setenv("DORO_ADDR", "")
-	t.Setenv("DORO_TOKEN", "")
-	t.Setenv("DORO_OWNER_TOKEN", "")
-	t.Setenv("DORO_HOME", t.TempDir())
+	// Ensure offline --dry-run succeeds even without DOROTHY_ADDR/DOROTHY_TOKEN.
+	t.Setenv("DOROTHY_ADDR", "")
+	t.Setenv("DOROTHY_TOKEN", "")
+	t.Setenv("DOROTHY_OWNER_TOKEN", "")
+	t.Setenv("DOROTHY_HOME", t.TempDir())
 
 	// 1. Human-readable --dry-run preview
 	code, out, errOut := runCLI(t, "", "app", "import-plugin", pluginDir, "--dry-run")
@@ -141,8 +141,8 @@ func TestAppImportPluginDryRunAndInteractiveConfirm(t *testing.T) {
 			t.Fatalf("unexpected IPC call: %s %s", r.Method, r.URL.Path)
 		}
 	})
-	t.Setenv("DORO_ADDR", srv.URL)
-	t.Setenv("DORO_TOKEN", tok)
+	t.Setenv("DOROTHY_ADDR", srv.URL)
+	t.Setenv("DOROTHY_TOKEN", tok)
 
 	code, out, errOut = runCLI(t, "n\n", "app", "import-plugin", pluginDir)
 	if code != 1 || !strings.Contains(errOut, "cancelled") || len(*reqs) != 0 {
@@ -207,8 +207,8 @@ func TestAppImportPluginValidationErrorsAndRollback(t *testing.T) {
 			t.Fatalf("unexpected request: %s %s", r.Method, r.URL.Path)
 		}
 	})
-	t.Setenv("DORO_ADDR", srv.URL)
-	t.Setenv("DORO_TOKEN", tok)
+	t.Setenv("DOROTHY_ADDR", srv.URL)
+	t.Setenv("DOROTHY_TOKEN", tok)
 
 	// Without --overwrite, pre-existing docs-http aborts before any POST /v1/apps/register.
 	code, _, errOut = runCLI(t, "", "app", "import-plugin", pluginDir, "--yes")
@@ -249,7 +249,7 @@ func TestAppImportPluginEndToEndWithRealCoreStorageAndOwnerAuth(t *testing.T) {
 	if err != nil {
 		t.Fatalf("core.StartLocal: %v", err)
 	}
-	defer eng.Close()
+	defer func() { _ = eng.Close() }()
 
 	ipcInfo := eng.IPCInfo()
 	parsedAddr, err := url.Parse(ipcInfo.Addr)
@@ -262,20 +262,20 @@ func TestAppImportPluginEndToEndWithRealCoreStorageAndOwnerAuth(t *testing.T) {
 	const liveSecret = "ghp_real_core_secret_must_never_hit_bbolt_55555"
 	t.Setenv("GITHUB_TOKEN", liveSecret)
 
-	// 1. Without DORO_OWNER_TOKEN in standalone mode (using regular ipc.json bearer token),
+	// 1. Without DOROTHY_OWNER_TOKEN in standalone mode (using regular ipc.json bearer token),
 	// Core enforces owner_capability_required (403).
-	t.Setenv("DORO_ADDR", ipcInfo.Addr)
-	t.Setenv("DORO_TOKEN", ipcInfo.Token)
-	t.Setenv("DORO_OWNER_TOKEN", "")
+	t.Setenv("DOROTHY_ADDR", ipcInfo.Addr)
+	t.Setenv("DOROTHY_TOKEN", ipcInfo.Token)
+	t.Setenv("DOROTHY_OWNER_TOKEN", "")
 	code, _, errOut := runCLI(t, "", "app", "import-plugin", pluginDir, "--yes", "--json")
 	if code != 1 || !strings.Contains(errOut, "owner_capability_required") {
 		t.Fatalf("expected 403 owner_capability_required without owner token: code=%d err=%s", code, errOut)
 	}
 
-	// 2. With DORO_OWNER_TOKEN (via --data-dir local owner discovery), import succeeds cleanly.
-	t.Setenv("DORO_ADDR", "")
-	t.Setenv("DORO_TOKEN", "")
-	t.Setenv("DORO_OWNER_TOKEN", ownerEnvVal)
+	// 2. With DOROTHY_OWNER_TOKEN (via --data-dir local owner discovery), import succeeds cleanly.
+	t.Setenv("DOROTHY_ADDR", "")
+	t.Setenv("DOROTHY_TOKEN", "")
+	t.Setenv("DOROTHY_OWNER_TOKEN", ownerEnvVal)
 
 	code, out, errOut := runCLI(t, "", "--data-dir", dataDir, "app", "import-plugin", pluginDir, "--yes", "--json")
 	if code != 0 {
@@ -374,9 +374,9 @@ func TestAppImportPluginEndToEndWithRealCoreStorageAndOwnerAuth(t *testing.T) {
 			t.Fatalf("unexpected request: %s %s", r.Method, r.URL.Path)
 		}
 	})
-	t.Setenv("DORO_ADDR", wsSrv.URL)
-	t.Setenv("DORO_TOKEN", wsTok)
-	t.Setenv("DORO_OWNER_TOKEN", "")
+	t.Setenv("DOROTHY_ADDR", wsSrv.URL)
+	t.Setenv("DOROTHY_TOKEN", wsTok)
+	t.Setenv("DOROTHY_OWNER_TOKEN", "")
 	code, _, errOut = runCLI(t, "", "--workspace", "ws-other", "app", "import-plugin", pluginDir, "--yes")
 	if code != 1 || !strings.Contains(errOut, "workspace_out_of_scope") || len(*wsReqs) != 2 {
 		t.Fatalf("expected workspace_out_of_scope rejection: code=%d reqs=%d err=%s", code, len(*wsReqs), errOut)

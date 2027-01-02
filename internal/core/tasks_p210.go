@@ -296,7 +296,7 @@ func sanitizeTaskError(msg string) string {
 		return "unknown error"
 	}
 	// Strip obvious bearer/API key fragments so secrets never leak into checkpoints/events.
-	for _, marker := range []string{"Bearer ", "sk-", "doro_", "seg_"} {
+	for _, marker := range []string{"Bearer ", "sk-", "dorothy_", "doro_", "seg_"} {
 		if idx := strings.Index(s, marker); idx >= 0 {
 			end := idx + len(marker)
 			for end < len(s) && s[end] != ' ' && s[end] != '"' && s[end] != '\'' && s[end] != '\n' {
@@ -425,7 +425,6 @@ func (e *Engine) HandleTaskAttemptFailure(
 		}
 		task = createdTask
 		att = createdAtt
-		attID = att.ID
 		req.ExpectedVersion = nil
 	}
 

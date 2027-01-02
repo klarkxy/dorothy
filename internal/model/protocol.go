@@ -7,7 +7,7 @@ import (
 
 // LocalOwnerTokenEnv is used only by local owner-shell commands. Never
 // inherit it into Dorothy-managed subprocesses.
-const LocalOwnerTokenEnv = "DORO_OWNER_TOKEN"
+const LocalOwnerTokenEnv = "DOROTHY_OWNER_TOKEN"
 
 func WithoutLocalOwnerToken(env []string) []string {
 	out := make([]string, 0, len(env))
@@ -126,6 +126,7 @@ type Event struct {
 	Message             *HistoryMessage         `json:"message,omitempty"`
 	Turn                *TurnEvent              `json:"turn,omitempty"`
 	Snapshot            *StateSnapshot          `json:"snapshot,omitempty"`
+	Memory              *MemorySnapshot         `json:"memory,omitempty"`
 	Status              *RuntimeStatus          `json:"status,omitempty"`
 	Reminder            *Reminder               `json:"reminder,omitempty"`
 	Trigger             *ReminderTrigger        `json:"trigger,omitempty"`
@@ -195,6 +196,14 @@ type StateSnapshot struct {
 	PendingNotifications []PendingNotification `json:"pending_notifications,omitempty"`
 }
 
+// MemorySnapshot is the domain-scoped memory view pushed on EventMemoryChanged.
+type MemorySnapshot struct {
+	Agreements []Agreement  `json:"agreements"`
+	Cognitions []Cognition  `json:"cognitions"`
+	Dream      DreamState   `json:"dream"`
+	Segment    SegmentState `json:"segment"`
+}
+
 // TurnEventType enumerates the streaming event types emitted by internal/acpclient and forwarded by internal/core.
 const (
 	TurnEventTextDelta             = "text_delta"
@@ -221,9 +230,9 @@ type TurnEvent struct {
 	StopReason string      `json:"stop_reason,omitempty"`
 }
 
-// --- doro CLI <-> Core HTTP IPC DTOs (D15, D41, D42, D43) ---
+// --- dorothy CLI <-> Core HTTP IPC DTOs (D15, D41, D42, D43) ---
 
-// IPCInfo is written to <data-dir>/ipc.json by Core so the doro CLI can discover and authenticate against it.
+// IPCInfo is written to <data-dir>/ipc.json by Core so the dorothy CLI can discover and authenticate against it.
 type IPCInfo struct {
 	Addr       string    `json:"addr"`
 	Token      string    `json:"token"`

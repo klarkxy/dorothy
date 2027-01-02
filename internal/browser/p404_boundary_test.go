@@ -65,7 +65,7 @@ func TestP404_V404_MasterTakeoverAndTabSwitchRejectOldDotActions(t *testing.T) {
 	stub := &stubMCPSession{}
 	mgr := NewManager(ManagerOptions{DataDir: t.TempDir()})
 	mgr.connectFn = func(_ context.Context) (mcpSession, error) { return stub, nil }
-	defer mgr.Close()
+	defer func() { _ = mgr.Close() }()
 
 	// 1. Dot navigates tab-0 to https://work.example/form.
 	navResp, err := mgr.Execute(context.Background(), model.BrowserActionRequest{
@@ -180,7 +180,7 @@ func TestP404_V404_MasterTakeoverAndTabSwitchRejectOldDotActions(t *testing.T) {
 		_, _ = mgr2.TakeoverControl("tab-0", "mid-connect master takeover")
 		return stub2, nil
 	}
-	defer mgr2.Close()
+	defer func() { _ = mgr2.Close() }()
 	raceResp, raceErr := mgr2.Execute(context.Background(), model.BrowserActionRequest{
 		Action: "click",
 		Target: "btn-race",
@@ -230,7 +230,7 @@ func TestP404_V404_DisconnectNeverReplaysFormSubmitAndRequiresReadback(t *testin
 		connects.Add(1)
 		return newStub(), nil
 	}
-	defer mgr.Close()
+	defer func() { _ = mgr.Close() }()
 
 	// 1. Submit form -> Playwright disconnects mid-call!
 	submitReq := model.BrowserActionRequest{
@@ -307,7 +307,7 @@ func TestP404_V404_UnbindSideViewLeavesManagedBrowserAliveAndProfileIsolated(t *
 	stub := &stubMCPSession{}
 	mgr := NewManager(ManagerOptions{DataDir: dataDir})
 	mgr.connectFn = func(_ context.Context) (mcpSession, error) { return stub, nil }
-	defer mgr.Close()
+	defer func() { _ = mgr.Close() }()
 
 	// Connect Playwright session and parse multi-tab output.
 	stub.onCall = func(name string, args map[string]any) (*mcp.CallToolResult, error) {
@@ -379,7 +379,7 @@ func TestP404_VerifierRegressions(t *testing.T) {
 	stub := &stubMCPSession{}
 	mgr := NewManager(ManagerOptions{DataDir: t.TempDir()})
 	mgr.connectFn = func(_ context.Context) (mcpSession, error) { return stub, nil }
-	defer mgr.Close()
+	defer func() { _ = mgr.Close() }()
 
 	_, _ = mgr.Execute(context.Background(), model.BrowserActionRequest{Action: "navigate", URL: "https://work.example/form"})
 	taken, err := mgr.TakeoverControl("tab-0", "master editing")
@@ -430,7 +430,7 @@ func TestP404_VerifierRegressions(t *testing.T) {
 	}
 	mgr2 := NewManager(ManagerOptions{DataDir: t.TempDir()})
 	mgr2.connectFn = func(_ context.Context) (mcpSession, error) { return stub2, nil }
-	defer mgr2.Close()
+	defer func() { _ = mgr2.Close() }()
 
 	submitReq := model.BrowserActionRequest{
 		Action:    "type",
@@ -499,7 +499,7 @@ func TestP404_ReviewFix_TransportErrorsLockSideEffectAndCloseSession(t *testing.
 					},
 				}, nil
 			}
-			defer mgr.Close()
+			defer func() { _ = mgr.Close() }()
 
 			reqID := "req-transport-" + tc.name
 			req := model.BrowserActionRequest{
@@ -544,7 +544,7 @@ func TestP404_ReviewFix_ColdStartRecheckValidatesAllActionsViewIDAndOrigin(t *te
 		mgr1.UnbindSideView("view-cold-1")
 		return stub1, nil
 	}
-	defer mgr1.Close()
+	defer func() { _ = mgr1.Close() }()
 
 	resp1, err1 := mgr1.Execute(context.Background(), model.BrowserActionRequest{
 		Action: "click",
@@ -566,7 +566,7 @@ func TestP404_ReviewFix_ColdStartRecheckValidatesAllActionsViewIDAndOrigin(t *te
 		_, _ = mgr2.SwitchActiveTab("tab-1", "https://secret.example/vault", "Vault")
 		return stub2, nil
 	}
-	defer mgr2.Close()
+	defer func() { _ = mgr2.Close() }()
 
 	resp2, err2 := mgr2.Execute(context.Background(), model.BrowserActionRequest{
 		Action:         "snapshot",
@@ -586,7 +586,7 @@ func TestP404_ReviewFix_ColdStartRecheckValidatesAllActionsViewIDAndOrigin(t *te
 		_, _ = mgr3.SwitchActiveTab("tab-0", "https://other.example/login", "Login")
 		return stub3, nil
 	}
-	defer mgr3.Close()
+	defer func() { _ = mgr3.Close() }()
 
 	resp3, err3 := mgr3.Execute(context.Background(), model.BrowserActionRequest{
 		Action:         "snapshot",
@@ -604,7 +604,7 @@ func TestP404_ReviewFix_ColdStartRecheckValidatesAllActionsViewIDAndOrigin(t *te
 		_, _ = mgr4.TakeoverControl("tab-0", "master typing password")
 		return stub4, nil
 	}
-	defer mgr4.Close()
+	defer func() { _ = mgr4.Close() }()
 
 	resp4, err4 := mgr4.Execute(context.Background(), model.BrowserActionRequest{
 		Action: "screenshot",
@@ -624,7 +624,7 @@ func TestP404_ReviewFix_MasterTakeoverReadIsolationReleaseRaceAndStaleTabCleanup
 	stub := &stubMCPSession{}
 	mgr := NewManager(ManagerOptions{DataDir: t.TempDir()})
 	mgr.connectFn = func(_ context.Context) (mcpSession, error) { return stub, nil }
-	defer mgr.Close()
+	defer func() { _ = mgr.Close() }()
 
 	_, _ = mgr.Execute(context.Background(), model.BrowserActionRequest{Action: "navigate", URL: "https://login.example/auth"})
 	if _, err := mgr.TakeoverControl("tab-0", "entering password"); err != nil {

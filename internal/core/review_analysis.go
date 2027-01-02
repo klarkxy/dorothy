@@ -124,10 +124,10 @@ func (e *Engine) analyzeReview(parent context.Context, j model.ReflexPendingJudg
 		park("workspace_unavailable")
 		return
 	}
-	defer os.RemoveAll(dir)
+	defer func() { _ = os.RemoveAll(dir) }()
 	runner := e.newACPClient()
-	defer runner.Close()
-	if err := runner.Start(ctx, acpclient.StartOptions{CWD: dir, Config: cfg.Harness, CustomAgents: cfg.CustomAgents, AgentsDir: cfg.AgentsDir(), DoroRestricted: true, DenyPermissions: true}); err != nil {
+	defer func() { _ = runner.Close() }()
+	if err := runner.Start(ctx, acpclient.StartOptions{CWD: dir, Config: cfg.Harness, CustomAgents: cfg.CustomAgents, AgentsDir: cfg.AgentsDir(), DorothyRestricted: true, DenyPermissions: true}); err != nil {
 		park("runner_unavailable")
 		return
 	}

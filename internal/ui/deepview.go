@@ -6,7 +6,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
-	"sort"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -103,10 +103,6 @@ func newDeepViewStore() *deepViewStore {
 		maxCards:        defaultMaxDeepViewCards,
 		nowFn:           time.Now,
 	}
-}
-
-func (s *deepViewStore) cardState(cardKey, src string) *deepViewCardState {
-	return s.cardStateWithScope(cardKey, src, DeepViewCardScope{})
 }
 
 // setValue updates a bound input value for cardKey so reactive formulas
@@ -335,7 +331,7 @@ func renderDeepInvalidatedNotices(c *ui.Context, st *deepViewCardState, cardKey 
 	for id := range st.invalidated {
 		ids = append(ids, id)
 	}
-	sort.Strings(ids)
+	slices.Sort(ids)
 	tones := dvTonesFor(colors)
 	for _, id := range ids {
 		inv := st.invalidated[id]
@@ -375,10 +371,6 @@ func renderDeepInvalidatedNotices(c *ui.Context, st *deepViewCardState, cardKey 
 				})
 			})
 	}
-}
-
-func renderDeepCardFallback(c *ui.Context, cardKey, src string, streaming bool, colors palette) {
-	renderDeepCardFallbackWithReason(c, cardKey, src, streaming, false, "", colors)
 }
 
 func renderDeepCardFallbackWithReason(c *ui.Context, cardKey, src string, streaming, aborted bool, reason string, colors palette) {
@@ -1608,7 +1600,7 @@ func renderDeepNumber(c *ui.Context, st *deepViewCardState, node *deepui.Node, e
 			Padding(0, 4, 0, 10).
 			Radius(8).
 			Background(colors.Surface).
-			Border(1, colors.LineStrong).
+			Border(1, colors.ControlBorder).
 			AlignItems(ui.Center).
 			Gap(4).
 			Children(func() {
@@ -1709,7 +1701,7 @@ func renderDeepChoice(c *ui.Context, st *deepViewCardState, node *deepui.Node, e
 					Cursor(ui.CursorPointer).
 					Transition(uiColorTransition)
 
-				bg, border, fg := colors.Surface, colors.LineStrong, colors.Text
+				bg, border, fg := colors.Surface, colors.ControlBorder, colors.Text
 				weight := 400
 				switch {
 				case sel:
@@ -1839,7 +1831,7 @@ func renderDeepInput(c *ui.Context, st *deepViewCardState, node *deepui.Node, en
 		if node.Label != "" {
 			ui.Text(c, node.Label).FontSize(12).TextColor(colors.Text2)
 		}
-		border := colors.LineStrong
+		border := colors.ControlBorder
 		if node.Multiline {
 			box := ui.Column(c.Key(pathKey+"-ta-box")).
 				FillWidth().
@@ -1921,7 +1913,7 @@ func renderDeepOptions(c *ui.Context, st *deepViewCardState, node *deepui.Node, 
 			} else if actionsDisabled {
 				btn.Tooltip("生成完成后可选择")
 			}
-			border := colors.LineStrong
+			border := colors.ControlBorder
 			fg := colors.Text
 			if actionsDisabled {
 				border = colors.Line
@@ -2207,13 +2199,14 @@ func formatDeepViewSummary(doc *deepui.Doc, env deepui.Env) string {
 				label = n.ID
 			}
 			valStr := formatDisplayValue(v)
-			if n.Type == deepui.TypeToggle {
+			switch n.Type {
+			case deepui.TypeToggle:
 				if v.Kind == deepui.ValBool && v.Bool {
 					valStr = "开启"
 				} else {
 					valStr = "关闭"
 				}
-			} else if n.Type == deepui.TypeChoice {
+			case deepui.TypeChoice:
 				valStr = formatChoiceDisplay(n, v)
 			}
 			if n.Unit != "" && valStr != "" {
@@ -2423,7 +2416,7 @@ func formatRawSummary(raw map[string]any) string {
 	for k := range raw {
 		keys = append(keys, k)
 	}
-	sort.Strings(keys)
+	slices.Sort(keys)
 	var lines []string
 	for _, k := range keys {
 		lines = append(lines, fmt.Sprintf("%s: %v", k, raw[k]))

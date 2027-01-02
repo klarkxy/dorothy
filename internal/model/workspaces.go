@@ -201,12 +201,12 @@ type BranchHeadChange struct {
 
 // BranchAdvanceRequest atomically advances a branch ref head with optimistic version checking.
 type BranchAdvanceRequest struct {
-	BranchRef            string `json:"branch_ref"`
-	NewSegmentID         string `json:"new_segment_id"`
-	ExpectedRefVersion   *int64 `json:"expected_ref_version,omitempty"`
-	WorkspaceID          string `json:"workspace_id,omitempty"`
-	Controller           string `json:"controller,omitempty"`
-	Reason               string `json:"reason,omitempty"`
+	BranchRef             string `json:"branch_ref"`
+	NewSegmentID          string `json:"new_segment_id"`
+	ExpectedRefVersion    *int64 `json:"expected_ref_version,omitempty"`
+	WorkspaceID           string `json:"workspace_id,omitempty"`
+	Controller            string `json:"controller,omitempty"`
+	Reason                string `json:"reason,omitempty"`
 	DemoteOldToBackground bool   `json:"demote_old_to_background,omitempty"`
 }
 

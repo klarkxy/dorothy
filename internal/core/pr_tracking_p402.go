@@ -1424,7 +1424,6 @@ func (e *Engine) onPRWebhook(ctx context.Context, ruleID string, ev model.PRTrac
 	// respect backoff cooldown first, then perform a read-only readback to verify
 	// the remote is reachable and no newer commit invalidated the approval.
 	capCalls := 0
-	readbackPerformed := false
 	if rec.VerifyBeforeNotify {
 		wsSim := cloneWaitState(rule.WaitState)
 		wouldMatch, _, _, _ := evaluateEventAgainstRule(rule, reflexEv, wsSim)
@@ -1434,7 +1433,6 @@ func (e *Engine) onPRWebhook(ctx context.Context, ruleID string, ev model.PRTrac
 			}
 			capRes, rbExecErr := e.executePRReadbackViaReflex(ctx, rule, &rec, now)
 			capCalls++
-			readbackPerformed = true
 			if rbExecErr != nil {
 				if rbExecErr.Code == "storage_error" {
 					return model.PRTrackingEventOutcome{}, rbExecErr
@@ -1468,7 +1466,7 @@ func (e *Engine) onPRWebhook(ctx context.Context, ruleID string, ev model.PRTrac
 		}
 	}
 
-	return e.dispatchAndSyncPRTracking(ctx, rule, &rec, reflexEv, capCalls, readbackPerformed, now)
+	return e.dispatchAndSyncPRTracking(ctx, rule, &rec, reflexEv, capCalls, false, now)
 }
 
 // PollPRTrackingRule executes a bounded scheduled/manual readback poll for ruleID.

@@ -16,7 +16,7 @@ func TestReplyExpectationRechecksEvidence(t *testing.T) {
 	acp := &p212CountingACPFactory{}
 	dir := t.TempDir()
 	e := newP212Engine(t, dir, clock, acp, true)
-	defer func() { e.Close() }()
+	defer func() { _ = e.Close() }()
 	deadline := clock.Now().Add(2 * time.Hour)
 	add := func(text, reply string) model.Reminder {
 		t.Helper()
@@ -96,7 +96,7 @@ func TestReplyExpectationRechecksEvidence(t *testing.T) {
 func TestReplyExpectationScopeAndDeadline(t *testing.T) {
 	clk := newFakeClock(time.Date(2026, 12, 21, 10, 0, 0, 0, time.UTC))
 	e := newP212Engine(t, t.TempDir(), clk, nil, true)
-	defer e.Close()
+	defer func() { _ = e.Close() }()
 	add := func(req model.ReminderAddRequest) *ActionExecError {
 		raw, _ := json.Marshal(req)
 		_, err := e.ExecuteAction(t.Context(), p212OwnerCaller(), model.ActionInvokeRequest{Action: model.ActionReminderAdd, Params: raw})
@@ -124,7 +124,7 @@ func TestReplyExpectationScopeAndDeadline(t *testing.T) {
 func TestOwnerWordsStaySeparateFromReference(t *testing.T) {
 	clock := newFakeClock(time.Now())
 	e := newP212Engine(t, t.TempDir(), clock, nil, true)
-	defer e.Close()
+	defer func() { _ = e.Close() }()
 	for _, span := range []*model.OwnerSpan{{Start: -1}, {End: 1}, {End: 999}, {Start: 6, End: 3}} {
 		if err := e.Send(model.Command{Kind: model.CmdSendMessage, Text: "原话", OwnerSpan: span}); err == nil {
 			t.Fatalf("accepted invalid span %+v", span)
@@ -183,7 +183,7 @@ func TestReminderQuestionWaitsForAutonomyWithoutBlockingOwner(t *testing.T) {
 	if err = e.Start(t.Context()); err != nil {
 		t.Fatal(err)
 	}
-	defer e.Close()
+	defer func() { _ = e.Close() }()
 	evs, unsub := e.Subscribe()
 	defer unsub()
 	fire := clock.Now().Add(time.Minute)

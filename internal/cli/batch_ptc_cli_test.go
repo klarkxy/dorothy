@@ -80,23 +80,23 @@ func TestBatchReflexAndTaskCLICommands(t *testing.T) {
 		}
 	})
 
-	t.Setenv("DORO_ADDR", srv.URL)
-	t.Setenv("DORO_TOKEN", tok)
+	t.Setenv("DOROTHY_ADDR", srv.URL)
+	t.Setenv("DOROTHY_TOKEN", tok)
 
-	// 1. doro batch --json-stdin with bare JSON array (operations.md syntax) + --request-id + --continue-independent
+	// 1. dorothy batch --json-stdin with bare JSON array (operations.md syntax) + --request-id + --continue-independent
 	arrayInput := `[
 		{"id": "tasks", "op": "task.list"},
 		{"id": "reminders", "op": "reminder.list"}
 	]`
 	code, out, errOut := runCLI(t, arrayInput, "batch", "--json-stdin", "--request-id", "req-batch-1", "--continue-independent")
 	if code != 0 {
-		t.Fatalf("doro batch failed: code=%d stderr=%s", code, errOut)
+		t.Fatalf("dorothy batch failed: code=%d stderr=%s", code, errOut)
 	}
 	if !strings.Contains(out, `"mode": "batch"`) || !strings.Contains(out, `"request_id": "req-batch-1"`) || !strings.Contains(out, `"error_policy": "continue_independent"`) {
-		t.Fatalf("unexpected doro batch output: %s", out)
+		t.Fatalf("unexpected dorothy batch output: %s", out)
 	}
 
-	// 2. doro reflex run --file <path> with quotes/escapes preserved verbatim + --dry-run
+	// 2. dorothy reflex run --file <path> with quotes/escapes preserved verbatim + --dry-run
 	planFile := filepath.Join(t.TempDir(), "ptc_plan.json")
 	planJSON := `{
 		"request_id": "req-cli-1",
@@ -110,28 +110,28 @@ func TestBatchReflexAndTaskCLICommands(t *testing.T) {
 	}
 	code, out, errOut = runCLI(t, "", "reflex", "run", "--file", planFile, "--dry-run", "--timeout-ms", "5000", "--max-steps", "16")
 	if code != 0 {
-		t.Fatalf("doro reflex run --file failed: code=%d stderr=%s", code, errOut)
+		t.Fatalf("dorothy reflex run --file failed: code=%d stderr=%s", code, errOut)
 	}
 	if !strings.Contains(out, `"mode": "ptc"`) || !strings.Contains(out, `"dry_run": true`) || !strings.Contains(out, `"status": "dry_run"`) {
-		t.Fatalf("unexpected doro reflex run output: %s", out)
+		t.Fatalf("unexpected dorothy reflex run output: %s", out)
 	}
 
-	// 3. doro reflex status --request-id req-cli-1
+	// 3. dorothy reflex status --request-id req-cli-1
 	code, out, errOut = runCLI(t, "", "reflex", "status", "--request-id", "req-cli-1")
 	if code != 0 {
-		t.Fatalf("doro reflex status failed: code=%d stderr=%s", code, errOut)
+		t.Fatalf("dorothy reflex status failed: code=%d stderr=%s", code, errOut)
 	}
 	if !strings.Contains(out, `"replayed": true`) || !strings.Contains(out, `"persistent": false`) {
-		t.Fatalf("unexpected doro reflex status output: %s", out)
+		t.Fatalf("unexpected dorothy reflex status output: %s", out)
 	}
 
-	// 4. doro task list --workspace proj-dorothy --status failed --page 2 --page-size 50
+	// 4. dorothy task list --workspace proj-dorothy --status failed --page 2 --page-size 50
 	code, out, errOut = runCLI(t, "", "task", "list", "--workspace", "proj-dorothy", "--status", "failed", "--page", "2", "--page-size", "50")
 	if code != 0 {
-		t.Fatalf("doro task list failed: code=%d stderr=%s", code, errOut)
+		t.Fatalf("dorothy task list failed: code=%d stderr=%s", code, errOut)
 	}
 	if !strings.Contains(out, `"id": "t-1"`) {
-		t.Fatalf("unexpected doro task list output: %s", out)
+		t.Fatalf("unexpected dorothy task list output: %s", out)
 	}
 
 	// 5. Usage errors on missing input or invalid flags

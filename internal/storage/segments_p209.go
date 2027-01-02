@@ -3,7 +3,6 @@ package storage
 import (
 	"fmt"
 	"slices"
-	"sort"
 	"strings"
 	"time"
 
@@ -193,8 +192,8 @@ func (s *Store) SearchSegmentChain(
 		}
 	}
 
-	sort.Slice(targetIDs, func(i, j int) bool {
-		return comparePrefixedID(targetIDs[i], targetIDs[j], "seg-") > 0 // newest segments first
+	slices.SortFunc(targetIDs, func(a, b string) int {
+		return comparePrefixedID(b, a, "seg-") // newest segments first
 	})
 
 	hits := make([]model.HistorySearchHit, 0, min(limit, 32))

@@ -67,7 +67,7 @@ func ProbeLocalCore(ctx context.Context, dataDir string) (model.IPCInfo, bool, e
 		return model.IPCInfo{}, false, nil
 	}
 
-	// If DORO_OWNER_TOKEN matches the running listener port (and process is not restricted),
+	// If DOROTHY_OWNER_TOKEN matches the running listener port (and process is not restricted),
 	// prefer it so owner desktop/CLI terminals inherit owner permissions safely.
 	if !isRestrictedProcess() {
 		if port, tok, ok := parseOwnerTokenEnv(); ok && port == u.Port() {
@@ -88,7 +88,7 @@ func ProbeLocalCore(ctx context.Context, dataDir string) (model.IPCInfo, bool, e
 	if err != nil {
 		return model.IPCInfo{}, false, nil
 	}
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 	if resp.StatusCode != http.StatusOK {
 		return model.IPCInfo{}, false, nil
 	}
@@ -378,11 +378,11 @@ func (b *RemoteBridge) Send(cmd model.Command) error {
 	}
 
 	headers := map[string]string{
-		"X-Doro-Client-ID":  cmd.ClientID,
-		"X-Doro-Request-ID": cmd.RequestID,
+		"X-Dorothy-Client-ID":  cmd.ClientID,
+		"X-Dorothy-Request-ID": cmd.RequestID,
 	}
 	if cmd.ExpectedVersion != nil {
-		headers["X-Doro-Expected-Version"] = strconv.FormatInt(*cmd.ExpectedVersion, 10)
+		headers["X-Dorothy-Expected-Version"] = strconv.FormatInt(*cmd.ExpectedVersion, 10)
 	}
 
 	var lastErr error
@@ -511,7 +511,7 @@ func (b *RemoteBridge) SetProtectedSecret(key, value string) (model.ConfigView, 
 	return view, nil
 }
 
-// InvokeAction submits a unified managed doro action over localhost HTTP IPC
+// InvokeAction submits a unified managed dorothy action over localhost HTTP IPC
 // (POST /v1/actions/invoke), satisfying ActionBridge for multi-client desktop
 // System WebView Apps (D81, D102, V2-15, V2-42, V2-72).
 // When caller is CallerAppView, it authenticates strictly with the Core-issued
@@ -536,14 +536,14 @@ func (b *RemoteBridge) InvokeAction(ctx context.Context, caller model.CallerIden
 		req.Workspace = strings.TrimSpace(b.opts.WorkspaceID)
 	}
 	headers := map[string]string{
-		"X-Doro-Client-ID":  req.ClientID,
-		"X-Doro-Request-ID": req.RequestID,
+		"X-Dorothy-Client-ID":  req.ClientID,
+		"X-Dorothy-Request-ID": req.RequestID,
 	}
 	if req.Workspace != "" {
-		headers["X-Doro-Workspace"] = req.Workspace
+		headers["X-Dorothy-Workspace"] = req.Workspace
 	}
 	if req.ExpectedVersion != nil {
-		headers["X-Doro-Expected-Version"] = strconv.FormatInt(*req.ExpectedVersion, 10)
+		headers["X-Dorothy-Expected-Version"] = strconv.FormatInt(*req.ExpectedVersion, 10)
 	}
 
 	b.mu.RLock()
@@ -710,14 +710,14 @@ func (b *RemoteBridge) consumeStreamOnce() error {
 	req.Header.Set("Accept", "text/event-stream")
 	req.Header.Set("Authorization", "Bearer "+token)
 	if cid != "" {
-		req.Header.Set("X-Doro-Client-ID", cid)
+		req.Header.Set("X-Dorothy-Client-ID", cid)
 	}
 
 	resp, err := b.streamClient.Do(req)
 	if err != nil {
 		return err
 	}
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 	if resp.StatusCode != http.StatusOK {
 		body, _ := io.ReadAll(io.LimitReader(resp.Body, 64*1024))
 		return parseRemoteBridgeError(resp.StatusCode, body)
@@ -925,7 +925,7 @@ func (b *RemoteBridge) doJSONWithEndpoint(ctx context.Context, addr, token, meth
 	if err != nil {
 		return nil, err
 	}
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 	raw, err := io.ReadAll(io.LimitReader(resp.Body, 16<<20))
 	if err != nil {
 		return nil, err

@@ -1,6 +1,7 @@
 package browser
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -9,7 +10,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"runtime"
-	"sort"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -234,11 +235,11 @@ func (m *Manager) ListManagedTabs() []ManagedTabState {
 			out = append(out, cloneManagedTab(*t))
 		}
 	}
-	sort.Slice(out, func(i, j int) bool {
-		if out[i].Index != out[j].Index {
-			return out[i].Index < out[j].Index
+	slices.SortFunc(out, func(a, b ManagedTabState) int {
+		if c := cmp.Compare(a.Index, b.Index); c != 0 {
+			return c
 		}
-		return out[i].TabID < out[j].TabID
+		return cmp.Compare(a.TabID, b.TabID)
 	})
 	return out
 }

@@ -36,14 +36,6 @@ func (f *p220ControllableACPFactory) New() acpclient.SessionRunner {
 	return &p220ControllableACPRunner{factory: f}
 }
 
-func (f *p220ControllableACPFactory) recordedPrompts() []string {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	out := make([]string, len(f.prompts))
-	copy(out, f.prompts)
-	return out
-}
-
 type p220ControllableACPRunner struct {
 	factory *p220ControllableACPFactory
 	mu      sync.Mutex
@@ -233,7 +225,7 @@ func TestP220_V201_P1RegressionAC1ThroughAC7OnIntegratedP2Build(t *testing.T) {
 
 	// Restart same build on same data directory.
 	eng2 := newIntegratedEngine(model.HarnessClaude, "claude-sonnet")
-	defer eng2.Close()
+	defer func() { _ = eng2.Close() }()
 
 	snap2 := eng2.Snapshot()
 	if len(snap2.Messages) < 2 || snap2.Status.SegmentID != segBeforeRestart {
@@ -458,23 +450,23 @@ func TestP220_V233_V245_V202_FreshBootModelFreeMultiClientAndCoreRestart(t *test
 			DataDir:    dataDir,
 			Standalone: true,
 			OwnerToken: ownerToken,
+			Now:        clk.Now,
+			NewACPClient: func() acpclient.SessionRunner {
+				f := &p204FakeFactory{
+					onStart: func(_ *p204FakeClient, _ acpclient.StartOptions) error {
+						modelStarts.Add(1)
+						return errors.New("standalone must never start ACP")
+					},
+					onPrompt: func(_ context.Context, _ *p204FakeClient, _, _ string, _ func(model.TurnEvent)) (string, error) {
+						modelPrompts.Add(1)
+						return "", errors.New("standalone must never infer")
+					},
+				}
+				return f.New()
+			},
 		})
 		if err != nil {
 			t.Fatalf("StartLocal standalone: %v", err)
-		}
-		eng.nowFn = clk.Now
-		eng.newACPClient = func() acpclient.SessionRunner {
-			f := &p204FakeFactory{
-				onStart: func(_ *p204FakeClient, _ acpclient.StartOptions) error {
-					modelStarts.Add(1)
-					return errors.New("standalone must never start ACP")
-				},
-				onPrompt: func(_ context.Context, _ *p204FakeClient, _, _ string, _ func(model.TurnEvent)) (string, error) {
-					modelPrompts.Add(1)
-					return "", errors.New("standalone must never infer")
-				},
-			}
-			return f.New()
 		}
 		return eng
 	}
@@ -502,7 +494,7 @@ func TestP220_V233_V245_V202_FreshBootModelFreeMultiClientAndCoreRestart(t *test
 	// V2-33: Leave master message offline -> recorded once, parked pending, zero inference.
 	msgResp, msgRaw := ipcDoWithToken(t, info1.Addr, ownerToken, http.MethodPost, "/v1/local/messages", map[string]string{
 		"text": "明早八点提醒我复盘集成验收，现在没有模型先留着。",
-	}, map[string]string{"X-Doro-Request-ID": "req-p220-msg-1", "X-Doro-Client-ID": "cli-p220-1"})
+	}, map[string]string{"X-Dorothy-Request-ID": "req-p220-msg-1", "X-Dorothy-Client-ID": "cli-p220-1"})
 	if msgResp.StatusCode != http.StatusAccepted && msgResp.StatusCode != http.StatusOK && msgResp.StatusCode != http.StatusCreated {
 		t.Fatalf("V2-33 local message failed: %d %s", msgResp.StatusCode, string(msgRaw))
 	}
@@ -515,15 +507,15 @@ func TestP220_V233_V245_V202_FreshBootModelFreeMultiClientAndCoreRestart(t *test
 	}
 	_ = os.MkdirAll(taskReq.RootPath, 0o755)
 	c1Resp, c1Raw := ipcDoWithToken(t, info1.Addr, ownerToken, http.MethodPost, "/v1/tasks", taskReq, map[string]string{
-		"X-Doro-Request-ID": "req-p220-task-create-1",
-		"X-Doro-Client-ID":  "cli-p220-1",
+		"X-Dorothy-Request-ID": "req-p220-task-create-1",
+		"X-Dorothy-Client-ID":  "cli-p220-1",
 	})
 	if c1Resp.StatusCode != http.StatusCreated {
 		t.Fatalf("V2-47 create task: %d %s", c1Resp.StatusCode, string(c1Raw))
 	}
 	c1DupResp, _ := ipcDoWithToken(t, info1.Addr, ownerToken, http.MethodPost, "/v1/tasks", taskReq, map[string]string{
-		"X-Doro-Request-ID": "req-p220-task-create-1",
-		"X-Doro-Client-ID":  "cli-p220-1",
+		"X-Dorothy-Request-ID": "req-p220-task-create-1",
+		"X-Dorothy-Client-ID":  "cli-p220-1",
 	})
 	if c1DupResp.StatusCode != http.StatusCreated && c1DupResp.StatusCode != http.StatusOK {
 		t.Fatalf("V2-47 idempotent retry failed: %d", c1DupResp.StatusCode)
@@ -538,14 +530,14 @@ func TestP220_V233_V245_V202_FreshBootModelFreeMultiClientAndCoreRestart(t *test
 	u1Resp, u1Raw := ipcDoWithToken(t, info1.Addr, ownerToken, http.MethodPost, "/v1/tasks/"+createdTask.ID, model.TaskUpdateRequest{
 		ExpectedVersion: &v1,
 		ProgressNote:    &note1,
-	}, map[string]string{"X-Doro-Client-ID": "cli-p220-1"})
+	}, map[string]string{"X-Dorothy-Client-ID": "cli-p220-1"})
 	if u1Resp.StatusCode != http.StatusOK {
 		t.Fatalf("V2-47 cli-1 update failed: %d %s", u1Resp.StatusCode, string(u1Raw))
 	}
 	u2Resp, u2Raw := ipcDoWithToken(t, info1.Addr, ownerToken, http.MethodPost, "/v1/tasks/"+createdTask.ID, model.TaskUpdateRequest{
 		ExpectedVersion: &v1,
 		ProgressNote:    &note2,
-	}, map[string]string{"X-Doro-Client-ID": "cli-p220-2"})
+	}, map[string]string{"X-Dorothy-Client-ID": "cli-p220-2"})
 	if u2Resp.StatusCode != http.StatusConflict || !strings.Contains(string(u2Raw), "version_conflict") {
 		t.Fatalf("V2-47 expected 409 version_conflict on stale update, got %d %s", u2Resp.StatusCode, string(u2Raw))
 	}
@@ -621,7 +613,7 @@ func TestP220_V233_V245_V202_FreshBootModelFreeMultiClientAndCoreRestart(t *test
 	}
 
 	eng2 := startHeadless()
-	defer eng2.Close()
+	defer func() { _ = eng2.Close() }()
 
 	// Re-run scheduler scan after restart at the same timestamp -> MUST NOT fire duplicate reminder!
 	eng2.checkDueReminders(ctx, clk.Now())
@@ -653,7 +645,7 @@ func TestP220_V233_V245_V202_FreshBootModelFreeMultiClientAndCoreRestart(t *test
 	if err != nil {
 		t.Fatalf("open rebuilt-dag.db: %v", err)
 	}
-	defer rebuiltStore.Close()
+	defer func() { _ = rebuiltStore.Close() }()
 	restoredCount, err := rebuiltStore.RebuildSegmentIndexFromDocs(eng2.segDocs)
 	if err != nil || restoredCount < 1 {
 		t.Fatalf("D162/V2-09 RebuildSegmentIndexFromDocs failed: restored=%d err=%v", restoredCount, err)
@@ -864,7 +856,7 @@ func TestP220_V265_V266_V267_V268_SegmentDAGPassivePreemptionTakeoverAndCrashRes
 		o.ExternalWriteVerifier = verifier
 		o.DotTakeoverJudge = &p210MockJudge{}
 	})
-	defer eng2.Close()
+	defer func() { _ = eng2.Close() }()
 
 	// V2-68: Cancelled task MUST remain cancelled after restart.
 	cancelledTask, okCancel, _ := eng2.store.GetTask("task-cancel-p220")
@@ -1146,7 +1138,7 @@ func TestP220_V272_V275_V277_UnifiedReflexBatchPTCAndPersistentRuleAcrossRestart
 		t.Fatalf("close eng1: %v", err)
 	}
 	eng2 := startReflexEng()
-	defer eng2.Close()
+	defer func() { _ = eng2.Close() }()
 
 	runsAfterRestart, _ := eng2.ListReflexRuleRuns(owner, rule.ID)
 	succeededAfterRestart := 0

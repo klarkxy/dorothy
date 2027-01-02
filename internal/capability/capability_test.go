@@ -88,14 +88,14 @@ func runFakeGHHelper(args []string) {
 	case "echo-args-env":
 		stdinBytes, _ := os.ReadFile("/dev/stdin")
 		out := map[string]any{
-			"args":             args[1:],
-			"stdin":            string(stdinBytes),
-			"doro_token":       os.Getenv("DORO_TOKEN"),
-			"doro_owner_token": os.Getenv("DORO_OWNER_TOKEN"),
-			"doro_home":        os.Getenv("DORO_HOME"),
-			"doro_restricted":  os.Getenv("DORO_RESTRICTED"),
-			"openai_api_key":   os.Getenv("OPENAI_API_KEY"),
-			"gh_test_token":    os.Getenv("GH_TEST_CRED_TOKEN"),
+			"args":                args[1:],
+			"stdin":               string(stdinBytes),
+			"dorothy_token":       os.Getenv("DOROTHY_TOKEN"),
+			"dorothy_owner_token": os.Getenv("DOROTHY_OWNER_TOKEN"),
+			"dorothy_home":        os.Getenv("DOROTHY_HOME"),
+			"dorothy_restricted":  os.Getenv("DOROTHY_RESTRICTED"),
+			"openai_api_key":      os.Getenv("OPENAI_API_KEY"),
+			"gh_test_token":       os.Getenv("GH_TEST_CRED_TOKEN"),
 		}
 		_ = json.NewEncoder(os.Stdout).Encode(out)
 
@@ -187,7 +187,7 @@ func helperBin(t *testing.T) string {
 // over stdio without custom SDKs or upstream changes, plus D41 untrusted fencing of tool descriptions.
 func TestV203_CLIAndStdioMCPReadOnly(t *testing.T) {
 	mgr := capability.NewManager(capability.ManagerOptions{})
-	defer mgr.Close()
+	defer func() { _ = mgr.Close() }()
 
 	exe := helperBin(t)
 
@@ -326,11 +326,11 @@ func TestV203_CLIAndStdioMCPReadOnly(t *testing.T) {
 // TestV204_NameConflictsArgsQuotingFourStateAndEnvHygiene covers V2-04 & V2-71 env boundaries.
 func TestV204_NameConflictsArgsQuotingFourStateAndEnvHygiene(t *testing.T) {
 	mgr := capability.NewManager(capability.ManagerOptions{})
-	defer mgr.Close()
+	defer func() { _ = mgr.Close() }()
 
 	exe := helperBin(t)
 
-	// 1. Core command and reserved `doro app` verbs MUST be rejected.
+	// 1. Core command and reserved `dorothy app` verbs MUST be rejected.
 	for _, reserved := range []string{"history", "status", "agreement", "cognition", "reminder", "browser", "list", "open", "close", "focus", "snapshot", "screenshot", "revoke"} {
 		_, err := mgr.RegisterConnection(model.CapabilityConnectionConfig{
 			Name:    reserved,
@@ -344,7 +344,7 @@ func TestV204_NameConflictsArgsQuotingFourStateAndEnvHygiene(t *testing.T) {
 	}
 
 	// 2. Forbidden Dorothy internal credentials cannot be added to CredentialRefs.
-	for _, badEnv := range []string{"DORO_TOKEN", "DORO_OWNER_TOKEN", "DORO_HOME", "plain secret with spaces"} {
+	for _, badEnv := range []string{"DOROTHY_TOKEN", "DOROTHY_OWNER_TOKEN", "DOROTHY_HOME", "plain secret with spaces"} {
 		_, err := mgr.RegisterConnection(model.CapabilityConnectionConfig{
 			Name:           "bad-cred-conn",
 			Kind:           model.CapabilityKindCLI,
@@ -403,9 +403,9 @@ func TestV204_NameConflictsArgsQuotingFourStateAndEnvHygiene(t *testing.T) {
 
 	// 4. Arguments with spaces, single/double quotes, shell metacharacters are NOT split,
 	//    and Dorothy auth / host API keys are scrubbed while explicit CredentialRef passes through.
-	t.Setenv("DORO_TOKEN", "secret-ipc-token")
-	t.Setenv("DORO_OWNER_TOKEN", "secret-owner-token")
-	t.Setenv("DORO_HOME", "/tmp/secret-doro-home")
+	t.Setenv("DOROTHY_TOKEN", "secret-ipc-token")
+	t.Setenv("DOROTHY_OWNER_TOKEN", "secret-owner-token")
+	t.Setenv("DOROTHY_HOME", "/tmp/secret-dorothy-home")
 	t.Setenv("OPENAI_API_KEY", "sk-unrelated-host-key")
 	t.Setenv("GH_TEST_CRED_TOKEN", "ghp_controlled_ref_value")
 
@@ -431,14 +431,14 @@ func TestV204_NameConflictsArgsQuotingFourStateAndEnvHygiene(t *testing.T) {
 			t.Fatalf("arg[%d] mismatch: got %q, want %q", i, got, want)
 		}
 	}
-	if echoRes.Structured["doro_token"] != "" || echoRes.Structured["doro_owner_token"] != "" || echoRes.Structured["doro_home"] != "" {
+	if echoRes.Structured["dorothy_token"] != "" || echoRes.Structured["dorothy_owner_token"] != "" || echoRes.Structured["dorothy_home"] != "" {
 		t.Fatalf("Dorothy auth env leaked to external CLI: %#v", echoRes.Structured)
 	}
 	if echoRes.Structured["openai_api_key"] != "" {
 		t.Fatalf("unrelated host API key leaked to external CLI: %#v", echoRes.Structured)
 	}
-	if echoRes.Structured["doro_restricted"] != "1" {
-		t.Fatalf("expected DORO_RESTRICTED=1 in external CLI env, got %#v", echoRes.Structured["doro_restricted"])
+	if echoRes.Structured["dorothy_restricted"] != "1" {
+		t.Fatalf("expected DOROTHY_RESTRICTED=1 in external CLI env, got %#v", echoRes.Structured["dorothy_restricted"])
 	}
 	if echoRes.Structured["gh_test_token"] != "ghp_controlled_ref_value" {
 		t.Fatalf("expected explicit CredentialRef to be forwarded, got %#v", echoRes.Structured["gh_test_token"])
@@ -485,7 +485,7 @@ func TestV204_NameConflictsArgsQuotingFourStateAndEnvHygiene(t *testing.T) {
 // HTTP server NEVER kills the external server process.
 func TestV205_ToolUpdateSingleOpRevokeAndExternalProcessUntouched(t *testing.T) {
 	mgr := capability.NewManager(capability.ManagerOptions{})
-	defer mgr.Close()
+	defer func() { _ = mgr.Close() }()
 
 	// 1. Start a real external HTTP MCP server (user-owned service, OwnershipExternal).
 	extSrv := mcp.NewServer(&mcp.Implementation{Name: "user-existing-mcp", Version: "1.0.0"}, nil)
@@ -580,7 +580,7 @@ func TestV205_ToolUpdateSingleOpRevokeAndExternalProcessUntouched(t *testing.T) 
 	if cErr != nil {
 		t.Fatalf("external user service was killed or unreachable after Dorothy disconnect: %v", cErr)
 	}
-	defer indSess.Close()
+	defer func() { _ = indSess.Close() }()
 	indRes, indErr := indSess.CallTool(context.Background(), &mcp.CallToolParams{Name: "ping_service"})
 	if indErr != nil || indRes.IsError {
 		t.Fatalf("independent call to user service failed: %v", indErr)
@@ -687,7 +687,7 @@ func TestV211_StaleReviewIrrelevantAndDuplicateCompletion(t *testing.T) {
 			notifyMu.Unlock()
 		},
 	})
-	defer mgr.Close()
+	defer func() { _ = mgr.Close() }()
 
 	// Dynamic in-memory MCP PR server whose state transitions over time.
 	var stateMu sync.Mutex
@@ -842,7 +842,7 @@ func TestV211_StaleReviewIrrelevantAndDuplicateCompletion(t *testing.T) {
 // TestV219_ReadbackConvergenceBoundedPollFileWatchAndUnobservablePage covers every branch of V2-19.
 func TestV219_ReadbackConvergenceBoundedPollFileWatchAndUnobservablePage(t *testing.T) {
 	mgr := capability.NewManager(capability.ManagerOptions{})
-	defer mgr.Close()
+	defer func() { _ = mgr.Close() }()
 
 	exe := helperBin(t)
 	tmpDir := t.TempDir()
@@ -1154,7 +1154,7 @@ func TestP213VerifierRegressions(t *testing.T) {
 			},
 		},
 	})
-	defer mgr.Close()
+	defer func() { _ = mgr.Close() }()
 
 	// MCP server that returns APPROVED without head_sha/revision.
 	noRevSrv := mcp.NewServer(&mcp.Implementation{Name: "norev-mcp", Version: "1.0.0"}, nil)
@@ -1274,7 +1274,7 @@ func TestP213VerifierRegressions(t *testing.T) {
 			},
 		},
 	})
-	defer mgr2.Close()
+	defer func() { _ = mgr2.Close() }()
 
 	// Finding #4: Restore advances nextWaitSeq past wait-0005 and rejects duplicate explicit wait IDs.
 	mgr2.Restore(
@@ -1376,7 +1376,7 @@ func TestP213GeminiReviewRegressions(t *testing.T) {
 			notifiedMu.Unlock()
 		},
 	})
-	defer mgr.Close()
+	defer func() { _ = mgr.Close() }()
 
 	// Item #6: CLI and stdio MCP MUST reject ownership=external.
 	if _, err := mgr.RegisterConnection(model.CapabilityConnectionConfig{

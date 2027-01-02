@@ -1,10 +1,11 @@
 package storage
 
 import (
+	"cmp"
 	"encoding/json"
 	"errors"
 	"fmt"
-	"sort"
+	"slices"
 	"strings"
 
 	"dorothy/internal/model"
@@ -87,11 +88,11 @@ func (s *Store) ListReflexRuns() ([]model.TemporaryReflexRunRecord, error) {
 			return nil
 		})
 	})
-	sort.Slice(out, func(i, j int) bool {
-		if !out[i].CreatedAt.Equal(out[j].CreatedAt) {
-			return out[i].CreatedAt.Before(out[j].CreatedAt)
+	slices.SortFunc(out, func(a, b model.TemporaryReflexRunRecord) int {
+		if c := a.CreatedAt.Compare(b.CreatedAt); c != 0 {
+			return c
 		}
-		return out[i].Key < out[j].Key
+		return cmp.Compare(a.Key, b.Key)
 	})
 	return out, err
 }
@@ -125,8 +126,8 @@ func pruneReflexRunsLocked(b *bbolt.Bucket, maxKeep int) error {
 	if total <= maxKeep || len(terminal) == 0 {
 		return nil
 	}
-	sort.Slice(terminal, func(i, j int) bool {
-		return terminal[i].updatedAt < terminal[j].updatedAt
+	slices.SortFunc(terminal, func(a, b entry) int {
+		return cmp.Compare(a.updatedAt, b.updatedAt)
 	})
 	excess := total - maxKeep
 	if excess > len(terminal) {
