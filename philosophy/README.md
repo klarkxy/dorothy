@@ -14,3 +14,4 @@
 
 - [我，即是虫群](i-am-the-swarm.md)　Fork 与 Swarm（写作草稿）
 - [神圣的卡拉联系着我们](the-khala.md)　记忆与历史（写作草稿）
+- [工具与code](tools-and-code.md)　如果只给 Agent 留一个工具，让她用它写程序，会怎么样？（第四篇早期草稿）
