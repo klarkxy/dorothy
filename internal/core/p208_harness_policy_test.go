@@ -241,7 +241,7 @@ func TestP208_V2_43_ConfigDescribeFontEffortRollbackAndSecretRedaction(t *testin
 	if err := eng.Start(context.Background()); err != nil {
 		t.Fatalf("Start: %v", err)
 	}
-	defer eng.Close()
+	defer func() { _ = eng.Close() }()
 
 	evCh, unsub := eng.Subscribe()
 	defer unsub()
@@ -493,7 +493,7 @@ func TestP208_V2_50_TwoCLIsNeonAndSharedLoginAliasIsolation(t *testing.T) {
 	if err := eng.Start(context.Background()); err != nil {
 		t.Fatalf("Start: %v", err)
 	}
-	defer eng.Close()
+	defer func() { _ = eng.Close() }()
 
 	for _, id := range []string{"cli-a", "cli-b", "agy-a", "agy-b", "agy-isolated"} {
 		if _, err := eng.ProbeHarnessSync(context.Background(), id); err != nil {
@@ -602,7 +602,7 @@ func TestP208_V2_51_MainQuotaExhaustedNoAutoSwitchAndVerifyOldIntent(t *testing.
 	if err := eng.Start(context.Background()); err != nil {
 		t.Fatalf("Start: %v", err)
 	}
-	defer eng.Close()
+	defer func() { _ = eng.Close() }()
 
 	evCh, unsub := eng.Subscribe()
 	defer unsub()
@@ -714,7 +714,7 @@ func TestP208_V2_57_PerHarnessAllowAllDenylistAllowlistAndCatalogChurn(t *testin
 	if err := eng.Start(context.Background()); err != nil {
 		t.Fatalf("Start: %v", err)
 	}
-	defer eng.Close()
+	defer func() { _ = eng.Close() }()
 
 	owner := model.CallerIdentity{Kind: model.CallerOwnerClient, ID: "owner"}
 
@@ -888,7 +888,7 @@ func TestP208_V2_58_ManualOnlyModelBoundaryAcrossAllCallers(t *testing.T) {
 	if err := eng.Start(context.Background()); err != nil {
 		t.Fatalf("Start: %v", err)
 	}
-	defer eng.Close()
+	defer func() { _ = eng.Close() }()
 
 	evCh, unsub := eng.Subscribe()
 	defer unsub()
@@ -1091,7 +1091,7 @@ func TestP208_V2_59_SilentFallbackUnresolvedDefaultAndZeroRequestRevocation(t *t
 	if err := eng.Start(context.Background()); err != nil {
 		t.Fatalf("Start: %v", err)
 	}
-	defer eng.Close()
+	defer func() { _ = eng.Close() }()
 
 	evCh, unsub := eng.Subscribe()
 	defer unsub()
@@ -1291,7 +1291,7 @@ func TestP208_VerifierRegressions(t *testing.T) {
 	if err := eng.Start(context.Background()); err != nil {
 		t.Fatalf("Start: %v", err)
 	}
-	defer eng.Close()
+	defer func() { _ = eng.Close() }()
 
 	owner := model.CallerIdentity{Kind: model.CallerOwnerClient, ID: "owner"}
 
@@ -1526,7 +1526,7 @@ func TestP208_Verifier2Regressions(t *testing.T) {
 	if err := eng.Start(context.Background()); err != nil {
 		t.Fatalf("Start: %v", err)
 	}
-	defer eng.Close()
+	defer func() { _ = eng.Close() }()
 
 	owner := model.CallerIdentity{Kind: model.CallerOwnerClient, ID: "owner"}
 

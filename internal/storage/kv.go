@@ -4,13 +4,15 @@
 package storage
 
 import (
+	"bytes"
+	"cmp"
 	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
-	"sort"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -177,6 +179,12 @@ var allBuckets = [][]byte{
 	bucketGeneratedViewBindings,
 	bucketGeneratedViewPointers,
 	bucketGeneratedViewStreamMap,
+	bucketIdxRemindersDue,
+	bucketIdxReminderTriggersIncomp,
+	bucketIdxReflexRulesDue,
+	bucketIdxReflexRuleRunsIncomplete,
+	bucketIdxWaitTicketsDeadline,
+	bucketIdxWaitTicketsPendingResume,
 }
 
 // Store wraps a single-file bbolt database for Dorothy's structured state,
@@ -209,7 +217,7 @@ func Open(dbPath string) (*Store, error) {
 				return fmt.Errorf("create bucket %q: %w", string(name), err)
 			}
 		}
-		return nil
+		return ensureSchedulerIndexesTx(tx)
 	}); err != nil {
 		_ = db.Close()
 		return nil, fmt.Errorf("storage: init buckets: %w", err)
@@ -462,8 +470,8 @@ func (s *Store) ListAgreements(includeInactive bool) ([]model.Agreement, error) 
 	if err != nil {
 		return nil, err
 	}
-	sort.Slice(out, func(i, j int) bool {
-		return comparePrefixedID(out[i].ID, out[j].ID, "a") < 0
+	slices.SortFunc(out, func(a, b model.Agreement) int {
+		return comparePrefixedID(a.ID, b.ID, "a")
 	})
 	return out, nil
 }
@@ -706,8 +714,8 @@ func (s *Store) ListCognitions(includeInactive bool) ([]model.Cognition, error) 
 	if err != nil {
 		return nil, err
 	}
-	sort.Slice(out, func(i, j int) bool {
-		return comparePrefixedID(out[i].ID, out[j].ID, "c") < 0
+	slices.SortFunc(out, func(a, b model.Cognition) int {
+		return comparePrefixedID(a.ID, b.ID, "c")
 	})
 	return out, nil
 }
@@ -722,18 +730,20 @@ func (s *Store) TopCognitions(limit int) ([]model.Cognition, error) {
 	if err != nil {
 		return nil, err
 	}
-	sort.Slice(active, func(i, j int) bool {
-		a, b := active[i], active[j]
+	slices.SortFunc(active, func(a, b model.Cognition) int {
 		if a.Pinned != b.Pinned {
-			return a.Pinned
+			if a.Pinned {
+				return -1
+			}
+			return 1
 		}
-		if !a.ConfirmedAt.Equal(b.ConfirmedAt) {
-			return a.ConfirmedAt.After(b.ConfirmedAt)
+		if c := b.ConfirmedAt.Compare(a.ConfirmedAt); c != 0 {
+			return c
 		}
-		if !a.UpdatedAt.Equal(b.UpdatedAt) {
-			return a.UpdatedAt.After(b.UpdatedAt)
+		if c := b.UpdatedAt.Compare(a.UpdatedAt); c != 0 {
+			return c
 		}
-		return comparePrefixedID(a.ID, b.ID, "c") < 0
+		return comparePrefixedID(a.ID, b.ID, "c")
 	})
 	if len(active) > limit {
 		active = active[:limit]
@@ -973,7 +983,7 @@ func (s *Store) AddReminderWithOptions(r model.Reminder) (model.Reminder, error)
 			CreatedAt:      now,
 			UpdatedAt:      now,
 		}
-		return putJSON(tx.Bucket(bucketReminders), []byte(out.ID), out)
+		return putReminderTx(tx, out)
 	})
 	return out, err
 }
@@ -999,8 +1009,8 @@ func (s *Store) ListReminders(includeAll bool) ([]model.Reminder, error) {
 	if err != nil {
 		return nil, err
 	}
-	sort.Slice(out, func(i, j int) bool {
-		return comparePrefixedID(out[i].ID, out[j].ID, "r") < 0
+	slices.SortFunc(out, func(a, b model.Reminder) int {
+		return comparePrefixedID(a.ID, b.ID, "r")
 	})
 	return out, nil
 }
@@ -1021,12 +1031,13 @@ func (s *Store) GetReminder(id string) (model.Reminder, bool, error) {
 	return out, found, err
 }
 
-// UpdateReminder persists updated fields for an existing Reminder.
-func (s *Store) UpdateReminder(r model.Reminder) error {
+// UpdateReminder persists updated fields for an existing Reminder and returns the stored copy.
+func (s *Store) UpdateReminder(r model.Reminder) (model.Reminder, error) {
 	if strings.TrimSpace(r.ID) == "" {
-		return errors.New("storage: reminder ID must not be empty")
+		return model.Reminder{}, errors.New("storage: reminder ID must not be empty")
 	}
-	return s.db.Update(func(tx *bbolt.Tx) error {
+	var out model.Reminder
+	err := s.db.Update(func(tx *bbolt.Tx) error {
 		b := tx.Bucket(bucketReminders)
 		if b.Get([]byte(r.ID)) == nil {
 			return ErrNotFound
@@ -1038,8 +1049,13 @@ func (s *Store) UpdateReminder(r model.Reminder) error {
 			r.LastFiredAt = r.LastFiredAt.UTC()
 		}
 		r.UpdatedAt = s.now()
-		return putJSON(b, []byte(r.ID), r)
+		if err := putReminderTx(tx, r); err != nil {
+			return err
+		}
+		out = r
+		return nil
 	})
+	return out, err
 }
 
 // SetReminderStatus transitions a Reminder's status.
@@ -1064,7 +1080,7 @@ func (s *Store) SetReminderStatus(id string, st model.ReminderStatus) (model.Rem
 		}
 		r.Status = st
 		r.UpdatedAt = s.now()
-		if err := putJSON(b, []byte(id), r); err != nil {
+		if err := putReminderTx(tx, r); err != nil {
 			return err
 		}
 		out = r
@@ -1076,29 +1092,45 @@ func (s *Store) SetReminderStatus(id string, st model.ReminderStatus) (model.Rem
 // DueReminders returns all active reminders whose FireAt is at or before now,
 // sorted earliest FireAt first.
 func (s *Store) DueReminders(now time.Time) ([]model.Reminder, error) {
+	cutoff := encodeTimeKey(now.UTC())
 	var out []model.Reminder
 	err := s.db.View(func(tx *bbolt.Tx) error {
-		b := tx.Bucket(bucketReminders)
-		return b.ForEach(func(_, v []byte) error {
+		idx := tx.Bucket(bucketIdxRemindersDue)
+		rb := tx.Bucket(bucketReminders)
+		if idx == nil || rb == nil {
+			return nil
+		}
+		c := idx.Cursor()
+		for k, _ := c.First(); k != nil; k, _ = c.Next() {
+			if len(k) < timeKeyLen {
+				continue
+			}
+			if bytes.Compare(k[:timeKeyLen], cutoff[:]) > 0 {
+				break
+			}
+			v := rb.Get(k[timeKeyLen:])
+			if v == nil {
+				continue
+			}
 			var r model.Reminder
 			if err := json.Unmarshal(v, &r); err != nil {
 				return fmt.Errorf("storage: unmarshal reminder: %w", err)
 			}
 			if r.Status != model.ReminderActive || r.FireAt.IsZero() || r.FireAt.After(now) {
-				return nil
+				continue
 			}
 			out = append(out, r)
-			return nil
-		})
+		}
+		return nil
 	})
 	if err != nil {
 		return nil, err
 	}
-	sort.Slice(out, func(i, j int) bool {
-		if !out[i].FireAt.Equal(out[j].FireAt) {
-			return out[i].FireAt.Before(out[j].FireAt)
+	slices.SortFunc(out, func(a, b model.Reminder) int {
+		if c := a.FireAt.Compare(b.FireAt); c != 0 {
+			return c
 		}
-		return comparePrefixedID(out[i].ID, out[j].ID, "r") < 0
+		return comparePrefixedID(a.ID, b.ID, "r")
 	})
 	return out, nil
 }
@@ -2154,11 +2186,11 @@ func (s *Store) ListWriteIntents() ([]model.WriteIntentRecord, error) {
 			return nil
 		})
 	})
-	sort.Slice(out, func(i, j int) bool {
-		if !out[i].CreatedAt.Equal(out[j].CreatedAt) {
-			return out[i].CreatedAt.Before(out[j].CreatedAt)
+	slices.SortFunc(out, func(a, b model.WriteIntentRecord) int {
+		if c := a.CreatedAt.Compare(b.CreatedAt); c != 0 {
+			return c
 		}
-		return out[i].Key < out[j].Key
+		return cmp.Compare(a.Key, b.Key)
 	})
 	return out, err
 }

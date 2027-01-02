@@ -106,7 +106,7 @@ func (e *Engine) SendSegmentMessage(
 			return model.SegmentMessageResponse{}, &ActionExecError{
 				Status:  http.StatusForbidden,
 				Code:    "owner_capability_required",
-				Message: "writing master messages in standalone mode requires DORO_OWNER_TOKEN",
+				Message: "writing master messages in standalone mode requires DOROTHY_OWNER_TOKEN",
 			}
 		}
 		return model.SegmentMessageResponse{}, &ActionExecError{
@@ -249,7 +249,7 @@ func (e *Engine) SendSegmentMessage(
 	}, nil
 }
 
-// SteerSegment implements D164 inter-segment steering (`doro segment steer [--interrupt]`):
+// SteerSegment implements D164 inter-segment steering (`dorothy segment steer [--interrupt]`):
 //   - Soft mode: durably enqueues guidance on the target segment and sets PendingSteers > 0
 //     so the target cannot seal before consuming the steering instruction.
 //   - Hard mode (--interrupt): cancels the target segment's in-flight ACP turn first,
@@ -443,7 +443,7 @@ func (e *Engine) TakeoverSegment(caller model.CallerIdentity, req model.SegmentC
 		return model.SegmentControlResponse{}, &ActionExecError{
 			Status:  http.StatusForbidden,
 			Code:    "owner_capability_required",
-			Message: "segment takeover in standalone mode requires DORO_OWNER_TOKEN",
+			Message: "segment takeover in standalone mode requires DOROTHY_OWNER_TOKEN",
 		}
 	}
 	if req.ExpectedVersion == nil || *req.ExpectedVersion <= 0 {
@@ -519,7 +519,7 @@ func (e *Engine) ReleaseSegment(caller model.CallerIdentity, req model.SegmentCo
 		return model.SegmentControlResponse{}, &ActionExecError{
 			Status:  http.StatusForbidden,
 			Code:    "owner_capability_required",
-			Message: "segment release in standalone mode requires DORO_OWNER_TOKEN",
+			Message: "segment release in standalone mode requires DOROTHY_OWNER_TOKEN",
 		}
 	}
 	if req.ExpectedVersion == nil || *req.ExpectedVersion <= 0 {

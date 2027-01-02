@@ -1,10 +1,11 @@
 package storage
 
 import (
+	"cmp"
 	"encoding/json"
 	"errors"
 	"fmt"
-	"sort"
+	"slices"
 	"strings"
 	"time"
 
@@ -90,7 +91,8 @@ func (s *Store) CommitReminderFire(plan ReminderFirePlan) (model.Reminder, []mod
 			} else {
 				tr.FiredAt = tr.FiredAt.UTC()
 			}
-			if strings.TrimSpace(tr.ID) == "" {
+			tr.ID = strings.TrimSpace(tr.ID)
+			if tr.ID == "" {
 				tr.ID = ReminderTriggerID(remID, tr.ScheduledAt)
 			}
 			if tr.Status == "" {
@@ -107,7 +109,7 @@ func (s *Store) CommitReminderFire(plan ReminderFirePlan) (model.Reminder, []mod
 			}
 			tr.CreatedAt = now
 			tr.UpdatedAt = now
-			if err := putJSON(tb, []byte(tr.ID), tr); err != nil {
+			if err := putReminderTriggerTx(tx, tr); err != nil {
 				return err
 			}
 			created = append(created, tr)
@@ -123,7 +125,7 @@ func (s *Store) CommitReminderFire(plan ReminderFirePlan) (model.Reminder, []mod
 			cur.LastFiredAt = plan.LastFiredAt.UTC()
 		}
 		cur.UpdatedAt = now
-		if err := putJSON(rb, []byte(cur.ID), cur); err != nil {
+		if err := putReminderTx(tx, cur); err != nil {
 			return err
 		}
 		updated = cur
@@ -157,11 +159,11 @@ func (s *Store) ListReminderTriggers(reminderID string, pendingViewOnly bool) ([
 }
 
 func sortReminderTriggers(items []model.ReminderTrigger) {
-	sort.Slice(items, func(i, j int) bool {
-		if !items[i].ScheduledAt.Equal(items[j].ScheduledAt) {
-			return items[i].ScheduledAt.Before(items[j].ScheduledAt)
+	slices.SortFunc(items, func(a, b model.ReminderTrigger) int {
+		if c := a.ScheduledAt.Compare(b.ScheduledAt); c != 0 {
+			return c
 		}
-		return items[i].ID < items[j].ID
+		return cmp.Compare(a.ID, b.ID)
 	})
 }
 
@@ -207,8 +209,16 @@ func (s *Store) ListRecentReminderTriggers(reminderID string, pendingViewOnly bo
 func (s *Store) ListIncompleteReminderTriggers() ([]model.ReminderTrigger, error) {
 	out := make([]model.ReminderTrigger, 0)
 	err := s.db.View(func(tx *bbolt.Tx) error {
+		idx := tx.Bucket(bucketIdxReminderTriggersIncomp)
 		b := tx.Bucket(bucketReminderTriggers)
-		return b.ForEach(func(k, v []byte) error {
+		if idx == nil || b == nil {
+			return nil
+		}
+		return idx.ForEach(func(k, _ []byte) error {
+			v := b.Get(k)
+			if v == nil {
+				return nil
+			}
 			var tr model.ReminderTrigger
 			if err := json.Unmarshal(v, &tr); err != nil {
 				return fmt.Errorf("storage: unmarshal reminder trigger %q: %w", string(k), err)
@@ -222,11 +232,11 @@ func (s *Store) ListIncompleteReminderTriggers() ([]model.ReminderTrigger, error
 	if err != nil {
 		return nil, err
 	}
-	sort.Slice(out, func(i, j int) bool {
-		if !out[i].ScheduledAt.Equal(out[j].ScheduledAt) {
-			return out[i].ScheduledAt.Before(out[j].ScheduledAt)
+	slices.SortFunc(out, func(a, b model.ReminderTrigger) int {
+		if c := a.ScheduledAt.Compare(b.ScheduledAt); c != 0 {
+			return c
 		}
-		return out[i].ID < out[j].ID
+		return cmp.Compare(a.ID, b.ID)
 	})
 	return out, nil
 }
@@ -297,7 +307,7 @@ func (s *Store) EnqueueReminderFollowUpIdempotent(
 				out = item
 				tr.FollowUpQueueID = item.ID
 				tr.UpdatedAt = s.now()
-				return putJSON(tb, []byte(trigID), tr)
+				return putReminderTriggerTx(tx, tr)
 			}
 		}
 
@@ -324,7 +334,7 @@ func (s *Store) EnqueueReminderFollowUpIdempotent(
 		}
 		tr.FollowUpQueueID = out.ID
 		tr.UpdatedAt = now
-		if err := putJSON(tb, []byte(trigID), tr); err != nil {
+		if err := putReminderTriggerTx(tx, tr); err != nil {
 			return err
 		}
 		newlyEnqueued = true
@@ -382,7 +392,7 @@ func (s *Store) ConfirmReminderTrigger(
 			tr.Detail = strings.TrimSpace(detail)
 		}
 		tr.UpdatedAt = s.now()
-		if err := putJSON(b, key, tr); err != nil {
+		if err := putReminderTriggerTx(tx, tr); err != nil {
 			return err
 		}
 		out = tr
@@ -417,7 +427,7 @@ func (s *Store) RecordReminderTriggerDelivered(id string, reachableClients int) 
 			tr.Delivery = model.ReminderDeliveryDelivered
 		}
 		tr.UpdatedAt = s.now()
-		if err := putJSON(b, key, tr); err != nil {
+		if err := putReminderTriggerTx(tx, tr); err != nil {
 			return err
 		}
 		out = tr
@@ -451,7 +461,7 @@ func (s *Store) MarkReminderTriggerSkipped(id, detail string) (model.ReminderTri
 			tr.Detail = strings.TrimSpace(detail)
 		}
 		tr.UpdatedAt = s.now()
-		if err := putJSON(b, key, tr); err != nil {
+		if err := putReminderTriggerTx(tx, tr); err != nil {
 			return err
 		}
 		out = tr
@@ -503,7 +513,7 @@ func (s *Store) MarkReminderTriggerUnverified(
 			tr.Detail = strings.TrimSpace(detail)
 		}
 		tr.UpdatedAt = s.now()
-		if err := putJSON(b, key, tr); err != nil {
+		if err := putReminderTriggerTx(tx, tr); err != nil {
 			return err
 		}
 		out = tr
@@ -537,7 +547,7 @@ func (s *Store) AckReminderTriggerViewed(id string) (model.ReminderTrigger, bool
 		}
 		tr.Delivery = model.ReminderDeliveryViewed
 		tr.UpdatedAt = s.now()
-		if err := putJSON(b, key, tr); err != nil {
+		if err := putReminderTriggerTx(tx, tr); err != nil {
 			return err
 		}
 		out = tr
@@ -617,21 +627,30 @@ func (s *Store) CancelReminderFollowUps(reminderID, reason string) (int, error) 
 		}
 
 		bt := tx.Bucket(bucketReminderTriggers)
-		if bt != nil {
-			tc := bt.Cursor()
-			for k, v := tc.First(); k != nil; k, v = tc.Next() {
+		idx := tx.Bucket(bucketIdxReminderTriggersIncomp)
+		if bt != nil && idx != nil {
+			var toSkip []model.ReminderTrigger
+			_ = idx.ForEach(func(k, _ []byte) error {
+				v := bt.Get(k)
+				if v == nil {
+					return nil
+				}
 				var tr model.ReminderTrigger
 				if err := json.Unmarshal(v, &tr); err != nil {
-					continue
+					return nil
 				}
 				if tr.ReminderID != remID || tr.Status != model.ReminderTriggerRecorded {
-					continue
+					return nil
 				}
+				toSkip = append(toSkip, tr)
+				return nil
+			})
+			for _, tr := range toSkip {
 				tr.Status = model.ReminderTriggerSkipped
 				tr.Delivery = ""
 				tr.Detail = reason
 				tr.UpdatedAt = now
-				if err := putJSON(bt, k, tr); err != nil {
+				if err := putReminderTriggerTx(tx, tr); err != nil {
 					return err
 				}
 			}

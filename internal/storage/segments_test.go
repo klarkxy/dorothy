@@ -16,7 +16,7 @@ func TestSegmentDocStoreSandwichSealedReadOnlyAndRebuild(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Open: %v", err)
 	}
-	defer st.Close()
+	defer func() { _ = st.Close() }()
 
 	hlog, err := NewHistoryLog(filepath.Join(dir, "history"))
 	if err != nil {
@@ -88,7 +88,7 @@ func TestSegmentDocStoreSandwichSealedReadOnlyAndRebuild(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Open rebuilt.db: %v", err)
 	}
-	defer st2.Close()
+	defer func() { _ = st2.Close() }()
 
 	restored, err := st2.RebuildSegmentIndexFromDocs(docs)
 	if err != nil || restored != 1 {

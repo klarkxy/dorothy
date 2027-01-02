@@ -315,7 +315,7 @@ func (s *CollabValidationSession) RunWritingCollabTurn(ctx context.Context, req 
 	s.modelTurns++
 	s.mu.Unlock()
 
-	proposed := excerpt.RawExcerpt
+	var proposed string
 	if req.ProposeFn != nil {
 		proposed = req.ProposeFn(excerpt.RawExcerpt)
 	} else {

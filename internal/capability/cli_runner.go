@@ -187,7 +187,7 @@ func resolveCLIStdin(req model.CapabilityInvokeRequest) ([]byte, error) {
 }
 
 // buildSanitizedCapabilityEnv strips all Dorothy auth/discovery env vars and unrelated
-// host API keys, marks DORO_RESTRICTED=1 so external tools never implicitly gain Dorothy
+// host API keys, marks DOROTHY_RESTRICTED=1 so external tools never implicitly gain Dorothy
 // owner/segment authority (V2-71), and forwards ONLY explicitly referenced CredentialRefs.
 func buildSanitizedCapabilityEnv(hostEnv []string, credRefs []model.CredentialRef) []string {
 	stripped := stripDorothyAuthEnv(hostEnv)

@@ -84,7 +84,7 @@ func TestP210_TaskAttemptsPendingOpsAndRestartPersistence(t *testing.T) {
 	if err != nil {
 		t.Fatalf("reopen store: %v", err)
 	}
-	defer st2.Close()
+	defer func() { _ = st2.Close() }()
 
 	reloadedTask, ok, err := st2.GetTask(task.ID)
 	if err != nil || !ok {
@@ -174,7 +174,7 @@ func TestP210_ExternalTaskRefIsolationA42VsB42(t *testing.T) {
 	if err != nil {
 		t.Fatalf("open store: %v", err)
 	}
-	defer st.Close()
+	defer func() { _ = st.Close() }()
 
 	taskA, err := st.CreateTask(model.ManagedTask{
 		ID:    "task-ext-a",

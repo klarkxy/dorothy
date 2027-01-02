@@ -4,6 +4,8 @@ import (
 	"strings"
 
 	"github.com/egoist/mygo/ui"
+
+	"dorothy/internal/model"
 )
 
 // uiTopBarShell renders a shared 48px (TopBarHeight) continuous header baseline
@@ -80,6 +82,81 @@ func uiTrustDomainBadgeAdaptive(c *ui.Context, domain WorkbenchTrustDomain, deta
 			FontSize(11).
 			FontWeight(500).
 			TextColor(tok.Foreground).
+			NoWrap()
+	})
+	return pill
+}
+
+// deepViewSideBadgeLabels returns the short and full header badge labels for an
+// expanded DeepUI generated view panel.
+func deepViewSideBadgeLabels(trust model.GeneratedViewTrustLevel) (shortLabel, fullLabel string) {
+	shortLabel = "生成视图"
+	switch trust {
+	case model.ViewTrustHostVerified:
+		return shortLabel, "生成视图 · 动态刷新"
+	case model.ViewTrustDegraded:
+		return shortLabel, "生成视图 · 降级只读"
+	default:
+		return shortLabel, "生成视图 · 静态快照"
+	}
+}
+
+// uiDeepViewBadgeAdaptive renders the active-app header badge for an expanded
+// DeepUI generated view so it is clearly distinguished from built-in System Apps.
+func uiDeepViewBadgeAdaptive(c *ui.Context, trust model.GeneratedViewTrustLevel, mode trustBadgeDisplayMode, colors palette) ui.Element {
+	shortText, fullText := deepViewSideBadgeLabels(trust)
+	var fg, bg, border, dot ui.Color
+	switch trust {
+	case model.ViewTrustHostVerified:
+		fg = colors.Success
+		bg = colors.SuccessSoft
+		dot = colors.Success
+	case model.ViewTrustDegraded:
+		fg = colors.Warning
+		bg = colors.WarningSoft
+		border = colors.WarningLine
+		dot = colors.Warning
+	default:
+		fg = colors.Text2
+		bg = colors.Surface2
+		border = colors.Line
+		dot = colors.Text3
+	}
+	if mode == trustBadgeDot {
+		dotBox := ui.Box(c).
+			Size(16, 16).
+			Center().
+			Role(ui.RoleStatus).
+			Label(fullText).
+			Tooltip(fullText).
+			Shrink(0)
+		dotBox.Children(func() {
+			uiDot(c, dot, 8)
+		})
+		return dotBox
+	}
+	displayText := fullText
+	if mode == trustBadgeShort {
+		displayText = shortText
+	}
+	pill := ui.Row(c).
+		Padding(2, WorkbenchSpaceSM).
+		Gap(WorkbenchSpaceXS).
+		AlignItems(ui.Center).
+		Radius(WorkbenchRadiusFull).
+		Background(bg).
+		Role(ui.RoleStatus).
+		Label(fullText).
+		Tooltip(fullText).
+		Shrink(0)
+	if border.A > 0 {
+		pill.Border(1, border)
+	}
+	pill.Children(func() {
+		ui.Text(c, displayText).
+			FontSize(11).
+			FontWeight(500).
+			TextColor(fg).
 			NoWrap()
 	})
 	return pill
@@ -169,4 +246,85 @@ func uiOfflineStatusBanner(c *ui.Context, key, message, badgeText string, colors
 		}
 	})
 	return card
+}
+
+type modalOverlayPlacement int
+
+const (
+	modalPlacementCenter modalOverlayPlacement = iota
+	modalPlacementTopRightBelowTopBar
+)
+
+type modalOverlayOptions struct {
+	ScrimKey              string
+	Placement             modalOverlayPlacement
+	DismissOnOutsideClick bool
+	StylePanel            func(panel ui.Element)
+}
+
+// uiModalOverlay renders a modal dialog or drawer inside ui.Overlay with a
+// Modal() backdrop so mygo/ui traps Tab focus, suspends background shortcuts,
+// marks background nodes inert for assistive technology, and restores focus on
+// close. Every caller must supply a dialog key, an explicit dialog role
+// (ui.RoleDialog or ui.RoleAlertDialog), a non-empty accessible label, and a
+// dismissal callback.
+func uiModalOverlay(
+	c *ui.Context,
+	colors palette,
+	dialogKey string,
+	role ui.Role,
+	label string,
+	onDismiss func(),
+	opts modalOverlayOptions,
+	content func(),
+) {
+	if role != ui.RoleDialog && role != ui.RoleAlertDialog {
+		role = ui.RoleDialog
+	}
+	scrimKey := strings.TrimSpace(opts.ScrimKey)
+	if scrimKey == "" {
+		scrimKey = dialogKey + "-scrim"
+	}
+	accessibleLabel := strings.TrimSpace(label)
+
+	ui.Overlay(c, func() {
+		scrim := ui.Column(c.Key(scrimKey)).
+			Absolute().
+			Left(0).
+			Right(0).
+			Bottom(0).
+			Background(colors.Scrim).
+			Modal()
+		switch opts.Placement {
+		case modalPlacementTopRightBelowTopBar:
+			scrim.Top(TopBarHeight).
+				AlignItems(ui.End).
+				Justify(ui.Start).
+				Padding(6, 12, 12, 12)
+		default:
+			scrim.Top(0).
+				Center().
+				Padding(12)
+		}
+
+		scrim.Children(func() {
+			panel := ui.Column(c.Key(dialogKey)).
+				Role(role).
+				Label(accessibleLabel)
+			if opts.StylePanel != nil {
+				opts.StylePanel(panel)
+			}
+			if content != nil {
+				panel.Children(content)
+			}
+
+			dismiss := scrim.OverlayShortcut(0, ui.KeyEscape)
+			if !dismiss && opts.DismissOnOutsideClick {
+				dismiss = panel.PressedOutside()
+			}
+			if dismiss && onDismiss != nil {
+				onDismiss()
+			}
+		})
+	})
 }

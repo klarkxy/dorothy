@@ -76,7 +76,7 @@ func TestLocalCoreDoesNotWriteWithoutStoreOwnership(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			defer restarted.Close()
+			defer func() { _ = restarted.Close() }()
 			if restarted.IPCInfo().Addr == "" {
 				t.Fatal("restarted Core did not publish an endpoint")
 			}
@@ -90,7 +90,7 @@ func TestAgentCredentialCannotUseLocalOwnerRoutes(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer engine.Close()
+	defer func() { _ = engine.Close() }()
 
 	agent := engine.IPCInfo()
 	for _, endpoint := range []struct{ method, path string }{
@@ -131,7 +131,7 @@ func TestStandaloneNeverStartsModelEvenWhenConfigured(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer engine.Close()
+	defer func() { _ = engine.Close() }()
 	if err := engine.Send(model.Command{Kind: model.CmdSendMessage, Text: "owner note"}); err != nil {
 		t.Fatal(err)
 	}
@@ -149,7 +149,7 @@ func TestStandaloneNeverStartsModelEvenWhenConfigured(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer restarted.Close()
+	defer func() { _ = restarted.Close() }()
 	status := restarted.runtimeStatus()
 	messages, err := restarted.history.Recent(10)
 	if err != nil || status.PendingQueue != 1 || len(messages) != 1 || messages[0].Text != "owner note" {
@@ -176,7 +176,7 @@ func TestOwnerCapabilityNotInDiscoveryAndAbsentFromDesktop(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			defer engine.Close()
+			defer func() { _ = engine.Close() }()
 			discovery, err := os.ReadFile(filepath.Join(dir, "ipc.json"))
 			if err != nil {
 				t.Fatal(err)

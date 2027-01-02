@@ -161,8 +161,7 @@ func (e *Engine) SubscribeFrom(afterSeq uint64, expectedInstanceID, clientID str
 	}
 	e.subMu.Unlock()
 
-	var unsubFn func()
-	unsubFn = e.makeUnsubFunc(id)
+	unsubFn := e.makeUnsubFunc(id)
 	return replay, snapshotRequired, outCh, unsubFn
 }
 

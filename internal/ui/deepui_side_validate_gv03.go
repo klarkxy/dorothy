@@ -457,9 +457,10 @@ func buildValidatedDraftProposal(card *deepViewCardState, msg DeepViewSideMessag
 			id = strings.TrimSpace(card.doc.DeclaredNames[n])
 		}
 		if id == ctrlID {
-			if n.Type == deepui.TypeSubmit {
+			switch n.Type {
+			case deepui.TypeSubmit:
 				matchedSubmit = n
-			} else if n.Type == deepui.TypeOptions {
+			case deepui.TypeOptions:
 				matchedOptions = n
 			}
 		}

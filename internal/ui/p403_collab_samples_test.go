@@ -1007,7 +1007,8 @@ func (p *WritingSamplePage) handleObserveProbe(script string) (any, error) {
 		selectedText := ""
 		beforeCtx := ""
 		afterCtx := ""
-		if p.selectionKind == SelectionRange {
+		switch p.selectionKind {
+		case SelectionRange:
 			s := clampInt(p.startOffset, 0, len(runes))
 			e := clampInt(p.endOffset, s, len(runes))
 			selectedText = string(runes[s:e])
@@ -1017,7 +1018,7 @@ func (p *WritingSamplePage) handleObserveProbe(script string) (any, error) {
 			if idx+1 < len(doc.paragraphs) {
 				afterCtx = doc.paragraphs[idx+1].Text
 			}
-		} else if p.selectionKind == SelectionCaret {
+		case SelectionCaret:
 			pos := clampInt(p.startOffset, 0, len(runes))
 			beforeCtx = string(runes[:pos])
 			afterCtx = string(runes[pos:])
@@ -1961,14 +1962,10 @@ func encodeSyntheticFixturePNG(w, h int, fill color.NRGBA) ([]byte, error) {
 	if h > 2400 {
 		h = 2400
 	}
-	img := image.NewNRGBA(image.Rect(0, 0, w, h))
-	for y := 0; y < h; y++ {
-		for x := 0; x < w; x++ {
-			img.SetNRGBA(x, y, fill)
-		}
-	}
+	img := image.NewPaletted(image.Rect(0, 0, w, h), color.Palette{fill})
 	var buf bytes.Buffer
-	if err := png.Encode(&buf, img); err != nil {
+	enc := png.Encoder{CompressionLevel: png.BestSpeed}
+	if err := enc.Encode(&buf, img); err != nil {
 		return nil, err
 	}
 	return buf.Bytes(), nil

@@ -15,7 +15,7 @@ import (
 func TestP212_Round2_PRReadyConditionFailClosed(t *testing.T) {
 	clk := newFakeClock(time.Date(2026, 12, 18, 10, 0, 0, 0, time.UTC))
 	eng := newP212Engine(t, t.TempDir(), clk, &p212CountingACPFactory{}, false)
-	defer eng.Close()
+	defer func() { _ = eng.Close() }()
 
 	owner := p212OwnerCaller()
 	grant, gErr := eng.CreateReflexGrant(owner, model.ReflexGrantCreateRequest{
@@ -159,7 +159,7 @@ func TestP212_Round2_PRReadyConditionFailClosed(t *testing.T) {
 func TestP212_Round2_EventWorkspaceAndTargetScoping(t *testing.T) {
 	clk := newFakeClock(time.Date(2026, 12, 18, 10, 0, 0, 0, time.UTC))
 	eng := newP212Engine(t, t.TempDir(), clk, &p212CountingACPFactory{}, false)
-	defer eng.Close()
+	defer func() { _ = eng.Close() }()
 
 	owner := p212OwnerCaller()
 	grant, gErr := eng.CreateReflexGrant(owner, model.ReflexGrantCreateRequest{
@@ -247,7 +247,7 @@ func TestP212_Round2_EventWorkspaceAndTargetScoping(t *testing.T) {
 func TestP212_Round2_BlockedLoopAndConflictDurablePersistence(t *testing.T) {
 	clk := newFakeClock(time.Date(2026, 12, 18, 10, 0, 0, 0, time.UTC))
 	eng := newP212Engine(t, t.TempDir(), clk, &p212CountingACPFactory{}, false)
-	defer eng.Close()
+	defer func() { _ = eng.Close() }()
 
 	owner := p212OwnerCaller()
 	ctx := context.Background()
@@ -442,7 +442,7 @@ drainLoop:
 func TestP212_Round2_CandidateWorkspaceAndDryRunIsolation(t *testing.T) {
 	clk := newFakeClock(time.Date(2026, 12, 18, 10, 0, 0, 0, time.UTC))
 	eng := newP212Engine(t, t.TempDir(), clk, &p212CountingACPFactory{}, false)
-	defer eng.Close()
+	defer func() { _ = eng.Close() }()
 
 	owner := p212OwnerCaller()
 	ctx := context.Background()
@@ -545,7 +545,7 @@ func TestP212_Round2_CandidateWorkspaceAndDryRunIsolation(t *testing.T) {
 func TestP212_Round2_OptionalJSONStrictAndNonBlockingNotes(t *testing.T) {
 	clk := newFakeClock(time.Date(2026, 12, 18, 10, 0, 0, 0, time.UTC))
 	eng := newP212Engine(t, t.TempDir(), clk, &p212CountingACPFactory{}, true)
-	defer eng.Close()
+	defer func() { _ = eng.Close() }()
 
 	owner := p212OwnerCaller()
 

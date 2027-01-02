@@ -25,7 +25,7 @@ func newReviewWatch(t *testing.T, edit func(*model.PRTrackingSpec)) *reviewWatch
 	t.Helper()
 	w := &reviewWatch{dir: t.TempDir(), clock: newFakeClock(time.Date(2026, 12, 21, 12, 0, 0, 0, time.UTC)), owner: p212OwnerCaller(), fixture: newP402ReplayMCPFixture("gh-watched"), acp: &p212CountingACPFactory{}}
 	w.Engine = newP402ModelFreeEngine(t, w.dir, w.clock, w.acp)
-	t.Cleanup(func() { w.Close() })
+	t.Cleanup(func() { _ = w.Close() })
 	registerP402ReadOnlyMCP(t, w.Engine, w.owner, "gh-watched", "work", w.fixture)
 	spec := model.PRTrackingSpec{Workspace: "work", Repo: "team/project", PRNumber: 7, InitialHeadSHA: "sha1", RequiredReviewers: []string{"alice"}, RequiredChecks: []string{"test"}, Connection: "gh-watched", Operation: "pr-view", SimulatedReplay: true}
 	if edit != nil {

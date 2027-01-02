@@ -723,13 +723,9 @@ func TestRenderViewPNGAndTrayIcon(t *testing.T) {
 		t.Fatalf("dot-avatar.svg has unsupported SVG features in mygo: %v", unsupported)
 	}
 
-	iconBytes := generateTrayIconPNG()
-	iconImg, err := png.Decode(bytes.NewReader(iconBytes))
-	if err != nil {
-		t.Fatalf("decode tray icon PNG: %v", err)
-	}
-	if iconImg.Bounds().Dx() != 64 || iconImg.Bounds().Dy() != 64 {
-		t.Fatalf("expected 64x64 tray icon, got %dx%d", iconImg.Bounds().Dx(), iconImg.Bounds().Dy())
+	iconImg := iconDotAvatar.Image(64, 64, nil)
+	if iconImg == nil || iconImg.Bounds().Dx() != 64 || iconImg.Bounds().Dy() != 64 {
+		t.Fatalf("expected a 64x64 rendered avatar")
 	}
 	pinkPixels := 0
 	for y := 0; y < 64; y++ {
@@ -741,7 +737,7 @@ func TestRenderViewPNGAndTrayIcon(t *testing.T) {
 		}
 	}
 	if pinkPixels < 120 {
-		t.Fatalf("expected pink whale pixels in tray icon PNG, got only %d", pinkPixels)
+		t.Fatalf("expected pink whale pixels in avatar, got only %d", pinkPixels)
 	}
 }
 
@@ -1314,7 +1310,7 @@ func buildEvidenceProcessState(now time.Time) *State {
 			ID:        "p-1",
 			Timestamp: now.Add(-12 * time.Second),
 			Speaker:   model.SpeakerMaster,
-			Text:      "帮我用 doro browser 打开 http://127.0.0.1:1658/task，填入 Dorothy-Phase1-OK，提交后截图告诉我结果。",
+			Text:      "帮我用 dorothy browser 打开 http://127.0.0.1:1658/task，填入 Dorothy-Phase1-OK，提交后截图告诉我结果。",
 		},
 	}
 	st := NewStateFromSnapshot(snap, TabChat)
@@ -1432,7 +1428,7 @@ func buildEvidenceEventsState(now time.Time) *State {
 					Title:      "添加提醒",
 					Kind:       "edit",
 					Status:     "completed",
-					Input:      "doro reminder add",
+					Input:      "dorothy reminder add",
 					StartedAt:  base.Add(-5 * time.Minute),
 					FinishedAt: base.Add(-4*time.Minute - 58*time.Second),
 				},
@@ -1526,7 +1522,7 @@ func evidenceSnapshot(now time.Time) model.StateSnapshot {
 				ID:        "2026-12-17#001",
 				Timestamp: now.Add(-15 * time.Minute),
 				Speaker:   model.SpeakerMaster,
-				Text:      "帮我用 doro browser 打开 http://127.0.0.1:1658/task，在输入框里填入 Dorothy-Phase1-OK，点“提交确认”按钮，截一张图，然后告诉我页面显示的结果是什么。",
+				Text:      "帮我用 dorothy browser 打开 http://127.0.0.1:1658/task，在输入框里填入 Dorothy-Phase1-OK，点“提交确认”按钮，截一张图，然后告诉我页面显示的结果是什么。",
 			},
 			{
 				ID:        "2026-12-17#002",
@@ -1538,7 +1534,7 @@ func evidenceSnapshot(now time.Time) model.StateSnapshot {
 				ID:        "2026-12-17#003",
 				Timestamp: now.Add(-5 * time.Minute),
 				Speaker:   model.SpeakerMaster,
-				Text:      "帮我用 doro agreement list 查一下我们定过的长期规矩，并结合你记得的我下周三出差安排，按规矩简洁回复我。",
+				Text:      "帮我用 dorothy agreement list 查一下我们定过的长期规矩，并结合你记得的我下周三出差安排，按规矩简洁回复我。",
 			},
 			{
 				ID:        "2026-12-17#004",
@@ -1714,6 +1710,74 @@ func TestModelFormattingSearchAndEffortSlider(t *testing.T) {
 	}
 	if got := compactModelName("m:custom_provider%3Amy-proxy:DeepSeek-V4:v:thinking"); strings.Contains(got, "m:") || strings.Contains(got, "%3A") || !strings.Contains(got, "DeepSeek-V4") {
 		t.Fatalf("compactModelName leaked raw encoded slug: %q", got)
+	}
+
+	// P1-2: Cold-start Magpie/custom routing prefixes ("~" and "/") must strip
+	// cleanly to the terminal model segment before async probe finishes.
+	magpieID := "m:custom_provider%3Amagpie:remote-magpie~group~deepseek-v4.1-flash:v:thinking"
+	m4 := formatModelOption(model.ModelOption{ID: magpieID}, "MiniMax Code")
+	if m4.Title != "deepseek-v4.1-flash" || m4.Subtitle != "自定义 · magpie" || len(m4.Badges) != 1 || m4.Badges[0] != "深度思考" {
+		t.Fatalf("unexpected Magpie cold-start formatting: %+v", m4)
+	}
+	if !matchesModelQuery(m4, "magpie") || !matchesModelQuery(m4, "deepseek") {
+		t.Fatalf("expected Magpie model search to match both provider and model segment: %+v", m4)
+	}
+	if got := compactModelName(magpieID); got != "deepseek-v4.1-flash · 思考" {
+		t.Fatalf("unexpected Magpie compactModelName: got %q want %q", got, "deepseek-v4.1-flash · 思考")
+	}
+	m5 := formatModelOption(model.ModelOption{ID: "m:openrouter:anthropic/claude-sonnet-4:v:thinking"}, "MiniMax Code")
+	if m5.Title != "claude-sonnet-4" || m5.Subtitle != "OpenRouter" || len(m5.Badges) != 1 || m5.Badges[0] != "深度思考" {
+		t.Fatalf("unexpected slash-routed model formatting: %+v", m5)
+	}
+	m6 := formatModelOption(model.ModelOption{ID: "remote-magpie~group~deepseek-v4.1-flash"}, "MiniMax Code")
+	if m6.Title != "deepseek-v4.1-flash" || m6.Subtitle != "remote-magpie" {
+		t.Fatalf("unexpected bare tilde-routed model formatting: %+v", m6)
+	}
+	m7 := formatModelOption(model.ModelOption{ID: magpieID, Name: compactModelName(magpieID)}, "MiniMax Code")
+	if m7.Title != "deepseek-v4.1-flash" || len(m7.Badges) != 1 || m7.Badges[0] != "深度思考" {
+		t.Fatalf("unexpected cold-start picker model formatting: %+v", m7)
+	}
+	// Regression: "/thinking" suffix must be stripped BEFORE lastModelSegment so
+	// "M4/thinking" and "provider/M4/thinking" keep title "M4" + 深度思考 badge.
+	for _, tc := range []model.ModelOption{
+		{ID: "M4/thinking"},
+		{ID: "provider/M4/thinking"},
+		{ID: "m:minimax:M4:v:", Name: "M4/thinking"},
+		{ID: "m:minimax:M4:v:", Name: "provider/M4/thinking"},
+		{ID: "m:custom_provider%3Amagpie:remote-magpie~group~M4/thinking"},
+	} {
+		got := formatModelOption(tc, "MiniMax Code")
+		if got.Title != "M4" || len(got.Badges) != 1 || got.Badges[0] != "深度思考" {
+			t.Fatalf("formatModelOption(%+v) = %+v, want Title=\"M4\" and badge 深度思考", tc, got)
+		}
+	}
+
+	// Verify cold-start composer chip and Agent Picker (before probe populates Models) never leak "remote-magpie~group~".
+	coldSnap := sampleSnapshot()
+	coldSnap.Config.Harness = model.HarnessConfig{Kind: model.HarnessMiniMax, Model: magpieID}
+	coldSnap.Agents = []model.DiscoveredAgent{
+		{ID: "minimax", Name: "MiniMax Code", Installed: true, Probed: false},
+	}
+	coldState := NewState(newFakeBridge(coldSnap))
+	ttCold := ui.NewTester(coldState.Render, defaultWidth, defaultHeight)
+	ttCold.Frame()
+	if !ttCold.HasText("MiniMax · deepseek-v4.1-flash · 思考") {
+		t.Fatalf("expected clean cold-start composer chip; texts=%v", ttCold.Texts())
+	}
+	for _, txt := range ttCold.Texts() {
+		if strings.Contains(txt, "remote-magpie~group~") {
+			t.Fatalf("routing prefix leaked into cold-start composer: %q", txt)
+		}
+	}
+	coldState.SetOverlay(OverlayAgentPicker)
+	ttCold.Frame()
+	if !ttCold.HasText("deepseek-v4.1-flash") {
+		t.Fatalf("expected clean cold-start model in Agent Picker; texts=%v", ttCold.Texts())
+	}
+	for _, txt := range ttCold.Texts() {
+		if strings.Contains(txt, "remote-magpie~group~") {
+			t.Fatalf("routing prefix leaked into cold-start Agent Picker: %q", txt)
+		}
 	}
 
 	// 2. Verify search filtering + effort slider appearing only after concrete model selection.

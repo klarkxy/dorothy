@@ -57,7 +57,7 @@ func TestGV08_2_CrossIntegrationKanbanP216DeliverablesP401AndPRTrackingP402(t *t
 	acp := &p212CountingACPFactory{}
 
 	eng := newP402ModelFreeEngine(t, dataDir, clk, acp)
-	defer eng.Close()
+	defer func() { _ = eng.Close() }()
 	owner := p212OwnerCaller()
 
 	// --- Part A: Real wiring with #18 (P2-16 ManagedTask) + #32 (P4-01 Deliverable Artifact Versions) ---

@@ -4,9 +4,11 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"path/filepath"
 	"reflect"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -98,7 +100,7 @@ func TestEngineAgentsDiscoveryCustomCRUDProbeAndIPC(t *testing.T) {
 	if err := eng.Start(context.Background()); err != nil {
 		t.Fatalf("Start: %v", err)
 	}
-	defer eng.Close()
+	defer func() { _ = eng.Close() }()
 
 	// 1. Snapshot and GET /v1/agents expose discovered catalog immediately.
 	snap := eng.Snapshot()
@@ -302,5 +304,120 @@ func TestEngineAgentsDiscoveryCustomCRUDProbeAndIPC(t *testing.T) {
 	}
 	if afterRemoveCfg.Harness.Kind != model.HarnessClaude {
 		t.Fatalf("expected active harness reset to claude after removing active custom agent, got %q", afterRemoveCfg.Harness.Kind)
+	}
+}
+
+func TestEngineProbeAgentAsyncCloseRace(t *testing.T) {
+	const (
+		iterations = 32
+		workers    = 8
+	)
+
+	discovered := make([]model.DiscoveredAgent, workers)
+	for i := range workers {
+		id := fmt.Sprintf("agent-%d", i)
+		discovered[i] = model.DiscoveredAgent{
+			ID:         id,
+			Name:       id,
+			Command:    id,
+			Installed:  true,
+			BinaryPath: "/usr/local/bin/" + id,
+			Models:     []model.ModelOption{acpclient.DefaultModelOption()},
+		}
+	}
+	discoverFn := func([]model.CustomAgentConfig) []model.DiscoveredAgent {
+		out := make([]model.DiscoveredAgent, len(discovered))
+		copy(out, discovered)
+		return out
+	}
+
+	newUnstartedEngine := func(t *testing.T) *Engine {
+		t.Helper()
+		cfg := model.DefaultConfig(t.TempDir())
+		cfg.Dream.Enabled = false
+		eng, err := NewEngine(EngineOptions{
+			Config:         cfg,
+			NewACPClient:   newFakeACPFactory().New,
+			Browser:        &fakeBrowser{},
+			DiscoverAgents: discoverFn,
+			ProbeAgent: func(context.Context, acpclient.StartOptions) (acpclient.ProbeResult, error) {
+				return acpclient.ProbeResult{}, errors.New("unexpected probe invocation on unstarted engine")
+			},
+		})
+		if err != nil {
+			t.Fatalf("NewEngine: %v", err)
+		}
+		return eng
+	}
+
+	// Verify deterministic errors before Start and after Close.
+	edgeEng := newUnstartedEngine(t)
+	if err := edgeEng.probeAgentAsync(discovered[0].ID); !errors.Is(err, ErrEngineNotStarted) {
+		t.Fatalf("probeAgentAsync before Start = %v, want %v", err, ErrEngineNotStarted)
+	}
+	if err := edgeEng.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	if err := edgeEng.probeAgentAsync(discovered[0].ID); !errors.Is(err, ErrEngineClosed) {
+		t.Fatalf("probeAgentAsync after Close = %v, want %v", err, ErrEngineClosed)
+	}
+
+	// Exercise concurrent probeAgentAsync and Close on unstarted engines under -race.
+	for iter := range iterations {
+		ready := make(chan struct{})
+		var readyOnce sync.Once
+		cfg := model.DefaultConfig(t.TempDir())
+		cfg.Dream.Enabled = false
+		eng, err := NewEngine(EngineOptions{
+			Config:       cfg,
+			NewACPClient: newFakeACPFactory().New,
+			Browser:      &fakeBrowser{},
+			DiscoverAgents: func(custom []model.CustomAgentConfig) []model.DiscoveredAgent {
+				out := discoverFn(custom)
+				readyOnce.Do(func() { close(ready) })
+				return out
+			},
+			ProbeAgent: func(context.Context, acpclient.StartOptions) (acpclient.ProbeResult, error) {
+				return acpclient.ProbeResult{}, errors.New("unexpected probe invocation on unstarted engine")
+			},
+		})
+		if err != nil {
+			t.Fatalf("iter %d: NewEngine: %v", iter, err)
+		}
+
+		start := make(chan struct{})
+		errCh := make(chan error, workers)
+		var wg sync.WaitGroup
+
+		for w := range workers {
+			agentID := discovered[w].ID
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				<-start
+				errCh <- eng.probeAgentAsync(agentID)
+			}()
+		}
+
+		wg.Add(1)
+		var closeErr error
+		go func() {
+			defer wg.Done()
+			<-ready
+			closeErr = eng.Close()
+		}()
+
+		close(start)
+		wg.Wait()
+		close(errCh)
+
+		if closeErr != nil {
+			t.Fatalf("iter %d: Close: %v", iter, closeErr)
+		}
+		for err := range errCh {
+			if !errors.Is(err, ErrEngineNotStarted) && !errors.Is(err, ErrEngineClosed) {
+				t.Fatalf("iter %d: probeAgentAsync returned %v, want %v or %v", iter, err, ErrEngineNotStarted, ErrEngineClosed)
+			}
+		}
 	}
 }

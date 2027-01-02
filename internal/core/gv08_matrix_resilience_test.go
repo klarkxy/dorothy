@@ -29,7 +29,7 @@ func TestGV08_Matrix_CrossSegmentAnchorForkSealMergeDiscardWorkspaceSwitch(t *te
 
 	dataDir := t.TempDir()
 	eng := startGV05OfflineEngine(t, dataDir, nowFn)
-	defer eng.Close()
+	defer func() { _ = eng.Close() }()
 
 	owner := model.CallerIdentity{Kind: model.CallerOwnerClient, ID: "owner-gv08-matrix"}
 	mainNode, _, err := eng.store.ResolveSegmentOrRef("main")
@@ -503,7 +503,7 @@ func TestGV08_Matrix_DualClientConflictOutOfOrderDisconnectCorruptStorageAndRest
 	_ = rawDB.Close()
 
 	eng2 := startGV05OfflineEngine(t, dataDir, clk.Now)
-	defer eng2.Close()
+	defer func() { _ = eng2.Close() }()
 
 	reports, listErr := eng2.InspectPinnedGeneratedViews(ownerA, "ws-alpha", mainSeg.SegmentID)
 	if listErr != nil || len(reports) != 1 || reports[0].Availability != model.PinnedViewCorrupted || !reports[0].Removable || reports[0].Readable {
@@ -527,7 +527,7 @@ func TestGV08_Matrix_DualClientConflictOutOfOrderDisconnectCorruptStorageAndRest
 	if err != nil {
 		t.Fatalf("storage.Open(rebuilt): %v", err)
 	}
-	defer rebuiltStore.Close()
+	defer func() { _ = rebuiltStore.Close() }()
 	if _, err := rebuiltStore.RebuildSegmentIndexFromDocs(eng2.segDocs); err != nil {
 		t.Fatalf("RebuildSegmentIndexFromDocs: %v", err)
 	}

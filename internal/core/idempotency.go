@@ -63,7 +63,7 @@ func canonicalRequestHash(principal, action, targetID, workspace string, expecte
 	h.Write([]byte(strings.TrimSpace(workspace)))
 	h.Write([]byte{0})
 	if expectedVersion != nil {
-		h.Write([]byte(fmt.Sprintf("%d", *expectedVersion)))
+		_, _ = fmt.Fprintf(h, "%d", *expectedVersion)
 	}
 	h.Write([]byte{0})
 	h.Write([]byte(canonicalParams))

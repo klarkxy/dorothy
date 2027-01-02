@@ -1,13 +1,14 @@
 package storage
 
 import (
+	"cmp"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
 	"regexp"
-	"sort"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -57,12 +58,22 @@ func (m historyMeta) isEmpty() bool {
 
 // HistoryLog manages daily append-only Markdown conversation files under historyDir
 // as well as D162 per-segment Markdown archives under historyDir/segments/.
+//
+// HistoryLog assumes single-writer ownership of historyDir: all appends to daily
+// files must go through this HistoryLog instance's Append/AppendMessage methods so
+// the in-memory seqByDate and latest-message watermark caches remain consistent
+// with disk. External or multi-process writes to daily files are not observed until
+// restart or cache invalidation.
 type HistoryLog struct {
-	dir       string
-	mu        sync.RWMutex
-	seqByDate map[string]int
-	nowFunc   func() time.Time
-	segDocs   *SegmentDocStore
+	dir          string
+	mu           sync.RWMutex
+	seqByDate    map[string]int
+	latestLoaded bool
+	latestDate   string
+	latestSeq    int
+	nowFunc      func() time.Time
+	segDocs      *SegmentDocStore
+	appendFileFn func(filePath, entry string) (writeErr, closeErr error)
 }
 
 type dayFile struct {
@@ -107,6 +118,11 @@ func NewHistoryLogWithNow(historyDir string, nowFn func() time.Time) (*HistoryLo
 		return nil, err
 	}
 	h.seqByDate[today] = maxSeq
+	// Best-effort watermark warm-up: preserve pre-existing startup semantics
+	// where only today's file can fail construction. If an older day file is
+	// unreadable or corrupt, latestLoaded stays false and errors are deferred
+	// to subsequent HasMessagesSince/Since queries.
+	_ = h.loadLatestWatermarkLocked()
 	return h, nil
 }
 
@@ -196,12 +212,12 @@ func (h *HistoryLog) AppendMessage(msg model.HistoryMessage) (model.HistoryMessa
 	}
 
 	var b strings.Builder
-	b.WriteString(fmt.Sprintf("## [msg:%s] %s %s\n", msgID, now.Format(time.RFC3339), msg.Speaker))
+	fmt.Fprintf(&b, "## [msg:%s] %s %s\n", msgID, now.Format(time.RFC3339), msg.Speaker)
 	if cleanSeg != "" {
-		b.WriteString(fmt.Sprintf("<!-- segment:%s -->\n", cleanSeg))
+		fmt.Fprintf(&b, "<!-- segment:%s -->\n", cleanSeg)
 	}
 	if cleanSum != "" {
-		b.WriteString(fmt.Sprintf("<!-- summary:%s -->\n", cleanSum))
+		fmt.Fprintf(&b, "<!-- summary:%s -->\n", cleanSum)
 	}
 	if !meta.isEmpty() {
 		rawMeta, err := json.Marshal(meta)
@@ -211,26 +227,36 @@ func (h *HistoryLog) AppendMessage(msg model.HistoryMessage) (model.HistoryMessa
 		safeMeta := strings.ReplaceAll(string(rawMeta), "-->", `--\u003e`)
 		safeMeta = strings.ReplaceAll(safeMeta, "\r", "")
 		safeMeta = strings.ReplaceAll(safeMeta, "\n", "")
-		b.WriteString(fmt.Sprintf("<!-- meta:%s -->\n", safeMeta))
+		fmt.Fprintf(&b, "<!-- meta:%s -->\n", safeMeta)
 	}
 	b.WriteString(escapedBody)
 	b.WriteString("\n\n")
 
 	filePath := filepath.Join(h.dir, dateStr+".md")
-	f, err := os.OpenFile(filePath, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o644)
-	if err != nil {
-		return model.HistoryMessage{}, fmt.Errorf("storage: open history file %q: %w", filePath, err)
+	var writeErr, closeErr error
+	if h.appendFileFn != nil {
+		writeErr, closeErr = h.appendFileFn(filePath, b.String())
+	} else {
+		f, err := os.OpenFile(filePath, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o644)
+		if err != nil {
+			return model.HistoryMessage{}, fmt.Errorf("storage: open history file %q: %w", filePath, err)
+		}
+		_, writeErr = f.WriteString(b.String())
+		closeErr = f.Close()
 	}
-	_, writeErr := f.WriteString(b.String())
-	closeErr := f.Close()
 	if writeErr != nil {
+		h.invalidateCacheLocked(dateStr)
 		return model.HistoryMessage{}, fmt.Errorf("storage: append history file %q: %w", filePath, writeErr)
 	}
 	if closeErr != nil {
+		h.invalidateCacheLocked(dateStr)
 		return model.HistoryMessage{}, fmt.Errorf("storage: close history file %q: %w", filePath, closeErr)
 	}
 
 	h.seqByDate[dateStr] = nextSeq
+	if h.latestLoaded {
+		h.advanceLatestLocked(dateStr, nextSeq)
+	}
 
 	return model.HistoryMessage{
 		ID:             msgID,
@@ -364,6 +390,39 @@ func (h *HistoryLog) Recent(limit int) ([]model.HistoryMessage, error) {
 	return out, nil
 }
 
+// HasMessagesSince reports whether at least one message exists strictly after
+// afterMsgID. If afterMsgID is empty, it reports whether any message exists.
+func (h *HistoryLog) HasMessagesSince(afterMsgID string) (bool, error) {
+	var afterDate string
+	var afterSeq int
+	if afterMsgID != "" {
+		var ok bool
+		afterDate, afterSeq, ok = parseMsgID(afterMsgID)
+		if !ok {
+			return false, fmt.Errorf("storage: invalid afterMsgID %q", afterMsgID)
+		}
+	}
+
+	h.mu.RLock()
+	if h.latestLoaded {
+		has := h.hasMessagesAfterLocked(afterDate, afterSeq)
+		h.mu.RUnlock()
+		return has, nil
+	}
+	h.mu.RUnlock()
+
+	h.mu.Lock()
+	if !h.latestLoaded {
+		if err := h.loadLatestWatermarkLocked(); err != nil {
+			h.mu.Unlock()
+			return false, err
+		}
+	}
+	has := h.hasMessagesAfterLocked(afterDate, afterSeq)
+	h.mu.Unlock()
+	return has, nil
+}
+
 // Since returns messages strictly after afterMsgID in chronological order
 // (oldest to newest). If afterMsgID is empty, messages are returned from the
 // beginning. A positive limit caps the number of returned messages.
@@ -379,7 +438,19 @@ func (h *HistoryLog) Since(afterMsgID string, limit int) ([]model.HistoryMessage
 	}
 
 	h.mu.RLock()
+	if !h.latestLoaded {
+		h.mu.RUnlock()
+		// Best-effort lazy load: if loading fails (e.g. an unrelated older
+		// day file is corrupt), fall through to the standard disk scan so
+		// Since preserves its exact per-file error semantics for afterDate.
+		_ = h.loadLatestWatermark()
+		h.mu.RLock()
+	}
 	defer h.mu.RUnlock()
+
+	if h.latestLoaded && !h.hasMessagesAfterLocked(afterDate, afterSeq) {
+		return []model.HistoryMessage{}, nil
+	}
 
 	files, err := h.listDayFiles(true) // oldest first
 	if err != nil {
@@ -464,6 +535,84 @@ func (h *HistoryLog) Search(query string, limit int) ([]model.HistorySearchHit, 
 	return hits, nil
 }
 
+func (h *HistoryLog) loadLatestWatermark() error {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.latestLoaded {
+		return nil
+	}
+	return h.loadLatestWatermarkLocked()
+}
+
+func (h *HistoryLog) invalidateCacheLocked(dateStr string) {
+	delete(h.seqByDate, dateStr)
+	h.latestLoaded = false
+	h.latestDate = ""
+	h.latestSeq = 0
+}
+
+func (h *HistoryLog) loadLatestWatermarkLocked() error {
+	files, err := h.listDayFiles(false) // newest first
+	if err != nil {
+		return err
+	}
+	h.latestDate = ""
+	h.latestSeq = 0
+	for _, df := range files {
+		maxSeq, ok := h.seqByDate[df.date]
+		if !ok {
+			maxSeq, err = h.scanMaxSeqForDate(df.date)
+			if err != nil {
+				return err
+			}
+			h.seqByDate[df.date] = maxSeq
+		}
+		if maxSeq > 0 {
+			h.latestDate = df.date
+			h.latestSeq = maxSeq
+			break
+		}
+	}
+	h.latestLoaded = true
+	return nil
+}
+
+func (h *HistoryLog) advanceLatestLocked(dateStr string, seq int) {
+	if dateStr == "" || seq <= 0 {
+		return
+	}
+	if h.latestDate == "" || compareMsgPos(dateStr, seq, h.latestDate, h.latestSeq) > 0 {
+		h.latestDate = dateStr
+		h.latestSeq = seq
+	}
+}
+
+func (h *HistoryLog) hasMessagesAfterLocked(afterDate string, afterSeq int) bool {
+	if h.latestDate == "" || h.latestSeq <= 0 {
+		return false
+	}
+	if afterDate == "" {
+		return true
+	}
+	return compareMsgPos(h.latestDate, h.latestSeq, afterDate, afterSeq) > 0
+}
+
+func compareMsgPos(dateA string, seqA int, dateB string, seqB int) int {
+	if dateA < dateB {
+		return -1
+	}
+	if dateA > dateB {
+		return 1
+	}
+	if seqA < seqB {
+		return -1
+	}
+	if seqA > seqB {
+		return 1
+	}
+	return 0
+}
+
 func (h *HistoryLog) scanMaxSeqForDate(dateStr string) (int, error) {
 	msgs, err := h.readDayFile(filepath.Join(h.dir, dateStr+".md"))
 	if err != nil {
@@ -497,11 +646,11 @@ func (h *HistoryLog) listDayFiles(ascending bool) ([]dayFile, error) {
 			path: filepath.Join(h.dir, e.Name()),
 		})
 	}
-	sort.Slice(files, func(i, j int) bool {
+	slices.SortFunc(files, func(a, b dayFile) int {
 		if ascending {
-			return files[i].date < files[j].date
+			return cmp.Compare(a.date, b.date)
 		}
-		return files[i].date > files[j].date
+		return cmp.Compare(b.date, a.date)
 	})
 	return files, nil
 }

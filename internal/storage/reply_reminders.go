@@ -79,7 +79,7 @@ func changeReplyEvidence(tx *bbolt.Tx, change func(*model.Reminder) bool) ([]mod
 		return nil, err
 	}
 	for _, r := range changed {
-		if err := putJSON(b, []byte(r.ID), r); err != nil {
+		if err := putReminderTx(tx, r); err != nil {
 			return nil, err
 		}
 	}

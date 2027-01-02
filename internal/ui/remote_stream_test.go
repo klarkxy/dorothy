@@ -18,10 +18,10 @@ func TestRemoteStreamSameInstanceReconnect(t *testing.T) {
 	emit := make(chan struct{})
 	mux := http.NewServeMux()
 	mux.HandleFunc("/v1/clients/attach", func(w http.ResponseWriter, r *http.Request) {
-		fmt.Fprint(w, `{"client_id":"test","instance_id":"same"}`)
+		_, _ = fmt.Fprint(w, `{"client_id":"test","instance_id":"same"}`)
 	})
 	mux.HandleFunc("/v1/snapshot", func(w http.ResponseWriter, r *http.Request) {
-		fmt.Fprintf(w, `{"instance_id":"same","last_event_seq":%d}`, snapshotSeq.Load())
+		_, _ = fmt.Fprintf(w, `{"instance_id":"same","last_event_seq":%d}`, snapshotSeq.Load())
 	})
 	mux.HandleFunc("/v1/events/stream", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "text/event-stream")
@@ -39,7 +39,7 @@ func TestRemoteStreamSameInstanceReconnect(t *testing.T) {
 			return
 		case <-emit:
 		}
-		fmt.Fprint(w, "data: "+`{"seq":1,"instance_id":"same","kind":"reminder_notification","reminder":{"id":"r","text":"记得休息"}}`+"\n\n")
+		_, _ = fmt.Fprint(w, "data: "+`{"seq":1,"instance_id":"same","kind":"reminder_notification","reminder":{"id":"r","text":"记得休息"}}`+"\n\n")
 		w.(http.Flusher).Flush()
 		<-r.Context().Done()
 	})
@@ -49,7 +49,7 @@ func TestRemoteStreamSameInstanceReconnect(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer rb.Close()
+	defer func() { _ = rb.Close() }()
 	st := NewState(rb)
 	defer st.Shutdown()
 	st.SetChatDraft("不丢失")

@@ -7,7 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
-	"sort"
+	"slices"
 	"strings"
 
 	"dorothy/internal/model"
@@ -112,10 +112,6 @@ func prepareClaudeWorkspace(cwd string, baseEnv map[string]string, cfg model.Har
 	}
 
 	return out, nil
-}
-
-func prepareCodexWorkspace(baseEnv map[string]string, cfg model.HarnessConfig) (map[string]string, error) {
-	return prepareCodexWorkspaceWithAutoMode(baseEnv, cfg, codexAutoModeID)
 }
 
 func prepareCodexWorkspaceWithAutoMode(baseEnv map[string]string, cfg model.HarnessConfig, autoModeID string) (map[string]string, error) {
@@ -454,7 +450,7 @@ func buildChildEnv(base []string, overrides map[string]string, prependPath strin
 		for k := range overrides {
 			keys = append(keys, k)
 		}
-		sort.Strings(keys)
+		slices.Sort(keys)
 		for _, k := range keys {
 			if k == "" {
 				continue

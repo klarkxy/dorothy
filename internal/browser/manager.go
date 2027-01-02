@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -66,9 +67,11 @@ type Manager struct {
 	stderr         io.Writer
 
 	// Hooks for deterministic testing.
-	connectFn  func(ctx context.Context) (mcpSession, error)
-	findChrome func() string
-	nowFn      func() time.Time
+	connectFn    func(ctx context.Context) (mcpSession, error)
+	connectCmdFn func(ctx context.Context, cmd *exec.Cmd) (mcpSession, error)
+	lookPath     func(file string) (string, error)
+	findChrome   func() string
+	nowFn        func() time.Time
 
 	opMu        sync.Mutex
 	session     mcpSession
@@ -108,11 +111,20 @@ func NewManager(opts ManagerOptions) *Manager {
 		cfg:            opts.Config,
 		wrapExternal:   wrap,
 		stderr:         opts.Stderr,
+		lookPath:       exec.LookPath,
 		findChrome:     FindSystemChrome,
 		nowFn:          nowFn,
 		boundary:       newBrowserBoundaryState(nowFn()),
 	}
 	m.connectFn = m.defaultConnect
+	m.connectCmdFn = func(ctx context.Context, cmd *exec.Cmd) (mcpSession, error) {
+		client := mcp.NewClient(&mcp.Implementation{Name: "dorothy-browser", Version: "1.0.0"}, nil)
+		sess, err := client.Connect(ctx, &mcp.CommandTransport{Command: cmd}, nil)
+		if err != nil {
+			return nil, fmt.Errorf("connect playwright mcp: %w", err)
+		}
+		return sess, nil
+	}
 	return m
 }
 
@@ -256,9 +268,17 @@ func (m *Manager) Execute(ctx context.Context, req model.BrowserActionRequest) (
 	}
 
 	if spec.ScreenshotPath != "" {
-		if err := os.MkdirAll(filepath.Dir(spec.ScreenshotPath), 0o755); err != nil {
+		if err := ensureConfinedScreenshotDir(m.screenshotsDir, spec.ScreenshotPath); err != nil {
 			rollbackInFlight()
-			return model.BrowserActionResponse{OK: false, Action: action}, fmt.Errorf("create screenshot dir: %w", err)
+			return model.BrowserActionResponse{
+				OK:             false,
+				Action:         action,
+				TabID:          tabSnap.TabID,
+				Origin:         tabSnap.Origin,
+				Controller:     string(tabSnap.Controller),
+				ControlVersion: tabSnap.ControlVersion,
+				NavEpoch:       tabSnap.NavEpoch,
+			}, err
 		}
 	}
 
@@ -401,7 +421,11 @@ func (m *Manager) defaultConnect(ctx context.Context) (mcpSession, error) {
 	if err != nil {
 		return nil, err
 	}
-	nodeBin, err := exec.LookPath("node")
+	lookPath := m.lookPath
+	if lookPath == nil {
+		lookPath = exec.LookPath
+	}
+	nodeBin, err := lookPath("node")
 	if err != nil {
 		return nil, fmt.Errorf("node executable not found in PATH: %w", err)
 	}
@@ -411,19 +435,19 @@ func (m *Manager) defaultConnect(ctx context.Context) (mcpSession, error) {
 		chromePath = m.findChrome()
 	}
 
+	if err := os.MkdirAll(m.screenshotsDir, 0o755); err != nil {
+		return nil, fmt.Errorf("create screenshots dir: %w", err)
+	}
+
 	args := BuildLaunchArgs(cliJS, m.dataDir, m.cfg, chromePath)
 	cmd := exec.Command(nodeBin, args...)
+	cmd.Dir = m.screenshotsDir
 	cmd.Env = model.WithoutLocalOwnerToken(buildCommandEnv(os.Environ(), m.cfg))
 	if m.stderr != nil {
 		cmd.Stderr = m.stderr
 	}
 
-	client := mcp.NewClient(&mcp.Implementation{Name: "dorothy-browser", Version: "1.0.0"}, nil)
-	sess, err := client.Connect(ctx, &mcp.CommandTransport{Command: cmd}, nil)
-	if err != nil {
-		return nil, fmt.Errorf("connect playwright mcp: %w", err)
-	}
-	return sess, nil
+	return m.connectCmdFn(ctx, cmd)
 }
 
 // BuildLaunchArgs constructs the CLI arguments passed to `node <playwright-mcp-cli.js>`.
@@ -432,7 +456,6 @@ func BuildLaunchArgs(cliJS, dataDir string, cfg model.BrowserConfig, chromePath 
 		cliJS,
 		"--user-data-dir", filepath.Join(dataDir, "chrome-profile"),
 		"--output-dir", filepath.Join(dataDir, "screenshots"),
-		"--allow-unrestricted-file-access",
 	}
 	if cfg.PreferChrome && chromePath != "" {
 		args = append(args, "--browser", "chrome")
@@ -632,12 +655,13 @@ func resolveTargetField(schema toolSchemaInfo) string {
 func buildToolCall(req model.BrowserActionRequest, action, screenshotsDir string, schemas map[string]toolSchemaInfo, now time.Time) (toolCallSpec, error) {
 	switch action {
 	case "navigate":
-		if strings.TrimSpace(req.URL) == "" {
-			return toolCallSpec{}, errors.New("navigate requires url")
+		navURL, err := validateNavigateURL(req.URL)
+		if err != nil {
+			return toolCallSpec{}, err
 		}
 		return toolCallSpec{
 			ToolName:   "browser_navigate",
-			Arguments:  map[string]any{"url": req.URL},
+			Arguments:  map[string]any{"url": navURL},
 			WrapOutput: true,
 		}, nil
 
@@ -699,15 +723,9 @@ func buildToolCall(req model.BrowserActionRequest, action, screenshotsDir string
 		}, nil
 
 	case "screenshot":
-		outPath := strings.TrimSpace(req.OutPath)
-		if outPath == "" {
-			outPath = filepath.Join(screenshotsDir, fmt.Sprintf("shot-%s.png", now.Format("20060102-150405.000")))
-		} else if !filepath.IsAbs(outPath) {
-			outPath = filepath.Join(screenshotsDir, outPath)
-		}
-		outPath = filepath.Clean(outPath)
-		if abs, err := filepath.Abs(outPath); err == nil {
-			outPath = abs
+		outPath, relPath, err := resolveScreenshotPath(screenshotsDir, req.OutPath, now)
+		if err != nil {
+			return toolCallSpec{}, err
 		}
 
 		scale := strings.TrimSpace(req.Scale)
@@ -715,7 +733,7 @@ func buildToolCall(req model.BrowserActionRequest, action, screenshotsDir string
 			scale = "css"
 		}
 		args := map[string]any{
-			"filename": outPath,
+			"filename": relPath,
 			"scale":    scale,
 		}
 		if req.FullPage {
@@ -834,4 +852,160 @@ func absOrClean(path string) string {
 		return abs
 	}
 	return cleaned
+}
+
+func validateNavigateURL(raw string) (string, error) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return "", errors.New("navigate requires url")
+	}
+	parsed, err := url.Parse(trimmed)
+	if err != nil {
+		return "", fmt.Errorf("invalid navigate url: %w", err)
+	}
+	scheme := strings.ToLower(strings.TrimSpace(parsed.Scheme))
+	if scheme != "http" && scheme != "https" {
+		return "", fmt.Errorf("unsupported navigate url scheme %q: only http and https are allowed", parsed.Scheme)
+	}
+	if strings.TrimSpace(parsed.Host) == "" || strings.TrimSpace(parsed.Hostname()) == "" {
+		return "", errors.New("navigate url must include a non-empty host")
+	}
+	return trimmed, nil
+}
+
+func resolveScreenshotPath(screenshotsDir, rawOutPath string, now time.Time) (absPath string, relPath string, err error) {
+	baseDir, err := filepath.Abs(filepath.Clean(screenshotsDir))
+	if err != nil {
+		return "", "", fmt.Errorf("resolve screenshots dir: %w", err)
+	}
+
+	outPath := strings.TrimSpace(rawOutPath)
+	if outPath == "" {
+		defaultName := fmt.Sprintf("shot-%s.png", now.Format("20060102-150405.000"))
+		candidate := filepath.Join(baseDir, defaultName)
+		if _, _, err := verifyConfinedScreenshotTarget(baseDir, candidate); err != nil {
+			return "", "", err
+		}
+		return candidate, defaultName, nil
+	}
+
+	if strings.ContainsRune(outPath, 0) {
+		return "", "", errors.New("screenshot out_path must not contain NUL bytes")
+	}
+	if strings.HasSuffix(outPath, "/") || strings.HasSuffix(outPath, string(filepath.Separator)) {
+		return "", "", errors.New("screenshot out_path must include a filename")
+	}
+	if !filepath.IsAbs(outPath) && filepath.VolumeName(outPath) != "" {
+		return "", "", fmt.Errorf("screenshot out_path %q escapes screenshots directory", rawOutPath)
+	}
+
+	candidate := outPath
+	if !filepath.IsAbs(candidate) {
+		candidate = filepath.Join(baseDir, candidate)
+	}
+	candidate, err = filepath.Abs(filepath.Clean(candidate))
+	if err != nil {
+		return "", "", fmt.Errorf("resolve screenshot out_path: %w", err)
+	}
+
+	lexicalRel, err := confinedRelativePath(baseDir, candidate)
+	if err != nil {
+		return "", "", fmt.Errorf("screenshot out_path %q must stay inside screenshots directory: %w", rawOutPath, err)
+	}
+
+	resolvedTarget, canonicalRel, err := verifyConfinedScreenshotTarget(baseDir, candidate)
+	if err != nil {
+		return "", "", fmt.Errorf("screenshot out_path %q must stay inside screenshots directory: %w", rawOutPath, err)
+	}
+	if info, statErr := os.Stat(resolvedTarget); statErr == nil && info.IsDir() {
+		return "", "", fmt.Errorf("screenshot out_path %q must be a file path, not a directory", rawOutPath)
+	}
+
+	// Prefer canonicalRel when an in-tree symlink redirected within screenshotsDir,
+	// otherwise lexicalRel == canonicalRel.
+	relPath = canonicalRel
+	if relPath == "" {
+		relPath = lexicalRel
+	}
+	return filepath.Join(baseDir, relPath), relPath, nil
+}
+
+func ensureConfinedScreenshotDir(screenshotsDir, screenshotPath string) error {
+	baseDir, err := filepath.Abs(filepath.Clean(screenshotsDir))
+	if err != nil {
+		return fmt.Errorf("resolve screenshots dir: %w", err)
+	}
+	resolvedTarget, _, err := verifyConfinedScreenshotTarget(baseDir, screenshotPath)
+	if err != nil {
+		return fmt.Errorf("screenshot path escapes screenshots directory: %w", err)
+	}
+	if err := os.MkdirAll(filepath.Dir(resolvedTarget), 0o755); err != nil {
+		return fmt.Errorf("create screenshot dir: %w", err)
+	}
+	return nil
+}
+
+func verifyConfinedScreenshotTarget(baseDir, targetPath string) (resolvedTarget string, relPath string, err error) {
+	canonicalBase, err := resolvePathWithSymlinks(baseDir)
+	if err != nil {
+		return "", "", fmt.Errorf("canonicalize screenshots dir: %w", err)
+	}
+	resolvedTarget, err = resolvePathWithSymlinks(targetPath)
+	if err != nil {
+		return "", "", fmt.Errorf("canonicalize screenshot path: %w", err)
+	}
+	relPath, err = confinedRelativePath(canonicalBase, resolvedTarget)
+	if err != nil {
+		return "", "", err
+	}
+	return resolvedTarget, relPath, nil
+}
+
+func confinedRelativePath(baseDir, targetPath string) (string, error) {
+	rel, err := filepath.Rel(baseDir, targetPath)
+	if err != nil {
+		return "", err
+	}
+	rel = filepath.Clean(rel)
+	if rel == "" || rel == "." {
+		return "", errors.New("path resolves to screenshots directory itself without a filename")
+	}
+	if rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) || filepath.IsAbs(rel) {
+		return "", errors.New("path traverses outside screenshots directory")
+	}
+	return rel, nil
+}
+
+// resolvePathWithSymlinks resolves symlinks on the deepest existing path
+// component (using Lstat so dangling symlinks are detected and rejected)
+// and re-appends any non-existent trailing segments.
+func resolvePathWithSymlinks(p string) (string, error) {
+	abs, err := filepath.Abs(filepath.Clean(p))
+	if err != nil {
+		return "", err
+	}
+	cur := abs
+	var missing []string
+	for {
+		_, err := os.Lstat(cur)
+		if err == nil {
+			resolved, err := filepath.EvalSymlinks(cur)
+			if err != nil {
+				return "", err
+			}
+			for i := len(missing) - 1; i >= 0; i-- {
+				resolved = filepath.Join(resolved, missing[i])
+			}
+			return filepath.Clean(resolved), nil
+		}
+		if !errors.Is(err, os.ErrNotExist) {
+			return "", err
+		}
+		parent := filepath.Dir(cur)
+		if parent == cur {
+			return abs, nil
+		}
+		missing = append(missing, filepath.Base(cur))
+		cur = parent
+	}
 }

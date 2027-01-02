@@ -1,0 +1,14 @@
+repos:
+  - repo: local
+    hooks:
+      - id: gofmt
+        name: gofmt
+        entry: sh -c 'out=$(gofmt -l "$@") || exit $?; if [ -n "$out" ]; then printf "%s\n" "$out"; exit 1; fi' --
+        language: system
+        types: [go]
+      - id: golangci-lint
+        name: golangci-lint
+        entry: sh -c 'golangci-lint run ./... && GOOS=windows golangci-lint run ./...'
+        language: system
+        types: [go]
+        pass_filenames: false

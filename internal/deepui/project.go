@@ -4,7 +4,7 @@ import (
 	"fmt"
 	"math"
 	"regexp"
-	"sort"
+	"slices"
 	"strings"
 
 	"dorothy/internal/model"
@@ -40,7 +40,7 @@ var (
 	rePathTraversal   = regexp.MustCompile(`(^|[\s"'(=/\\])\.\.[/\\]`)
 
 	reSecretBearer   = regexp.MustCompile(`(?i)\bBearer\s+[A-Za-z0-9._~+/=-]{8,}`)
-	reSecretOwnerEnv = regexp.MustCompile(`(?i)\bDORO_OWNER_TOKEN\s*=\s*[^\s"']+`)
+	reSecretOwnerEnv = regexp.MustCompile(`(?i)\b(?:DOROTHY|DORO)_OWNER_TOKEN\s*=\s*[^\s"']+`)
 	reSecretKeyPair  = regexp.MustCompile(`(?i)\b(api[_-]?key|access[_-]?token|secret|password|token)\s*[:=]\s*["']?[^\s"',;]{6,}["']?`)
 	reSecretPrefix   = regexp.MustCompile(`\b(sk-[A-Za-z0-9_-]{12,}|ghp_[A-Za-z0-9]{16,}|github_pat_[A-Za-z0-9_]{16,})`)
 )
@@ -82,7 +82,7 @@ func RedactSummary(raw string, maxRunes int) string {
 		return ""
 	}
 	s = reSecretBearer.ReplaceAllString(s, "Bearer [REDACTED]")
-	s = reSecretOwnerEnv.ReplaceAllString(s, "DORO_OWNER_TOKEN=[REDACTED]")
+	s = reSecretOwnerEnv.ReplaceAllString(s, "DOROTHY_OWNER_TOKEN=[REDACTED]")
 	s = reSecretKeyPair.ReplaceAllString(s, "$1=[REDACTED]")
 	s = reSecretPrefix.ReplaceAllString(s, "[REDACTED]")
 	if ok, _ := ValidateSafeText(s); !ok {
@@ -1026,7 +1026,7 @@ func buildRedactedSummary(title string, root *model.ProjectedNode, controls []mo
 				stableIDs = append(stableIDs, c.ControlID)
 			}
 		}
-		sort.Strings(stableIDs)
+		slices.Sort(stableIDs)
 		if len(stableIDs) > 0 {
 			parts = append(parts, "控件: "+strings.Join(stableIDs, ", "))
 		}

@@ -31,7 +31,7 @@ import (
 // an in-memory io.Pipe pair, speaking protocol-shaped Initialize, session/new, session/fork,
 // session/resume, session/load, session/prompt (+ streaming session/update notifications),
 // session/set_config_option, and session/cancel messages — while also supporting live HTTP
-// calls to Core's 127.0.0.1 doro IPC server using the injected restricted StartOptions.DoroToken.
+// calls to Core's 127.0.0.1 doro IPC server using the injected restricted StartOptions.DorothyToken.
 
 type p301MockDriverSpec struct {
 	mu               sync.Mutex
@@ -52,12 +52,12 @@ type p301MockDriverSpec struct {
 }
 
 type p301PromptRecord struct {
-	SessionID string
-	Text      string
-	Harness   model.HarnessKind
-	Model     string
-	CWD       string
-	DoroToken string
+	SessionID    string
+	Text         string
+	Harness      model.HarnessKind
+	Model        string
+	CWD          string
+	DorothyToken string
 }
 
 func (s *p301MockDriverSpec) newRunner() acpclient.SessionRunner {
@@ -93,12 +93,6 @@ func (s *p301MockDriverSpec) setLoginFingerprint(fp string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.loginFingerprint = fp
-}
-
-func (s *p301MockDriverSpec) setCanFork(v bool) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	s.canFork = v
 }
 
 type p301ProtocolMockRunner struct {
@@ -248,12 +242,12 @@ func (r *p301ProtocolMockRunner) Start(ctx context.Context, opts acpclient.Start
 
 			r.spec.mu.Lock()
 			r.spec.promptCalls = append(r.spec.promptCalls, p301PromptRecord{
-				SessionID: sid,
-				Text:      txt,
-				Harness:   opts.Config.Kind,
-				Model:     opts.Config.Model,
-				CWD:       opts.CWD,
-				DoroToken: opts.DoroToken,
+				SessionID:    sid,
+				Text:         txt,
+				Harness:      opts.Config.Kind,
+				Model:        opts.Config.Model,
+				CWD:          opts.CWD,
+				DorothyToken: opts.DorothyToken,
 			})
 			promptFn := r.spec.onPrompt
 			r.spec.mu.Unlock()
@@ -587,7 +581,7 @@ func p301HTTPRequestErr(addr, token, method, path string, body any) (int, []byte
 	if err != nil {
 		return 0, nil, fmt.Errorf("http %s %s: %w", method, path, err)
 	}
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 	data, _ := io.ReadAll(resp.Body)
 	return resp.StatusCode, data, nil
 }
@@ -709,9 +703,9 @@ func TestP301_EndToEndLocalACPForkDelegationSameModelAndCrossModel(t *testing.T)
 				if strings.Contains(text, "INTERNAL_HANDOFF_REQUEST") {
 					return "Warm handoff summary: settings selector fixed; diff verified; no commit made.", nil, nil
 				}
-				// When running inside a task fork segment, call real HTTP IPC doro task.report using the child's restricted token!
-				if opts.DoroAddr != "" && opts.DoroToken != "" && strings.Contains(text, "Delegated Task:") {
-					status, _, rErr := p301HTTPRequestErr(opts.DoroAddr, opts.DoroToken, http.MethodPost, "/v1/tasks/task-p301/report", model.TaskReportRequest{
+				// When running inside a task fork segment, call real HTTP IPC dorothy task.report using the child's restricted token!
+				if opts.DorothyAddr != "" && opts.DorothyToken != "" && strings.Contains(text, "Delegated Task:") {
+					status, _, rErr := p301HTTPRequestErr(opts.DorothyAddr, opts.DorothyToken, http.MethodPost, "/v1/tasks/task-p301/report", model.TaskReportRequest{
 						ProgressNote: "investigated save handler and prepared minimal diff",
 						Evidence:     "diff: settings_panel.go +34/-8; go test ./internal/ui/... pass (mock)",
 					})
@@ -726,7 +720,7 @@ func TestP301_EndToEndLocalACPForkDelegationSameModelAndCrossModel(t *testing.T)
 			}
 
 			eng := startP301Engine(t, dataDir, spec, nil)
-			defer eng.Close()
+			defer func() { _ = eng.Close() }()
 
 			// 1. Seed master anchor message on main and run 1 main turn to establish live parent ACP session.
 			mainBr, _, err := eng.store.GetBranch("main")
@@ -819,12 +813,12 @@ func TestP301_EndToEndLocalACPForkDelegationSameModelAndCrossModel(t *testing.T)
 			}
 
 			// Verify narrowed doro scope actions on delegated segment.
-			if !slices.Contains(delRes.VisibleDoroActions, model.ActionTaskReport) ||
-				!slices.Contains(delRes.VisibleDoroActions, model.ActionSegmentSeal) ||
-				slices.Contains(delRes.VisibleDoroActions, model.ActionTaskComplete) ||
-				slices.Contains(delRes.VisibleDoroActions, model.ActionConfigSet) ||
-				slices.Contains(delRes.VisibleDoroActions, model.ActionSegmentFork) {
-				t.Fatalf("unexpected visible doro actions for task segment: %v", delRes.VisibleDoroActions)
+			if !slices.Contains(delRes.VisibleDorothyActions, model.ActionTaskReport) ||
+				!slices.Contains(delRes.VisibleDorothyActions, model.ActionSegmentSeal) ||
+				slices.Contains(delRes.VisibleDorothyActions, model.ActionTaskComplete) ||
+				slices.Contains(delRes.VisibleDorothyActions, model.ActionConfigSet) ||
+				slices.Contains(delRes.VisibleDorothyActions, model.ActionSegmentFork) {
+				t.Fatalf("unexpected visible dorothy actions for task segment: %v", delRes.VisibleDorothyActions)
 			}
 
 			// 3. Execute turn on delegated segment (mock ACP driver reports progress/evidence over real HTTP IPC).
@@ -832,7 +826,7 @@ func TestP301_EndToEndLocalACPForkDelegationSameModelAndCrossModel(t *testing.T)
 				t.Fatalf("ExecuteSegmentTurn(child): %v", err)
 			}
 			if got := reportHTTPStatus.Load(); got != http.StatusOK {
-				t.Fatalf("expected child doro task.report HTTP 200, got %d", got)
+				t.Fatalf("expected child dorothy task.report HTTP 200, got %d", got)
 			}
 
 			// Confirm task progress & evidence returned to the bound task card.
@@ -904,7 +898,7 @@ func TestP301_EndToEndLocalACPForkDelegationSameModelAndCrossModel(t *testing.T)
 
 // TestP301_ClientDetachAndReconnectContinuity verifies P3-01 step 3:
 // Close the initiating CLI client and reconnect from a second CLI client, verifying reported
-// harness, model, working directory, visible doro actions, per-segment Markdown record, and merge receipt.
+// harness, model, working directory, visible dorothy actions, per-segment Markdown record, and merge receipt.
 func TestP301_ClientDetachAndReconnectContinuity(t *testing.T) {
 	ctx := context.Background()
 	dataDir := t.TempDir()
@@ -916,7 +910,7 @@ func TestP301_ClientDetachAndReconnectContinuity(t *testing.T) {
 		loginFingerprint: "fp-reconnect-1",
 	}
 	eng := startP301Engine(t, dataDir, spec, nil)
-	defer eng.Close()
+	defer func() { _ = eng.Close() }()
 
 	ipc := eng.IPCInfo()
 	owner := model.CallerIdentity{Kind: model.CallerOwnerClient, ID: "cli-init-1"}
@@ -998,7 +992,7 @@ func TestP301_ClientDetachAndReconnectContinuity(t *testing.T) {
 		liveActionNames = append(liveActionNames, a.Name)
 	}
 	if !slices.Contains(liveActionNames, model.ActionTaskReport) || slices.Contains(liveActionNames, model.ActionTaskComplete) {
-		t.Fatalf("unexpected live doro actions for child segment: %v", liveActionNames)
+		t.Fatalf("unexpected live dorothy actions for child segment: %v", liveActionNames)
 	}
 
 	// Inspect live continuity snapshot before merge from cli-reconn-2.
@@ -1072,12 +1066,12 @@ func TestP301_ClientDetachAndReconnectContinuity(t *testing.T) {
 
 	// 6. Verify durability across Core restart: close Core, start a fresh Engine on the same
 	// dataDir, and confirm a newly reconnected client reads the exact same harness, model,
-	// workspace dir, visible doro actions, per-segment Markdown handoff, and merge receipt.
+	// workspace dir, visible dorothy actions, per-segment Markdown handoff, and merge receipt.
 	if err := eng.Close(); err != nil {
 		t.Fatalf("close eng1: %v", err)
 	}
 	eng2 := startP301Engine(t, dataDir, spec, nil)
-	defer eng2.Close()
+	defer func() { _ = eng2.Close() }()
 
 	snapAfterRestart, execErr := eng2.InspectTaskDelegation(reconnCaller, "task-reconnect")
 	if execErr != nil {
@@ -1118,7 +1112,7 @@ func TestP301_V301_SameNameProjectsIsolationAndSingleCardInvariant(t *testing.T)
 
 	spec := &p301MockDriverSpec{canFork: true, canResume: true}
 	eng := startP301Engine(t, dataDir, spec, nil)
-	defer eng.Close()
+	defer func() { _ = eng.Close() }()
 
 	ipc := eng.IPCInfo()
 	owner := model.CallerIdentity{Kind: model.CallerOwnerClient, ID: "owner"}
@@ -1291,7 +1285,7 @@ func TestP301_V301_SameNameProjectsIsolationAndSingleCardInvariant(t *testing.T)
 	}); fErr == nil || fErr.Status != http.StatusForbidden {
 		t.Fatalf("expected 403 blocking unauthorized child DelegateTaskFork, got %v", fErr)
 	}
-	if _, statErr := os.Stat(filepath.Join(root, "should-not-be-created")); !os.IsNotExist(statErr) {
+	if _, statErr := os.Stat(filepath.Join(root, "should-not-be-created")); !errors.Is(statErr, os.ErrNotExist) {
 		t.Fatalf("unauthorized DelegateTaskFork must not create workspace directory before auth check")
 	}
 	if _, iErr := eng.InspectTaskDelegation(childCaller, "task-beta"); iErr == nil || iErr.Status != http.StatusForbidden {
@@ -1321,7 +1315,7 @@ func TestP301_V301_SameNameProjectsIsolationAndSingleCardInvariant(t *testing.T)
 	}); escErr == nil || escErr.Status != http.StatusForbidden || escErr.Code != "workspace_out_of_scope" {
 		t.Fatalf("expected 403 workspace_out_of_scope for valid WorkspaceID + out-of-scope WorkspaceDir, got %v", escErr)
 	}
-	if _, statErr := os.Stat(escapeDir); !os.IsNotExist(statErr) {
+	if _, statErr := os.Stat(escapeDir); !errors.Is(statErr, os.ErrNotExist) {
 		t.Fatalf("out-of-scope WorkspaceDir must NOT be created on disk before workspace root check")
 	}
 
@@ -1458,7 +1452,7 @@ func TestP301_FixedFailureAndWaitFixturesWithD158Boundary(t *testing.T) {
 		loginFingerprint: "fp-initial-v1",
 	}
 	eng := startP301Engine(t, dataDir, spec, nil)
-	defer eng.Close()
+	defer func() { _ = eng.Close() }()
 
 	mainBr, _, _ := eng.store.GetBranch("main")
 	anchorResp, execErr := eng.SendSegmentMessage(ctx, owner, model.SegmentMessageRequest{
@@ -1625,7 +1619,7 @@ func TestP301_ReviewRegressions_MargoHardening(t *testing.T) {
 		loginFingerprint: "fp-margo-1",
 	}
 	eng := startP301Engine(t, dataDir, spec, nil)
-	defer eng.Close()
+	defer func() { _ = eng.Close() }()
 
 	mainBr, _, _ := eng.store.GetBranch("main")
 	mainSegID := mainBr.HeadSegmentID
@@ -1698,7 +1692,7 @@ func TestP301_ReviewRegressions_MargoHardening(t *testing.T) {
 	}); bErr == nil || bErr.Status != http.StatusConflict || bErr.Code != "active_fork_cannot_replace_main" {
 		t.Fatalf("expected 409 active_fork_cannot_replace_main, got %v", bErr)
 	}
-	if _, statErr := os.Stat(badDir); !os.IsNotExist(statErr) {
+	if _, statErr := os.Stat(badDir); !errors.Is(statErr, os.ErrNotExist) {
 		t.Fatalf("conflict error must not create workspace dir on disk")
 	}
 	if _, foundTask, _ := eng.store.GetTask("task-conflict-no-side-effects"); foundTask {
