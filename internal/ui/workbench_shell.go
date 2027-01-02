@@ -69,7 +69,7 @@ func ComputeWorkbenchColumnWidths(winW float32, mode WorkbenchLayoutMode) (chatW
 // entire frame (active App topbar in expanded/focus modes; chat topbar ONLY in
 // compact 460x780 single-column mode).
 func uiWorkbenchWindowControls(c *ui.Context, keyPrefix string, controls *WindowControls, colors palette, showMaximize bool) {
-	ui.Row(c.Key(keyPrefix+"-os-win-controls")).AlignItems(ui.Center).Gap(2).Shrink(0).Children(func() {
+	ui.Row(c.Key(keyPrefix + "-os-win-controls")).AlignItems(ui.Center).Gap(2).Shrink(0).Children(func() {
 		if uiIconButton(c, keyPrefix+"-win-minimize", "最小化", iconMinus, iconBtnWindow, colors, false).Clicked() && controls != nil && controls.Minimize != nil {
 			controls.Minimize()
 		}
@@ -269,14 +269,11 @@ func (s *State) renderWorkbenchChatHeader(
 							sidebar := s.sidebar
 							targetApp := defaultWorkbenchAppID
 							deferAction(func() {
-								if controls != nil && controls.Size != nil && controls.Resize != nil {
-									curW, curH := controls.Size()
-									if newW, newH, ok := sidebar.PlanWindowExpand(curW, curH); ok {
-										controls.Resize(newW, newH)
-									}
-								}
 								sidebar.SetCatalogCollapsed(false)
-								if _, openErr := s.OpenSystemApp(targetApp); openErr != nil {
+								if openErr := expandAndOpenPanel(sidebar, controls, func() error {
+									_, err := s.OpenSystemApp(targetApp)
+									return err
+								}); openErr != nil {
 									s.mu.Lock()
 									s.errorBanner = fmt.Sprintf("打开系统 App (%s) 失败：%v", targetApp, openErr)
 									s.mu.Unlock()
@@ -641,62 +638,64 @@ func (s *State) renderConnectAppPopover(c *ui.Context, colors palette, proj View
 	if s.sidebar == nil {
 		return
 	}
-	scrim := ui.Box(c.Key("connect-app-scrim")).
-		Absolute().
-		Top(0).Right(0).Bottom(0).Left(0).
-		Background(colors.Scrim).
-		Center()
-	if scrim.OverlayShortcut(0, ui.KeyEscape) {
+	closeConnect := func() {
 		s.sidebar.mu.Lock()
 		s.sidebar.connectPopoverOpen = false
 		s.sidebar.mu.Unlock()
-		return
 	}
-	scrim.Children(func() {
-		ui.Column(c.Key("connect-app-dialog")).
-			Width(380).
-			Padding(18).
-			Gap(10).
-			Radius(WorkbenchRadiusMD).
-			Background(colors.Surface).
-			Border(1, colors.LineStrong).
-			Shadow(0, 12, 32, 0, colors.ShadowPop).
-			Children(func() {
-				ui.Text(c, "接入外部网页或 MCP App").FontSize(14).FontWeight(600).TextColor(colors.Text)
-				ui.Text(c, "外部网页默认运行在只读观察沙箱（暖琥珀信任域），不继承系统权限；MCP App 通过标准 MCP Server 接入。").
-					FontSize(12).LineHeight(1.5).TextColor(colors.Text2)
-				uiField(c, "connect-url-input", &s.connectURLDraft, "https://docs.example.com", "外部网页地址", true, colors)
-				ui.Row(c).FillWidth().Justify(ui.End).Gap(8).Children(func() {
-					if uiButton(c, "connect-cancel", "取消", nil, btnGhost, colors, false).Clicked() {
-						s.sidebar.mu.Lock()
-						s.sidebar.connectPopoverOpen = false
-						s.sidebar.mu.Unlock()
-					}
-					if uiButton(c, "connect-open-web", "以沙箱打开", iconGlobe, btnPrimary, colors, strings.TrimSpace(s.connectURLDraft) == "").Clicked() {
-						rawURL := strings.TrimSpace(s.connectURLDraft)
-						s.connectURLDraft = ""
-						s.sidebar.mu.Lock()
-						s.sidebar.connectPopoverOpen = false
-						s.sidebar.mu.Unlock()
-						deferAction(func() {
-							desc := SideAppDescriptor{
-								AppID:      externalWebAppID(rawURL),
-								Title:      rawURL,
-								Trust:      AppTrustExternal,
-								Origin:     rawURL,
-								InitialURL: rawURL,
-								ReadOnly:   true,
-							}
-							if _, err := s.sidebar.OpenExternalApp(desc, proj, dark); err != nil {
-								s.mu.Lock()
-								s.errorBanner = fmt.Sprintf("打开外部网页失败：%v", err)
-								s.mu.Unlock()
-							}
-						})
-					}
-				})
+	uiModalOverlay(
+		c,
+		colors,
+		"connect-app-dialog",
+		ui.RoleDialog,
+		"接入外部网页或 MCP App",
+		closeConnect,
+		modalOverlayOptions{
+			ScrimKey:              "connect-app-scrim",
+			Placement:             modalPlacementCenter,
+			DismissOnOutsideClick: true,
+			StylePanel: func(panel ui.Element) {
+				panel.Width(380).
+					Padding(18).
+					Gap(10).
+					Radius(WorkbenchRadiusMD).
+					Background(colors.Surface).
+					Border(1, colors.LineStrong).
+					Shadow(0, 12, 32, 0, colors.ShadowPop)
+			},
+		},
+		func() {
+			ui.Text(c, "接入外部网页或 MCP App").FontSize(14).FontWeight(600).TextColor(colors.Text)
+			ui.Text(c, "外部网页默认运行在只读观察沙箱（暖琥珀信任域），不继承系统权限；MCP App 通过标准 MCP Server 接入。").
+				FontSize(12).LineHeight(1.5).TextColor(colors.Text2)
+			uiField(c, "connect-url-input", &s.connectURLDraft, "https://docs.example.com", "外部网页地址", true, colors)
+			ui.Row(c).FillWidth().Justify(ui.End).Gap(8).Children(func() {
+				if uiButton(c, "connect-cancel", "取消", nil, btnGhost, colors, false).Clicked() {
+					closeConnect()
+				}
+				if uiButton(c, "connect-open-web", "以沙箱打开", iconGlobe, btnPrimary, colors, strings.TrimSpace(s.connectURLDraft) == "").Clicked() {
+					rawURL := strings.TrimSpace(s.connectURLDraft)
+					s.connectURLDraft = ""
+					closeConnect()
+					deferAction(func() {
+						desc := SideAppDescriptor{
+							AppID:      externalWebAppID(rawURL),
+							Title:      rawURL,
+							Trust:      AppTrustExternal,
+							Origin:     rawURL,
+							InitialURL: rawURL,
+							ReadOnly:   true,
+						}
+						if _, err := s.sidebar.OpenExternalApp(desc, proj, dark); err != nil {
+							s.mu.Lock()
+							s.errorBanner = fmt.Sprintf("打开外部网页失败：%v", err)
+							s.mu.Unlock()
+						}
+					})
+				}
 			})
-	})
+		},
+	)
 }
 
 // externalWebAppID builds a deterministic, collision-resistant AppID for an

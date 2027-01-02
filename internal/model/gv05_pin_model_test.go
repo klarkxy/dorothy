@@ -107,7 +107,7 @@ func TestGV05_ModelPinForbiddenPayloadAndPreferencesSanitizer(t *testing.T) {
 
 	if _, err := SanitizePinnedViewPreferences(PinnedViewPreferences{
 		FilterColumn: "reason",
-		FilterValue:  "DORO_OWNER_TOKEN=secret123",
+		FilterValue:  "DOROTHY_OWNER_TOKEN=secret123",
 	}); err == nil {
 		t.Fatalf("expected secret token in FilterValue to be rejected")
 	}

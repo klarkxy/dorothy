@@ -1,11 +1,11 @@
 package storage
 
 import (
+	"cmp"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"slices"
-	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -514,14 +514,14 @@ func (s *Store) ListPinnedGeneratedViews(workspaceID string) ([]model.PinnedGene
 		return nil, nil, err
 	}
 
-	sort.Slice(entries, func(i, j int) bool {
-		if entries[i].Order != entries[j].Order {
-			return entries[i].Order < entries[j].Order
+	slices.SortFunc(entries, func(a, b model.PinnedGeneratedViewEntry) int {
+		if c := cmp.Compare(a.Order, b.Order); c != 0 {
+			return c
 		}
-		return comparePrefixedID(entries[i].PinID, entries[j].PinID, "gvpin-") < 0
+		return comparePrefixedID(a.PinID, b.PinID, "gvpin-")
 	})
-	sort.Slice(corrupted, func(i, j int) bool {
-		return comparePrefixedID(corrupted[i].PinID, corrupted[j].PinID, "gvpin-") < 0
+	slices.SortFunc(corrupted, func(a, b CorruptedPinRecord) int {
+		return comparePrefixedID(a.PinID, b.PinID, "gvpin-")
 	})
 	return entries, corrupted, nil
 }
@@ -660,11 +660,11 @@ func (s *Store) ReorderPinnedGeneratedViews(workspaceID string, orderedPinIDs []
 				remaining = append(remaining, rec)
 			}
 		}
-		sort.Slice(remaining, func(i, j int) bool {
-			if remaining[i].Order != remaining[j].Order {
-				return remaining[i].Order < remaining[j].Order
+		slices.SortFunc(remaining, func(a, b model.PinnedGeneratedViewEntry) int {
+			if c := cmp.Compare(a.Order, b.Order); c != 0 {
+				return c
 			}
-			return comparePrefixedID(remaining[i].PinID, remaining[j].PinID, "gvpin-") < 0
+			return comparePrefixedID(a.PinID, b.PinID, "gvpin-")
 		})
 		for _, rec := range remaining {
 			cleanOrder = append(cleanOrder, rec.PinID)

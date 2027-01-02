@@ -492,7 +492,7 @@ func TestP90StageD_Screen08_OfflineModelFreeRecoveryAndLifeLoop(t *testing.T) {
 		`#F0B96B`,
 		`Core 生命循环正常运行`,
 		`无模型期间仍在守护的 Core 能力`,
-		`doro config rollback`,
+		`dorothy config rollback`,
 	} {
 		if !strings.Contains(recHTML, want) {
 			t.Fatalf("RenderOfflineRecoveryHTML missing %q", want)
@@ -667,7 +667,7 @@ func TestP90StageD_GeminiReviewRegressions(t *testing.T) {
 		recDoc := RenderOfflineRecoveryHTML(MinimalRecoveryStatus{
 			CoreReachable: false,
 			LastError:     "ipc dial refused",
-			CLICommands:   []string{"doro status"},
+			CLICommands:   []string{"dorothy status"},
 		}, true)
 		for _, want := range []string{
 			`data-core-offline="true"`,
@@ -675,7 +675,7 @@ func TestP90StageD_GeminiReviewRegressions(t *testing.T) {
 			`role="alert"`,
 			`Core 暂不可达 · 本地只读诊断`,
 			`ipc dial refused`,
-			`doro status`,
+			`dorothy status`,
 		} {
 			if !strings.Contains(recDoc, want) {
 				t.Fatalf("CoreReachable=false recovery HTML missing %q", want)
@@ -751,7 +751,7 @@ func TestP90StageD_GeminiReviewRegressions(t *testing.T) {
 		i1 := strings.Index(doc, `data-spine-segment="seg-mid-1"`)
 		i2 := strings.Index(doc, `data-spine-segment="seg-mid-2"`)
 		i3 := strings.Index(doc, `data-spine-segment="seg-newest"`)
-		if i1 < 0 || i2 < 0 || i3 < 0 || !(i1 < i2 && i2 < i3) {
+		if i1 < 0 || i2 < 0 || i3 < 0 || i1 >= i2 || i2 >= i3 {
 			t.Fatalf("expected chronological spine order seg-mid-1 < seg-mid-2 < seg-newest, got indices %d, %d, %d", i1, i2, i3)
 		}
 	})

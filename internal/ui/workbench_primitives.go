@@ -247,3 +247,84 @@ func uiOfflineStatusBanner(c *ui.Context, key, message, badgeText string, colors
 	})
 	return card
 }
+
+type modalOverlayPlacement int
+
+const (
+	modalPlacementCenter modalOverlayPlacement = iota
+	modalPlacementTopRightBelowTopBar
+)
+
+type modalOverlayOptions struct {
+	ScrimKey              string
+	Placement             modalOverlayPlacement
+	DismissOnOutsideClick bool
+	StylePanel            func(panel ui.Element)
+}
+
+// uiModalOverlay renders a modal dialog or drawer inside ui.Overlay with a
+// Modal() backdrop so mygo/ui traps Tab focus, suspends background shortcuts,
+// marks background nodes inert for assistive technology, and restores focus on
+// close. Every caller must supply a dialog key, an explicit dialog role
+// (ui.RoleDialog or ui.RoleAlertDialog), a non-empty accessible label, and a
+// dismissal callback.
+func uiModalOverlay(
+	c *ui.Context,
+	colors palette,
+	dialogKey string,
+	role ui.Role,
+	label string,
+	onDismiss func(),
+	opts modalOverlayOptions,
+	content func(),
+) {
+	if role != ui.RoleDialog && role != ui.RoleAlertDialog {
+		role = ui.RoleDialog
+	}
+	scrimKey := strings.TrimSpace(opts.ScrimKey)
+	if scrimKey == "" {
+		scrimKey = dialogKey + "-scrim"
+	}
+	accessibleLabel := strings.TrimSpace(label)
+
+	ui.Overlay(c, func() {
+		scrim := ui.Column(c.Key(scrimKey)).
+			Absolute().
+			Left(0).
+			Right(0).
+			Bottom(0).
+			Background(colors.Scrim).
+			Modal()
+		switch opts.Placement {
+		case modalPlacementTopRightBelowTopBar:
+			scrim.Top(TopBarHeight).
+				AlignItems(ui.End).
+				Justify(ui.Start).
+				Padding(6, 12, 12, 12)
+		default:
+			scrim.Top(0).
+				Center().
+				Padding(12)
+		}
+
+		scrim.Children(func() {
+			panel := ui.Column(c.Key(dialogKey)).
+				Role(role).
+				Label(accessibleLabel)
+			if opts.StylePanel != nil {
+				opts.StylePanel(panel)
+			}
+			if content != nil {
+				panel.Children(content)
+			}
+
+			dismiss := scrim.OverlayShortcut(0, ui.KeyEscape)
+			if !dismiss && opts.DismissOnOutsideClick {
+				dismiss = panel.PressedOutside()
+			}
+			if dismiss && onDismiss != nil {
+				onDismiss()
+			}
+		})
+	})
+}

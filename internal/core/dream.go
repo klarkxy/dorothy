@@ -169,7 +169,7 @@ func (e *Engine) runDream(ctx context.Context, force bool) (model.DreamTriggerRe
 		dreamCancel()
 	}()
 
-	// Start an isolated short-lived ACP runner WITHOUT DORO_ADDR/DORO_TOKEN/DORO_HOME/DoroBinDir
+	// Start an isolated short-lived ACP runner WITHOUT DOROTHY_ADDR/DOROTHY_TOKEN/DOROTHY_HOME/DorothyBinDir
 	// so the dream pass physically cannot invoke doro write tools (D37).
 	runner := e.newACPClient()
 	defer func() {
@@ -192,11 +192,11 @@ func (e *Engine) runDream(ctx context.Context, force bool) (model.DreamTriggerRe
 	}
 
 	if err := runner.Start(dreamCtx, acpclient.StartOptions{
-		CWD:            dreamDir,
-		Config:         cfg.Harness,
-		CustomAgents:   cfg.CustomAgents,
-		AgentsDir:      cfg.AgentsDir(),
-		DoroRestricted: true,
+		CWD:               dreamDir,
+		Config:            cfg.Harness,
+		CustomAgents:      cfg.CustomAgents,
+		AgentsDir:         cfg.AgentsDir(),
+		DorothyRestricted: true,
 	}); err != nil {
 		return recordFailure(fmt.Errorf("core: start dream acp runner: %w", err))
 	}

@@ -34,7 +34,7 @@ func TestSegmentCLI_EndToEndAndV270RestrictedShell(t *testing.T) {
 	if err := eng.Start(context.Background()); err != nil {
 		t.Fatalf("Start: %v", err)
 	}
-	defer eng.Close()
+	defer func() { _ = eng.Close() }()
 
 	info := eng.IPCInfo()
 	runCLI := func(args ...string) (int, string, string) {
@@ -43,7 +43,7 @@ func TestSegmentCLI_EndToEndAndV270RestrictedShell(t *testing.T) {
 		return code, out.String(), errBuf.String()
 	}
 
-	// 1. doro segment list & tree
+	// 1. dorothy segment list & tree
 	code, stdout, stderr := runCLI("--addr", info.Addr, "--token", info.Token, "segment", "tree")
 	if code != 0 {
 		t.Fatalf("segment tree failed (%d): %s", code, stderr)
@@ -56,7 +56,7 @@ func TestSegmentCLI_EndToEndAndV270RestrictedShell(t *testing.T) {
 		t.Fatalf("expected main + dream branches and tree root, got %+v", listResp)
 	}
 
-	// 2. doro segment fork -> doro segment steer -> doro segment takeover -> doro segment message -> doro segment release
+	// 2. dorothy segment fork -> dorothy segment steer -> dorothy segment takeover -> dorothy segment message -> dorothy segment release
 	ws, _, err := eng.ResolveOrCreateWorkspace(model.WorkspaceResolveRequest{RootPath: t.TempDir(), Name: "cli-ws"})
 	if err != nil {
 		t.Fatal(err)
@@ -66,7 +66,7 @@ func TestSegmentCLI_EndToEndAndV270RestrictedShell(t *testing.T) {
 	code, stdout, stderr = runCLI(
 		"--addr", info.Addr, "--token", info.Token, "--workspace", ws.ID,
 		"segment", "fork", "--branch", "refs/tasks/cli-work", "--role", "task",
-		"--task", task.ID, "--brief", "Forked via doro CLI",
+		"--task", task.ID, "--brief", "Forked via dorothy CLI",
 	)
 	if code != 0 {
 		t.Fatalf("segment fork failed (%d): %s", code, stderr)
@@ -115,7 +115,7 @@ func TestSegmentCLI_EndToEndAndV270RestrictedShell(t *testing.T) {
 		t.Fatalf("segment release failed (%d): stdout=%s stderr=%s", code, stdout, stderr)
 	}
 
-	// Read segment via `doro history read --segment <id>`
+	// Read segment via `dorothy history read --segment <id>`
 	code, stdout, stderr = runCLI("--addr", info.Addr, "--token", info.Token, "history", "read", "--segment", segID)
 	if code != 0 || !strings.Contains(stdout, "Keep CLI JSON deterministic") {
 		t.Fatalf("history read --segment failed (%d): stdout=%s stderr=%s", code, stdout, stderr)
@@ -129,10 +129,10 @@ func TestSegmentCLI_EndToEndAndV270RestrictedShell(t *testing.T) {
 	}
 
 	t.Setenv(model.RestrictedCallerEnv, "1")
-	t.Setenv("DORO_ADDR", info.Addr)
-	t.Setenv("DORO_TOKEN", "")
-	t.Setenv("DORO_HOME", dir)
-	code, stdout, stderr = runCLI("--data-dir", dir, "history", "read", "--segment", segID)
+	t.Setenv("DOROTHY_ADDR", info.Addr)
+	t.Setenv("DOROTHY_TOKEN", "")
+	t.Setenv("DOROTHY_HOME", dir)
+	code, stdout, _ = runCLI("--data-dir", dir, "history", "read", "--segment", segID)
 	if code == 0 {
 		t.Fatalf("restricted CLI without token unexpectedly succeeded: %s", stdout)
 	}

@@ -3,7 +3,7 @@ package ui
 import (
 	"fmt"
 	"math"
-	"sort"
+	"slices"
 	"strings"
 	"unicode"
 
@@ -786,7 +786,7 @@ func renderDeepScatterChart(c *ui.Context, node *deepui.Node, colors palette) {
 
 	ui.Column(c).FillWidth().Gap(6).Children(func() {
 		if len(groupNames) > 1 {
-			sort.Strings(groupNames)
+			slices.Sort(groupNames)
 			for i, g := range groupNames {
 				groupSet[g] = i
 			}

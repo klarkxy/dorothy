@@ -23,19 +23,6 @@ const (
 	turnDebounceRuneThreshold = 256
 )
 
-// needsRotationBeforeDelivery evaluates P2-09/D160 pre-delivery rotation conditions:
-// initial session, explicit NeedsRotation flag, harness/model mismatch, hard budget
-// overflow for incoming text, soft token watermark, turn limit, or idle+min-tokens expiry.
-// Calendar day rollover and cache state never force rotation on their own (V2-62, V2-63).
-func needsRotationBeforeDelivery(seg model.SegmentState, cfg model.AppConfig, now time.Time) (bool, string) {
-	dec := EvaluateSegmentRotation(RotationEvalInput{
-		Seg: seg,
-		Cfg: cfg,
-		Now: now,
-	})
-	return dec.ShouldRotate, dec.Reason
-}
-
 func needsRotationBeforeDeliveryWithInput(seg model.SegmentState, cfg model.AppConfig, now time.Time, incomingTokens int) (bool, string) {
 	dec := EvaluateSegmentRotation(RotationEvalInput{
 		Seg:            seg,
@@ -1226,24 +1213,24 @@ func (e *Engine) startACPClientLocked(ctx context.Context, cfg model.AppConfig, 
 	defer e.setAgentStarting(false)
 
 	ipc := e.IPCInfo()
-	doroToken := ipc.Token
+	dorothyToken := ipc.Token
 	if e.auth != nil {
 		grant, gErr := e.auth.IssueSegmentAttempt(segmentID, "", model.DefaultSegmentScope(model.SegmentRoleMain, cfg.WorkspaceDir, ""))
 		if gErr != nil {
 			return nil, gErr
 		}
-		doroToken = grant.Token
+		dorothyToken = grant.Token
 	}
 	client := e.newACPClient()
 	err := client.Start(ctx, acpclient.StartOptions{
-		CWD:            cfg.WorkspaceDir,
-		Config:         cfg.Harness,
-		CustomAgents:   cfg.CustomAgents,
-		AgentsDir:      cfg.AgentsDir(),
-		DoroAddr:       ipc.Addr,
-		DoroToken:      doroToken,
-		DoroBinDir:     e.doroBinDir,
-		DoroRestricted: true,
+		CWD:               cfg.WorkspaceDir,
+		Config:            cfg.Harness,
+		CustomAgents:      cfg.CustomAgents,
+		AgentsDir:         cfg.AgentsDir(),
+		DorothyAddr:       ipc.Addr,
+		DorothyToken:      dorothyToken,
+		DorothyBinDir:     e.dorothyBinDir,
+		DorothyRestricted: true,
 	})
 	if err != nil {
 		_ = client.Close()
@@ -1489,51 +1476,11 @@ func (e *Engine) finishMainTurnSlot(token uint64, segID string, client acpclient
 	}
 }
 
-func (e *Engine) setBusyState(busy bool) {
-	e.turnMu.Lock()
-	e.busy = busy
-	e.turnMu.Unlock()
-	e.emitStatusChanged()
-}
-
 func (e *Engine) setAgentStarting(starting bool) {
 	e.turnMu.Lock()
 	e.agentStarting = starting
 	e.turnMu.Unlock()
 	e.emitStatusChanged()
-}
-
-func (e *Engine) setActiveTurn(sessionID, msgID string, epoch uint64, cancel context.CancelFunc) {
-	e.turnMu.Lock()
-	e.activeSessionID = sessionID
-	e.activeMsgID = msgID
-	e.activeTurnEpoch = epoch
-	e.turnCancel = cancel
-	e.turnMu.Unlock()
-}
-
-func (e *Engine) clearActiveTurn() {
-	e.turnMu.Lock()
-	e.activeSessionID = ""
-	e.activeMsgID = ""
-	e.activeTurnEpoch = 0
-	e.turnCancel = nil
-	e.turnMu.Unlock()
-}
-
-func (e *Engine) setTurnPhase(phase model.TurnPhase) {
-	e.turnMu.Lock()
-	changed := e.turnPhase != phase
-	e.turnPhase = phase
-	e.turnMu.Unlock()
-	if changed {
-		if e.store != nil {
-			_, _ = e.updateSegmentState(func(st *model.SegmentState) {
-				st.TurnPhase = phase
-			})
-		}
-		e.emitStatusChanged()
-	}
 }
 
 func (e *Engine) transitionTurnPhase(from, to model.TurnPhase) bool {

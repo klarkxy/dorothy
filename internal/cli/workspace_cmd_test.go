@@ -13,7 +13,7 @@ import (
 	"dorothy/internal/model"
 )
 
-func runDoro(t *testing.T, args ...string) (int, string, string) {
+func runDorothy(t *testing.T, args ...string) (int, string, string) {
 	t.Helper()
 	var stdout, stderr bytes.Buffer
 	code := cli.Run(args, strings.NewReader(""), &stdout, &stderr)
@@ -30,7 +30,7 @@ func TestCLIWorkspaceTaskIdempotencyVersionConflictAndEvents(t *testing.T) {
 	if err != nil {
 		t.Fatalf("StartLocal: %v", err)
 	}
-	defer eng.Close()
+	defer func() { _ = eng.Close() }()
 
 	base := t.TempDir()
 	projA := filepath.Join(base, "dir-a", "service")
@@ -39,7 +39,7 @@ func TestCLIWorkspaceTaskIdempotencyVersionConflictAndEvents(t *testing.T) {
 	_ = os.MkdirAll(projB, 0o755)
 
 	// 1. Implicit workspace creation via task create + idempotent retry via --client-id/--request-id.
-	code, out1, errOut := runDoro(t,
+	code, out1, errOut := runDorothy(t,
 		"--data-dir", dataDir,
 		"--client-id", "cli-a",
 		"--request-id", "req-t1",
@@ -53,7 +53,7 @@ func TestCLIWorkspaceTaskIdempotencyVersionConflictAndEvents(t *testing.T) {
 		t.Fatalf("decode task1: %v", err)
 	}
 
-	code, out2, errOut := runDoro(t,
+	code, out2, errOut := runDorothy(t,
 		"--data-dir", dataDir,
 		"--client-id", "cli-a",
 		"--request-id", "req-t1",
@@ -69,7 +69,7 @@ func TestCLIWorkspaceTaskIdempotencyVersionConflictAndEvents(t *testing.T) {
 	}
 
 	// 2. Second same-name project gets a distinct workspace ID.
-	code, outB, errOut := runDoro(t, "--data-dir", dataDir, "workspace", "resolve", "--path", projB)
+	code, outB, errOut := runDorothy(t, "--data-dir", dataDir, "workspace", "resolve", "--path", projB)
 	if code != 0 {
 		t.Fatalf("workspace resolve B failed (%d): %s", code, errOut)
 	}
@@ -80,7 +80,7 @@ func TestCLIWorkspaceTaskIdempotencyVersionConflictAndEvents(t *testing.T) {
 	}
 
 	// 3. Optimistic version check on task update: v1 succeeds (-> v2), stale v1 fails with version_conflict.
-	code, updOut, errOut := runDoro(t,
+	code, updOut, errOut := runDorothy(t,
 		"--data-dir", dataDir,
 		"--expected-version", "1",
 		"task", "update", "--id", task1.ID, "--note", "CLI-A updated",
@@ -94,7 +94,7 @@ func TestCLIWorkspaceTaskIdempotencyVersionConflictAndEvents(t *testing.T) {
 		t.Fatalf("expected version 2, got %+v", updated)
 	}
 
-	code, _, conflictErr := runDoro(t,
+	code, _, conflictErr := runDorothy(t,
 		"--data-dir", dataDir,
 		"--expected-version", "1",
 		"task", "update", "--id", task1.ID, "--note", "CLI-B stale",
@@ -104,7 +104,7 @@ func TestCLIWorkspaceTaskIdempotencyVersionConflictAndEvents(t *testing.T) {
 	}
 
 	// 4. Cursor event replay, branch list, and client list commands work over IPC.
-	code, evOut, errOut := runDoro(t, "--data-dir", dataDir, "events", "--after-seq", "0")
+	code, evOut, errOut := runDorothy(t, "--data-dir", dataDir, "events", "--after-seq", "0")
 	if code != 0 {
 		t.Fatalf("events failed (%d): %s", code, errOut)
 	}
@@ -113,28 +113,28 @@ func TestCLIWorkspaceTaskIdempotencyVersionConflictAndEvents(t *testing.T) {
 		t.Fatalf("unexpected events replay: %+v err=%v", replay, err)
 	}
 
-	code, brOut, errOut := runDoro(t, "--data-dir", dataDir, "branch", "list")
+	code, brOut, errOut := runDorothy(t, "--data-dir", dataDir, "branch", "list")
 	if code != 0 || !strings.Contains(brOut, `"main"`) {
 		t.Fatalf("branch list failed (%d): out=%s err=%s", code, brOut, errOut)
 	}
 
-	code, clOut, errOut := runDoro(t, "--data-dir", dataDir, "clients")
+	code, clOut, errOut := runDorothy(t, "--data-dir", dataDir, "clients")
 	if code != 0 || !strings.Contains(clOut, `"instance_id"`) {
 		t.Fatalf("clients failed (%d): out=%s err=%s", code, clOut, errOut)
 	}
 
 	// 5. Help text advertises P2-06 global flags and subcommands.
-	code, helpOut, errOut := runDoro(t, "--help")
+	code, helpOut, errOut := runDorothy(t, "--help")
 	if code != 0 {
 		t.Fatalf("--help failed (%d): %s", code, errOut)
 	}
 	for _, want := range []string{
 		"--client-id", "--request-id", "--expected-version",
-		"doro workspace resolve", "doro task create", "doro branch list",
-		"doro events", "doro clients", "doro notifications ack",
+		"dorothy workspace resolve", "dorothy task create", "dorothy branch list",
+		"dorothy events", "dorothy clients", "dorothy notifications ack",
 	} {
 		if !strings.Contains(helpOut, want) {
-			t.Errorf("doro --help missing %q", want)
+			t.Errorf("dorothy --help missing %q", want)
 		}
 	}
 }

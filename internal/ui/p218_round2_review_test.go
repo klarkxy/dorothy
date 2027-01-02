@@ -142,11 +142,11 @@ func TestP218_Round2_WideAndNarrowVisibilityBinding(t *testing.T) {
 	obs := sb.Observer()
 
 	if _, err := obs.RecordLocalFocus(SampleAppExternalID, LocalFocusInput{
-		ControlKind:      ControlTextarea,
-		NodeID:           "editor-1",
-		SelectionKind:    SelectionRange,
-		StartOffset:      0,
-		EndOffset:        4,
+		ControlKind:   ControlTextarea,
+		NodeID:        "editor-1",
+		SelectionKind: SelectionRange,
+		StartOffset:   0,
+		EndOffset:     4,
 	}); err != nil {
 		t.Fatalf("RecordLocalFocus: %v", err)
 	}

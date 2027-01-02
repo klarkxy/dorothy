@@ -14,7 +14,7 @@ import (
 	"testing"
 	"time"
 
-	"go.etcd.io/bbolt"
+	bbolterrors "go.etcd.io/bbolt/errors"
 
 	"dorothy/internal/acpclient"
 	"dorothy/internal/model"
@@ -35,7 +35,7 @@ func TestV245HeadlessCoreTwoCLIsAndDetachVsStop(t *testing.T) {
 	if err != nil {
 		t.Fatalf("StartLocal: %v", err)
 	}
-	defer eng.Close()
+	defer func() { _ = eng.Close() }()
 
 	// Concurrent second StartLocal must fail on bbolt lock without overwriting ipc.json.
 	second, _, err := StartLocal(t.Context(), LocalOptions{
@@ -46,8 +46,8 @@ func TestV245HeadlessCoreTwoCLIsAndDetachVsStop(t *testing.T) {
 	if second != nil {
 		_ = second.Close()
 	}
-	if !errors.Is(err, bbolt.ErrTimeout) {
-		t.Fatalf("expected bbolt.ErrTimeout for competing Core, got %v", err)
+	if !errors.Is(err, bbolterrors.ErrTimeout) {
+		t.Fatalf("expected bbolt/errors.ErrTimeout for competing Core, got %v", err)
 	}
 
 	info := eng.IPCInfo()
@@ -142,7 +142,7 @@ func TestV246ZeroClientsDueReminderPendingViewAndLaterReconnect(t *testing.T) {
 	if err := eng.Start(context.Background()); err != nil {
 		t.Fatal(err)
 	}
-	defer eng.Close()
+	defer func() { _ = eng.Close() }()
 
 	info := eng.IPCInfo()
 
@@ -201,7 +201,7 @@ func TestV246ZeroClientsDueReminderPendingViewAndLaterReconnect(t *testing.T) {
 
 	// Explicit acknowledgment clears pending_view and records acknowledging client.
 	ackResp, ackRaw := ipcDoWithToken(t, info.Addr, info.Token, http.MethodPost, "/v1/notifications/"+notifs[0].ID+"/ack", nil, map[string]string{
-		"X-Doro-Client-ID": "cli-2",
+		"X-Dorothy-Client-ID": "cli-2",
 	})
 	if ackResp.StatusCode != http.StatusOK {
 		t.Fatalf("ack status=%d body=%s", ackResp.StatusCode, string(ackRaw))
@@ -238,7 +238,7 @@ func TestV247IdempotentRetryConcurrentRaceVersionConflictAndCursorCatchUp(t *tes
 	if err := eng.Start(context.Background()); err != nil {
 		t.Fatal(err)
 	}
-	defer eng.Close()
+	defer func() { _ = eng.Close() }()
 
 	info := eng.IPCInfo()
 
@@ -254,8 +254,8 @@ func TestV247IdempotentRetryConcurrentRaceVersionConflictAndCursorCatchUp(t *tes
 			resp, raw := ipcDoWithToken(t, info.Addr, info.Token, http.MethodPost, "/v1/tasks", model.TaskCreateRequest{
 				Title: "Build multi-client sync",
 			}, map[string]string{
-				"X-Doro-Client-ID":  "cli-1",
-				"X-Doro-Request-ID": "req-create-1",
+				"X-Dorothy-Client-ID":  "cli-1",
+				"X-Dorothy-Request-ID": "req-create-1",
 			})
 			statuses[idx] = resp.StatusCode
 			var tk model.ManagedTask
@@ -284,8 +284,8 @@ func TestV247IdempotentRetryConcurrentRaceVersionConflictAndCursorCatchUp(t *tes
 	conflictResp, conflictRaw := ipcDoWithToken(t, info.Addr, info.Token, http.MethodPost, "/v1/tasks", model.TaskCreateRequest{
 		Title: "DIFFERENT PAYLOAD",
 	}, map[string]string{
-		"X-Doro-Client-ID":  "cli-1",
-		"X-Doro-Request-ID": "req-create-1",
+		"X-Dorothy-Client-ID":  "cli-1",
+		"X-Dorothy-Request-ID": "req-create-1",
 	})
 	if conflictResp.StatusCode != http.StatusConflict || !strings.Contains(string(conflictRaw), "request_id_conflict") {
 		t.Fatalf("expected 409 request_id_conflict, got %d %s", conflictResp.StatusCode, string(conflictRaw))
@@ -348,8 +348,8 @@ func TestV247IdempotentRetryConcurrentRaceVersionConflictAndCursorCatchUp(t *tes
 				ProgressNote:    &note,
 				ExpectedVersion: &v1,
 			}, map[string]string{
-				"X-Doro-Client-ID":  cid,
-				"X-Doro-Request-ID": rid,
+				"X-Dorothy-Client-ID":  cid,
+				"X-Dorothy-Request-ID": rid,
 			})
 			switch resp.StatusCode {
 			case http.StatusOK:
@@ -375,8 +375,8 @@ func TestV247IdempotentRetryConcurrentRaceVersionConflictAndCursorCatchUp(t *tes
 		ProgressNote:    &mergedNote,
 		ExpectedVersion: &v2,
 	}, map[string]string{
-		"X-Doro-Client-ID":  "cli-B",
-		"X-Doro-Request-ID": "upd-B-refreshed",
+		"X-Dorothy-Client-ID":  "cli-B",
+		"X-Dorothy-Request-ID": "upd-B-refreshed",
 	})
 	if okResp.StatusCode != http.StatusOK {
 		t.Fatalf("refreshed update status=%d body=%s", okResp.StatusCode, string(okRaw))
@@ -420,7 +420,7 @@ func TestV247IdempotentRetryConcurrentRaceVersionConflictAndCursorCatchUp(t *tes
 	if err != nil {
 		t.Fatalf("open SSE stream: %v", err)
 	}
-	defer sseResp.Body.Close()
+	defer func() { _ = sseResp.Body.Close() }()
 
 	scanner := bufio.NewScanner(sseResp.Body)
 	var firstEv model.Event
@@ -440,10 +440,10 @@ func TestV247IdempotentRetryConcurrentRaceVersionConflictAndCursorCatchUp(t *tes
 }
 
 // TestV248WorkspacesSameNameProjectsAndScopeIsolation covers V2-48 and P2-03/P2-06 auth boundaries:
-// - Task creation with root_path automatically resolves/creates stable workspace IDs without manual setup
-// - Two same-name directories get distinct workspace IDs and branches
-// - Restricted task segment cannot read foreign workspaces, foreign tasks, untagged private messages,
-//   or access local master client routes (/v1/snapshot, /v1/commands, /v1/events, /v1/clients).
+//   - Task creation with root_path automatically resolves/creates stable workspace IDs without manual setup
+//   - Two same-name directories get distinct workspace IDs and branches
+//   - Restricted task segment cannot read foreign workspaces, foreign tasks, untagged private messages,
+//     or access local master client routes (/v1/snapshot, /v1/commands, /v1/events, /v1/clients).
 func TestV248WorkspacesSameNameProjectsAndScopeIsolation(t *testing.T) {
 	dir := t.TempDir()
 	cfg := model.DefaultConfig(dir)
@@ -460,7 +460,7 @@ func TestV248WorkspacesSameNameProjectsAndScopeIsolation(t *testing.T) {
 	if err := eng.Start(context.Background()); err != nil {
 		t.Fatal(err)
 	}
-	defer eng.Close()
+	defer func() { _ = eng.Close() }()
 
 	base := t.TempDir()
 	projA := filepath.Join(base, "client-a", "portal")
@@ -625,7 +625,7 @@ func TestV249FaultIsolationClientDisconnectExecutorExitAndCoreRestart(t *testing
 	if err != nil {
 		t.Fatalf("Restart StartLocal: %v", err)
 	}
-	defer restarted.Close()
+	defer func() { _ = restarted.Close() }()
 
 	if restarted.InstanceID() == firstInstID {
 		t.Fatalf("restarted Core must publish a fresh InstanceID (still %q)", firstInstID)
@@ -689,7 +689,7 @@ func TestP206VerifierRegressions(t *testing.T) {
 	if err := eng.Start(context.Background()); err != nil {
 		t.Fatal(err)
 	}
-	defer eng.Close()
+	defer func() { _ = eng.Close() }()
 
 	info := eng.IPCInfo()
 	wsDirA := filepath.Join(t.TempDir(), "ws-a")
@@ -808,7 +808,7 @@ func TestP206VerifierRegressions(t *testing.T) {
 	crashResp, err := http.DefaultClient.Do(crashReq)
 	if err != nil {
 		bgCancel()
-		bgResp.Body.Close()
+		_ = bgResp.Body.Close()
 		crashCancel()
 		t.Fatal(err)
 	}
@@ -835,7 +835,7 @@ func TestP206VerifierRegressions(t *testing.T) {
 	due := now.Add(time.Minute)
 	if _, err := eng.store.AddReminder("Unreachable reminder check", due, ""); err != nil {
 		bgCancel()
-		bgResp.Body.Close()
+		_ = bgResp.Body.Close()
 		t.Fatal(err)
 	}
 	nowMu.Lock()
@@ -971,7 +971,7 @@ func TestP206GeminiReviewRegressions(t *testing.T) {
 		if err := restarted.Start(context.Background()); err != nil {
 			t.Fatal(err)
 		}
-		defer restarted.Close()
+		defer func() { _ = restarted.Close() }()
 
 		brRecovered, _, _ := restarted.store.GetBranch("main")
 		if brRecovered.HeadSegmentID != seg2.SegmentID {
@@ -1006,7 +1006,7 @@ func TestP206GeminiReviewRegressions(t *testing.T) {
 		if err := eng.Start(context.Background()); err != nil {
 			t.Fatal(err)
 		}
-		defer eng.Close()
+		defer func() { _ = eng.Close() }()
 
 		info := eng.IPCInfo()
 		// Client attaches with Notifiable: true but NEVER opens /v1/events/stream.
@@ -1048,7 +1048,7 @@ func TestP206GeminiReviewRegressions(t *testing.T) {
 		if err := eng.Start(context.Background()); err != nil {
 			t.Fatal(err)
 		}
-		defer eng.Close()
+		defer func() { _ = eng.Close() }()
 
 		info := eng.IPCInfo()
 		wsDirA := filepath.Join(t.TempDir(), "ws-alpha")
@@ -1061,8 +1061,8 @@ func TestP206GeminiReviewRegressions(t *testing.T) {
 		// Local client creates a task in wsB using (cli-shared, req-1).
 		reqBodyB := model.TaskCreateRequest{Title: "Secret wsB task", WorkspaceID: wsB.ID}
 		rB, rawB := ipcDoWithToken(t, info.Addr, info.Token, http.MethodPost, "/v1/tasks", reqBodyB, map[string]string{
-			"X-Doro-Client-ID":  "cli-shared",
-			"X-Doro-Request-ID": "req-1",
+			"X-Dorothy-Client-ID":  "cli-shared",
+			"X-Dorothy-Request-ID": "req-1",
 		})
 		if rB.StatusCode != http.StatusCreated {
 			t.Fatalf("local client create wsB task: %d %s", rB.StatusCode, string(rawB))
@@ -1075,8 +1075,8 @@ func TestP206GeminiReviewRegressions(t *testing.T) {
 			t.Fatal(err)
 		}
 		rReplay, rawReplay := ipcDoWithToken(t, info.Addr, grantA.Token, http.MethodPost, "/v1/tasks", reqBodyB, map[string]string{
-			"X-Doro-Client-ID":  "cli-shared",
-			"X-Doro-Request-ID": "req-1",
+			"X-Dorothy-Client-ID":  "cli-shared",
+			"X-Dorothy-Request-ID": "req-1",
 		})
 		if rReplay.StatusCode != http.StatusForbidden {
 			t.Fatalf("expected 403 workspace_out_of_scope for wsA segment replaying wsB idempotency key, got %d %s", rReplay.StatusCode, string(rawReplay))
@@ -1087,8 +1087,8 @@ func TestP206GeminiReviewRegressions(t *testing.T) {
 			Title:       "Segment wsA task",
 			WorkspaceID: wsA.ID,
 		}, map[string]string{
-			"X-Doro-Client-ID":  "cli-shared",
-			"X-Doro-Request-ID": "req-squat",
+			"X-Dorothy-Client-ID":  "cli-shared",
+			"X-Dorothy-Request-ID": "req-squat",
 		})
 		if rSquat.StatusCode != http.StatusCreated {
 			t.Fatalf("segment create own wsA task: %d %s", rSquat.StatusCode, string(rawSquat))
@@ -1098,8 +1098,8 @@ func TestP206GeminiReviewRegressions(t *testing.T) {
 			Title:       "Local wsB task with same client/req id",
 			WorkspaceID: wsB.ID,
 		}, map[string]string{
-			"X-Doro-Client-ID":  "cli-shared",
-			"X-Doro-Request-ID": "req-squat",
+			"X-Dorothy-Client-ID":  "cli-shared",
+			"X-Dorothy-Request-ID": "req-squat",
 		})
 		if rLocal.StatusCode != http.StatusCreated {
 			t.Fatalf("local client should not suffer key squatting from restricted segment, got %d %s", rLocal.StatusCode, string(rawLocal))

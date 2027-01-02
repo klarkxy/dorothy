@@ -136,7 +136,7 @@ func TestP306_V306_ChatAndKanbanAuthoritativeReadbackAcrossCoreRestart(t *testin
 	if err != nil {
 		t.Fatalf("NewRemoteBridge: %v", err)
 	}
-	defer rb.Close()
+	defer func() { _ = rb.Close() }()
 
 	st := NewState(rb)
 	st.SetWebViewBackend(NewFakeWebViewBackend())
@@ -329,8 +329,8 @@ func TestP306_V306_ChatAndKanbanAuthoritativeReadbackAcrossCoreRestart(t *testin
 	activeWTResp, err := eng1.RegisterAndYieldWait(ctx, model.WaitTicketRegisterRequest{
 		TaskID: taskB, AttemptID: toRes.Step.ActiveAttemptID, SegmentID: toRes.Step.ActiveSegmentID,
 		TargetKind: model.WaitTargetExternalCheck, TargetRef: "ci/windows-atomic-save", ExpectedTargetVersion: "v2",
-		DeadlineAt: clk.Now().Add(2 * time.Hour),
-		Condition:  model.WaitWakeupCondition{Kind: model.WaitTargetExternalCheck, ExpectedStatus: "passed", Summary: "await Windows CI"},
+		DeadlineAt:         clk.Now().Add(2 * time.Hour),
+		Condition:          model.WaitWakeupCondition{Kind: model.WaitTargetExternalCheck, ExpectedStatus: "passed", Summary: "await Windows CI"},
 		ResponsibilityNote: "Submit final v2 artifact after Windows atomic save check passes",
 	}, nil)
 	if err != nil {
@@ -339,8 +339,8 @@ func TestP306_V306_ChatAndKanbanAuthoritativeReadbackAcrossCoreRestart(t *testin
 	cancWTResp, err := eng1.RegisterAndYieldWait(ctx, model.WaitTicketRegisterRequest{
 		TaskID: taskB, AttemptID: toRes.Step.ActiveAttemptID, SegmentID: toRes.Step.ActiveSegmentID,
 		TargetKind: model.WaitTargetExternalCheck, TargetRef: "ci/obsolete", ExpectedTargetVersion: "v1",
-		DeadlineAt: clk.Now().Add(2 * time.Hour),
-		Condition:  model.WaitWakeupCondition{Kind: model.WaitTargetExternalCheck, ExpectedStatus: "passed", Summary: "obsolete"},
+		DeadlineAt:         clk.Now().Add(2 * time.Hour),
+		Condition:          model.WaitWakeupCondition{Kind: model.WaitTargetExternalCheck, ExpectedStatus: "passed", Summary: "obsolete"},
 		ResponsibilityNote: "Obsolete wait",
 	}, nil)
 	if err != nil {
@@ -381,7 +381,7 @@ func TestP306_V306_ChatAndKanbanAuthoritativeReadbackAcrossCoreRestart(t *testin
 
 	// RESTART Core eng2 on the EXACT SAME dataDir!
 	eng2 := startP216Engine(t, dataDir, clk, acp, time.Hour, configureP306UIPolicies)
-	defer eng2.Close()
+	defer func() { _ = eng2.Close() }()
 	eng2.SetDotTakeoverJudge(p216MockJudge{})
 
 	p220DesktopWaitCond(t, 4*time.Second, "desktop RemoteBridge reconnects to eng2", func() bool {

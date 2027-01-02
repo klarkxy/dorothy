@@ -178,7 +178,7 @@ func TestP209_V264_ProcessReclaimResumeLoadAndCheckpointFallback(t *testing.T) {
 			if err := eng.Start(context.Background()); err != nil {
 				t.Fatal(err)
 			}
-			defer eng.Close()
+			defer func() { _ = eng.Close() }()
 
 			mainBr, _, _ := eng.store.GetBranch("main")
 			origSegID := mainBr.HeadSegmentID
@@ -272,7 +272,7 @@ func TestP209_V265_LosslessForkNativeFallbackCrossModelAndZeroParentSummary(t *t
 	if err := eng.Start(context.Background()); err != nil {
 		t.Fatal(err)
 	}
-	defer eng.Close()
+	defer func() { _ = eng.Close() }()
 
 	owner := model.CallerIdentity{Kind: model.CallerOwnerClient, ID: "owner"}
 	mainBr, _, _ := eng.store.GetBranch("main")
@@ -413,7 +413,7 @@ func TestP209_V210_V266_SummarySpineWarmOfflineSealDualMergeAndRevokedAgreement(
 	if err := eng.Start(context.Background()); err != nil {
 		t.Fatal(err)
 	}
-	defer eng.Close()
+	defer func() { _ = eng.Close() }()
 
 	owner := model.CallerIdentity{Kind: model.CallerOwnerClient, ID: "owner"}
 	mainBr, _, _ := eng.store.GetBranch("main")
@@ -717,7 +717,7 @@ func TestP209_V268_ConcurrentMergeContentionAndCrashRecovery(t *testing.T) {
 	if err := eng2.Start(context.Background()); err != nil {
 		t.Fatal(err)
 	}
-	defer eng2.Close()
+	defer func() { _ = eng2.Close() }()
 
 	// Pre-crash unconfirmed intent for unmergedID must be cancelled by startup reconciliation!
 	reconciledIntent, found, err := eng2.store.GetWriteIntent(intentRec.Key)
@@ -751,7 +751,7 @@ func TestP209_V268_ConcurrentMergeContentionAndCrashRecovery(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer rebuiltDB.Close()
+	defer func() { _ = rebuiltDB.Close() }()
 	restoredCount, err := rebuiltDB.RebuildSegmentIndexFromDocs(eng2.segDocs)
 	if err != nil || restoredCount < 3 {
 		t.Fatalf("expected >=3 segments rebuilt from disk docs, got count=%d err=%v", restoredCount, err)

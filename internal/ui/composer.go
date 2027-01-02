@@ -179,7 +179,7 @@ func (s *State) finishDesktopSubmit(plan desktopComposerPlan, err error) bool {
 		s.composerError = fmt.Sprintf("发送未确认，草稿已保留。%v", err)
 		var remoteErr *RemoteBridgeError
 		if errors.As(err, &remoteErr) && remoteErr.Code == "owner_capability_required" {
-			s.composerError = "草稿已保留。发送消息需要主人权限，请在设置了 DORO_OWNER_TOKEN 的终端启动桌面。"
+			s.composerError = "草稿已保留。发送消息需要主人权限，请在设置了 DOROTHY_OWNER_TOKEN 的终端启动桌面。"
 		}
 		s.errorBanner = s.composerError
 		return false

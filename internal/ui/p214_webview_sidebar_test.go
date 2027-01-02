@@ -384,7 +384,7 @@ func TestP214_V208_NarrowScreenPreserveDraftScrollFocusAndBackgroundReminder(t *
 	if err != nil {
 		t.Fatalf("StartLocal: %v", err)
 	}
-	defer eng.Close()
+	defer func() { _ = eng.Close() }()
 
 	rb1, err := NewRemoteBridge(t.Context(), RemoteBridgeOptions{
 		DataDir:  dir,
@@ -448,7 +448,7 @@ func TestP214_V208_NarrowScreenPreserveDraftScrollFocusAndBackgroundReminder(t *
 	if err != nil {
 		t.Fatalf("NewRemoteBridge 2: %v", err)
 	}
-	defer rb2.Close()
+	defer func() { _ = rb2.Close() }()
 	stReopen := NewState(rb2)
 	found := false
 	stReopen.mu.Lock()
@@ -625,7 +625,7 @@ func TestP214_DegradedWebViewFallbackAndCoreCLIIndependence(t *testing.T) {
 	if err != nil {
 		t.Fatalf("StartLocal: %v", err)
 	}
-	defer eng.Close()
+	defer func() { _ = eng.Close() }()
 
 	st := NewState(eng)
 	st.SetWebViewBackend(UnavailableWebViewBackend{Reason: "missing libwebkit2gtk-4.1.so.0 (simulated)"})
@@ -641,7 +641,7 @@ func TestP214_DegradedWebViewFallbackAndCoreCLIIndependence(t *testing.T) {
 
 	tt := ui.NewTester(st.Render, defaultWidth+sidePaneDefaultWidth, defaultHeight)
 	tt.Frame()
-	if !tt.HasText("WebView 容器不可用 · 已安全降级") || !tt.HasText("doro status") {
+	if !tt.HasText("WebView 容器不可用 · 已安全降级") || !tt.HasText("dorothy status") {
 		t.Fatalf("expected degraded fallback UI & CLI hint, texts=%v", tt.Texts())
 	}
 

@@ -1,12 +1,12 @@
 package storage
 
 import (
+	"cmp"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"math"
 	"slices"
-	"sort"
 	"strings"
 
 	"go.etcd.io/bbolt"
@@ -192,8 +192,8 @@ func (s *Store) ListFrozenGeneratedViewRefs(workspaceID string) ([]model.FrozenG
 			return nil
 		})
 	})
-	sort.Slice(out, func(i, j int) bool {
-		return comparePrefixedID(out[i].RefID, out[j].RefID, "gvref-") < 0
+	slices.SortFunc(out, func(a, b model.FrozenGeneratedViewRef) int {
+		return comparePrefixedID(a.RefID, b.RefID, "gvref-")
 	})
 	return out, err
 }
@@ -297,8 +297,8 @@ func (s *Store) ListGeneratedViewRevisionProposals(defID string) ([]model.Genera
 			return nil
 		})
 	})
-	sort.Slice(out, func(i, j int) bool {
-		return comparePrefixedID(out[i].ProposalID, out[j].ProposalID, "gvprop-") < 0
+	slices.SortFunc(out, func(a, b model.GeneratedViewRevisionProposal) int {
+		return comparePrefixedID(a.ProposalID, b.ProposalID, "gvprop-")
 	})
 	return out, err
 }
@@ -732,8 +732,8 @@ func (s *Store) ListBackgroundViewReceipts(segmentID string) ([]model.Background
 			return nil
 		})
 	})
-	sort.Slice(out, func(i, j int) bool {
-		return comparePrefixedID(out[i].ReceiptID, out[j].ReceiptID, "gvbg-") < 0
+	slices.SortFunc(out, func(a, b model.BackgroundViewReceipt) int {
+		return comparePrefixedID(a.ReceiptID, b.ReceiptID, "gvbg-")
 	})
 	return out, err
 }
@@ -765,8 +765,8 @@ func (s *Store) ListGeneratedViewBindingsBySegment(segmentID string) ([]model.Ge
 			return nil
 		})
 	})
-	sort.Slice(out, func(i, j int) bool {
-		return out[i].SourceKey.CanonicalKey() < out[j].SourceKey.CanonicalKey()
+	slices.SortFunc(out, func(a, b model.GeneratedViewMessageBinding) int {
+		return cmp.Compare(a.SourceKey.CanonicalKey(), b.SourceKey.CanonicalKey())
 	})
 	return out, err
 }

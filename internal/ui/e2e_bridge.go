@@ -16,19 +16,27 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	"github.com/egoist/mygo"
 )
 
+const (
+	defaultE2EBridgeOpTimeout = 15 * time.Second
+	maxE2EBridgeOpTimeout     = 60 * time.Second
+)
+
 type e2eBridgeRequest struct {
-	ID     any    `json:"id,omitempty"`
-	Method string `json:"method"`
-	ViewID string `json:"view_id,omitempty"`
-	AppID  string `json:"app_id,omitempty"`
-	Script string `json:"script,omitempty"`
-	Path   string `json:"path,omitempty"`
-	Width  int    `json:"width,omitempty"`
-	Height int    `json:"height,omitempty"`
+	ID        any    `json:"id,omitempty"`
+	Method    string `json:"method"`
+	ViewID    string `json:"view_id,omitempty"`
+	AppID     string `json:"app_id,omitempty"`
+	Script    string `json:"script,omitempty"`
+	Path      string `json:"path,omitempty"`
+	Width     int    `json:"width,omitempty"`
+	Height    int    `json:"height,omitempty"`
+	TimeoutMS int    `json:"timeout_ms,omitempty"`
+	AllowQuit bool   `json:"allow_quit,omitempty"`
 }
 
 type e2eBridgeResponse struct {
@@ -59,12 +67,14 @@ func startE2EBridge(app *mygo.Application, win *mygo.Window, st *State, quitting
 	var (
 		closeOnce sync.Once
 		stopped   atomic.Bool
+		stopCh    = make(chan struct{})
 		connMu    sync.Mutex
 		conns     = make(map[net.Conn]struct{})
 	)
 	stop := func() {
 		closeOnce.Do(func() {
 			stopped.Store(true)
+			close(stopCh)
 			_ = ln.Close()
 			connMu.Lock()
 			for c := range conns {
@@ -99,7 +109,7 @@ func startE2EBridge(app *mygo.Application, win *mygo.Window, st *State, quitting
 					delete(conns, c)
 					connMu.Unlock()
 				}()
-				handleE2EBridgeConn(c, app, win, st, quitting, trayActive, &stopped)
+				handleE2EBridgeConn(c, app, win, st, quitting, trayActive, &stopped, stopCh)
 			}(conn)
 		}
 	}()
@@ -107,7 +117,41 @@ func startE2EBridge(app *mygo.Application, win *mygo.Window, st *State, quitting
 	return stop
 }
 
-func handleE2EBridgeConn(conn net.Conn, app *mygo.Application, win *mygo.Window, st *State, quitting, trayActive, stopped *atomic.Bool) {
+func e2eOpTimeout(timeoutMS int) time.Duration {
+	if timeoutMS <= 0 {
+		return defaultE2EBridgeOpTimeout
+	}
+	d := time.Duration(timeoutMS) * time.Millisecond
+	if d > maxE2EBridgeOpTimeout {
+		return maxE2EBridgeOpTimeout
+	}
+	return d
+}
+
+func runE2EWithTimeout[T any](timeout time.Duration, stopCh <-chan struct{}, fn func() (T, error)) (T, error) {
+	type opResult struct {
+		val T
+		err error
+	}
+	ch := make(chan opResult, 1)
+	go func() {
+		val, err := fn()
+		ch <- opResult{val: val, err: err}
+	}()
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+	var zero T
+	select {
+	case res := <-ch:
+		return res.val, res.err
+	case <-stopCh:
+		return zero, errors.New("e2e bridge shutting down")
+	case <-timer.C:
+		return zero, fmt.Errorf("e2e operation timed out after %s", timeout)
+	}
+}
+
+func handleE2EBridgeConn(conn net.Conn, app *mygo.Application, win *mygo.Window, st *State, quitting, trayActive, stopped *atomic.Bool, stopCh <-chan struct{}) {
 	defer conn.Close()
 	sc := bufio.NewScanner(conn)
 	sc.Buffer(make([]byte, 0, 64<<10), 8<<20)
@@ -138,7 +182,7 @@ func handleE2EBridgeConn(conn net.Conn, app *mygo.Application, win *mygo.Window,
 			})
 			return
 		}
-		res, err := dispatchE2EBridge(req, app, win, st, quitting, trayActive, stopped)
+		res, err := dispatchE2EBridge(req, app, win, st, quitting, trayActive, stopped, stopCh)
 		resp := e2eBridgeResponse{ID: req.ID, Result: res}
 		if err != nil {
 			resp.Error = err.Error()
@@ -149,7 +193,7 @@ func handleE2EBridgeConn(conn net.Conn, app *mygo.Application, win *mygo.Window,
 	}
 }
 
-func dispatchE2EBridge(req e2eBridgeRequest, app *mygo.Application, win *mygo.Window, st *State, quitting, trayActive, stopped *atomic.Bool) (any, error) {
+func dispatchE2EBridge(req e2eBridgeRequest, app *mygo.Application, win *mygo.Window, st *State, quitting, trayActive, stopped *atomic.Bool, stopCh <-chan struct{}) (any, error) {
 	if stopped.Load() || (quitting != nil && quitting.Load()) {
 		return nil, errors.New("e2e bridge shutting down")
 	}
@@ -202,29 +246,29 @@ func dispatchE2EBridge(req e2eBridgeRequest, app *mygo.Application, win *mygo.Wi
 				"height":    h,
 				"bounds":    bounds,
 			},
-			"tray_active":        trayActive != nil && trayActive.Load(),
-			"webview_available":  mygo.WebViewAvailable(),
-			"theme":              st.config.Theme,
-			"harness_kind":       st.config.Harness.Kind,
-			"harness_model":      st.config.Harness.Model,
-			"agent_connected":    st.status.AgentConnected,
-			"busy":               st.status.Busy,
-			"waiting_reason":     st.status.WaitingReason,
-			"streaming_active":   st.streamingActive,
-			"streaming_text":     st.StreamingText,
-			"streaming_thought":  st.StreamingThought,
-			"active_tool_title":  st.ActiveToolTitle,
-			"chat_draft":         st.chatInput,
-			"attachments_count":  len(st.attachments),
-			"core_offline":       st.coreOffline,
-			"error_banner":       st.errorBanner,
-			"composer_error":     st.composerError,
-			"active_overlay":     st.activeOverlay,
-			"messages_count":     msgCount,
-			"last_speaker":       lastSpeaker,
-			"last_message":       lastMsg,
-			"reminders_count":    len(st.reminders),
-			"tasks_count":        len(st.tasks),
+			"tray_active":       trayActive != nil && trayActive.Load(),
+			"webview_available": mygo.WebViewAvailable(),
+			"theme":             st.config.Theme,
+			"harness_kind":      st.config.Harness.Kind,
+			"harness_model":     st.config.Harness.Model,
+			"agent_connected":   st.status.AgentConnected,
+			"busy":              st.status.Busy,
+			"waiting_reason":    st.status.WaitingReason,
+			"streaming_active":  st.streamingActive,
+			"streaming_text":    st.StreamingText,
+			"streaming_thought": st.StreamingThought,
+			"active_tool_title": st.ActiveToolTitle,
+			"chat_draft":        st.chatInput,
+			"attachments_count": len(st.attachments),
+			"core_offline":      st.coreOffline,
+			"error_banner":      st.errorBanner,
+			"composer_error":    st.composerError,
+			"active_overlay":    st.activeOverlay,
+			"messages_count":    msgCount,
+			"last_speaker":      lastSpeaker,
+			"last_message":      lastMsg,
+			"reminders_count":   len(st.reminders),
+			"tasks_count":       len(st.tasks),
 			"sidebar": map[string]any{
 				"active_app_id":       sideSnap.ActiveAppID,
 				"narrow_showing_side": sideSnap.NarrowShowingSide,
@@ -243,7 +287,9 @@ func dispatchE2EBridge(req e2eBridgeRequest, app *mygo.Application, win *mygo.Wi
 		if err != nil {
 			return nil, err
 		}
-		val, err := st.Sidebar().EvalView(viewID, 0, "", req.Script)
+		val, err := runE2EWithTimeout(e2eOpTimeout(req.TimeoutMS), stopCh, func() (any, error) {
+			return st.Sidebar().EvalView(viewID, 0, "", req.Script)
+		})
 		if err != nil {
 			return nil, err
 		}
@@ -254,7 +300,9 @@ func dispatchE2EBridge(req e2eBridgeRequest, app *mygo.Application, win *mygo.Wi
 		if err != nil {
 			return nil, err
 		}
-		data, err := captureE2EView(st.Sidebar(), viewID)
+		data, err := runE2EWithTimeout(e2eOpTimeout(req.TimeoutMS), stopCh, func() ([]byte, error) {
+			return captureE2EView(st.Sidebar(), viewID)
+		})
 		if err != nil {
 			return nil, err
 		}
@@ -295,12 +343,46 @@ func dispatchE2EBridge(req e2eBridgeRequest, app *mygo.Application, win *mygo.Wi
 		return map[string]any{"width": actualW, "height": actualH}, nil
 
 	case "close_window":
+		tray := trayActive != nil && trayActive.Load()
+		var visible, destroyed bool
+		if !tray && !req.AllowQuit {
+			// Without an active tray, win.Close() would quit the entire process;
+			// hide the window instead unless allow_quit is explicitly requested.
+			mygo.RunOnMain(func() {
+				if !win.IsDestroyed() {
+					win.Hide()
+					visible = win.IsVisible()
+					destroyed = win.IsDestroyed()
+				}
+			})
+			return map[string]any{
+				"ok":          true,
+				"action":      "hidden",
+				"tray_active": false,
+				"visible":     visible,
+				"destroyed":   destroyed,
+			}, nil
+		}
 		mygo.RunOnMain(func() {
 			if !win.IsDestroyed() {
 				win.Close()
+				destroyed = win.IsDestroyed()
+				if !destroyed {
+					visible = win.IsVisible()
+				}
 			}
 		})
-		return map[string]any{"ok": true}, nil
+		action := "hidden"
+		if destroyed || !tray {
+			action = "closed"
+		}
+		return map[string]any{
+			"ok":          true,
+			"action":      action,
+			"tray_active": tray,
+			"visible":     visible,
+			"destroyed":   destroyed,
+		}, nil
 
 	case "show_window":
 		mygo.RunOnMain(func() {

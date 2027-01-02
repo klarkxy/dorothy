@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"image/png"
 	"io"
 	"os"
@@ -88,17 +89,23 @@ func TestFlagValidationErrors(t *testing.T) {
 	if code != 2 {
 		t.Fatalf("expected exit 2 for invalid --harness, got %d (stderr=%q)", code, errBuf.String())
 	}
+	if !strings.HasPrefix(errBuf.String(), "dorothy-desktop: ") {
+		t.Fatalf("expected dorothy-desktop stderr prefix, got %q", errBuf.String())
+	}
 
 	errBuf.Reset()
 	code = run([]string{"--headless", "--render-tabs", t.TempDir()}, strings.NewReader(""), io.Discard, &errBuf)
 	if code != 2 {
 		t.Fatalf("expected exit 2 for conflicting modes, got %d (stderr=%q)", code, errBuf.String())
 	}
+	if !strings.HasPrefix(errBuf.String(), "dorothy-desktop: ") {
+		t.Fatalf("expected dorothy-desktop stderr prefix, got %q", errBuf.String())
+	}
 }
 
 func TestHeadlessModeCommandsAndEOF(t *testing.T) {
 	dataDir := filepath.Join(t.TempDir(), "headless-data")
-	doroBinDir := t.TempDir()
+	dorothyBinDir := t.TempDir()
 
 	fireAt := time.Now().Add(2 * time.Hour).UTC().Truncate(time.Second)
 	cmds := []string{
@@ -119,7 +126,7 @@ func TestHeadlessModeCommandsAndEOF(t *testing.T) {
 	code := run(
 		[]string{
 			"--data-dir", dataDir,
-			"--doro-bin-dir", doroBinDir,
+			"--dorothy-bin-dir", dorothyBinDir,
 			"--headless",
 		},
 		strings.NewReader(strings.Join(cmds, "\n")+"\n"),
@@ -131,7 +138,7 @@ func TestHeadlessModeCommandsAndEOF(t *testing.T) {
 	}
 
 	// Verify ipc.json was cleaned up on engine.Close().
-	if _, err := os.Stat(filepath.Join(dataDir, "ipc.json")); !os.IsNotExist(err) {
+	if _, err := os.Stat(filepath.Join(dataDir, "ipc.json")); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("expected ipc.json removed on clean shutdown, stat err=%v", err)
 	}
 
@@ -258,7 +265,7 @@ func TestDesktopAttachFirstLeavesExistingCoreRunning(t *testing.T) {
 	if err != nil {
 		t.Fatalf("StartLocal: %v", err)
 	}
-	defer eng.Close()
+	defer func() { _ = eng.Close() }()
 
 	// Launching dorothy --headless against the same data-dir must attach to the
 	// already-running Core instead of failing on bbolt lock or starting a second Core (V2-45).

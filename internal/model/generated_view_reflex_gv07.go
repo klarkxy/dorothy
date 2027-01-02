@@ -435,11 +435,11 @@ type GeneratedViewReflexDiscoverRequest struct {
 // persistent reflex rule alongside its non-granting pin navigation links and
 // read-only latest confirmed run summary (GV-07 step 3).
 type GeneratedViewReflexDiscoveryItem struct {
-	Rule                    ReflexRule        `json:"rule"`
-	GrantStatus             ReflexGrantStatus `json:"grant_status,omitempty"`
-	GrantExpiresAt          *time.Time        `json:"grant_expires_at,omitempty"`
-	SourceDefinitionID      string            `json:"source_definition_id,omitempty"`
-	LinkedPinIDs            []string          `json:"linked_pin_ids,omitempty"`
+	Rule                    ReflexRule          `json:"rule"`
+	GrantStatus             ReflexGrantStatus   `json:"grant_status,omitempty"`
+	GrantExpiresAt          *time.Time          `json:"grant_expires_at,omitempty"`
+	SourceDefinitionID      string              `json:"source_definition_id,omitempty"`
+	LinkedPinIDs            []string            `json:"linked_pin_ids,omitempty"`
 	HasPinnedEntry          bool                `json:"has_pinned_entry"`
 	OrphanFromPins          bool                `json:"orphan_from_pins"`
 	LatestConfirmedRun      *ReflexRuleRun      `json:"latest_confirmed_run,omitempty"`

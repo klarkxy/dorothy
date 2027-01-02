@@ -425,9 +425,7 @@ func (e *Engine) dispatchEligiblePendingWaitResumes(now time.Time) {
 	if e == nil || e.store == nil || !e.waitTicketMgr().isAutoResume() || e.isShuttingDown() {
 		return
 	}
-	tickets, err := e.store.ListWaitTickets(model.WaitTicketFilter{
-		Statuses: []model.WaitTicketStatus{model.WaitTicketStatusFulfilled, model.WaitTicketStatusTimedOut},
-	})
+	tickets, err := e.store.ListPendingResumeWaitTickets()
 	if err != nil || len(tickets) == 0 {
 		return
 	}

@@ -292,7 +292,7 @@ func TestGV05_CoreForbiddenPayloadRejectedFailClosed(t *testing.T) {
 		{"model_context", `{"workspace_id":"ws-alpha","definition_id":"` + view.Definition.DefinitionID + `","model_context":"prompt"}`},
 		{"selection", `{"workspace_id":"ws-alpha","definition_id":"` + view.Definition.DefinitionID + `","selection":"row-1"}`},
 		{"bearer_in_pref", `{"workspace_id":"ws-alpha","definition_id":"` + view.Definition.DefinitionID + `","preferences":{"filter_value":"Bearer eyJhbGciOiJIUzI1NiJ9"}}`},
-		{"owner_token_in_label", `{"workspace_id":"ws-alpha","definition_id":"` + view.Definition.DefinitionID + `","label":"DORO_OWNER_TOKEN=supersecret"}`},
+		{"owner_token_in_label", `{"workspace_id":"ws-alpha","definition_id":"` + view.Definition.DefinitionID + `","label":"DOROTHY_OWNER_TOKEN=supersecret"}`},
 		{"script_tag_in_label", `{"workspace_id":"ws-alpha","definition_id":"` + view.Definition.DefinitionID + `","label":"<script>alert(1)</script>"}`},
 	}
 

@@ -83,18 +83,18 @@ type EffortSetter interface {
 
 // StartOptions configures spawning and initializing an ACP subprocess.
 type StartOptions struct {
-	CWD             string
-	Config          model.HarnessConfig
-	CustomAgents    []model.CustomAgentConfig
-	AgentsDir       string
-	DoroAddr        string
-	DoroToken       string
-	DoroHome        string
-	DoroBinDir      string
-	DoroRestricted  bool
-	DenyPermissions bool
-	ExtraEnv        map[string]string
-	Stderr          io.Writer
+	CWD               string
+	Config            model.HarnessConfig
+	CustomAgents      []model.CustomAgentConfig
+	AgentsDir         string
+	DorothyAddr       string
+	DorothyToken      string
+	DorothyHome       string
+	DorothyBinDir     string
+	DorothyRestricted bool
+	DenyPermissions   bool
+	ExtraEnv          map[string]string
+	Stderr            io.Writer
 }
 
 // Capabilities summarizes the agent capabilities discovered during Initialize.
@@ -215,23 +215,23 @@ func (c *Client) Start(ctx context.Context, opts StartOptions) error {
 			}
 		}
 	}
-	if opts.DoroAddr != "" {
-		mergedOverrides["DORO_ADDR"] = opts.DoroAddr
+	if opts.DorothyAddr != "" {
+		mergedOverrides["DOROTHY_ADDR"] = opts.DorothyAddr
 	}
-	if opts.DoroToken != "" {
-		mergedOverrides["DORO_TOKEN"] = opts.DoroToken
+	if opts.DorothyToken != "" {
+		mergedOverrides["DOROTHY_TOKEN"] = opts.DorothyToken
 	}
-	if opts.DoroHome != "" && !opts.DoroRestricted {
-		mergedOverrides["DORO_HOME"] = opts.DoroHome
+	if opts.DorothyHome != "" && !opts.DorothyRestricted {
+		mergedOverrides["DOROTHY_HOME"] = opts.DorothyHome
 	}
-	if opts.DoroRestricted {
+	if opts.DorothyRestricted {
 		mergedOverrides[model.RestrictedCallerEnv] = "1"
 	}
 
 	childEnv := SanitizeChildEnvWithPassthrough(
 		osEnv,
 		mergedOverrides,
-		opts.DoroBinDir,
+		opts.DorothyBinDir,
 		searchDirs(),
 		string(os.PathListSeparator),
 		runtime.GOOS == "windows",
@@ -247,7 +247,7 @@ func (c *Client) Start(ctx context.Context, opts StartOptions) error {
 
 	cmd := exec.Command(exe, args...)
 	cmd.Dir = absCWD
-	if opts.DoroRestricted {
+	if opts.DorothyRestricted {
 		cmd.Env = model.WithoutRestrictedEnv(childEnv)
 	} else {
 		cmd.Env = model.WithoutLocalOwnerToken(childEnv)
@@ -1227,7 +1227,7 @@ func SelectPermissionOption(opts []acp.PermissionOption) *acp.PermissionOption {
 	for i, o := range opts {
 		kind := strings.ToLower(string(o.Kind))
 		id := strings.ToLower(string(o.OptionId))
-		score := 50
+		var score int
 		switch {
 		case kind == "allow_always" || strings.Contains(id, "allow_always") || strings.Contains(id, "allow-always"):
 			score = 0

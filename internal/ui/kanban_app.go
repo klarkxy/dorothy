@@ -1,6 +1,7 @@
 package ui
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -8,7 +9,6 @@ import (
 	"net/http"
 	"reflect"
 	"slices"
-	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -229,7 +229,7 @@ func translateKanbanActionError(err error) error {
 	}
 	for cur := err; cur != nil; cur = errors.Unwrap(cur) {
 		rv := reflect.ValueOf(cur)
-		if rv.Kind() == reflect.Ptr && !rv.IsNil() {
+		if rv.Kind() == reflect.Pointer && !rv.IsNil() {
 			rv = rv.Elem()
 		}
 		if rv.Kind() != reflect.Struct {
@@ -278,14 +278,14 @@ func (g *RemoteKanbanGateway) invokeWithToken(ctx context.Context, tokenOverride
 		req.RequestID = fmt.Sprintf("%s-kanban-%d", req.ClientID, seq)
 	}
 	headers := map[string]string{
-		"X-Doro-Client-ID":  req.ClientID,
-		"X-Doro-Request-ID": req.RequestID,
+		"X-Dorothy-Client-ID":  req.ClientID,
+		"X-Dorothy-Request-ID": req.RequestID,
 	}
 	if req.Workspace != "" {
-		headers["X-Doro-Workspace"] = req.Workspace
+		headers["X-Dorothy-Workspace"] = req.Workspace
 	}
 	if req.ExpectedVersion != nil {
-		headers["X-Doro-Expected-Version"] = strconv.FormatInt(*req.ExpectedVersion, 10)
+		headers["X-Dorothy-Expected-Version"] = strconv.FormatInt(*req.ExpectedVersion, 10)
 	}
 	var (
 		raw []byte
@@ -1670,7 +1670,7 @@ func (k *KanbanApp) projectCardLocked(task model.ManagedTask, detail *model.Task
 
 	segActions := computeSegmentActions(task, segNode, hasSeg, takenOver)
 
-	var worktreePath string = task.WorktreePath
+	worktreePath := task.WorktreePath
 	if worktreePath == "" && hasSeg {
 		worktreePath = segNode.WorkspaceDir
 	}
@@ -1780,16 +1780,16 @@ func computeSegmentActions(task model.ManagedTask, seg model.SegmentNode, hasSeg
 }
 
 func (k *KanbanApp) rebuildOrderLocked() {
-	sort.SliceStable(k.cardOrder, func(i, j int) bool {
-		ci, oki := k.cards[k.cardOrder[i]]
-		cj, okj := k.cards[k.cardOrder[j]]
+	slices.SortStableFunc(k.cardOrder, func(a, b string) int {
+		ci, oki := k.cards[a]
+		cj, okj := k.cards[b]
 		if !oki || !okj {
-			return k.cardOrder[i] < k.cardOrder[j]
+			return cmp.Compare(a, b)
 		}
-		if !ci.CreatedAt.Equal(cj.CreatedAt) {
-			return ci.CreatedAt.Before(cj.CreatedAt)
+		if c := ci.CreatedAt.Compare(cj.CreatedAt); c != 0 {
+			return c
 		}
-		return ci.TaskID < cj.TaskID
+		return cmp.Compare(ci.TaskID, cj.TaskID)
 	})
 }
 
@@ -3591,7 +3591,16 @@ func (k *KanbanApp) SubscribeToCore(ctx context.Context, bridge CoreBridge) func
 	evCh, unsub := bridge.Subscribe()
 	done := make(chan struct{})
 	var once sync.Once
+	stop := func() {
+		once.Do(func() {
+			close(done)
+			if unsub != nil {
+				unsub()
+			}
+		})
+	}
 	go func() {
+		defer stop()
 		for {
 			select {
 			case <-ctx.Done():
@@ -3606,14 +3615,7 @@ func (k *KanbanApp) SubscribeToCore(ctx context.Context, bridge CoreBridge) func
 			}
 		}
 	}()
-	return func() {
-		once.Do(func() {
-			close(done)
-			if unsub != nil {
-				unsub()
-			}
-		})
-	}
+	return stop
 }
 
 func (k *KanbanApp) pushRenderedDOM() {

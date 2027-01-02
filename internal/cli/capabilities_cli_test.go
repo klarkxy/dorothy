@@ -24,7 +24,7 @@ func TestAppCLICommandsEndToEnd(t *testing.T) {
 		case r.Method == http.MethodGet && r.URL.Path == "/v1/apps":
 			_ = json.NewEncoder(w).Encode(model.CapabilityCatalogResponse{
 				Connections: []model.CapabilityHealth{{Connection: "github-cli", Kind: model.CapabilityKindCLI, Available: true, State: "ready"}},
-				Operations:  []model.CapabilityOperationStatus{{Connection: "github-cli", Operation: "pr-view", CLIUsage: "doro app github-cli pr-view", Available: true}},
+				Operations:  []model.CapabilityOperationStatus{{Connection: "github-cli", Operation: "pr-view", CLIUsage: "dorothy app github-cli pr-view", Available: true}},
 			})
 		case r.Method == http.MethodPost && r.URL.Path == "/v1/apps/register":
 			if err := json.Unmarshal(rec.Body, &lastRegister); err != nil {
@@ -91,29 +91,29 @@ func TestAppCLICommandsEndToEnd(t *testing.T) {
 		}
 	})
 
-	t.Setenv("DORO_ADDR", srv.URL)
-	t.Setenv("DORO_TOKEN", tok)
+	t.Setenv("DOROTHY_ADDR", srv.URL)
+	t.Setenv("DOROTHY_TOKEN", tok)
 
-	// 1. `doro app list`
+	// 1. `dorothy app list`
 	code, out, errOut := runCLI(t, "", "app", "list")
 	if code != 0 || !strings.Contains(out, `"github-cli"`) {
 		t.Fatalf("app list failed: code=%d out=%s err=%s", code, out, errOut)
 	}
 
-	// 2. `doro app register --json-stdin`
+	// 2. `dorothy app register --json-stdin`
 	regJSON := `{"name":"github-cli","kind":"cli","command":"gh","enabled":true,"operations":[{"name":"pr-view"}]}`
 	code, out, errOut = runCLI(t, regJSON, "app", "register", "--json-stdin")
 	if code != 0 || lastRegister.Name != "github-cli" {
 		t.Fatalf("app register failed: code=%d out=%s err=%s", code, out, errOut)
 	}
 
-	// 3. `doro app probe github-cli`
+	// 3. `dorothy app probe github-cli`
 	code, out, errOut = runCLI(t, "", "app", "probe", "github-cli")
 	if code != 0 || !strings.Contains(out, `"ready"`) {
 		t.Fatalf("app probe failed: code=%d out=%s err=%s", code, out, errOut)
 	}
 
-	// 4. `doro app github-cli pr-view --object ... --revision ... -- <args with spaces & quotes>` (V2-04)
+	// 4. `dorothy app github-cli pr-view --object ... --revision ... -- <args with spaces & quotes>` (V2-04)
 	arg1 := `title with spaces`
 	arg2 := `it's "quoted" $(noop)`
 	code, out, errOut = runCLI(t, "", "app", "github-cli", "pr-view", "--object", "klarkxy/dorothy#15", "--revision", "sha-2", "--", arg1, arg2)
@@ -127,7 +127,7 @@ func TestAppCLICommandsEndToEnd(t *testing.T) {
 		t.Fatalf("unexpected object/rev in invoke request: %+v", lastInvoke)
 	}
 
-	// 5. `doro app github-cli pr-view --file <json-file>` and plain text `--file` (client-side read, never FilePath)
+	// 5. `dorothy app github-cli pr-view --file <json-file>` and plain text `--file` (client-side read, never FilePath)
 	jsonFile := filepath.Join(t.TempDir(), "input.json")
 	_ = os.WriteFile(jsonFile, []byte(`{"repo":"klarkxy/dorothy","pr":15}`), 0o600)
 	code, _, errOut = runCLI(t, "", "app", "github-cli", "pr-view", "--file", jsonFile)
@@ -141,13 +141,13 @@ func TestAppCLICommandsEndToEnd(t *testing.T) {
 		t.Fatalf("app invoke --file text must send Stdin and empty FilePath: code=%d err=%s req=%+v", code, errOut, lastInvoke)
 	}
 
-	// 6. `doro app refresh github-cli pr-view --view view-1`
+	// 6. `dorothy app refresh github-cli pr-view --view view-1`
 	code, _, errOut = runCLI(t, "", "app", "refresh", "github-cli", "pr-view", "--view", "view-1")
 	if code != 0 || lastInvoke.ViewID != "view-1" {
 		t.Fatalf("app refresh failed: code=%d err=%s view=%q", code, errOut, lastInvoke.ViewID)
 	}
 
-	// 7. `doro app watch add`, `doro app watch list`, `doro app event`
+	// 7. `dorothy app watch add`, `dorothy app watch list`, `dorothy app event`
 	watchJSON := `{"connection":"github-cli","operation":"pr-view","object_ref":"klarkxy/dorothy#15","target_revision":"sha-2"}`
 	code, out, errOut = runCLI(t, watchJSON, "app", "watch", "add", "--json-stdin")
 	if code != 0 || !strings.Contains(out, `"wait-0001"`) {
@@ -163,7 +163,7 @@ func TestAppCLICommandsEndToEnd(t *testing.T) {
 		t.Fatalf("app event failed: code=%d out=%s err=%s", code, out, errOut)
 	}
 
-	// 8. `doro app revoke` & `doro app remove`
+	// 8. `dorothy app revoke` & `dorothy app remove`
 	code, out, errOut = runCLI(t, "", "app", "revoke", "github-cli", "pr-view", "--reason", "V2-71 revoke")
 	if code != 0 || lastRevoke.Reason != "V2-71 revoke" || !strings.Contains(out, `"harness_config_untouched": true`) {
 		t.Fatalf("app revoke failed: code=%d out=%s err=%s", code, out, errOut)
@@ -173,7 +173,7 @@ func TestAppCLICommandsEndToEnd(t *testing.T) {
 		t.Fatalf("app remove failed: code=%d out=%s err=%s", code, out, errOut)
 	}
 
-	// 9. Reserved desktop shell verb (`doro app open ...`) returns clear webview_unavailable without calling IPC.
+	// 9. Reserved desktop shell verb (`dorothy app open ...`) returns clear webview_unavailable without calling IPC.
 	beforeCount := len(*reqs)
 	code, _, errOut = runCLI(t, "", "app", "open", "https://example.com")
 	if code != 1 || !strings.Contains(errOut, "webview_unavailable") || len(*reqs) != beforeCount {

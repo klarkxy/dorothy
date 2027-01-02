@@ -2,6 +2,7 @@ package ui
 
 import (
 	"bytes"
+	"errors"
 	"image/png"
 	"os"
 	"path/filepath"
@@ -1129,5 +1130,34 @@ func TestWorkbenchShellLiveE2EFixes_ExpandWidthCatalogShortcutHighlightAndBadges
 	}
 	if foundSample != 3 {
 		t.Fatalf("expected 3 sample apps after RegisterBuiltinSampleApps, got %d", foundSample)
+	}
+}
+
+func TestExpandAndOpenPanelRollsBackOnOpenFailure(t *testing.T) {
+	st := NewState(newFakeBridge(p90WorkbenchSnapshot(false)))
+	st.SetWebViewBackend(NewFakeWebViewBackend())
+	defer st.Shutdown()
+
+	winW, winH := CompactWidth, CompactHeight
+	var resizeLog [][2]int
+	controls := &WindowControls{
+		Size: func() (int, int) { return winW, winH },
+		Resize: func(w, h int) {
+			winW, winH = w, h
+			resizeLog = append(resizeLog, [2]int{w, h})
+		},
+	}
+
+	err := expandAndOpenPanel(st.Sidebar(), controls, func() error {
+		return errors.New("simulated open failure")
+	})
+	if err == nil {
+		t.Fatal("expected error from failing open callback")
+	}
+	if len(resizeLog) != 2 || resizeLog[0] != [2]int{WorkbenchExpandedWidth, WorkbenchExpandedHeight} || resizeLog[1] != [2]int{CompactWidth, CompactHeight} {
+		t.Fatalf("expected expand then rollback to %dx%d on open failure, got resizeLog=%v", CompactWidth, CompactHeight, resizeLog)
+	}
+	if winW != CompactWidth || winH != CompactHeight {
+		t.Fatalf("window remained trapped at %dx%d instead of restoring %dx%d", winW, winH, CompactWidth, CompactHeight)
 	}
 }

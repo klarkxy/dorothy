@@ -1208,10 +1208,10 @@ func TestP215_V243_SelfDescribingSettingsFontSizeFailedModelSwitchRollbackAndSec
 	}, false)
 
 	for label, blob := range map[string]string{
-		"snapshot":     string(rawSnap),
-		"config_hist":  string(rawHist),
-		"sysapp_audit": string(rawAudit),
-		"view_audit":   string(rawViewAudit),
+		"snapshot":      string(rawSnap),
+		"config_hist":   string(rawHist),
+		"sysapp_audit":  string(rawAudit),
+		"view_audit":    string(rawViewAudit),
 		"settings_html": htmlDoc,
 	} {
 		if strings.Contains(blob, secretVal) {
@@ -1881,7 +1881,7 @@ func TestP215_ReviewFix_RemoteBridgeScopedViewGrantRevocationAndProtectedSecret(
 		t.Fatalf("expected closed remote settings view rejected with ErrViewChannelRevoked, got %v", err)
 	}
 
-	// 2. Non-owner RemoteBridge (ipc.json token without DORO_OWNER_TOKEN in standalone mode)
+	// 2. Non-owner RemoteBridge (ipc.json token without DOROTHY_OWNER_TOKEN in standalone mode)
 	// MUST NOT escalate privileges via POST /v1/views/grants or write secrets via POST /v1/config/secret.
 	rbNonOwner, err := NewRemoteBridge(context.Background(), RemoteBridgeOptions{
 		Addr:  eng.IPCInfo().Addr,

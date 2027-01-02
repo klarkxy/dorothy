@@ -2536,197 +2536,31 @@ func (m *SidebarManager) PlanWindowRestore() (int, int, bool) {
 	return w, h, true
 }
 
+// expandAndOpenPanel expands a compact window before opening a side panel and
+// rolls the window back to its pre-expand dimensions if opening fails and no
+// panels are left open.
+func expandAndOpenPanel(sidebar *SidebarManager, controls *WindowControls, open func() error) error {
+	expanded := false
+	if sidebar != nil && controls != nil && controls.Size != nil && controls.Resize != nil {
+		curW, curH := controls.Size()
+		if newW, newH, ok := sidebar.PlanWindowExpand(curW, curH); ok {
+			controls.Resize(newW, newH)
+			expanded = true
+		}
+	}
+	err := open()
+	if err != nil && expanded && sidebar != nil && controls != nil && controls.Resize != nil {
+		if w, h, ok := sidebar.PlanWindowRestore(); ok {
+			controls.Resize(w, h)
+		}
+	}
+	return err
+}
+
 // --- Side Navigation & Container UI Rendering ---
 
 func (s *State) sanitizedViewProjectionLocked() ViewSnapshotProjection {
 	return BuildSanitizedViewSnapshot(s.config, s.status, s.reminders, s.tasks, s.coreOffline, s.now())
-}
-
-func (s *State) renderSideAppContainer(c *ui.Context, colors palette, sb SidebarSnapshot, narrow bool, deferAction func(func())) {
-	if sb.ActivePanel == nil {
-		return
-	}
-	panel := *sb.ActivePanel
-	proj := s.sanitizedViewProjectionLocked()
-	dark := colors.Dark
-
-	container := ui.Column(c.Key("side-app-container")).
-		Fill().
-		Background(colors.Canvas)
-	if narrow && container.OverlayShortcut(0, ui.KeyEscape) {
-		s.restoreChatScrollPending = true
-		s.restoreComposerFocus = true
-		if s.sidebar != nil {
-			s.sidebar.BackToChat()
-		}
-	}
-	container.Children(func() {
-		// Unified Side App Header Bar
-		ui.Row(c.Key("side-app-header")).
-			FillWidth().
-			Height(52).
-			Background(colors.Canvas).
-			BorderWidth(0, 0, 1, 0).
-			BorderColor(colors.Line).
-			Padding(0, 10, 0, 12).
-			Gap(6).
-			AlignItems(ui.Center).
-			Shrink(0).
-			Children(func() {
-				if narrow {
-					backBtn := uiButton(c, "side-back-chat", "返回对话", iconArrowLeft, btnGhost, colors, false)
-					if backBtn.Clicked() {
-						s.restoreChatScrollPending = true
-						s.restoreComposerFocus = true
-						if s.sidebar != nil {
-							s.sidebar.BackToChat()
-						}
-					}
-				}
-
-				ui.Column(c).Grow(1).MinWidth(0).Gap(1).Children(func() {
-					ui.Row(c).Gap(6).AlignItems(ui.Center).Children(func() {
-						ui.Text(c, panel.Title).
-							Font(fontDisplay).
-							FontSize(14).
-							FontWeight(600).
-							TextColor(colors.Text).
-							MaxLines(1).
-							Ellipsis("…")
-						trustText := "系统 App"
-						if strings.HasPrefix(panel.AppID, "sample-") {
-							trustText = "系统样例"
-						}
-						trustBg := colors.AccentSoft
-						trustFg := colors.Accent
-						if IsDeepViewSideAppID(panel.AppID) {
-							trustText = humanizeDeepViewTrust(panel.DataTrust)
-							if panel.DataTrust != model.ViewTrustHostVerified {
-								trustBg = colors.Surface2
-								trustFg = colors.Text2
-							}
-						} else if panel.Trust == AppTrustExternal {
-							trustText = "外部来源"
-							trustBg = colors.Surface2
-							trustFg = colors.Text2
-						}
-						ui.Box(c).Padding(1, 6).Radius(6).Background(trustBg).Shrink(0).Children(func() {
-							ui.Text(c, trustText).FontSize(10.5).FontWeight(500).TextColor(trustFg).NoWrap()
-						})
-					})
-					statusText := fmt.Sprintf("%s · epoch %d", panel.ViewID, panel.NavEpoch)
-					if IsDeepViewSideAppID(panel.AppID) {
-						obs := "—"
-						if !panel.ObservedAt.IsZero() {
-							obs = panel.ObservedAt.UTC().Format("2006-01-02 15:04 UTC")
-						}
-						statusText = fmt.Sprintf("%s · %s · v%d · %s", panel.GeneratedViewID, panel.SnapshotID, max(int64(1), panel.PresentationRev), obs)
-					}
-					if panel.Status == ViewStatusDegraded {
-						statusText = "WebView 不可用 · 原生降级"
-					}
-					ui.Text(c, statusText).FontSize(11).TextColor(colors.Text3).MaxLines(1).Ellipsis("…")
-				})
-
-				pinLabel := "固定"
-				if panel.Pinned {
-					pinLabel = "已固定"
-				}
-				if uiIconButton(c, "side-pin", pinLabel, iconPin, iconBtnBar, colors, panel.Pinned).Clicked() {
-					if s.sidebar != nil {
-						s.sidebar.TogglePin(panel.AppID)
-					}
-				}
-
-				// Static DeepUI cards have no verified refreshable data source (generated-views.md §6).
-				showRefresh := !IsDeepViewSideAppID(panel.AppID) || panel.DataTrust == model.ViewTrustHostVerified
-				if showRefresh && uiIconButton(c, "side-refresh", "刷新视图", iconRefresh, iconBtnBar, colors, false).Clicked() {
-					if s.sidebar != nil {
-						appID := panel.AppID
-						deferAction(func() {
-							_, _ = s.sidebar.RefreshApp(appID, proj, dark)
-						})
-					}
-				}
-
-				if uiIconButton(c, "side-close", "关闭侧边 App", iconX, iconBtnBar, colors, false).Clicked() {
-					if s.sidebar != nil {
-						appID := panel.AppID
-						controls := s.windowControls
-						if narrow && len(sb.OpenTabs) <= 1 {
-							s.restoreChatScrollPending = true
-							s.restoreComposerFocus = true
-						}
-						deferAction(func() {
-							s.sidebar.CloseApp(appID)
-							if controls != nil && controls.Resize != nil {
-								if w, h, ok := s.sidebar.PlanWindowRestore(); ok {
-									controls.Resize(w, h)
-								}
-							}
-						})
-					}
-				}
-			})
-
-		// Shared Tab & Pin Strip (pinned shortcuts + open panels)
-		if len(sb.OpenTabs) > 1 || len(sb.Pinned) > 0 {
-			ui.Row(c.Key("side-app-tabs")).
-				FillWidth().
-				Padding(6, 12).
-				Gap(6).
-				Background(colors.Surface).
-				BorderWidth(0, 0, 1, 0).
-				BorderColor(colors.Line).
-				Wrap().
-				Shrink(0).
-				Children(func() {
-					shown := make(map[string]bool)
-					for _, pin := range sb.Pinned {
-						shown[pin.AppID] = true
-						active := pin.AppID == panel.AppID
-						pinID := pin.AppID
-						if uiQChip(c, "side-tab-"+pinID, pin.Title, iconPin, active, colors).Clicked() {
-							if s.sidebar != nil {
-								deferAction(func() {
-									_, _ = s.sidebar.SwitchApp(pinID, proj, dark)
-								})
-							}
-						}
-					}
-					for _, tab := range sb.OpenTabs {
-						if shown[tab.AppID] {
-							continue
-						}
-						active := tab.AppID == panel.AppID
-						tabID := tab.AppID
-						if uiQChip(c, "side-tab-"+tabID, tab.Title, nil, active, colors).Clicked() {
-							if s.sidebar != nil {
-								deferAction(func() {
-									_, _ = s.sidebar.SwitchApp(tabID, proj, dark)
-								})
-							}
-						}
-					}
-				})
-		}
-
-		// Body: native WebView surface, degraded fallback, or offline container preview
-		ui.Column(c.Key("side-app-body")).
-			FillWidth().
-			Grow(1).
-			MinHeight(0).
-			Children(func() {
-				switch {
-				case panel.Status == ViewStatusDegraded:
-					s.renderSideDegradedFallback(c, colors, panel, proj)
-				case panel.NativeView != nil:
-					ui.WebView(c, panel.NativeView).FillWidth().Grow(1)
-				default:
-					s.renderSideSimulatedPreview(c, colors, panel, proj)
-				}
-			})
-	})
 }
 
 func (s *State) renderSideDegradedFallback(c *ui.Context, colors palette, panel SideAppSnapshot, proj ViewSnapshotProjection) {
@@ -2784,7 +2618,7 @@ func (s *State) renderSideDegradedFallback(c *ui.Context, colors palette, panel 
 					FontSize(12).TextColor(colors.Text2)
 				ui.Text(c, fmt.Sprintf("当前底座：%s · 模型：%s（无模型亦可离线修复配置）", proj.HarnessKind, proj.Model)).
 					FontSize(12).TextColor(colors.Text2)
-				ui.Text(c, "本地 CLI 恢复命令：doro status · doro config get · doro config rollback --version <v> · doro reminder list").
+				ui.Text(c, "本地 CLI 恢复命令：dorothy status · dorothy config get · dorothy config rollback --version <v> · dorothy reminder list").
 					Font(fontMono).FontSize(11.5).TextColor(colors.Text2).Selectable()
 				ui.Row(c).Gap(8).Wrap().Margin(4, 0, 0, 0).Children(func() {
 					if uiButton(c, "degraded-open-settings", "打开原生设置", iconSettings, btnPrimary, colors, false).Clicked() {
@@ -2937,33 +2771,30 @@ func (s *State) renderAppsDrawerPopover(c *ui.Context, colors palette, sb Sideba
 	dark := colors.Dark
 	catalog := s.sidebar.Catalog()
 
-	scrim := ui.Box(c.Key("apps-drawer-scrim")).
-		Absolute().
-		Top(TopBarHeight).
-		Right(0).
-		Bottom(0).
-		Left(0).
-		Background(colors.Scrim).
-		OnClick(func() {
+	uiModalOverlay(
+		c,
+		colors,
+		"apps-drawer-card",
+		ui.RoleDialog,
+		"侧边 App",
+		func() {
 			s.sidebar.SetDrawerOpen(false)
-		})
-	if scrim.OverlayShortcut(0, ui.KeyEscape) {
-		s.sidebar.SetDrawerOpen(false)
-		return
-	}
-
-	ui.Column(c.Key("apps-drawer-card")).
-		Absolute().
-		Top(TopBarHeight+6).
-		Right(12).
-		Width(272).
-		Padding(12).
-		Gap(8).
-		Radius(14).
-		Background(colors.Surface).
-		Border(1, colors.LineStrong).
-		Shadow(0, 8, 24, 0, colors.ShadowPop).
-		Children(func() {
+		},
+		modalOverlayOptions{
+			ScrimKey:              "apps-drawer-scrim",
+			Placement:             modalPlacementTopRightBelowTopBar,
+			DismissOnOutsideClick: true,
+			StylePanel: func(panel ui.Element) {
+				panel.Width(272).
+					Padding(12).
+					Gap(8).
+					Radius(14).
+					Background(colors.Surface).
+					Border(1, colors.LineStrong).
+					Shadow(0, 8, 24, 0, colors.ShadowPop)
+			},
+		},
+		func() {
 			ui.Row(c).FillWidth().Justify(ui.SpaceBetween).AlignItems(ui.Center).Children(func() {
 				ui.Text(c, "侧边 App").FontSize(13).FontWeight(600).TextColor(colors.Text)
 				status := "降级"
@@ -3054,62 +2885,15 @@ func (s *State) renderAppsDrawerPopover(c *ui.Context, colors palette, sb Sideba
 					}
 					controls := s.windowControls
 					deferAction(func() {
-						if controls != nil && controls.Size != nil && controls.Resize != nil {
-							curW, curH := controls.Size()
-							if newW, newH, ok := s.sidebar.PlanWindowExpand(curW, curH); ok {
-								controls.Resize(newW, newH)
+						_ = expandAndOpenPanel(s.sidebar, controls, func() error {
+							if _, isSys := LookupSystemAppSpec(appID); isSys {
+								_, err := s.OpenSystemApp(appID)
+								return err
 							}
-						}
-						if _, isSys := LookupSystemAppSpec(appID); isSys {
-							_, _ = s.OpenSystemApp(appID)
-							return
-						}
-						_, _ = s.sidebar.OpenApp(appID, proj, dark)
+							_, err := s.sidebar.OpenApp(appID, proj, dark)
+							return err
+						})
 					})
-				}
-			}
-		})
-}
-
-func (s *State) renderSideSelectionBar(c *ui.Context, colors palette, sb SidebarSnapshot) {
-	ref := sb.PendingDraftQuote
-	isDraftQuote := ref != nil
-	if ref == nil {
-		ref = sb.ActiveSelection
-	}
-	if ref == nil {
-		return
-	}
-
-	label := fmt.Sprintf("选区 · %s", ref.SourceLabel)
-	if isDraftQuote {
-		label = fmt.Sprintf("已引用 · %s", ref.SourceLabel)
-	}
-	if ref.ObjectID != "" {
-		label += " · " + ref.ObjectID
-	}
-
-	ui.Row(c.Key("side-selection-bar")).
-		FillWidth().
-		AlignItems(ui.Center).
-		Justify(ui.SpaceBetween).
-		Gap(6).
-		Padding(6, 10).
-		Radius(9).
-		Background(colors.AccentSoft).
-		Border(1, colors.Accent.Alpha(0.22)).
-		Children(func() {
-			ui.Text(c, label).FontSize(11.5).FontWeight(500).TextColor(colors.Accent).MaxLines(1).Ellipsis("…").Grow(1).MinWidth(0)
-			if !isDraftQuote {
-				if uiButton(c, "sel-attach-draft", "引用选区", nil, btnGhost, colors, false).Clicked() && s.sidebar != nil {
-					s.sidebar.AttachActiveSelectionToDraft()
-				}
-			}
-			if uiIconButton(c, "sel-dismiss", "移除选区引用", iconX, iconBtnSmall, colors, false).Clicked() && s.sidebar != nil {
-				if isDraftQuote {
-					s.sidebar.ClearPendingDraftQuote()
-				} else {
-					s.sidebar.DismissActiveSelection()
 				}
 			}
 		})

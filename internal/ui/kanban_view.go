@@ -27,36 +27,11 @@ func RenderKanbanHTML(cards []KanbanCard, selectedTaskID string, filterDraft str
 // (data-view-id, data-nav-epoch, data-origin) so native WebView button clicks can
 // dispatch through dorothyKanban.Dispatch without ever exposing ChannelToken or secrets.
 func RenderKanbanDocument(cards []KanbanCard, selectedTaskID string, filterDraft string, viewID string, navEpoch uint64, origin string, dark bool) string {
-	p := paletteFor(dark)
-	sysTok := trustDomainTokensForPalette(TrustDomainSystem, p)
-	selTok := selectionAccentTokensForPalette(p)
 	themeAttr := "light"
 	if dark {
 		themeAttr = "dark"
 	}
-
-	bg := colorToCSS(p.Canvas)
-	fg := colorToCSS(p.Text)
-	cardBg := colorToCSS(p.Surface)
-	surfaceAlt := colorToCSS(p.Surface2)
-	muted := colorToCSS(p.Text2)
-	subtle := colorToCSS(p.Text3)
-	accent := colorToCSS(p.Accent)
-	onAccent := colorToCSS(p.OnAccent)
-	softAccent := colorToCSS(p.AccentSoft)
-	onSoftAccent := colorToCSS(p.OnAccentSoft)
-	border := colorToCSS(p.Line)
-	borderStrong := colorToCSS(p.LineStrong)
-	successBg := colorToCSS(p.SuccessSoft)
-	successFg := colorToCSS(p.Success)
-	warnBg := colorToCSS(p.WarningSoft)
-	warnFg := colorToCSS(p.Warning)
-	warnLine := colorToCSS(p.WarningLine)
-	dangerBg := colorToCSS(p.DangerSoft)
-	dangerFg := colorToCSS(p.Danger)
-	trustBg := colorToCSS(sysTok.Background)
-	trustFg := colorToCSS(sysTok.Foreground)
-	selBar := colorToCSS(selTok.BarColor)
+	themeVars := buildWebViewThemeVars(dark, 0, "")
 
 	var activeCards, controlCards, verifyCards, doneCards []KanbanCard
 	for _, c := range cards {
@@ -101,50 +76,52 @@ func RenderKanbanDocument(cards []KanbanCard, selectedTaskID string, filterDraft
 <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'">
 <title>Dorothy 任务看板</title>
 <style>
-  body { margin: 0; padding: 16px 20px; background: %s; color: %s; font: 13.5px/1.55 system-ui, -apple-system, sans-serif; font-variant-numeric: tabular-nums; }
-  .kb-kicker { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; font-size: 12px; font-weight: 500; color: %s; margin-bottom: 4px; }
-  .badge-trust-system { display: inline-flex; align-items: center; padding: 2px 9px; border-radius: 9999px; font-size: 11px; font-weight: 500; background: %s; color: %s; }
+%s
+  body { margin: 0; padding: 16px 20px; background: var(--doro-canvas); color: var(--doro-text); font: 13.5px/1.55 system-ui, -apple-system, sans-serif; font-variant-numeric: tabular-nums; }
+  .kb-kicker { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; font-size: 12px; font-weight: 500; color: var(--doro-primary); margin-bottom: 4px; }
+  .badge-trust-system { display: inline-flex; align-items: center; padding: 2px 9px; border-radius: 9999px; font-size: 11px; font-weight: 500; background: var(--doro-trust-system-bg); color: var(--doro-trust-system-fg); }
   h1 { font-size: 18px; margin: 0 0 4px 0; }
-  h2 { font-size: 12.5px; color: %s; margin: 14px 0 8px 0; text-transform: uppercase; letter-spacing: 0.03em; }
-  .muted { color: %s; font-size: 12px; margin: 0 0 8px 0; }
+  h2 { font-size: 12.5px; color: var(--doro-text-muted); margin: 14px 0 8px 0; text-transform: uppercase; letter-spacing: 0.03em; }
+  .muted { color: var(--doro-text-muted); font-size: 12px; margin: 0 0 8px 0; }
   .kb-summary-pills { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; margin: 6px 0 10px 0; }
   .pill { display: inline-flex; align-items: center; padding: 2px 9px; border-radius: 9999px; font-size: 11px; font-weight: 500; }
-  .pill-accent { background: %s; color: %s; }
-  .pill-muted { background: %s; color: %s; }
-  .pill-success { background: %s; color: %s; }
-  .draft-note { font-size: 12px; padding: 6px 10px; border-radius: 8px; border: 1px dashed %s; background: %s; color: %s; margin-bottom: 10px; }
-  .card { background: %s; border: 1px solid %s; border-radius: 12px; padding: 12px 14px; margin-bottom: 10px; }
-  .card.selected { border-color: %s; border-left: 3px solid %s; box-shadow: 0 0 0 1px %s; }
+  .pill-accent { background: var(--doro-soft-accent); color: var(--doro-on-soft-accent); }
+  .pill-muted { background: var(--doro-surface-alt); color: var(--doro-text-muted); }
+  .pill-success { background: var(--doro-success-soft); color: var(--doro-success); }
+  .draft-note { font-size: 12px; padding: 6px 10px; border-radius: 8px; border: 1px dashed var(--doro-line-strong); background: var(--doro-surface-alt); color: var(--doro-text-subtle); margin-bottom: 10px; }
+  .card { background: var(--doro-surface); border: 1px solid var(--doro-line); border-radius: 12px; padding: 12px 14px; margin-bottom: 10px; }
+  .card.selected { border-color: var(--doro-primary); border-left: 3px solid var(--doro-selection-bar); box-shadow: 0 0 0 1px var(--doro-primary); }
   .row { display: flex; justify-content: space-between; align-items: center; gap: 8px; flex-wrap: wrap; }
-  .badge { display: inline-block; padding: 2px 8px; border-radius: 99px; font-size: 11px; font-weight: 600; background: %s; color: %s; }
-  .badge.warn { background: %s; color: %s; border: 1px solid %s; }
-  .badge.danger { background: %s; color: %s; }
-  .badge.success { background: %s; color: %s; }
-  .badge-ref { display: inline-flex; align-items: center; padding: 1px 8px; border-radius: 9999px; font-size: 11px; font-weight: 500; background: %s; color: %s; }
-  .meta { font-size: 11.5px; color: %s; margin-top: 5px; }
-  .workcopy-bar { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; margin-top: 8px; padding: 6px 10px; border-radius: 8px; background: %s; border: 1px solid %s; font: 11.5px/1.4 ui-monospace, SFMono-Regular, Consolas, monospace; color: %s; }
-  .workcopy-tag { font-family: system-ui, -apple-system, sans-serif; font-size: 11px; font-weight: 500; padding: 1px 7px; border-radius: 9999px; background: %s; color: %s; }
-  .reason { font-size: 12px; margin-top: 6px; padding: 6px 8px; border-radius: 8px; background: %s; color: %s; border: 1px solid %s; }
+  .badge { display: inline-block; padding: 2px 8px; border-radius: 99px; font-size: 11px; font-weight: 600; background: var(--doro-primary); color: var(--doro-on-primary); }
+  .badge.warn { background: var(--doro-warning-soft); color: var(--doro-warning); border: 1px solid var(--doro-warning-line); }
+  .badge.danger { background: var(--doro-danger-soft); color: var(--doro-danger); }
+  .badge.success { background: var(--doro-success-soft); color: var(--doro-success); }
+  .badge-ref { display: inline-flex; align-items: center; padding: 1px 8px; border-radius: 9999px; font-size: 11px; font-weight: 500; background: var(--doro-soft-accent); color: var(--doro-on-soft-accent); }
+  .meta { font-size: 11.5px; color: var(--doro-text-muted); margin-top: 5px; }
+  .workcopy-bar { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; margin-top: 8px; padding: 6px 10px; border-radius: 8px; background: var(--doro-surface-alt); border: 1px solid var(--doro-line); font: 11.5px/1.4 ui-monospace, SFMono-Regular, Consolas, monospace; color: var(--doro-text-muted); }
+  .workcopy-tag { font-family: system-ui, -apple-system, sans-serif; font-size: 11px; font-weight: 500; padding: 1px 7px; border-radius: 9999px; background: var(--doro-soft-accent); color: var(--doro-on-soft-accent); }
+  .reason { font-size: 12px; margin-top: 6px; padding: 6px 8px; border-radius: 8px; background: var(--doro-warning-soft); color: var(--doro-warning); border: 1px solid var(--doro-warning-line); }
   .actions-wrap { margin-top: 8px; display: flex; flex-direction: column; gap: 6px; }
   .actions { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
-  .kb-input { width: 100%%; box-sizing: border-box; margin-top: 7px; padding: 6px 9px; font: inherit; font-size: 12px; border-radius: 8px; border: 1px solid %s; background: %s; color: inherit; }
-  .kb-feedback { display: none; margin: 0 0 10px 0; padding: 7px 10px; border-radius: 8px; font-size: 12px; border: 1px solid %s; background: %s; color: %s; }
+  .kb-input { width: 100%%; box-sizing: border-box; margin-top: 7px; padding: 6px 9px; font: inherit; font-size: 12px; border-radius: 8px; border: 1px solid var(--doro-control-border); background: var(--doro-canvas); color: inherit; }
+  .kb-feedback { display: none; margin: 0 0 10px 0; padding: 7px 10px; border-radius: 8px; font-size: 12px; border: 1px solid var(--doro-line); background: var(--doro-surface); color: var(--doro-text); }
   .kb-feedback.visible { display: block; }
-  .kb-feedback.err { background: %s; color: %s; border-color: %s; }
-  .kb-detail { margin: 0 0 10px 0; padding: 8px 10px; border-radius: 8px; font: 11.5px/1.45 ui-monospace, SFMono-Regular, Consolas, monospace; border: 1px solid %s; background: %s; color: %s; white-space: pre-wrap; word-break: break-word; max-height: 220px; overflow: auto; }
-  button.act { font: inherit; font-size: 11.5px; padding: 4px 10px; border-radius: 8px; border: 1px solid %s; background: %s; color: inherit; cursor: pointer; }
-  button.act:hover { border-color: %s; background: %s; color: %s; }
-  button.act.act-primary { border-color: %s; background: %s; color: %s; font-weight: 500; }
-  button.act.act-primary:hover { border-color: %s; background: %s; color: %s; }
-  button.act.act-success { border-color: %s; background: %s; color: %s; }
-  button.act.act-danger { border-color: %s; background: %s; color: %s; }
+  .kb-feedback.err { background: var(--doro-danger-soft); color: var(--doro-danger); border-color: var(--doro-danger); }
+  .kb-detail { margin: 0 0 10px 0; padding: 8px 10px; border-radius: 8px; font: 11.5px/1.45 ui-monospace, SFMono-Regular, Consolas, monospace; border: 1px solid var(--doro-line); background: var(--doro-surface); color: var(--doro-text); white-space: pre-wrap; word-break: break-word; max-height: 220px; overflow: auto; }
+  button.act { font: inherit; font-size: 11.5px; padding: 4px 10px; border-radius: 8px; border: 1px solid var(--doro-control-border); background: var(--doro-surface); color: inherit; cursor: pointer; }
+  button.act:hover { border-color: var(--doro-primary); background: var(--doro-soft-accent); color: var(--doro-on-soft-accent); }
+  button.act.act-primary { border-color: var(--doro-primary); background: var(--doro-soft-accent); color: var(--doro-on-soft-accent); font-weight: 500; }
+  button.act.act-primary:hover { border-color: var(--doro-primary); background: var(--doro-primary); color: var(--doro-on-primary); }
+  button.act.act-success { border-color: var(--doro-success); background: var(--doro-success-soft); color: var(--doro-success); }
+  button.act.act-danger { border-color: var(--doro-danger); background: var(--doro-danger-soft); color: var(--doro-danger); }
   details.more-actions { margin-top: 2px; }
-  details.more-actions summary { display: inline-flex; align-items: center; gap: 4px; font-size: 11.5px; color: %s; cursor: pointer; user-select: none; padding: 2px 6px; border-radius: 6px; list-style: none; }
+  details.more-actions summary { display: inline-flex; align-items: center; gap: 4px; font-size: 11.5px; color: var(--doro-text-muted); cursor: pointer; user-select: none; padding: 2px 6px; border-radius: 6px; list-style: none; }
   details.more-actions summary::-webkit-details-marker { display: none; }
   details.more-actions summary::before { content: '▸'; font-size: 10px; display: inline-block; transition: transform 0.12s; }
   details.more-actions[open] summary::before { transform: rotate(90deg); }
-  details.more-actions summary:hover { background: %s; color: %s; }
-  .more-actions-list { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 6px; padding: 8px; border-radius: 8px; background: %s; border: 1px solid %s; }
+  details.more-actions summary:hover { background: var(--doro-surface-alt); color: var(--doro-text); }
+  .more-actions-list { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 6px; padding: 8px; border-radius: 8px; background: var(--doro-surface-alt); border: 1px solid var(--doro-line); }
+  button:focus-visible, input:focus-visible, select:focus-visible, textarea:focus-visible, a:focus-visible, [tabindex]:focus-visible { outline: 2px solid var(--doro-focus); outline-offset: 2px; }
 </style>
 </head>
 <body data-system-app="system-board" data-offline="true" data-theme="%s" data-trust-domain="system" data-view-id="%s" data-nav-epoch="%d" data-origin="%s">
@@ -371,39 +348,7 @@ func RenderKanbanDocument(cards []KanbanCard, selectedTaskID string, filterDraft
 </script>
 </body>
 </html>`,
-		bg, fg,
-		accent,
-		trustBg, trustFg,
-		muted,
-		muted,
-		softAccent, onSoftAccent,
-		surfaceAlt, muted,
-		successBg, successFg,
-		borderStrong, surfaceAlt, subtle,
-		cardBg, border,
-		accent, selBar, accent,
-		accent, onAccent,
-		warnBg, warnFg, warnLine,
-		dangerBg, dangerFg,
-		successBg, successFg,
-		softAccent, onSoftAccent,
-		muted,
-		surfaceAlt, border, muted,
-		softAccent, onSoftAccent,
-		warnBg, warnFg, warnLine,
-		borderStrong, bg,
-		border, cardBg, fg,
-		dangerBg, dangerFg, dangerFg,
-		border, cardBg, fg,
-		borderStrong, cardBg,
-		accent, softAccent, onSoftAccent,
-		accent, softAccent, onSoftAccent,
-		accent, accent, onAccent,
-		successFg, successBg, successFg,
-		dangerFg, dangerBg, dangerFg,
-		muted,
-		surfaceAlt, fg,
-		surfaceAlt, border,
+		themeVars,
 		themeAttr,
 		html.EscapeString(viewID),
 		navEpoch,
@@ -476,7 +421,7 @@ func renderKanbanSection(b *strings.Builder, heading, sectionKey string, cards [
 			metaParts = append(metaParts, fmt.Sprintf("底座: %s/%s", c.Harness, c.Model))
 		}
 		if c.AttemptCount > 0 || c.ActiveAttemptID != "" {
-			attemptCount := maxIntKanban(c.AttemptCount, len(c.Attempts))
+			attemptCount := max(c.AttemptCount, len(c.Attempts))
 			if c.CumulativeRetries > 0 {
 				metaParts = append(metaParts, fmt.Sprintf("第 %d 次尝试（重试 %d 次）", attemptCount, c.CumulativeRetries))
 			} else {
@@ -689,11 +634,4 @@ func cardNeedsTextInput(actions []string) bool {
 		}
 	}
 	return false
-}
-
-func maxIntKanban(a, b int) int {
-	if a >= b {
-		return a
-	}
-	return b
 }

@@ -14,108 +14,7 @@ import (
 // from Stage A's paletteFor(dark) and trust/offline token helpers so both <head>
 // initial render and in-place #doro-app-root updates stay in 1:1 parity.
 func buildSystemAppThemeVars(dark bool, fontSize int, fontFamily string) string {
-	p := paletteFor(dark)
-	sysTok := trustDomainTokensForPalette(TrustDomainSystem, p)
-	mcpTok := trustDomainTokensForPalette(TrustDomainMCP, p)
-	sbxTok := trustDomainTokensForPalette(TrustDomainExternalSandbox, p)
-	selTok := selectionAccentTokensForPalette(p)
-	offTok := offlineResilienceTokensForPalette(p)
-	swOffTrack, swKnob := uiSwitchPillColors(false, false, p)
-	swOnTrack, _ := uiSwitchPillColors(true, false, p)
-
-	fs := model.ClampFontSize(fontSize)
-	if fs <= 0 {
-		fs = model.DefaultFontSize
-	}
-	fontStack := resolveChatFontStack(fontFamily)
-
-	return fmt.Sprintf(`:root {
-  --doro-canvas: %s;
-  --doro-surface: %s;
-  --doro-surface-alt: %s;
-  --doro-line: %s;
-  --doro-line-strong: %s;
-  --doro-text: %s;
-  --doro-text-muted: %s;
-  --doro-text-subtle: %s;
-  --doro-primary: %s;
-  --doro-primary-hover: %s;
-  --doro-on-primary: %s;
-  --doro-soft-accent: %s;
-  --doro-on-soft-accent: %s;
-  --doro-success: %s;
-  --doro-on-success: %s;
-  --doro-success-soft: %s;
-  --doro-warning: %s;
-  --doro-warning-soft: %s;
-  --doro-warning-banner: %s;
-  --doro-warning-line: %s;
-  --doro-danger: %s;
-  --doro-danger-soft: %s;
-  --doro-trust-system-fg: %s;
-  --doro-trust-system-bg: %s;
-  --doro-trust-mcp-fg: %s;
-  --doro-trust-mcp-bg: %s;
-  --doro-trust-sandbox-fg: %s;
-  --doro-trust-sandbox-bg: %s;
-  --doro-trust-sandbox-line: %s;
-  --doro-trust-sandbox-banner: %s;
-  --doro-selection-bar: %s;
-  --doro-offline-fg: %s;
-  --doro-offline-banner: %s;
-  --doro-offline-line: %s;
-  --doro-offline-chip: %s;
-  --doro-switch-on: %s;
-  --doro-switch-off: %s;
-  --doro-switch-knob: %s;
-  --doro-font-size: %dpx;
-  --doro-font-ui: %s;
-  --doro-font-display: %s;
-  --doro-font-mono: %s;
-}`,
-		colorToCSS(p.Canvas),
-		colorToCSS(p.Surface),
-		colorToCSS(p.Surface2),
-		colorToCSS(p.Line),
-		colorToCSS(p.LineStrong),
-		colorToCSS(p.Text),
-		colorToCSS(p.Text2),
-		colorToCSS(p.Text3),
-		colorToCSS(p.Accent),
-		colorToCSS(p.AccentHover),
-		colorToCSS(p.OnAccent),
-		colorToCSS(p.AccentSoft),
-		colorToCSS(p.OnAccentSoft),
-		colorToCSS(p.Success),
-		colorToCSS(p.OnSuccess),
-		colorToCSS(p.SuccessSoft),
-		colorToCSS(p.Warning),
-		colorToCSS(p.WarningSoft),
-		colorToCSS(p.WarningBanner),
-		colorToCSS(p.WarningLine),
-		colorToCSS(p.Danger),
-		colorToCSS(p.DangerSoft),
-		colorToCSS(sysTok.Foreground),
-		colorToCSS(sysTok.Background),
-		colorToCSS(mcpTok.Foreground),
-		colorToCSS(mcpTok.Background),
-		colorToCSS(sbxTok.Foreground),
-		colorToCSS(sbxTok.Background),
-		colorToCSS(sbxTok.Border),
-		colorToCSS(sbxTok.BannerBg),
-		colorToCSS(selTok.BarColor),
-		colorToCSS(offTok.Text),
-		colorToCSS(offTok.BannerBg),
-		colorToCSS(offTok.BannerBorder),
-		colorToCSS(offTok.ChipBg),
-		colorToCSS(swOnTrack),
-		colorToCSS(swOffTrack),
-		colorToCSS(swKnob),
-		fs,
-		fontStack,
-		fontDisplay,
-		fontMono,
-	)
+	return buildWebViewThemeVars(dark, fontSize, fontFamily)
 }
 
 // buildSystemAppBaseStyles builds the theme-agnostic CSS rules consuming
@@ -267,13 +166,13 @@ code {
   border-color: var(--doro-line);
 }
 .seg-tab:focus-visible, button:focus-visible, input:focus-visible, select:focus-visible, textarea:focus-visible {
-  outline: 2px solid var(--doro-primary);
+  outline: 2px solid var(--doro-focus);
   outline-offset: 2px;
 }
 input, select, textarea {
   background: var(--doro-canvas);
   color: var(--doro-text);
-  border: 1px solid var(--doro-line-strong);
+  border: 1px solid var(--doro-control-border);
   border-radius: 8px;
   padding: 6px 10px;
   font: inherit;
@@ -282,7 +181,7 @@ input, select, textarea {
 button {
   cursor: pointer;
   border-radius: 8px;
-  border: 1px solid var(--doro-line-strong);
+  border: 1px solid var(--doro-control-border);
   background: var(--doro-surface);
   color: var(--doro-text);
   padding: 6px 12px;
@@ -300,7 +199,7 @@ button.primary:hover:not(:disabled) { background: var(--doro-primary-hover); }
 button:disabled, button[aria-disabled="true"] { opacity: 0.55; cursor: not-allowed; }
 .actions { display: flex; gap: 8px; flex-wrap: wrap; margin-top: 8px; align-items: center; }
 
-/* Unified 34x20 keyboard-focusable white-dot switch pill (DESIGN.md uiSwitchPill) */
+/* Unified 40x24 keyboard-focusable white-dot switch pill (DESIGN.md uiSwitchPill) */
 .switch-pair { display: inline-flex; align-items: center; gap: 6px; }
 .switch-label { font-size: 12px; color: var(--doro-text-muted); cursor: pointer; white-space: nowrap; }
 .doro-switch {
@@ -328,6 +227,9 @@ button:disabled, button[aria-disabled="true"] { opacity: 0.55; cursor: not-allow
   background: var(--doro-switch-knob);
   display: block;
   pointer-events: none;
+}
+.doro-switch[aria-checked="true"] .doro-switch-thumb {
+  background: var(--doro-switch-knob-on);
 }
 
 /* Summary Spine & 2x2 Offline Guard Grid */
@@ -599,7 +501,7 @@ func renderOfflineRecoverySection(b *strings.Builder, proj SystemAppProjection, 
 		b.WriteString(`<div class="guard-tile"><div class="inline-group"><span class="guard-dot dot-muted" aria-hidden="true"></span><strong>定时提醒调度</strong></div><span class="subtle">Core 未连接 · 无法核实实时调度</span></div>`)
 		b.WriteString(`<div class="guard-tile"><div class="inline-group"><span class="guard-dot dot-muted" aria-hidden="true"></span><strong>持久反射规则</strong></div><span class="subtle">Core 未连接 · 无法核实实时运行态</span></div>`)
 		b.WriteString(`<div class="guard-tile"><div class="inline-group"><span class="guard-dot dot-muted" aria-hidden="true"></span><strong>按段历史落盘</strong></div><span class="subtle">本地只读缓存可见 · 写操作需等待重连</span></div>`)
-		b.WriteString(`<div class="guard-tile"><div class="inline-group"><span class="guard-dot dot-warning" aria-hidden="true"></span><strong>离线诊断指引</strong></div><span class="subtle">可运行 <code>doro status</code> 检查并重启本地 Core</span></div>`)
+		b.WriteString(`<div class="guard-tile"><div class="inline-group"><span class="guard-dot dot-warning" aria-hidden="true"></span><strong>离线诊断指引</strong></div><span class="subtle">可运行 <code>dorothy status</code> 检查并重启本地 Core</span></div>`)
 		b.WriteString(`</div></div></section>`)
 		return
 	}
@@ -779,9 +681,10 @@ type indexedHarnessView struct {
 
 func renderSingleHarnessGroup(b *strings.Builder, hi int, h model.HarnessSummaryView, ver int64, savedHarness, savedModel string) {
 	dotClass := "dot-muted"
-	if h.Availability == model.AvailabilityAvailable {
+	switch h.Availability {
+	case model.AvailabilityAvailable:
 		dotClass = "dot-success"
-	} else if h.Availability == model.AvailabilityUnauthenticated || h.Availability == model.AvailabilityQuotaExhausted || h.Availability == model.AvailabilityUnreachable {
+	case model.AvailabilityUnauthenticated, model.AvailabilityQuotaExhausted, model.AvailabilityUnreachable:
 		dotClass = "dot-warning"
 	}
 	fmt.Fprintf(b, `<div class="harness-group" data-harness-id="%s">

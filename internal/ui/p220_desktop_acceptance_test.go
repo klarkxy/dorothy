@@ -54,7 +54,7 @@ func p220HTTPDo(t *testing.T, addr, token, method, path string, body any) (*http
 	if err != nil {
 		t.Fatalf("http %s %s: %v", method, path, err)
 	}
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 	var buf []byte
 	tmp := make([]byte, 4096)
 	for {
@@ -123,7 +123,7 @@ func TestP220_DesktopIntegratedAcceptanceAndAC8Regression(t *testing.T) {
 	if err != nil {
 		t.Fatalf("NewRemoteBridge: %v", err)
 	}
-	defer rb.Close()
+	defer func() { _ = rb.Close() }()
 
 	st := NewState(rb)
 	fakeWV := NewFakeWebViewBackend()
@@ -232,7 +232,7 @@ func TestP220_DesktopIntegratedAcceptanceAndAC8Regression(t *testing.T) {
 	if err != nil {
 		t.Fatalf("StartLocal eng2: %v", err)
 	}
-	defer eng2.Close()
+	defer func() { _ = eng2.Close() }()
 
 	p220DesktopWaitCond(t, 4*time.Second, "desktop reconnects to restarted Core eng2", func() bool {
 		return rb.Connected() && rb.InstanceID() == eng2.InstanceID() && rb.InstanceID() != firstInstance

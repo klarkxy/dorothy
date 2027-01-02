@@ -414,7 +414,7 @@ func TestDeepViewRenderEvidencePNGs(t *testing.T) {
 		`title = "提醒的路线"`,
 		`root = Stack([fl, note])`,
 		`u = Node("你", "对话里吩咐")`,
-		`dot = Node("Dorothy", "doro reminder add", "accent")`,
+		`dot = Node("Dorothy", "dorothy reminder add", "accent")`,
 		`sched = Node("调度器", "每秒检查一次")`,
 		`notify = Node("系统通知 + 对话卡片", "窗口不在前台也能叫到你", "good")`,
 		`e1 = Edge(u, dot, "「明天 9 点提醒我」")`,

@@ -47,7 +47,7 @@ func TestReviewAnalysisAuthorizedOnceAfterRestart(t *testing.T) {
 	var count atomic.Int32
 	runner := &p208MockRunner{promptCount: &count,
 		onStart: func(opts acpclient.StartOptions) error {
-			if !opts.DenyPermissions || !opts.DoroRestricted || opts.DoroAddr != "" || opts.DoroHome != "" || opts.DoroToken != "" {
+			if !opts.DenyPermissions || !opts.DorothyRestricted || opts.DorothyAddr != "" || opts.DorothyHome != "" || opts.DorothyToken != "" {
 				t.Error("judgment runner received permissions")
 			}
 			return nil
