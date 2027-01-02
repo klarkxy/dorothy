@@ -837,6 +837,9 @@ func cleanAbsPath(p string) string {
 		return ""
 	}
 	cleaned := filepath.Clean(p)
+	if resolved, err := resolvePathWithSymlinks(cleaned); err == nil {
+		return resolved
+	}
 	if abs, err := filepath.Abs(cleaned); err == nil {
 		return abs
 	}
@@ -844,19 +847,32 @@ func cleanAbsPath(p string) string {
 }
 
 func pathsOverlap(a, b string) bool {
+	return pathsOverlapWithCase(a, b, runtime.GOOS == "windows")
+}
+
+func pathsOverlapWithCase(a, b string, caseInsensitive bool) bool {
 	if a == "" || b == "" {
 		return false
+	}
+	a = filepath.Clean(a)
+	b = filepath.Clean(b)
+	if caseInsensitive {
+		a = strings.ToLower(a)
+		b = strings.ToLower(b)
 	}
 	if a == b {
 		return true
 	}
-	if rel, err := filepath.Rel(a, b); err == nil && rel != "." && !strings.HasPrefix(rel, "..") {
-		return true
+	return pathContains(a, b) || pathContains(b, a)
+}
+
+func pathContains(base, target string) bool {
+	rel, err := filepath.Rel(base, target)
+	if err != nil {
+		return false
 	}
-	if rel, err := filepath.Rel(b, a); err == nil && rel != "." && !strings.HasPrefix(rel, "..") {
-		return true
-	}
-	return false
+	rel = filepath.Clean(rel)
+	return rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) && !filepath.IsAbs(rel)
 }
 
 func knownUserPersonalBrowserDirs() []string {

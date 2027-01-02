@@ -725,3 +725,164 @@ func TestP404_ReviewFix_MasterTakeoverReadIsolationReleaseRaceAndStaleTabCleanup
 		t.Fatalf("expected close to succeed after closed master tab pruned, got resp=%+v err=%v", closeResp, closeErr)
 	}
 }
+
+func TestProfileIsolationCanonicalAndOverlapCases(t *testing.T) {
+	t.Run("symlinked profile overlaps", func(t *testing.T) {
+		root := t.TempDir()
+		realDataDir := filepath.Join(root, "real-data")
+		realProfileDir := filepath.Join(realDataDir, "chrome-profile")
+		if err := os.MkdirAll(realProfileDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		aliasDataDir := filepath.Join(root, "alias-data")
+		createTestDirLink(t, realDataDir, aliasDataDir)
+		aliasProfileDir := filepath.Join(root, "alias-profile")
+		createTestDirLink(t, realProfileDir, aliasProfileDir)
+
+		mgr := NewManager(ManagerOptions{DataDir: aliasDataDir})
+
+		overlappingWebViewDirs := []struct {
+			name string
+			dir  string
+		}{
+			{name: "canonical target dir", dir: realProfileDir},
+			{name: "symlinked profile dir", dir: aliasProfileDir},
+			{name: "nonexistent nested under symlinked profile", dir: filepath.Join(aliasProfileDir, "nested", "sub")},
+		}
+		for _, tc := range overlappingWebViewDirs {
+			t.Run(tc.name, func(t *testing.T) {
+				iso := mgr.ProfileIsolationReport(tc.dir)
+				if iso.IsolatedFromWebViewStore {
+					t.Fatalf("expected webview dir %q to overlap managed profile %q, got iso=%+v", tc.dir, iso.ManagedProfileDir, iso)
+				}
+			})
+		}
+
+		t.Run("sibling userdata dir", func(t *testing.T) {
+			siblingDir := filepath.Join(realDataDir, "mygo-userdata")
+			iso := mgr.ProfileIsolationReport(siblingDir)
+			if !iso.IsolatedFromWebViewStore {
+				t.Fatalf("expected webview dir %q to be isolated from managed profile %q, got iso=%+v", siblingDir, iso.ManagedProfileDir, iso)
+			}
+		})
+	})
+
+	t.Run("double-dot and sibling overlap checks", func(t *testing.T) {
+		root := t.TempDir()
+		realDataDir := filepath.Join(root, "real-data")
+		realProfileDir := filepath.Join(realDataDir, "chrome-profile")
+		if err := os.MkdirAll(realProfileDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+
+		mgr := NewManager(ManagerOptions{DataDir: realDataDir})
+
+		overlappingWebViewDirs := []struct {
+			name string
+			dir  string
+		}{
+			{name: "double-dot prefixed child dir", dir: filepath.Join(realProfileDir, "..hidden")},
+			{name: "nested under double-dot prefixed child dir", dir: filepath.Join(realProfileDir, "..hidden", "sub")},
+		}
+		for _, tc := range overlappingWebViewDirs {
+			t.Run(tc.name, func(t *testing.T) {
+				iso := mgr.ProfileIsolationReport(tc.dir)
+				if iso.IsolatedFromWebViewStore {
+					t.Fatalf("expected webview dir %q to overlap managed profile %q, got iso=%+v", tc.dir, iso.ManagedProfileDir, iso)
+				}
+			})
+		}
+
+		isolatedWebViewDirs := []struct {
+			name string
+			dir  string
+		}{
+			{name: "sibling userdata dir", dir: filepath.Join(realDataDir, "mygo-userdata")},
+			{name: "double-dot prefixed sibling dir", dir: filepath.Join(realDataDir, "..sibling")},
+			{name: "prefix-sharing sibling dir", dir: filepath.Join(realDataDir, "chrome-profile-2")},
+		}
+		for _, tc := range isolatedWebViewDirs {
+			t.Run(tc.name, func(t *testing.T) {
+				iso := mgr.ProfileIsolationReport(tc.dir)
+				if !iso.IsolatedFromWebViewStore {
+					t.Fatalf("expected webview dir %q to be isolated from managed profile %q, got iso=%+v", tc.dir, iso.ManagedProfileDir, iso)
+				}
+			})
+		}
+	})
+
+	t.Run("pathsOverlapWithCase", func(t *testing.T) {
+		root := t.TempDir()
+		caseTests := []struct {
+			name            string
+			a               string
+			b               string
+			caseInsensitive bool
+			want            bool
+		}{
+			{
+				name:            "identical path differing in case (windows)",
+				a:               filepath.Join(root, "Dorothy", "Chrome-Profile"),
+				b:               filepath.Join(root, "dorothy", "chrome-profile"),
+				caseInsensitive: true,
+				want:            true,
+			},
+			{
+				name:            "identical path differing in case (case-sensitive)",
+				a:               filepath.Join(root, "Dorothy", "Chrome-Profile"),
+				b:               filepath.Join(root, "dorothy", "chrome-profile"),
+				caseInsensitive: false,
+				want:            false,
+			},
+			{
+				name:            "nested path differing in case (windows)",
+				a:               filepath.Join(root, "Dorothy", "Chrome-Profile"),
+				b:               filepath.Join(root, "dorothy", "chrome-profile", "Default"),
+				caseInsensitive: true,
+				want:            true,
+			},
+			{
+				name:            "parent-child reversed differing in case (windows)",
+				a:               filepath.Join(root, "dorothy", "chrome-profile", "Default"),
+				b:               filepath.Join(root, "Dorothy", "Chrome-Profile"),
+				caseInsensitive: true,
+				want:            true,
+			},
+			{
+				name:            "nested path differing in case (case-sensitive)",
+				a:               filepath.Join(root, "Dorothy", "Chrome-Profile"),
+				b:               filepath.Join(root, "dorothy", "chrome-profile", "Default"),
+				caseInsensitive: false,
+				want:            false,
+			},
+			{
+				name:            "double-dot prefixed child differing in case (windows)",
+				a:               filepath.Join(root, "Dorothy", "Chrome-Profile"),
+				b:               filepath.Join(root, "dorothy", "chrome-profile", "..cache"),
+				caseInsensitive: true,
+				want:            true,
+			},
+			{
+				name:            "prefix-sharing sibling differing in case (windows)",
+				a:               filepath.Join(root, "Dorothy", "Chrome-Profile"),
+				b:               filepath.Join(root, "dorothy", "chrome-profile-2"),
+				caseInsensitive: true,
+				want:            false,
+			},
+			{
+				name:            "empty path does not overlap",
+				a:               "",
+				b:               filepath.Join(root, "dorothy", "chrome-profile"),
+				caseInsensitive: true,
+				want:            false,
+			},
+		}
+		for _, tc := range caseTests {
+			t.Run(tc.name, func(t *testing.T) {
+				if got := pathsOverlapWithCase(tc.a, tc.b, tc.caseInsensitive); got != tc.want {
+					t.Fatalf("pathsOverlapWithCase(%q, %q, %v) = %v, want %v", tc.a, tc.b, tc.caseInsensitive, got, tc.want)
+				}
+			})
+		}
+	})
+}

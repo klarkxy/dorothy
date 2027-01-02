@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"regexp"
+	"runtime"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -822,5 +823,111 @@ func TestScreenshotPathConfinement(t *testing.T) {
 		if info, err := os.Stat(filepath.Dir(tc.wantAbsPath)); err != nil || !info.IsDir() {
 			t.Fatalf("expected parent dir %q to be created, err=%v", filepath.Dir(tc.wantAbsPath), err)
 		}
+	}
+}
+
+func createTestDirLink(t *testing.T, targetDir, linkDir string) {
+	t.Helper()
+	if err := os.Symlink(targetDir, linkDir); err != nil {
+		if runtime.GOOS == "windows" {
+			// Windows directory junctions do not require admin privileges and are resolved by filepath.EvalSymlinks.
+			if out, jErr := exec.Command("cmd", "/c", "mklink", "/J", linkDir, targetDir).CombinedOutput(); jErr != nil {
+				t.Skipf("directory symlink/junction creation unavailable on this Windows host: symlink=%v junction=%v (%s)", err, jErr, strings.TrimSpace(string(out)))
+			}
+			return
+		}
+		t.Skipf("directory symlink creation unavailable: %v", err)
+	}
+}
+
+func TestNewManagerCanonicalizesDefaultDataDir(t *testing.T) {
+	root := t.TempDir()
+	realTmp := filepath.Join(root, "real-tmp")
+	if err := os.MkdirAll(realTmp, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	aliasTmp := filepath.Join(root, "alias-tmp")
+	createTestDirLink(t, realTmp, aliasTmp)
+
+	t.Setenv("TMPDIR", aliasTmp)
+	t.Setenv("TEMP", aliasTmp)
+	t.Setenv("TMP", aliasTmp)
+
+	wantDataDir, err := resolvePathWithSymlinks(filepath.Join(realTmp, "dorothy-browser"))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	mgr := NewManager(ManagerOptions{})
+	if mgr.dataDir != wantDataDir {
+		t.Fatalf("default dataDir = %q, want canonical %q", mgr.dataDir, wantDataDir)
+	}
+	if mgr.screenshotsDir != filepath.Join(wantDataDir, "screenshots") {
+		t.Fatalf("default screenshotsDir = %q, want %q", mgr.screenshotsDir, filepath.Join(wantDataDir, "screenshots"))
+	}
+	if mgr.profileDir != filepath.Join(wantDataDir, "chrome-profile") {
+		t.Fatalf("default profileDir = %q, want %q", mgr.profileDir, filepath.Join(wantDataDir, "chrome-profile"))
+	}
+
+	// Explicit opts.DataDir retains the caller-provided prefix.
+	explicitDir := filepath.Join(aliasTmp, "explicit-data")
+	mgrExplicit := NewManager(ManagerOptions{DataDir: explicitDir})
+	wantExplicit, err := filepath.Abs(explicitDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if mgrExplicit.dataDir != wantExplicit {
+		t.Fatalf("explicit dataDir = %q, want %q", mgrExplicit.dataDir, wantExplicit)
+	}
+}
+
+func TestScreenshotPathConfinementSymlinkedBaseDir(t *testing.T) {
+	root := t.TempDir()
+	realDataDir := filepath.Join(root, "real-data")
+	realScreenshotsDir := filepath.Join(realDataDir, "screenshots")
+	if err := os.MkdirAll(realScreenshotsDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	aliasDataDir := filepath.Join(root, "alias-data")
+	createTestDirLink(t, realDataDir, aliasDataDir)
+	canonicalScreenshotsDir, err := filepath.EvalSymlinks(realScreenshotsDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	mgr := NewManager(ManagerOptions{DataDir: aliasDataDir})
+	var calls *[]recordedCall
+	mgr.connectFn = func(ctx context.Context) (mcpSession, error) {
+		sess, c := startInMemoryMCPServer(t, false, nil)
+		calls = c
+		return sess, nil
+	}
+
+	ctx := context.Background()
+	canonicalOutPath := filepath.Join(canonicalScreenshotsDir, "nested", "shot.png")
+	resp, err := mgr.Execute(ctx, model.BrowserActionRequest{Action: "screenshot", OutPath: canonicalOutPath})
+	if err != nil || !resp.OK {
+		t.Fatalf("expected canonical absolute screenshot path inside symlinked screenshotsDir to succeed, got resp=%+v err=%v", resp, err)
+	}
+
+	wantAbsPath := filepath.Join(aliasDataDir, "screenshots", "nested", "shot.png")
+	wantRel := filepath.Join("nested", "shot.png")
+	if resp.ScreenshotPath != wantAbsPath {
+		t.Fatalf("ScreenshotPath = %q, want %q", resp.ScreenshotPath, wantAbsPath)
+	}
+	if calls == nil || len(*calls) != 1 {
+		t.Fatalf("expected 1 MCP call, got %v", calls)
+	}
+	if gotFilename, _ := (*calls)[0].Args["filename"].(string); gotFilename != wantRel {
+		t.Fatalf("MCP filename arg = %q, want %q", gotFilename, wantRel)
+	}
+	if info, err := os.Stat(filepath.Dir(canonicalOutPath)); err != nil || !info.IsDir() {
+		t.Fatalf("expected parent dir %q to be created, err=%v", filepath.Dir(canonicalOutPath), err)
+	}
+
+	// Paths outside the canonical screenshotsDir remain rejected.
+	outsidePath := filepath.Join(root, "outside.png")
+	if resp, err := mgr.Execute(ctx, model.BrowserActionRequest{Action: "screenshot", OutPath: outsidePath}); err == nil || resp.OK {
+		t.Fatalf("expected outside screenshot path %q to be rejected, got resp=%+v err=%v", outsidePath, resp, err)
 	}
 }

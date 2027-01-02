@@ -89,13 +89,19 @@ var _ BrowserController = (*Manager)(nil)
 // NewManager creates a lazy-starting Playwright MCP browser manager.
 func NewManager(opts ManagerOptions) *Manager {
 	dataDir := strings.TrimSpace(opts.DataDir)
-	if dataDir == "" {
+	defaultDataDir := dataDir == ""
+	if defaultDataDir {
 		dataDir = filepath.Join(os.TempDir(), "dorothy-browser")
 	} else {
 		dataDir = filepath.Clean(dataDir)
 	}
 	if abs, err := filepath.Abs(dataDir); err == nil {
 		dataDir = abs
+	}
+	if defaultDataDir {
+		if resolved, err := resolvePathWithSymlinks(dataDir); err == nil {
+			dataDir = resolved
+		}
 	}
 
 	wrap := opts.WrapExternal
@@ -908,11 +914,6 @@ func resolveScreenshotPath(screenshotsDir, rawOutPath string, now time.Time) (ab
 		return "", "", fmt.Errorf("resolve screenshot out_path: %w", err)
 	}
 
-	lexicalRel, err := confinedRelativePath(baseDir, candidate)
-	if err != nil {
-		return "", "", fmt.Errorf("screenshot out_path %q must stay inside screenshots directory: %w", rawOutPath, err)
-	}
-
 	resolvedTarget, canonicalRel, err := verifyConfinedScreenshotTarget(baseDir, candidate)
 	if err != nil {
 		return "", "", fmt.Errorf("screenshot out_path %q must stay inside screenshots directory: %w", rawOutPath, err)
@@ -921,13 +922,7 @@ func resolveScreenshotPath(screenshotsDir, rawOutPath string, now time.Time) (ab
 		return "", "", fmt.Errorf("screenshot out_path %q must be a file path, not a directory", rawOutPath)
 	}
 
-	// Prefer canonicalRel when an in-tree symlink redirected within screenshotsDir,
-	// otherwise lexicalRel == canonicalRel.
-	relPath = canonicalRel
-	if relPath == "" {
-		relPath = lexicalRel
-	}
-	return filepath.Join(baseDir, relPath), relPath, nil
+	return filepath.Join(baseDir, canonicalRel), canonicalRel, nil
 }
 
 func ensureConfinedScreenshotDir(screenshotsDir, screenshotPath string) error {
