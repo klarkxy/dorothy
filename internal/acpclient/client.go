@@ -22,6 +22,7 @@ import (
 	acp "github.com/coder/acp-go-sdk"
 
 	"dorothy/internal/model"
+	"dorothy/internal/proctree"
 )
 
 const (
@@ -121,7 +122,7 @@ type Client struct {
 	stdin    io.WriteCloser
 	conn     *acpConn
 	adapter  *acpClientAdapter
-	procTree *processTree
+	procTree *proctree.Tree
 	waitDone chan struct{}
 	alive    atomic.Bool
 
@@ -252,7 +253,7 @@ func (c *Client) Start(ctx context.Context, opts StartOptions) error {
 	} else {
 		cmd.Env = model.WithoutLocalOwnerToken(childEnv)
 	}
-	configureProcessCmd(cmd)
+	proctree.ConfigureCmd(cmd)
 
 	stdin, err := cmd.StdinPipe()
 	if err != nil {
@@ -275,7 +276,7 @@ func (c *Client) Start(ctx context.Context, opts StartOptions) error {
 	}
 
 	// Best-effort process tree attachment; Windows falls back to taskkill /T /F if Job Object fails.
-	procTree, _ := attachProcessTree(cmd)
+	procTree, _ := proctree.Attach(cmd)
 
 	c.resetStderr()
 	go c.drainStderr(stderr, opts.Stderr)

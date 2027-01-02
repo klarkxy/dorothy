@@ -20,6 +20,8 @@ import (
 
 	"dorothy/internal/model"
 	"dorothy/internal/persona"
+	"dorothy/internal/proctree"
+	"dorothy/internal/proctree/mcptransport"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
 
@@ -43,6 +45,17 @@ type mcpSession interface {
 	CallTool(ctx context.Context, params *mcp.CallToolParams) (*mcp.CallToolResult, error)
 	ListTools(ctx context.Context, params *mcp.ListToolsParams) (*mcp.ListToolsResult, error)
 	Close() error
+}
+
+type managedBrowserSession struct {
+	mcpSession
+	transport *mcptransport.CommandTransport
+}
+
+func (s *managedBrowserSession) Close() error {
+	closeErr := s.mcpSession.Close()
+	killErr := s.transport.Kill()
+	return errors.Join(closeErr, killErr)
 }
 
 type toolSchemaInfo struct {
@@ -119,11 +132,16 @@ func NewManager(opts ManagerOptions) *Manager {
 	m.connectFn = m.defaultConnect
 	m.connectCmdFn = func(ctx context.Context, cmd *exec.Cmd) (mcpSession, error) {
 		client := mcp.NewClient(&mcp.Implementation{Name: "dorothy-browser", Version: "1.0.0"}, nil)
-		sess, err := client.Connect(ctx, &mcp.CommandTransport{Command: cmd}, nil)
+		transport := &mcptransport.CommandTransport{Command: cmd}
+		sess, err := client.Connect(ctx, transport, nil)
 		if err != nil {
+			_ = transport.Kill()
 			return nil, fmt.Errorf("connect playwright mcp: %w", err)
 		}
-		return sess, nil
+		return &managedBrowserSession{
+			mcpSession: sess,
+			transport:  transport,
+		}, nil
 	}
 	return m
 }
@@ -443,6 +461,7 @@ func (m *Manager) defaultConnect(ctx context.Context) (mcpSession, error) {
 	cmd := exec.Command(nodeBin, args...)
 	cmd.Dir = m.screenshotsDir
 	cmd.Env = model.WithoutLocalOwnerToken(buildCommandEnv(os.Environ(), m.cfg))
+	proctree.ConfigureCmd(cmd)
 	if m.stderr != nil {
 		cmd.Stderr = m.stderr
 	}

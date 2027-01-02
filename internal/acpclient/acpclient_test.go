@@ -770,7 +770,7 @@ func TestClientMockACPSubprocess(t *testing.T) {
 		if !client.Alive() {
 			t.Fatalf("expected client.Alive() == true after Start")
 		}
-		if !client.procTree.active() {
+		if !client.procTree.Active() {
 			t.Fatalf("expected process tree handle (Windows Job Object / Unix pgid) to be active")
 		}
 

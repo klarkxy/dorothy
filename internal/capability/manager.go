@@ -23,6 +23,7 @@ import (
 
 	"dorothy/internal/model"
 	"dorothy/internal/persona"
+	"dorothy/internal/proctree"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
 
@@ -82,6 +83,7 @@ type managedConnection struct {
 	mcpClient          *mcp.Client
 	mcpSession         *mcp.ClientSession
 	managedCmd         *exec.Cmd
+	managedTree        *proctree.Tree
 	connected          bool
 	available          bool
 	state              string
