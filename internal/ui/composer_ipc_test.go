@@ -54,7 +54,7 @@ func TestComposerLocalCoreReceipt(t *testing.T) {
 		defer st.Shutdown()
 		st.SetChatDraft("请保留这条尚未获准的消息")
 		_, sent, err := st.SubmitComposerDraft(st.ChatDraft())
-		if err == nil || sent || !strings.Contains(st.ErrorBanner(), "DORO_OWNER_TOKEN") || st.ChatDraft() == "" || len(eng.Snapshot().Messages) != 0 {
+		if err == nil || sent || !strings.Contains(st.ErrorBanner(), "DOROTHY_OWNER_TOKEN") || st.ChatDraft() == "" || len(eng.Snapshot().Messages) != 0 {
 			t.Fatalf("unexpected rejection state: sent=%t err=%v banner=%q", sent, err, st.ErrorBanner())
 		}
 	})

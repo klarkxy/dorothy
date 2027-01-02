@@ -21,7 +21,7 @@ import (
 // PrepareConfig, if supplied, runs only after the database lock is acquired.
 type LocalOptions struct {
 	DataDir       string
-	DoroBinDir    string
+	DorothyBinDir string
 	Standalone    bool
 	OwnerToken    string // out-of-band, must never go into Core discovery
 	PrepareConfig func() (model.AppConfig, error)
@@ -47,7 +47,7 @@ func StartLocal(ctx context.Context, opts LocalOptions) (*Engine, model.AppConfi
 	store, err := storage.Open(filepath.Join(dataDir, "dorothy.db"))
 	if err != nil {
 		if errors.Is(err, bbolterrors.ErrTimeout) {
-			err = fmt.Errorf("data directory in use; use doro status to check the existing Core: %w", err)
+			err = fmt.Errorf("data directory in use; use dorothy status to check the existing Core: %w", err)
 		}
 		return nil, model.AppConfig{}, err
 	}
@@ -69,11 +69,11 @@ func StartLocal(ctx context.Context, opts LocalOptions) (*Engine, model.AppConfi
 	}
 	cfg.DataDir = dataDir
 	engine, err := NewEngine(EngineOptions{
-		Config:       cfg,
-		ConfigPath:   path,
-		DoroBinDir:   opts.DoroBinDir,
-		Now:          opts.Now,
-		NewACPClient: opts.NewACPClient,
+		Config:        cfg,
+		ConfigPath:    path,
+		DorothyBinDir: opts.DorothyBinDir,
+		Now:           opts.Now,
+		NewACPClient:  opts.NewACPClient,
 	})
 	if err != nil {
 		return nil, model.AppConfig{}, err
@@ -108,7 +108,7 @@ func (e *Engine) Done() <-chan struct{} { return e.runCtx.Done() }
 
 // ErrStandaloneInference marks operations that would run a model in the
 // local owner-only service before runtime authorization ships in P2-03.
-var ErrStandaloneInference = errors.New("core: model execution is disabled in doro serve")
+var ErrStandaloneInference = errors.New("core: model execution is disabled in dorothy serve")
 
 func (e *Engine) registerLocalRoutes(mux *http.ServeMux, ownerToken string) {
 	owner := func(next http.HandlerFunc) http.HandlerFunc {
@@ -152,13 +152,13 @@ func (e *Engine) registerLocalRoutes(mux *http.ServeMux, ownerToken string) {
 			return
 		}
 		if req.ClientID == "" {
-			req.ClientID = strings.TrimSpace(r.Header.Get("X-Doro-Client-ID"))
+			req.ClientID = strings.TrimSpace(r.Header.Get("X-Dorothy-Client-ID"))
 		}
 		if req.RequestID == "" {
-			req.RequestID = strings.TrimSpace(r.Header.Get("X-Doro-Request-ID"))
+			req.RequestID = strings.TrimSpace(r.Header.Get("X-Dorothy-Request-ID"))
 		}
 		if req.WorkspaceID == "" {
-			req.WorkspaceID = strings.TrimSpace(r.Header.Get("X-Doro-Workspace"))
+			req.WorkspaceID = strings.TrimSpace(r.Header.Get("X-Dorothy-Workspace"))
 		}
 		if err := e.Send(model.Command{
 			Kind:   model.CmdSendMessage,

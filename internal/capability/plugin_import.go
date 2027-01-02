@@ -968,7 +968,7 @@ func parseAndTranslateMCPConfig(
 			continue
 		}
 
-		// Validate through the EXACT same normalizer as manual `doro app register`.
+		// Validate through the EXACT same normalizer as manual `dorothy app register`.
 		norm, valErr := normalizeAndValidateConnection(cfg)
 		if valErr != nil {
 			issues = append(issues, PluginValidationIssue{
@@ -1550,7 +1550,7 @@ func isForbiddenPluginEnvVar(name string) bool {
 	if model.IsForbiddenCapabilityCredentialEnv(upper) {
 		return true
 	}
-	return strings.HasPrefix(upper, "DORO_") || strings.HasPrefix(upper, "DOROTHY_")
+	return strings.HasPrefix(upper, "DOROTHY_")
 }
 
 func translatePluginEnvToCredentialRefs(fieldPath string, envMap map[string]string) ([]model.CredentialRef, []PluginValidationIssue) {

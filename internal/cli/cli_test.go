@@ -85,7 +85,7 @@ func TestHelpAndWindowsQuotingTip(t *testing.T) {
 		if !strings.HasPrefix(out, wantTip) {
 			t.Fatalf("args %v help missing required top tip:\ngot: %q", args, out)
 		}
-		if !strings.Contains(out, "doro browser screenshot") || !strings.Contains(out, "doro agreement add") {
+		if !strings.Contains(out, "dorothy browser screenshot") || !strings.Contains(out, "dorothy agreement add") {
 			t.Fatalf("args %v help missing command tree:\n%s", args, out)
 		}
 	}
@@ -111,10 +111,10 @@ func TestDiscoveryOrderAndBearerAuth(t *testing.T) {
 		StartedAt: time.Now(),
 	})
 
-	t.Setenv("DORO_ADDR", envSrv.URL)
-	t.Setenv("DORO_TOKEN", "env-tok")
-	t.Setenv("DORO_HOME", dataDir)
-	t.Setenv("DOROTHY_HOME", "")
+	t.Setenv("DOROTHY_ADDR", envSrv.URL)
+	t.Setenv("DOROTHY_TOKEN", "env-tok")
+	t.Setenv("DOROTHY_HOME", dataDir)
+	t.Setenv("DORO_HOME", t.TempDir())
 
 	// Explicit --addr / --token (also verify flags AFTER subcommand work).
 	code, out, errOut := runCLI(t, "", "status", "--addr", flagSrv.URL, "--token", "flag-tok")
@@ -128,7 +128,7 @@ func TestDiscoveryOrderAndBearerAuth(t *testing.T) {
 		t.Fatalf("unexpected stdout: %s", out)
 	}
 
-	// 2. Env DORO_ADDR + DORO_TOKEN beats ipc.json.
+	// 2. Env DOROTHY_ADDR + DOROTHY_TOKEN beats ipc.json.
 	code, out, errOut = runCLI(t, "", "status")
 	if code != 0 {
 		t.Fatalf("env discovery failed: exit=%d stderr=%q", code, errOut)
@@ -140,12 +140,12 @@ func TestDiscoveryOrderAndBearerAuth(t *testing.T) {
 		t.Fatalf("unexpected stdout: %s", out)
 	}
 
-	// 3. Fallback to <data-dir>/ipc.json via DORO_HOME when env addr/token unset.
-	t.Setenv("DORO_ADDR", "")
-	t.Setenv("DORO_TOKEN", "")
+	// 3. Fallback to <data-dir>/ipc.json via DOROTHY_HOME when env addr/token unset.
+	t.Setenv("DOROTHY_ADDR", "")
+	t.Setenv("DOROTHY_TOKEN", "")
 	code, out, errOut = runCLI(t, "", "status")
 	if code != 0 {
-		t.Fatalf("DORO_HOME ipc.json discovery failed: exit=%d stderr=%q", code, errOut)
+		t.Fatalf("DOROTHY_HOME ipc.json discovery failed: exit=%d stderr=%q", code, errOut)
 	}
 	if len(*fileReqs) != 1 || (*fileReqs)[0].Auth != "Bearer file-tok" {
 		t.Fatalf("expected request to fileSrv with Bearer file-tok, got %+v", *fileReqs)
@@ -154,8 +154,7 @@ func TestDiscoveryOrderAndBearerAuth(t *testing.T) {
 		t.Fatalf("unexpected stdout: %s", out)
 	}
 
-	// 4. DOROTHY_HOME fallback when DORO_HOME is empty.
-	t.Setenv("DORO_HOME", "")
+	// 4. Unrelated DORO_HOME is ignored (reserved for the separate doro repo).
 	t.Setenv("DOROTHY_HOME", dataDir)
 	code, _, errOut = runCLI(t, "", "status")
 	if code != 0 {
@@ -194,8 +193,8 @@ func TestAgreementCommandsAndInputModes(t *testing.T) {
 			t.Fatalf("unexpected request: %s %s", r.Method, r.URL.String())
 		}
 	})
-	t.Setenv("DORO_ADDR", srv.URL)
-	t.Setenv("DORO_TOKEN", tok)
+	t.Setenv("DOROTHY_ADDR", srv.URL)
+	t.Setenv("DOROTHY_TOKEN", tok)
 
 	// agreement list --all
 	code, out, errOut := runCLI(t, "", "agreement", "list", "--all")
@@ -285,8 +284,8 @@ func TestCognitionCommands(t *testing.T) {
 			t.Fatalf("unexpected cognition request: %s %s", r.Method, r.URL.String())
 		}
 	})
-	t.Setenv("DORO_ADDR", srv.URL)
-	t.Setenv("DORO_TOKEN", tok)
+	t.Setenv("DOROTHY_ADDR", srv.URL)
+	t.Setenv("DOROTHY_TOKEN", tok)
 
 	if code, _, errOut := runCLI(t, "", "cognition", "list"); code != 0 {
 		t.Fatalf("cognition list: %d %s", code, errOut)
@@ -329,8 +328,8 @@ func TestHistoryCommandsFlagsAfterPositionalAndHashEscaping(t *testing.T) {
 			t.Fatalf("unexpected history request: method=%s path=%q rawURI=%q", r.Method, r.URL.Path, rec.EscapedURI)
 		}
 	})
-	t.Setenv("DORO_ADDR", srv.URL)
-	t.Setenv("DORO_TOKEN", tok)
+	t.Setenv("DOROTHY_ADDR", srv.URL)
+	t.Setenv("DOROTHY_TOKEN", tok)
 
 	// history recent --limit 10
 	code, _, errOut := runCLI(t, "", "history", "recent", "--limit", "10")
@@ -401,8 +400,8 @@ func TestReminderCommands(t *testing.T) {
 			t.Fatalf("unexpected reminder request: %s %s", r.Method, r.URL.String())
 		}
 	})
-	t.Setenv("DORO_ADDR", srv.URL)
-	t.Setenv("DORO_TOKEN", tok)
+	t.Setenv("DOROTHY_ADDR", srv.URL)
+	t.Setenv("DOROTHY_TOKEN", tok)
 
 	if code, _, errOut := runCLI(t, "", "reminder", "list", "--all"); code != 0 || (*reqs)[0].Query != "all=true" {
 		t.Fatalf("reminder list failed: code=%d err=%s", code, errOut)
@@ -494,8 +493,8 @@ func TestAllBrowserActionsSegmentAndDream(t *testing.T) {
 			t.Fatalf("unexpected request: %s %s", r.Method, r.URL.String())
 		}
 	})
-	t.Setenv("DORO_ADDR", srv.URL)
-	t.Setenv("DORO_TOKEN", tok)
+	t.Setenv("DOROTHY_ADDR", srv.URL)
+	t.Setenv("DOROTHY_TOKEN", tok)
 
 	cases := []struct {
 		args  []string
@@ -631,8 +630,8 @@ func TestIPCErrorAndUsageErrorsExitNonZero(t *testing.T) {
 			Error: "source_msg_id must refer to a master message",
 		})
 	})
-	t.Setenv("DORO_ADDR", srv.URL)
-	t.Setenv("DORO_TOKEN", "good-tok")
+	t.Setenv("DOROTHY_ADDR", srv.URL)
+	t.Setenv("DOROTHY_TOKEN", "good-tok")
 
 	// 1. Server IPCError returns exit code != 0 and prints error code + message to stderr.
 	code, out, errOut := runCLI(t, "", "agreement", "add", "--source-msg", "bad-id", "--text", "rule")
@@ -667,8 +666,8 @@ func TestCLIMessageWithdraw(t *testing.T) {
 		w.Header().Set("Content-Type", "application/json")
 		_, _ = w.Write([]byte(`{"action":"message.withdraw","changed":true,"data":{"msg_id":"2026-12-18#001","status":"withdrawn"}}`))
 	})
-	t.Setenv("DORO_ADDR", srv.URL)
-	t.Setenv("DORO_TOKEN", "good-tok")
+	t.Setenv("DOROTHY_ADDR", srv.URL)
+	t.Setenv("DOROTHY_TOKEN", "good-tok")
 
 	code, out, errOut := runCLI(t, "", "message", "withdraw", "--id", "2026-12-18#001")
 	if code != 0 {

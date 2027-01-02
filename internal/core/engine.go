@@ -57,7 +57,7 @@ var (
 type EngineOptions struct {
 	Config                   model.AppConfig
 	ConfigPath               string
-	DoroBinDir               string
+	DorothyBinDir            string
 	NewACPClient             func() acpclient.SessionRunner
 	Browser                  browser.BrowserController
 	SchedulerInterval        time.Duration
@@ -81,7 +81,7 @@ type Engine struct {
 	standalone               bool
 	ownerToken               string
 	auth                     *AuthRegistry
-	doroBinDir               string
+	dorothyBinDir            string
 	newACPClient             func() acpclient.SessionRunner
 	browser                  browser.BrowserController
 	caps                     *capability.Manager
@@ -312,7 +312,7 @@ func NewEngine(opts EngineOptions) (*Engine, error) {
 	}
 
 	eng := &Engine{
-		doroBinDir:               strings.TrimSpace(opts.DoroBinDir),
+		dorothyBinDir:            strings.TrimSpace(opts.DorothyBinDir),
 		newACPClient:             newClient,
 		browser:                  br,
 		schedulerInterval:        schedInterval,

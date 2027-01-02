@@ -219,32 +219,50 @@ type StepArtifactVersion struct {
 // StepReviewRecord binds an independent review fork segment and its verdict to an
 // exact (ArtifactVersion, CommitSHA, ContentDigest, AcceptanceVersion) tuple (D148).
 type StepReviewRecord struct {
-	ReviewID           string             `json:"review_id"`
-	StepID             string             `json:"step_id"`
-	TaskID             string             `json:"task_id"`
-	ArtifactVersion    int                `json:"artifact_version"`
-	ArtifactID         string             `json:"artifact_id,omitempty"`
-	CommitSHA          string             `json:"commit_sha,omitempty"`
-	ContentDigest      string             `json:"content_digest"`
-	AcceptanceVersion  int                `json:"acceptance_version"`
-	ReviewSegmentID    string             `json:"review_segment_id"`
-	ReviewBranchRef    string             `json:"review_branch_ref,omitempty"`
-	ReviewAttemptID    string             `json:"review_attempt_id,omitempty"`
-	ReviewerHarness    model.HarnessKind  `json:"reviewer_harness,omitempty"`
-	ReviewerModel      string             `json:"reviewer_model,omitempty"`
-	VisibleDoroActions []model.ActionName `json:"visible_doro_actions,omitempty"`
-	Verdict            StepReviewVerdict  `json:"verdict"`
-	Summary            string             `json:"summary,omitempty"`
-	Findings           []string           `json:"findings,omitempty"`
-	ResidualRisks      []string           `json:"residual_risks,omitempty"`
-	ChecksVerified     []string           `json:"checks_verified,omitempty"`
-	UnverifiedItems    []string           `json:"unverified_items,omitempty"`
-	HandoffRef         string             `json:"handoff_ref,omitempty"`
-	Invalidated        bool               `json:"invalidated,omitempty"`
-	InvalidatedReason  string             `json:"invalidated_reason,omitempty"`
-	InvalidatedAt      time.Time          `json:"invalidated_at,omitempty"`
-	CreatedAt          time.Time          `json:"created_at"`
-	CompletedAt        time.Time          `json:"completed_at,omitempty"`
+	ReviewID              string             `json:"review_id"`
+	StepID                string             `json:"step_id"`
+	TaskID                string             `json:"task_id"`
+	ArtifactVersion       int                `json:"artifact_version"`
+	ArtifactID            string             `json:"artifact_id,omitempty"`
+	CommitSHA             string             `json:"commit_sha,omitempty"`
+	ContentDigest         string             `json:"content_digest"`
+	AcceptanceVersion     int                `json:"acceptance_version"`
+	ReviewSegmentID       string             `json:"review_segment_id"`
+	ReviewBranchRef       string             `json:"review_branch_ref,omitempty"`
+	ReviewAttemptID       string             `json:"review_attempt_id,omitempty"`
+	ReviewerHarness       model.HarnessKind  `json:"reviewer_harness,omitempty"`
+	ReviewerModel         string             `json:"reviewer_model,omitempty"`
+	VisibleDorothyActions []model.ActionName `json:"visible_dorothy_actions,omitempty"`
+	Verdict               StepReviewVerdict  `json:"verdict"`
+	Summary               string             `json:"summary,omitempty"`
+	Findings              []string           `json:"findings,omitempty"`
+	ResidualRisks         []string           `json:"residual_risks,omitempty"`
+	ChecksVerified        []string           `json:"checks_verified,omitempty"`
+	UnverifiedItems       []string           `json:"unverified_items,omitempty"`
+	HandoffRef            string             `json:"handoff_ref,omitempty"`
+	Invalidated           bool               `json:"invalidated,omitempty"`
+	InvalidatedReason     string             `json:"invalidated_reason,omitempty"`
+	InvalidatedAt         time.Time          `json:"invalidated_at,omitempty"`
+	CreatedAt             time.Time          `json:"created_at"`
+	CompletedAt           time.Time          `json:"completed_at,omitempty"`
+}
+
+// UnmarshalJSON preserves legacy visible_doro_actions records persisted before
+// the CLI rename to dorothy.
+func (r *StepReviewRecord) UnmarshalJSON(data []byte) error {
+	type stepReviewRecordAlias StepReviewRecord
+	var aux struct {
+		stepReviewRecordAlias
+		LegacyVisibleDoroActions []model.ActionName `json:"visible_doro_actions,omitempty"`
+	}
+	if err := json.Unmarshal(data, &aux); err != nil {
+		return err
+	}
+	*r = StepReviewRecord(aux.stepReviewRecordAlias)
+	if len(r.VisibleDorothyActions) == 0 && len(aux.LegacyVisibleDoroActions) > 0 {
+		r.VisibleDorothyActions = aux.LegacyVisibleDoroActions
+	}
+	return nil
 }
 
 // MasterStepTakeoverEvent records a mid-task master takeover, prompt injection, or
@@ -457,12 +475,12 @@ type StartIndependentReviewRequest struct {
 
 // StepReviewStartResult returns the newly forked independent review segment & record.
 type StepReviewStartResult struct {
-	Review             StepReviewRecord     `json:"review"`
-	Segment            model.SegmentNode    `json:"segment"`
-	Branch             model.BranchRefState `json:"branch"`
-	Grant              *SegmentAttemptGrant `json:"-"`
-	VisibleDoroActions []model.ActionName   `json:"visible_doro_actions"`
-	ReviewBrief        string               `json:"review_brief"`
+	Review                StepReviewRecord     `json:"review"`
+	Segment               model.SegmentNode    `json:"segment"`
+	Branch                model.BranchRefState `json:"branch"`
+	Grant                 *SegmentAttemptGrant `json:"-"`
+	VisibleDorothyActions []model.ActionName   `json:"visible_dorothy_actions"`
+	ReviewBrief           string               `json:"review_brief"`
 }
 
 // SubmitReviewVerdictRequest records an independent reviewer's verdict (approved or

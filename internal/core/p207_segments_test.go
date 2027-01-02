@@ -548,7 +548,7 @@ func TestP207_V261_ViewTakeoverReleaseSteerAndPassivePreemption(t *testing.T) {
 	// 1. Two clients read-only view B1 simultaneously: ControlVersion & Controller must remain unchanged.
 	for _, cid := range []string{"viewer-1", "viewer-2"} {
 		resp, raw := ipcDoWithToken(t, info.Addr, info.Token, http.MethodGet, "/v1/segments/"+forkB1.Segment.SegmentID, nil, map[string]string{
-			"X-Doro-Client-ID": cid,
+			"X-Dorothy-Client-ID": cid,
 		})
 		if resp.StatusCode != http.StatusOK {
 			t.Fatalf("view %s status=%d body=%s", cid, resp.StatusCode, string(raw))
@@ -645,7 +645,7 @@ func TestP207_V261_ViewTakeoverReleaseSteerAndPassivePreemption(t *testing.T) {
 	takeResp, takeRaw := ipcDoWithToken(t, info.Addr, info.Token, http.MethodPost, "/v1/segments/"+forkB1.Segment.SegmentID+"/takeover", model.SegmentControlRequest{
 		ExpectedVersion: &expV1,
 		Reason:          "Master refining UI layout directly",
-	}, map[string]string{"X-Doro-Client-ID": "cli-master-1"})
+	}, map[string]string{"X-Dorothy-Client-ID": "cli-master-1"})
 	if takeResp.StatusCode != http.StatusOK {
 		t.Fatalf("takeover status=%d body=%s", takeResp.StatusCode, string(takeRaw))
 	}
@@ -687,7 +687,7 @@ func TestP207_V261_ViewTakeoverReleaseSteerAndPassivePreemption(t *testing.T) {
 	mMsgResp, mMsgRaw := ipcDoWithToken(t, info.Addr, info.Token, http.MethodPost, "/v1/segments/"+forkB1.Segment.SegmentID+"/messages", model.SegmentMessageRequest{
 		Text:            "Use compact 2-column layout and keep draft state local.",
 		ExpectedVersion: &expV2,
-	}, map[string]string{"X-Doro-Client-ID": "cli-master-1"})
+	}, map[string]string{"X-Dorothy-Client-ID": "cli-master-1"})
 	if mMsgResp.StatusCode != http.StatusCreated {
 		t.Fatalf("master message on taken-over B1 status=%d body=%s", mMsgResp.StatusCode, string(mMsgRaw))
 	}
@@ -715,7 +715,7 @@ func TestP207_V261_ViewTakeoverReleaseSteerAndPassivePreemption(t *testing.T) {
 	// Master reconnects from cli-master-2 and releases with expected_version=2 -> syncs task!
 	relResp, relRaw := ipcDoWithToken(t, info.Addr, info.Token, http.MethodPost, "/v1/segments/"+forkB1.Segment.SegmentID+"/release", model.SegmentControlRequest{
 		ExpectedVersion: &expV2,
-	}, map[string]string{"X-Doro-Client-ID": "cli-master-2"})
+	}, map[string]string{"X-Dorothy-Client-ID": "cli-master-2"})
 	if relResp.StatusCode != http.StatusOK {
 		t.Fatalf("release status=%d body=%s", relResp.StatusCode, string(relRaw))
 	}
@@ -985,8 +985,8 @@ func TestP207_V269_MonotonicScopeNarrowingAndCrossProjectIsolation(t *testing.T)
 }
 
 // TestP207_V270_RestrictedCLIAuthSpoofAndPostSealRevocation verifies V2-70:
-//   - Task segment calling `doro` via Shell with DORO_RESTRICTED=1:
-//   - missing token fails without falling back to ipc.json or DORO_OWNER_TOKEN,
+//   - Task segment calling `dorothy` via Shell with DOROTHY_RESTRICTED=1:
+//   - missing token fails without falling back to ipc.json or DOROTHY_OWNER_TOKEN,
 //   - spoofing --as-caller owner_client or --as-segment main is rejected with 403 identity_spoof_rejected,
 //   - sealing the segment or completing its bound task immediately invalidates the attempt token,
 //   - same-OS-account file readability boundary is explicitly inspected & reported.
@@ -1041,14 +1041,14 @@ func TestP207_V270_RestrictedCLIAuthSpoofAndPostSealRevocation(t *testing.T) {
 
 	// 3. Spoofing owner caller or parent main segment ID is hard-rejected with 403 identity_spoof_rejected!
 	spResp1, spRaw1 := ipcDoWithToken(t, info.Addr, taskGrant.Token, http.MethodGet, "/v1/segments/"+forkOut.Segment.SegmentID, nil, map[string]string{
-		"X-Doro-Caller": "owner_client",
+		"X-Dorothy-Caller": "owner_client",
 	})
 	if spResp1.StatusCode != http.StatusForbidden || !strings.Contains(string(spRaw1), "identity_spoof_rejected") {
 		t.Fatalf("expected 403 identity_spoof_rejected for spoofed caller, got %d body=%s", spResp1.StatusCode, string(spRaw1))
 	}
 
 	spResp2, spRaw2 := ipcDoWithToken(t, info.Addr, taskGrant.Token, http.MethodGet, "/v1/segments/"+forkOut.Segment.SegmentID, nil, map[string]string{
-		"X-Doro-Segment": mainBr.HeadSegmentID,
+		"X-Dorothy-Segment": mainBr.HeadSegmentID,
 	})
 	if spResp2.StatusCode != http.StatusForbidden || !strings.Contains(string(spRaw2), "identity_spoof_rejected") {
 		t.Fatalf("expected 403 identity_spoof_rejected for spoofed segment, got %d body=%s", spResp2.StatusCode, string(spRaw2))

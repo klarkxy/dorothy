@@ -52,8 +52,8 @@ jobs:
           go-version-file: go.mod
           cache: true
 
-      - name: Build doro CLI
-        run: go build -o "$RUNNER_TEMP/doro" ./cmd/doro
+      - name: Build dorothy CLI
+        run: go build -o "$RUNNER_TEMP/dorothy" ./cmd/dorothy
 
       - name: Run headless smoke check
-        run: python3 -I scripts/check-headless.py "$RUNNER_TEMP/doro"
+        run: python3 -I scripts/check-headless.py "$RUNNER_TEMP/dorothy"

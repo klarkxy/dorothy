@@ -2571,7 +2571,7 @@ func (s *State) renderSideDegradedFallback(c *ui.Context, colors palette, panel 
 					FontSize(12).TextColor(colors.Text2)
 				ui.Text(c, fmt.Sprintf("当前底座：%s · 模型：%s（无模型亦可离线修复配置）", proj.HarnessKind, proj.Model)).
 					FontSize(12).TextColor(colors.Text2)
-				ui.Text(c, "本地 CLI 恢复命令：doro status · doro config get · doro config rollback --version <v> · doro reminder list").
+				ui.Text(c, "本地 CLI 恢复命令：dorothy status · dorothy config get · dorothy config rollback --version <v> · dorothy reminder list").
 					Font(fontMono).FontSize(11.5).TextColor(colors.Text2).Selectable()
 				ui.Row(c).Gap(8).Wrap().Margin(4, 0, 0, 0).Children(func() {
 					if uiButton(c, "degraded-open-settings", "打开原生设置", iconSettings, btnPrimary, colors, false).Clicked() {

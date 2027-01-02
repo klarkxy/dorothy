@@ -201,7 +201,7 @@ func TestV246ZeroClientsDueReminderPendingViewAndLaterReconnect(t *testing.T) {
 
 	// Explicit acknowledgment clears pending_view and records acknowledging client.
 	ackResp, ackRaw := ipcDoWithToken(t, info.Addr, info.Token, http.MethodPost, "/v1/notifications/"+notifs[0].ID+"/ack", nil, map[string]string{
-		"X-Doro-Client-ID": "cli-2",
+		"X-Dorothy-Client-ID": "cli-2",
 	})
 	if ackResp.StatusCode != http.StatusOK {
 		t.Fatalf("ack status=%d body=%s", ackResp.StatusCode, string(ackRaw))
@@ -254,8 +254,8 @@ func TestV247IdempotentRetryConcurrentRaceVersionConflictAndCursorCatchUp(t *tes
 			resp, raw := ipcDoWithToken(t, info.Addr, info.Token, http.MethodPost, "/v1/tasks", model.TaskCreateRequest{
 				Title: "Build multi-client sync",
 			}, map[string]string{
-				"X-Doro-Client-ID":  "cli-1",
-				"X-Doro-Request-ID": "req-create-1",
+				"X-Dorothy-Client-ID":  "cli-1",
+				"X-Dorothy-Request-ID": "req-create-1",
 			})
 			statuses[idx] = resp.StatusCode
 			var tk model.ManagedTask
@@ -284,8 +284,8 @@ func TestV247IdempotentRetryConcurrentRaceVersionConflictAndCursorCatchUp(t *tes
 	conflictResp, conflictRaw := ipcDoWithToken(t, info.Addr, info.Token, http.MethodPost, "/v1/tasks", model.TaskCreateRequest{
 		Title: "DIFFERENT PAYLOAD",
 	}, map[string]string{
-		"X-Doro-Client-ID":  "cli-1",
-		"X-Doro-Request-ID": "req-create-1",
+		"X-Dorothy-Client-ID":  "cli-1",
+		"X-Dorothy-Request-ID": "req-create-1",
 	})
 	if conflictResp.StatusCode != http.StatusConflict || !strings.Contains(string(conflictRaw), "request_id_conflict") {
 		t.Fatalf("expected 409 request_id_conflict, got %d %s", conflictResp.StatusCode, string(conflictRaw))
@@ -348,8 +348,8 @@ func TestV247IdempotentRetryConcurrentRaceVersionConflictAndCursorCatchUp(t *tes
 				ProgressNote:    &note,
 				ExpectedVersion: &v1,
 			}, map[string]string{
-				"X-Doro-Client-ID":  cid,
-				"X-Doro-Request-ID": rid,
+				"X-Dorothy-Client-ID":  cid,
+				"X-Dorothy-Request-ID": rid,
 			})
 			switch resp.StatusCode {
 			case http.StatusOK:
@@ -375,8 +375,8 @@ func TestV247IdempotentRetryConcurrentRaceVersionConflictAndCursorCatchUp(t *tes
 		ProgressNote:    &mergedNote,
 		ExpectedVersion: &v2,
 	}, map[string]string{
-		"X-Doro-Client-ID":  "cli-B",
-		"X-Doro-Request-ID": "upd-B-refreshed",
+		"X-Dorothy-Client-ID":  "cli-B",
+		"X-Dorothy-Request-ID": "upd-B-refreshed",
 	})
 	if okResp.StatusCode != http.StatusOK {
 		t.Fatalf("refreshed update status=%d body=%s", okResp.StatusCode, string(okRaw))
@@ -1061,8 +1061,8 @@ func TestP206GeminiReviewRegressions(t *testing.T) {
 		// Local client creates a task in wsB using (cli-shared, req-1).
 		reqBodyB := model.TaskCreateRequest{Title: "Secret wsB task", WorkspaceID: wsB.ID}
 		rB, rawB := ipcDoWithToken(t, info.Addr, info.Token, http.MethodPost, "/v1/tasks", reqBodyB, map[string]string{
-			"X-Doro-Client-ID":  "cli-shared",
-			"X-Doro-Request-ID": "req-1",
+			"X-Dorothy-Client-ID":  "cli-shared",
+			"X-Dorothy-Request-ID": "req-1",
 		})
 		if rB.StatusCode != http.StatusCreated {
 			t.Fatalf("local client create wsB task: %d %s", rB.StatusCode, string(rawB))
@@ -1075,8 +1075,8 @@ func TestP206GeminiReviewRegressions(t *testing.T) {
 			t.Fatal(err)
 		}
 		rReplay, rawReplay := ipcDoWithToken(t, info.Addr, grantA.Token, http.MethodPost, "/v1/tasks", reqBodyB, map[string]string{
-			"X-Doro-Client-ID":  "cli-shared",
-			"X-Doro-Request-ID": "req-1",
+			"X-Dorothy-Client-ID":  "cli-shared",
+			"X-Dorothy-Request-ID": "req-1",
 		})
 		if rReplay.StatusCode != http.StatusForbidden {
 			t.Fatalf("expected 403 workspace_out_of_scope for wsA segment replaying wsB idempotency key, got %d %s", rReplay.StatusCode, string(rawReplay))
@@ -1087,8 +1087,8 @@ func TestP206GeminiReviewRegressions(t *testing.T) {
 			Title:       "Segment wsA task",
 			WorkspaceID: wsA.ID,
 		}, map[string]string{
-			"X-Doro-Client-ID":  "cli-shared",
-			"X-Doro-Request-ID": "req-squat",
+			"X-Dorothy-Client-ID":  "cli-shared",
+			"X-Dorothy-Request-ID": "req-squat",
 		})
 		if rSquat.StatusCode != http.StatusCreated {
 			t.Fatalf("segment create own wsA task: %d %s", rSquat.StatusCode, string(rawSquat))
@@ -1098,8 +1098,8 @@ func TestP206GeminiReviewRegressions(t *testing.T) {
 			Title:       "Local wsB task with same client/req id",
 			WorkspaceID: wsB.ID,
 		}, map[string]string{
-			"X-Doro-Client-ID":  "cli-shared",
-			"X-Doro-Request-ID": "req-squat",
+			"X-Dorothy-Client-ID":  "cli-shared",
+			"X-Dorothy-Request-ID": "req-squat",
 		})
 		if rLocal.StatusCode != http.StatusCreated {
 			t.Fatalf("local client should not suffer key squatting from restricted segment, got %d %s", rLocal.StatusCode, string(rawLocal))

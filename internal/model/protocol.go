@@ -7,7 +7,7 @@ import (
 
 // LocalOwnerTokenEnv is used only by local owner-shell commands. Never
 // inherit it into Dorothy-managed subprocesses.
-const LocalOwnerTokenEnv = "DORO_OWNER_TOKEN"
+const LocalOwnerTokenEnv = "DOROTHY_OWNER_TOKEN"
 
 func WithoutLocalOwnerToken(env []string) []string {
 	out := make([]string, 0, len(env))
@@ -230,9 +230,9 @@ type TurnEvent struct {
 	StopReason string      `json:"stop_reason,omitempty"`
 }
 
-// --- doro CLI <-> Core HTTP IPC DTOs (D15, D41, D42, D43) ---
+// --- dorothy CLI <-> Core HTTP IPC DTOs (D15, D41, D42, D43) ---
 
-// IPCInfo is written to <data-dir>/ipc.json by Core so the doro CLI can discover and authenticate against it.
+// IPCInfo is written to <data-dir>/ipc.json by Core so the dorothy CLI can discover and authenticate against it.
 type IPCInfo struct {
 	Addr       string    `json:"addr"`
 	Token      string    `json:"token"`

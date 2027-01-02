@@ -89,8 +89,8 @@ func TestPersistentReflexCLICommands(t *testing.T) {
 		}
 	})
 
-	t.Setenv("DORO_ADDR", srv.URL)
-	t.Setenv("DORO_TOKEN", tok)
+	t.Setenv("DOROTHY_ADDR", srv.URL)
+	t.Setenv("DOROTHY_TOKEN", tok)
 
 	steps := []struct {
 		stdin string
@@ -119,10 +119,10 @@ func TestPersistentReflexCLICommands(t *testing.T) {
 	for _, st := range steps {
 		code, out, errOut := runCLI(t, st.stdin, st.args...)
 		if code != 0 {
-			t.Fatalf("doro %v failed: code=%d stderr=%s", st.args, code, errOut)
+			t.Fatalf("dorothy %v failed: code=%d stderr=%s", st.args, code, errOut)
 		}
 		if !strings.Contains(out, st.want) {
-			t.Fatalf("doro %v output missing %s: %s", st.args, st.want, out)
+			t.Fatalf("dorothy %v output missing %s: %s", st.args, st.want, out)
 		}
 	}
 }

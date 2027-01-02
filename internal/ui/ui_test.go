@@ -1310,7 +1310,7 @@ func buildEvidenceProcessState(now time.Time) *State {
 			ID:        "p-1",
 			Timestamp: now.Add(-12 * time.Second),
 			Speaker:   model.SpeakerMaster,
-			Text:      "帮我用 doro browser 打开 http://127.0.0.1:1658/task，填入 Dorothy-Phase1-OK，提交后截图告诉我结果。",
+			Text:      "帮我用 dorothy browser 打开 http://127.0.0.1:1658/task，填入 Dorothy-Phase1-OK，提交后截图告诉我结果。",
 		},
 	}
 	st := NewStateFromSnapshot(snap, TabChat)
@@ -1428,7 +1428,7 @@ func buildEvidenceEventsState(now time.Time) *State {
 					Title:      "添加提醒",
 					Kind:       "edit",
 					Status:     "completed",
-					Input:      "doro reminder add",
+					Input:      "dorothy reminder add",
 					StartedAt:  base.Add(-5 * time.Minute),
 					FinishedAt: base.Add(-4*time.Minute - 58*time.Second),
 				},
@@ -1522,7 +1522,7 @@ func evidenceSnapshot(now time.Time) model.StateSnapshot {
 				ID:        "2026-12-17#001",
 				Timestamp: now.Add(-15 * time.Minute),
 				Speaker:   model.SpeakerMaster,
-				Text:      "帮我用 doro browser 打开 http://127.0.0.1:1658/task，在输入框里填入 Dorothy-Phase1-OK，点“提交确认”按钮，截一张图，然后告诉我页面显示的结果是什么。",
+				Text:      "帮我用 dorothy browser 打开 http://127.0.0.1:1658/task，在输入框里填入 Dorothy-Phase1-OK，点“提交确认”按钮，截一张图，然后告诉我页面显示的结果是什么。",
 			},
 			{
 				ID:        "2026-12-17#002",
@@ -1534,7 +1534,7 @@ func evidenceSnapshot(now time.Time) model.StateSnapshot {
 				ID:        "2026-12-17#003",
 				Timestamp: now.Add(-5 * time.Minute),
 				Speaker:   model.SpeakerMaster,
-				Text:      "帮我用 doro agreement list 查一下我们定过的长期规矩，并结合你记得的我下周三出差安排，按规矩简洁回复我。",
+				Text:      "帮我用 dorothy agreement list 查一下我们定过的长期规矩，并结合你记得的我下周三出差安排，按规矩简洁回复我。",
 			},
 			{
 				ID:        "2026-12-17#004",

@@ -637,7 +637,7 @@ func TestP214_DegradedWebViewFallbackAndCoreCLIIndependence(t *testing.T) {
 
 	tt := ui.NewTester(st.Render, defaultWidth+sidePaneDefaultWidth, defaultHeight)
 	tt.Frame()
-	if !tt.HasText("WebView 容器不可用 · 已安全降级") || !tt.HasText("doro status") {
+	if !tt.HasText("WebView 容器不可用 · 已安全降级") || !tt.HasText("dorothy status") {
 		t.Fatalf("expected degraded fallback UI & CLI hint, texts=%v", tt.Texts())
 	}
 

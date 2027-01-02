@@ -76,7 +76,7 @@ type CredentialRef struct {
 	Kind    string `json:"kind,omitempty"`
 }
 
-// CapabilityOperationSpec defines one explicitly exposed `doro app <connection> <operation>` entry.
+// CapabilityOperationSpec defines one explicitly exposed `dorothy app <connection> <operation>` entry.
 type CapabilityOperationSpec struct {
 	Name              string            `json:"name"`
 	ToolName          string            `json:"tool_name,omitempty"`
@@ -195,14 +195,14 @@ type CapabilityHealth struct {
 	LastProbedAt       time.Time                    `json:"last_probed_at,omitempty"`
 }
 
-// CapabilityCatalogResponse is returned by GET /v1/apps (`doro app list`).
+// CapabilityCatalogResponse is returned by GET /v1/apps (`dorothy app list`).
 type CapabilityCatalogResponse struct {
 	Connections []CapabilityHealth          `json:"connections"`
 	Operations  []CapabilityOperationStatus `json:"operations"`
 	Hint        string                      `json:"hint,omitempty"`
 }
 
-// CapabilityInvokeRequest carries inputs to `doro app <connection> <operation>` or refresh.
+// CapabilityInvokeRequest carries inputs to `dorothy app <connection> <operation>` or refresh.
 type CapabilityInvokeRequest struct {
 	Connection       string         `json:"connection,omitempty"`
 	Operation        string         `json:"operation,omitempty"`
@@ -261,7 +261,7 @@ type CapabilityDisconnectReport struct {
 	Message                  string           `json:"message"`
 }
 
-// CapabilityRevokeRequest is the payload for revoking a single `doro app` operation (V2-05, V2-71).
+// CapabilityRevokeRequest is the payload for revoking a single `dorothy app` operation (V2-05, V2-71).
 type CapabilityRevokeRequest struct {
 	Reason string `json:"reason,omitempty"`
 }
@@ -390,21 +390,21 @@ type CapabilityEventPayload struct {
 	WokeModel      bool   `json:"woke_model"`
 }
 
-// ReservedTopLevelCommands lists core `doro` top-level commands that external connections may never shadow (V2-04).
+// ReservedTopLevelCommands lists core `dorothy` top-level commands that external connections may never shadow (V2-04).
 var ReservedTopLevelCommands = []string{
 	"serve", "status", "actions", "config", "stop", "settings", "message",
 	"agreement", "cognition", "history", "reminder", "browser", "segment",
 	"dream", "app", "batch", "reflex", "task", "help",
 }
 
-// ReservedAppVerbs lists `doro app <verb>` subcommands reserved for Dorothy's shell/observation and
+// ReservedAppVerbs lists `dorothy app <verb>` subcommands reserved for Dorothy's shell/observation and
 // capability management namespace (operations.md §2, V2-04).
 var ReservedAppVerbs = []string{
 	"list", "open", "close", "focus", "snapshot", "screenshot",
 	"register", "remove", "probe", "revoke", "refresh", "watch", "watches", "event", "health", "import-plugin",
 }
 
-// IsReservedCapabilityName reports whether name collides with any core command or reserved `doro app` verb.
+// IsReservedCapabilityName reports whether name collides with any core command or reserved `dorothy app` verb.
 func IsReservedCapabilityName(name string) bool {
 	lower := strings.ToLower(strings.TrimSpace(name))
 	if lower == "" {
@@ -418,7 +418,7 @@ func IsReservedCapabilityName(name string) bool {
 func IsForbiddenCapabilityCredentialEnv(envName string) bool {
 	upper := strings.ToUpper(strings.TrimSpace(envName))
 	switch upper {
-	case "DORO_TOKEN", "DORO_OWNER_TOKEN", "DORO_ADDR", "DORO_HOME", "DOROTHY_HOME", "DORO_RESTRICTED":
+	case "DOROTHY_TOKEN", "DOROTHY_OWNER_TOKEN", "DOROTHY_ADDR", "DOROTHY_HOME", "DOROTHY_RESTRICTED":
 		return true
 	default:
 		return false

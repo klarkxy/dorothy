@@ -31,7 +31,7 @@ import (
 // an in-memory io.Pipe pair, speaking protocol-shaped Initialize, session/new, session/fork,
 // session/resume, session/load, session/prompt (+ streaming session/update notifications),
 // session/set_config_option, and session/cancel messages — while also supporting live HTTP
-// calls to Core's 127.0.0.1 doro IPC server using the injected restricted StartOptions.DoroToken.
+// calls to Core's 127.0.0.1 doro IPC server using the injected restricted StartOptions.DorothyToken.
 
 type p301MockDriverSpec struct {
 	mu               sync.Mutex
@@ -52,12 +52,12 @@ type p301MockDriverSpec struct {
 }
 
 type p301PromptRecord struct {
-	SessionID string
-	Text      string
-	Harness   model.HarnessKind
-	Model     string
-	CWD       string
-	DoroToken string
+	SessionID    string
+	Text         string
+	Harness      model.HarnessKind
+	Model        string
+	CWD          string
+	DorothyToken string
 }
 
 func (s *p301MockDriverSpec) newRunner() acpclient.SessionRunner {
@@ -242,12 +242,12 @@ func (r *p301ProtocolMockRunner) Start(ctx context.Context, opts acpclient.Start
 
 			r.spec.mu.Lock()
 			r.spec.promptCalls = append(r.spec.promptCalls, p301PromptRecord{
-				SessionID: sid,
-				Text:      txt,
-				Harness:   opts.Config.Kind,
-				Model:     opts.Config.Model,
-				CWD:       opts.CWD,
-				DoroToken: opts.DoroToken,
+				SessionID:    sid,
+				Text:         txt,
+				Harness:      opts.Config.Kind,
+				Model:        opts.Config.Model,
+				CWD:          opts.CWD,
+				DorothyToken: opts.DorothyToken,
 			})
 			promptFn := r.spec.onPrompt
 			r.spec.mu.Unlock()
@@ -703,9 +703,9 @@ func TestP301_EndToEndLocalACPForkDelegationSameModelAndCrossModel(t *testing.T)
 				if strings.Contains(text, "INTERNAL_HANDOFF_REQUEST") {
 					return "Warm handoff summary: settings selector fixed; diff verified; no commit made.", nil, nil
 				}
-				// When running inside a task fork segment, call real HTTP IPC doro task.report using the child's restricted token!
-				if opts.DoroAddr != "" && opts.DoroToken != "" && strings.Contains(text, "Delegated Task:") {
-					status, _, rErr := p301HTTPRequestErr(opts.DoroAddr, opts.DoroToken, http.MethodPost, "/v1/tasks/task-p301/report", model.TaskReportRequest{
+				// When running inside a task fork segment, call real HTTP IPC dorothy task.report using the child's restricted token!
+				if opts.DorothyAddr != "" && opts.DorothyToken != "" && strings.Contains(text, "Delegated Task:") {
+					status, _, rErr := p301HTTPRequestErr(opts.DorothyAddr, opts.DorothyToken, http.MethodPost, "/v1/tasks/task-p301/report", model.TaskReportRequest{
 						ProgressNote: "investigated save handler and prepared minimal diff",
 						Evidence:     "diff: settings_panel.go +34/-8; go test ./internal/ui/... pass (mock)",
 					})
@@ -813,12 +813,12 @@ func TestP301_EndToEndLocalACPForkDelegationSameModelAndCrossModel(t *testing.T)
 			}
 
 			// Verify narrowed doro scope actions on delegated segment.
-			if !slices.Contains(delRes.VisibleDoroActions, model.ActionTaskReport) ||
-				!slices.Contains(delRes.VisibleDoroActions, model.ActionSegmentSeal) ||
-				slices.Contains(delRes.VisibleDoroActions, model.ActionTaskComplete) ||
-				slices.Contains(delRes.VisibleDoroActions, model.ActionConfigSet) ||
-				slices.Contains(delRes.VisibleDoroActions, model.ActionSegmentFork) {
-				t.Fatalf("unexpected visible doro actions for task segment: %v", delRes.VisibleDoroActions)
+			if !slices.Contains(delRes.VisibleDorothyActions, model.ActionTaskReport) ||
+				!slices.Contains(delRes.VisibleDorothyActions, model.ActionSegmentSeal) ||
+				slices.Contains(delRes.VisibleDorothyActions, model.ActionTaskComplete) ||
+				slices.Contains(delRes.VisibleDorothyActions, model.ActionConfigSet) ||
+				slices.Contains(delRes.VisibleDorothyActions, model.ActionSegmentFork) {
+				t.Fatalf("unexpected visible dorothy actions for task segment: %v", delRes.VisibleDorothyActions)
 			}
 
 			// 3. Execute turn on delegated segment (mock ACP driver reports progress/evidence over real HTTP IPC).
@@ -826,7 +826,7 @@ func TestP301_EndToEndLocalACPForkDelegationSameModelAndCrossModel(t *testing.T)
 				t.Fatalf("ExecuteSegmentTurn(child): %v", err)
 			}
 			if got := reportHTTPStatus.Load(); got != http.StatusOK {
-				t.Fatalf("expected child doro task.report HTTP 200, got %d", got)
+				t.Fatalf("expected child dorothy task.report HTTP 200, got %d", got)
 			}
 
 			// Confirm task progress & evidence returned to the bound task card.
@@ -898,7 +898,7 @@ func TestP301_EndToEndLocalACPForkDelegationSameModelAndCrossModel(t *testing.T)
 
 // TestP301_ClientDetachAndReconnectContinuity verifies P3-01 step 3:
 // Close the initiating CLI client and reconnect from a second CLI client, verifying reported
-// harness, model, working directory, visible doro actions, per-segment Markdown record, and merge receipt.
+// harness, model, working directory, visible dorothy actions, per-segment Markdown record, and merge receipt.
 func TestP301_ClientDetachAndReconnectContinuity(t *testing.T) {
 	ctx := context.Background()
 	dataDir := t.TempDir()
@@ -992,7 +992,7 @@ func TestP301_ClientDetachAndReconnectContinuity(t *testing.T) {
 		liveActionNames = append(liveActionNames, a.Name)
 	}
 	if !slices.Contains(liveActionNames, model.ActionTaskReport) || slices.Contains(liveActionNames, model.ActionTaskComplete) {
-		t.Fatalf("unexpected live doro actions for child segment: %v", liveActionNames)
+		t.Fatalf("unexpected live dorothy actions for child segment: %v", liveActionNames)
 	}
 
 	// Inspect live continuity snapshot before merge from cli-reconn-2.
@@ -1066,7 +1066,7 @@ func TestP301_ClientDetachAndReconnectContinuity(t *testing.T) {
 
 	// 6. Verify durability across Core restart: close Core, start a fresh Engine on the same
 	// dataDir, and confirm a newly reconnected client reads the exact same harness, model,
-	// workspace dir, visible doro actions, per-segment Markdown handoff, and merge receipt.
+	// workspace dir, visible dorothy actions, per-segment Markdown handoff, and merge receipt.
 	if err := eng.Close(); err != nil {
 		t.Fatalf("close eng1: %v", err)
 	}

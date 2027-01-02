@@ -39,7 +39,7 @@ func handleLocalCore(ctx context.Context, cmd string, args []string, global Clie
 	}
 	// Never let an invocation already carrying Agent IPC credentials fall
 	// back to the owner's discovery credential.
-	if global.Addr != "" || global.Token != "" || os.Getenv("DORO_ADDR") != "" || os.Getenv("DORO_TOKEN") != "" {
+	if global.Addr != "" || global.Token != "" || os.Getenv("DOROTHY_ADDR") != "" || os.Getenv("DOROTHY_TOKEN") != "" {
 		return usageErr(stderr, errors.New("this command is for the local owner; use a terminal without IPC address/token overrides"))
 	}
 	dataDir := resolveDataDir(global.DataDir)
@@ -49,7 +49,7 @@ func handleLocalCore(ctx context.Context, cmd string, args []string, global Clie
 
 	client, err := discoverLocalOwner(dataDir)
 	if err != nil {
-		_, _ = fmt.Fprintf(stderr, "doro: %v\n", err)
+		_, _ = fmt.Fprintf(stderr, "dorothy: %v\n", err)
 		return 1
 	}
 	attachCallerHeaders(client, global)
@@ -74,7 +74,7 @@ func handleLocalCore(ctx context.Context, cmd string, args []string, global Clie
 		err = writeFormattedJSON(stdout, raw)
 	}
 	if err != nil {
-		_, _ = fmt.Fprintf(stderr, "doro: %v\n", err)
+		_, _ = fmt.Fprintf(stderr, "dorothy: %v\n", err)
 		return 1
 	}
 	return 0
@@ -85,7 +85,7 @@ func serveLocal(ctx context.Context, dir string, stdout, stderr io.Writer) int {
 	defer stop()
 	var random [32]byte
 	if _, err := rand.Read(random[:]); err != nil {
-		_, _ = fmt.Fprintf(stderr, "doro: generate owner credential: %v\n", err)
+		_, _ = fmt.Fprintf(stderr, "dorothy: generate owner credential: %v\n", err)
 		return 1
 	}
 	token := hex.EncodeToString(random[:])
@@ -93,7 +93,7 @@ func serveLocal(ctx context.Context, dir string, stdout, stderr io.Writer) int {
 		DataDir: dir, Standalone: true, OwnerToken: token,
 	})
 	if err != nil {
-		_, _ = fmt.Fprintf(stderr, "doro: start Core: %v\n", err)
+		_, _ = fmt.Fprintf(stderr, "dorothy: start Core: %v\n", err)
 		return 1
 	}
 	// The capability is scoped to this listener. Keep it out of the
@@ -101,17 +101,17 @@ func serveLocal(ctx context.Context, dir string, stdout, stderr io.Writer) int {
 	endpoint, err := url.Parse(engine.IPCInfo().Addr)
 	if err != nil || endpoint.Port() == "" {
 		_ = engine.Close()
-		_, _ = fmt.Fprintln(stderr, "doro: invalid owner listener address")
+		_, _ = fmt.Fprintln(stderr, "dorothy: invalid owner listener address")
 		return 1
 	}
 	if _, err := fmt.Fprintf(stdout, "%s=%s.%s\n", model.LocalOwnerTokenEnv, endpoint.Port(), token); err != nil {
 		_ = engine.Close()
-		_, _ = fmt.Fprintf(stderr, "doro: show owner credential: %v\n", err)
+		_, _ = fmt.Fprintf(stderr, "dorothy: show owner credential: %v\n", err)
 		return 1
 	}
 	<-engine.Done()
 	if err := engine.Close(); err != nil {
-		_, _ = fmt.Fprintf(stderr, "doro: stop Core: %v\n", err)
+		_, _ = fmt.Fprintf(stderr, "dorothy: stop Core: %v\n", err)
 		return 1
 	}
 	return 0
@@ -120,11 +120,11 @@ func serveLocal(ctx context.Context, dir string, stdout, stderr io.Writer) int {
 func discoverLocalOwner(dir string) (*IPCClient, error) {
 	port, token, valid := strings.Cut(strings.TrimSpace(os.Getenv(model.LocalOwnerTokenEnv)), ".")
 	if !valid || port == "" || len(token) != 64 {
-		return nil, errors.New("set DORO_OWNER_TOKEN from the current doro serve terminal")
+		return nil, errors.New("set DOROTHY_OWNER_TOKEN from the current dorothy serve terminal")
 	}
 	info, err := readIPCInfo(filepath.Join(dir, "ipc.json"))
 	if err != nil {
-		return nil, fmt.Errorf("cannot read local Core discovery (start with doro serve): %w", err)
+		return nil, fmt.Errorf("cannot read local Core discovery (start with dorothy serve): %w", err)
 	}
 	u, err := url.Parse(info.Addr)
 	if err != nil || u.Scheme != "http" || u.Hostname() != "127.0.0.1" || u.Port() != port || u.User != nil ||

@@ -208,7 +208,7 @@ func (e *Engine) requireLocalMasterClient(w http.ResponseWriter, r *http.Request
 		writeIPCError(w, http.StatusForbidden, "forbidden_caller", "endpoint is restricted to local CLI and desktop clients")
 		return false
 	}
-	if spoofErr := e.auth.VerifyIdentityClaims(caller, r.Header.Get("X-Doro-Caller"), r.Header.Get("X-Doro-Segment")); spoofErr != nil {
+	if spoofErr := e.auth.VerifyIdentityClaims(caller, r.Header.Get("X-Dorothy-Caller"), r.Header.Get("X-Dorothy-Segment")); spoofErr != nil {
 		writeIPCError(w, spoofErr.Status, spoofErr.Code, spoofErr.Message)
 		return false
 	}
@@ -235,7 +235,7 @@ func (e *Engine) registerClientAndSyncRoutes(mux *http.ServeMux) {
 			}
 		}
 		if req.ClientID == "" {
-			req.ClientID = strings.TrimSpace(r.Header.Get("X-Doro-Client-ID"))
+			req.ClientID = strings.TrimSpace(r.Header.Get("X-Dorothy-Client-ID"))
 		}
 		resp := e.AttachClient(req)
 		writeIPCJSON(w, http.StatusOK, resp)
@@ -295,10 +295,10 @@ func (e *Engine) registerClientAndSyncRoutes(mux *http.ServeMux) {
 			return
 		}
 		if cmd.ClientID == "" {
-			cmd.ClientID = strings.TrimSpace(r.Header.Get("X-Doro-Client-ID"))
+			cmd.ClientID = strings.TrimSpace(r.Header.Get("X-Dorothy-Client-ID"))
 		}
 		if cmd.RequestID == "" {
-			cmd.RequestID = strings.TrimSpace(r.Header.Get("X-Doro-Request-ID"))
+			cmd.RequestID = strings.TrimSpace(r.Header.Get("X-Dorothy-Request-ID"))
 		}
 		if cmd.RequestID == "" && strings.TrimSpace(cmd.ID) != "" {
 			cmd.RequestID = strings.TrimSpace(cmd.ID)
@@ -310,10 +310,10 @@ func (e *Engine) registerClientAndSyncRoutes(mux *http.ServeMux) {
 		}
 
 		// Preserve P2-02/P2-03 standalone owner boundary: mutating commands in
-		// standalone mode require DORO_OWNER_TOKEN (CallerOwnerClient) so the
+		// standalone mode require DOROTHY_OWNER_TOKEN (CallerOwnerClient) so the
 		// discovery ipc.json token can never bypass /v1/local/* or auth.go guards.
 		if e.standalone && caller.Kind != model.CallerOwnerClient && cmd.Kind != model.CmdRequestSnapshot {
-			writeIPCError(w, http.StatusForbidden, "owner_capability_required", "mutating commands in standalone mode require DORO_OWNER_TOKEN")
+			writeIPCError(w, http.StatusForbidden, "owner_capability_required", "mutating commands in standalone mode require DOROTHY_OWNER_TOKEN")
 			return
 		}
 
@@ -399,7 +399,7 @@ func (e *Engine) registerClientAndSyncRoutes(mux *http.ServeMux) {
 		expectedInstance := strings.TrimSpace(r.URL.Query().Get("instance_id"))
 		clientID := strings.TrimSpace(r.URL.Query().Get("client_id"))
 		if clientID == "" {
-			clientID = strings.TrimSpace(r.Header.Get("X-Doro-Client-ID"))
+			clientID = strings.TrimSpace(r.Header.Get("X-Dorothy-Client-ID"))
 		}
 		notifiable := true
 		if rawNotif := strings.TrimSpace(r.URL.Query().Get("notifiable")); rawNotif != "" {
@@ -513,7 +513,7 @@ func parseUint64Query(r *http.Request, name string) (uint64, error) {
 }
 
 func parseExpectedVersionHeader(r *http.Request) (int64, bool) {
-	raw := strings.TrimSpace(r.Header.Get("X-Doro-Expected-Version"))
+	raw := strings.TrimSpace(r.Header.Get("X-Dorothy-Expected-Version"))
 	if raw == "" {
 		return 0, false
 	}

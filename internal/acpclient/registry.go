@@ -1012,10 +1012,10 @@ func isReservedDorothyEnvKey(key string) bool {
 	if upper == "" {
 		return true
 	}
-	if strings.HasPrefix(upper, "DORO_") {
+	if model.IsForbiddenCapabilityCredentialEnv(upper) {
 		return true
 	}
-	if strings.HasPrefix(upper, "DOROTHY_LOCAL_") {
+	if strings.HasPrefix(upper, "DOROTHY_LOCAL_") || strings.HasPrefix(upper, "DOROTHY_INTERNAL") {
 		return true
 	}
 	return false

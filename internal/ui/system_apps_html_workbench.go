@@ -461,7 +461,7 @@ func renderOfflineRecoverySection(b *strings.Builder, proj SystemAppProjection, 
 		b.WriteString(`<div class="guard-tile"><div class="inline-group"><span class="guard-dot dot-muted" aria-hidden="true"></span><strong>定时提醒调度</strong></div><span class="subtle">Core 未连接 · 无法核实实时调度</span></div>`)
 		b.WriteString(`<div class="guard-tile"><div class="inline-group"><span class="guard-dot dot-muted" aria-hidden="true"></span><strong>持久反射规则</strong></div><span class="subtle">Core 未连接 · 无法核实实时运行态</span></div>`)
 		b.WriteString(`<div class="guard-tile"><div class="inline-group"><span class="guard-dot dot-muted" aria-hidden="true"></span><strong>按段历史落盘</strong></div><span class="subtle">本地只读缓存可见 · 写操作需等待重连</span></div>`)
-		b.WriteString(`<div class="guard-tile"><div class="inline-group"><span class="guard-dot dot-warning" aria-hidden="true"></span><strong>离线诊断指引</strong></div><span class="subtle">可运行 <code>doro status</code> 检查并重启本地 Core</span></div>`)
+		b.WriteString(`<div class="guard-tile"><div class="inline-group"><span class="guard-dot dot-warning" aria-hidden="true"></span><strong>离线诊断指引</strong></div><span class="subtle">可运行 <code>dorothy status</code> 检查并重启本地 Core</span></div>`)
 		b.WriteString(`</div></div></section>`)
 		return
 	}

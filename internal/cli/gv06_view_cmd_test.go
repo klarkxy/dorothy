@@ -42,14 +42,14 @@ func TestGV06CLIViewBindAndRefreshOverHTTP(t *testing.T) {
 		t.Fatalf("expected live IPC info")
 	}
 
-	// 1. Verify `doro actions` exposes view.bind and view.refresh.
+	// 1. Verify `dorothy actions` exposes view.bind and view.refresh.
 	var actOut, actErr bytes.Buffer
 	code := Run([]string{"--addr", info.Addr, "--token", info.Token, "actions"}, nil, &actOut, &actErr)
 	if code != 0 || !strings.Contains(actOut.String(), `"view.bind"`) || !strings.Contains(actOut.String(), `"view.refresh"`) {
-		t.Fatalf("expected view.bind and view.refresh in `doro actions`, code=%d err=%s", code, actErr.String())
+		t.Fatalf("expected view.bind and view.refresh in `dorothy actions`, code=%d err=%s", code, actErr.String())
 	}
 
-	// 2. Run temporary reflex via `doro reflex run` over HTTP IPC!
+	// 2. Run temporary reflex via `dorothy reflex run` over HTTP IPC!
 	planJSON := `{
 		"mode": "ptc",
 		"workspace": "ws-cli",
@@ -62,14 +62,14 @@ func TestGV06CLIViewBindAndRefreshOverHTTP(t *testing.T) {
 	var runOut, runErr bytes.Buffer
 	code = Run([]string{"--addr", info.Addr, "--token", info.Token, "--workspace", "ws-cli", "reflex", "run", "--json-stdin"}, strings.NewReader(planJSON), &runOut, &runErr)
 	if code != 0 {
-		t.Fatalf("doro reflex run failed (code=%d): %s", code, runErr.String())
+		t.Fatalf("dorothy reflex run failed (code=%d): %s", code, runErr.String())
 	}
 	var reflexRes model.TemporaryReflexResult
 	if err := json.Unmarshal(runOut.Bytes(), &reflexRes); err != nil {
 		t.Fatalf("decode reflex result: %v (%s)", err, runOut.String())
 	}
 
-	// 3. Call `doro view bind` over HTTP IPC using the verified execution ID!
+	// 3. Call `dorothy view bind` over HTTP IPC using the verified execution ID!
 	mainSegID := eng.Snapshot().Segment.SegmentID
 	if mainSegID == "" {
 		t.Fatalf("expected active main segment id in snapshot")
@@ -87,7 +87,7 @@ func TestGV06CLIViewBindAndRefreshOverHTTP(t *testing.T) {
 		"--group-by", "failure_reason",
 	}, nil, &bindOut, &bindErr)
 	if code != 0 {
-		t.Fatalf("doro view bind failed (code=%d): %s", code, bindErr.String())
+		t.Fatalf("dorothy view bind failed (code=%d): %s", code, bindErr.String())
 	}
 	var bindResp model.ViewBindActionResponse
 	if err := json.Unmarshal(bindOut.Bytes(), &bindResp); err != nil {
@@ -114,7 +114,7 @@ tasks = Table([Col("id", "ID"), Col("title", "标题"), Col("failure_reason", "�
 		t.Fatalf("BindFinalizedGeneratedView: %v", err)
 	}
 
-	// 5. Add a 3rd failed task and run `doro view refresh` over HTTP IPC!
+	// 5. Add a 3rd failed task and run `dorothy view refresh` over HTTP IPC!
 	eng.RegisterTask(model.ManagedTask{ID: "t-cli-4", Workspace: "ws-cli", Title: "CLI Fail 4", Status: "failed", FailureReason: "测试失败", Version: 1, UpdatedAt: now})
 	var refOut, refErr bytes.Buffer
 	code = Run([]string{
@@ -125,7 +125,7 @@ tasks = Table([Col("id", "ID"), Col("title", "标题"), Col("failure_reason", "�
 		"--generation", "1",
 	}, nil, &refOut, &refErr)
 	if code != 0 {
-		t.Fatalf("doro view refresh failed (code=%d): %s", code, refErr.String())
+		t.Fatalf("dorothy view refresh failed (code=%d): %s", code, refErr.String())
 	}
 	var refResp model.GeneratedViewRefreshResponse
 	if err := json.Unmarshal(refOut.Bytes(), &refResp); err != nil {

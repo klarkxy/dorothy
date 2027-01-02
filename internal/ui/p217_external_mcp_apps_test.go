@@ -707,7 +707,7 @@ func TestP217_V2_07_OriginChangeCloseRevocationAndPrivilegeIsolation(t *testing.
 
 	// Verify bootstrap JS never contains IPC token/path/address or mygo host hooks.
 	bootJS := GenerateBridgeBootstrapJS(binding, grant)
-	for _, forbidden := range []string{"ipc.json", eng.IPCInfo().Token, eng.IPCInfo().Addr, "window.mygo", "DORO_TOKEN"} {
+	for _, forbidden := range []string{"ipc.json", eng.IPCInfo().Token, eng.IPCInfo().Addr, "window.mygo", "DOROTHY_TOKEN"} {
 		if forbidden != "" && strings.Contains(bootJS, forbidden) {
 			t.Fatalf("GenerateBridgeBootstrapJS leaked forbidden string %q", forbidden)
 		}

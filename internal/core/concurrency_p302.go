@@ -1315,7 +1315,7 @@ func (cm *ConcurrencyManager) canAdmitLocked(req TurnAcquireRequest, now time.Ti
 		if hActive >= hCap {
 			actions := []string{"wait", "cancel_queued"}
 			for _, seg := range blockers {
-				actions = append(actions, "doro segment steer --interrupt "+seg)
+				actions = append(actions, "dorothy segment steer --interrupt "+seg)
 			}
 			blockerDesc := "active turn"
 			if len(blockers) > 0 {

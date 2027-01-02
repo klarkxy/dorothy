@@ -3073,9 +3073,9 @@ func (e *Engine) registerReflexRoutes(mux *http.ServeMux) {
 }
 
 func (e *Engine) handleIPCBatch(w http.ResponseWriter, r *http.Request, caller model.CallerIdentity) {
-	hdrCaller := r.Header.Get("X-Doro-Caller")
-	hdrSegment := r.Header.Get("X-Doro-Segment")
-	hdrWorkspace := strings.TrimSpace(r.Header.Get("X-Doro-Workspace"))
+	hdrCaller := r.Header.Get("X-Dorothy-Caller")
+	hdrSegment := r.Header.Get("X-Dorothy-Segment")
+	hdrWorkspace := strings.TrimSpace(r.Header.Get("X-Dorothy-Workspace"))
 	if spoofErr := e.auth.VerifyIdentityClaims(caller, hdrCaller, hdrSegment); spoofErr != nil {
 		writeIPCError(w, spoofErr.Status, spoofErr.Code, spoofErr.Message)
 		return
@@ -3107,9 +3107,9 @@ func (e *Engine) handleIPCBatch(w http.ResponseWriter, r *http.Request, caller m
 }
 
 func (e *Engine) handleIPCReflexRun(w http.ResponseWriter, r *http.Request, caller model.CallerIdentity) {
-	hdrCaller := r.Header.Get("X-Doro-Caller")
-	hdrSegment := r.Header.Get("X-Doro-Segment")
-	hdrWorkspace := strings.TrimSpace(r.Header.Get("X-Doro-Workspace"))
+	hdrCaller := r.Header.Get("X-Dorothy-Caller")
+	hdrSegment := r.Header.Get("X-Dorothy-Segment")
+	hdrWorkspace := strings.TrimSpace(r.Header.Get("X-Dorothy-Workspace"))
 	if spoofErr := e.auth.VerifyIdentityClaims(caller, hdrCaller, hdrSegment); spoofErr != nil {
 		writeIPCError(w, spoofErr.Status, spoofErr.Code, spoofErr.Message)
 		return
@@ -3136,8 +3136,8 @@ func (e *Engine) handleIPCReflexRun(w http.ResponseWriter, r *http.Request, call
 }
 
 func (e *Engine) handleIPCReflexRunGet(w http.ResponseWriter, r *http.Request, caller model.CallerIdentity) {
-	hdrCaller := r.Header.Get("X-Doro-Caller")
-	hdrSegment := r.Header.Get("X-Doro-Segment")
+	hdrCaller := r.Header.Get("X-Dorothy-Caller")
+	hdrSegment := r.Header.Get("X-Dorothy-Segment")
 	if spoofErr := e.auth.VerifyIdentityClaims(caller, hdrCaller, hdrSegment); spoofErr != nil {
 		writeIPCError(w, spoofErr.Status, spoofErr.Code, spoofErr.Message)
 		return

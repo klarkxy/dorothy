@@ -26,14 +26,14 @@ import (
 // --- Thread-safe test doubles (zero external network/subprocesses) ---
 
 type promptRecord struct {
-	SessionID string
-	Text      string
-	Harness   model.HarnessKind
-	CWD       string
-	DoroAddr  string
-	DoroToken string
-	DoroHome  string
-	BinDir    string
+	SessionID    string
+	Text         string
+	Harness      model.HarnessKind
+	CWD          string
+	DorothyAddr  string
+	DorothyToken string
+	DorothyHome  string
+	BinDir       string
 }
 
 type fakeACPFactory struct {
@@ -134,14 +134,14 @@ func (c *fakeACPClient) Prompt(ctx context.Context, sessionID, text string, onEv
 
 	c.factory.mu.Lock()
 	c.factory.prompts = append(c.factory.prompts, promptRecord{
-		SessionID: sessionID,
-		Text:      text,
-		Harness:   opts.Config.Kind,
-		CWD:       opts.CWD,
-		DoroAddr:  opts.DoroAddr,
-		DoroToken: opts.DoroToken,
-		DoroHome:  opts.DoroHome,
-		BinDir:    opts.DoroBinDir,
+		SessionID:    sessionID,
+		Text:         text,
+		Harness:      opts.Config.Kind,
+		CWD:          opts.CWD,
+		DorothyAddr:  opts.DorothyAddr,
+		DorothyToken: opts.DorothyToken,
+		DorothyHome:  opts.DorothyHome,
+		BinDir:       opts.DorothyBinDir,
 	})
 	handler := c.factory.onPrompt
 	c.factory.mu.Unlock()
@@ -319,7 +319,7 @@ func TestEngineMasterMessageStreamAndRestartRestore(t *testing.T) {
 
 	factory1 := newFakeACPFactory()
 	factory1.onPrompt = func(c *fakeACPClient, sessionID, text string, onEvent func(model.TurnEvent)) (string, error) {
-		onEvent(model.TurnEvent{Type: model.TurnEventToolStart, ToolCallID: "t1", ToolTitle: "doro status", ToolKind: "bash"})
+		onEvent(model.TurnEvent{Type: model.TurnEventToolStart, ToolCallID: "t1", ToolTitle: "dorothy status", ToolKind: "bash"})
 		onEvent(model.TurnEvent{Type: model.TurnEventTextDelta, Text: "早上好，"})
 		onEvent(model.TurnEvent{Type: model.TurnEventTextDelta, Text: "一切正常。"})
 		return "end_turn", nil
@@ -327,7 +327,7 @@ func TestEngineMasterMessageStreamAndRestartRestore(t *testing.T) {
 
 	eng1, err := NewEngine(EngineOptions{
 		Config:            cfg,
-		DoroBinDir:        filepath.Join(dataDir, "bin"),
+		DorothyBinDir:     filepath.Join(dataDir, "bin"),
 		NewACPClient:      factory1.New,
 		Browser:           &fakeBrowser{},
 		SchedulerInterval: 50 * time.Millisecond,
@@ -386,7 +386,7 @@ func TestEngineMasterMessageStreamAndRestartRestore(t *testing.T) {
 	if dotMsg.Text != "早上好，一切正常。" {
 		t.Fatalf("unexpected dot reply text: %q", dotMsg.Text)
 	}
-	if !strings.Contains(dotMsg.ResultSummary, "doro status") {
+	if !strings.Contains(dotMsg.ResultSummary, "dorothy status") {
 		t.Fatalf("expected ResultSummary to record tool, got %q", dotMsg.ResultSummary)
 	}
 
@@ -398,8 +398,8 @@ func TestEngineMasterMessageStreamAndRestartRestore(t *testing.T) {
 
 	// Verify Doro env vars were passed to the main ACP client.
 	prompts1 := factory1.allPrompts()
-	if len(prompts1) != 1 || prompts1[0].DoroAddr == "" || prompts1[0].DoroToken == "" {
-		t.Fatalf("expected DORO_ADDR/DORO_TOKEN on main ACP client, got %+v", prompts1)
+	if len(prompts1) != 1 || prompts1[0].DorothyAddr == "" || prompts1[0].DorothyToken == "" {
+		t.Fatalf("expected DOROTHY_ADDR/DOROTHY_TOKEN on main ACP client, got %+v", prompts1)
 	}
 
 	// Close Engine 1 -> ipc.json should be cleaned up.
@@ -735,7 +735,7 @@ func TestEngineDreamTriggerAndCognitionVersionHistory(t *testing.T) {
 		t.Fatalf("unexpected dream response: %+v", dreamResp)
 	}
 
-	// Verify dream ACP runner was isolated (no DORO_ADDR/DORO_TOKEN) and closed.
+	// Verify dream ACP runner was isolated (no DOROTHY_ADDR/DOROTHY_TOKEN) and closed.
 	prompts := factory.allPrompts()
 	var dreamPrompt *promptRecord
 	for i := range prompts {
@@ -747,8 +747,8 @@ func TestEngineDreamTriggerAndCognitionVersionHistory(t *testing.T) {
 	if dreamPrompt == nil {
 		t.Fatalf("expected dream prompt to be recorded")
 	}
-	if dreamPrompt.DoroAddr != "" || dreamPrompt.DoroToken != "" || dreamPrompt.DoroHome != "" || dreamPrompt.BinDir != "" {
-		t.Fatalf("dream runner MUST NOT receive DORO_* credentials: %+v", dreamPrompt)
+	if dreamPrompt.DorothyAddr != "" || dreamPrompt.DorothyToken != "" || dreamPrompt.DorothyHome != "" || dreamPrompt.BinDir != "" {
+		t.Fatalf("dream runner MUST NOT receive DOROTHY_* credentials: %+v", dreamPrompt)
 	}
 	if !strings.HasSuffix(filepath.Clean(dreamPrompt.CWD), "dream-workspace") {
 		t.Fatalf("expected dream CWD in dream-workspace, got %q", dreamPrompt.CWD)
@@ -1070,7 +1070,7 @@ func TestFormatToolSummaryUTF8Safe(t *testing.T) {
 	// that previously sliced mid-rune with byte indexing.
 	longChinese := strings.Repeat("检查阳台窗户有没有关", 20)
 	tools := []string{
-		`exec: doro reminder add --at "+15s" --text "检查阳台窗户有没有关"`,
+		`exec: dorothy reminder add --at "+15s" --text "检查阳台窗户有没有关"`,
 		"任务工具：" + longChinese,
 	}
 
@@ -1118,10 +1118,10 @@ func TestEngineProcessVisibilityToolsThoughtAndPlan(t *testing.T) {
 		onEvent(model.TurnEvent{
 			Type:       model.TurnEventToolStart,
 			ToolCallID: "tc-1",
-			ToolTitle:  "doro status",
+			ToolTitle:  "dorothy status",
 			ToolKind:   "execute",
 			ToolStatus: "in_progress",
-			ToolInput:  `{"cmd":"doro status"}`,
+			ToolInput:  `{"cmd":"dorothy status"}`,
 		})
 		clock.Store(baseTime.Add(5 * time.Second).UnixNano())
 		onEvent(model.TurnEvent{
@@ -1133,7 +1133,7 @@ func TestEngineProcessVisibilityToolsThoughtAndPlan(t *testing.T) {
 		onEvent(model.TurnEvent{
 			Type:       model.TurnEventToolStart,
 			ToolCallID: "tc-2",
-			ToolTitle:  "doro reminder list",
+			ToolTitle:  "dorothy reminder list",
 			ToolKind:   "read",
 			ToolStatus: "in_progress",
 			ToolInput:  `{"all":false}`,
@@ -1197,7 +1197,7 @@ func TestEngineProcessVisibilityToolsThoughtAndPlan(t *testing.T) {
 	if len(dotMsg.Tools) != 2 {
 		t.Fatalf("expected 2 ordered tool steps, got %+v", dotMsg.Tools)
 	}
-	if dotMsg.Tools[0].ID != "tc-1" || dotMsg.Tools[0].Input != `{"cmd":"doro status"}` || dotMsg.Tools[0].Output != "status ok" || dotMsg.Tools[0].Status != "completed" {
+	if dotMsg.Tools[0].ID != "tc-1" || dotMsg.Tools[0].Input != `{"cmd":"dorothy status"}` || dotMsg.Tools[0].Output != "status ok" || dotMsg.Tools[0].Status != "completed" {
 		t.Fatalf("unexpected tool step 0: %+v", dotMsg.Tools[0])
 	}
 	if dotMsg.Tools[0].StartedAt.IsZero() || dotMsg.Tools[0].FinishedAt.IsZero() || dotMsg.Tools[0].FinishedAt.Before(dotMsg.Tools[0].StartedAt) {
@@ -1206,7 +1206,7 @@ func TestEngineProcessVisibilityToolsThoughtAndPlan(t *testing.T) {
 	if dotMsg.Tools[1].ID != "tc-2" || dotMsg.Tools[1].FinishedAt.IsZero() {
 		t.Fatalf("expected tool step 1 finalized at turn end: %+v", dotMsg.Tools[1])
 	}
-	if !strings.Contains(dotMsg.ResultSummary, "doro status") || !strings.Contains(dotMsg.ResultSummary, "doro reminder list") {
+	if !strings.Contains(dotMsg.ResultSummary, "dorothy status") || !strings.Contains(dotMsg.ResultSummary, "dorothy reminder list") {
 		t.Fatalf("expected backwards-compatible ResultSummary, got %q", dotMsg.ResultSummary)
 	}
 

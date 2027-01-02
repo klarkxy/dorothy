@@ -293,7 +293,7 @@ func cloneStringBoolMap(in map[string]bool) map[string]bool {
 	return out
 }
 
-// ClassifyActionEvent classifies a managed doro action into D82's event classes
+// ClassifyActionEvent classifies a managed dorothy action into D82's event classes
 // so tests and the UI shell verify immediate control vs next-turn vs refresh-only (V2-16).
 func ClassifyActionEvent(action model.ActionName) UIEventClass {
 	switch action {
@@ -1453,11 +1453,11 @@ func (h *SystemAppHost) InspectRecoveryStatus(ctx context.Context) MinimalRecove
 		UnavailableReason: sbSnap.UnavailableReason,
 		ModelRequired:     false,
 		CLICommands: []string{
-			"doro status",
-			"doro config get",
-			"doro config history",
-			"doro config rollback --version <v>",
-			"doro reminder list",
+			"dorothy status",
+			"dorothy config get",
+			"dorothy config history",
+			"dorothy config rollback --version <v>",
+			"dorothy reminder list",
 		},
 		UpdatedAt: h.nowLockedSafe().UTC(),
 	}

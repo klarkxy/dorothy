@@ -489,7 +489,7 @@ func renderSystemSettingsBody(b *strings.Builder, proj SystemAppProjection) {
 
 	fmt.Fprintf(b, `<div class="page-header">
   <div>
-    <div class="page-kicker"><span class="badge-trust-system">系统 App · 本地可信</span><span>doro 配置服务</span></div>
+    <div class="page-kicker"><span class="badge-trust-system">系统 App · 本地可信</span><span>dorothy 配置服务</span></div>
     <h1 class="page-title">设置</h1>
     <p class="page-sub">共用自描述配置服务与业务事件 · 无需 App Context、外部 Bridge 或模型推理</p>
   </div>

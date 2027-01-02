@@ -333,7 +333,7 @@ type PinnedObservationTarget struct {
 }
 
 // AppListEntry is the minimal read-only metadata returned by ObserveAppList
-// (`doro app list`): active status, trust, canonical origin, and observation
+// (`dorothy app list`): active status, trust, canonical origin, and observation
 // modes — strictly zero page body, zero full URL path/query, zero accounts (webview.md §1).
 type AppListEntry struct {
 	ViewID           string            `json:"view_id"`
@@ -350,14 +350,14 @@ type AppListEntry struct {
 	DegradedReason   string            `json:"degraded_reason,omitempty"`
 }
 
-// AppListResult is the output of ObserveAppList (`doro app list`).
+// AppListResult is the output of ObserveAppList (`dorothy app list`).
 type AppListResult struct {
 	ActiveAppID string         `json:"active_app_id,omitempty"`
 	Apps        []AppListEntry `json:"apps"`
 	ObservedAt  time.Time      `json:"observed_at"`
 }
 
-// FocusObserveRequest requests on-demand focus/caret/selection reading (`doro app focus`).
+// FocusObserveRequest requests on-demand focus/caret/selection reading (`dorothy app focus`).
 type FocusObserveRequest struct {
 	RequestID         string
 	Pinned            *PinnedObservationTarget
@@ -464,7 +464,7 @@ func (l SnapshotLimits) withDefaults() SnapshotLimits {
 	return l
 }
 
-// SnapshotObserveRequest requests a bounded visible DOM/a11y tree summary (`doro app snapshot`).
+// SnapshotObserveRequest requests a bounded visible DOM/a11y tree summary (`dorothy app snapshot`).
 type SnapshotObserveRequest struct {
 	RequestID        string
 	Pinned           *PinnedObservationTarget
@@ -643,7 +643,7 @@ type SensitiveRegion struct {
 	CanReliablyMask bool   `json:"can_reliably_mask"`
 }
 
-// ScreenshotObserveRequest requests an on-demand local or viewport capture (`doro app screenshot`).
+// ScreenshotObserveRequest requests an on-demand local or viewport capture (`dorothy app screenshot`).
 type ScreenshotObserveRequest struct {
 	RequestID               string
 	Pinned                  *PinnedObservationTarget

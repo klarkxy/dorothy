@@ -1,4 +1,4 @@
-// Package cli implements the doro command-line tool and its localhost HTTP+Bearer
+// Package cli implements the dorothy command-line tool and its localhost HTTP+Bearer
 // IPC client used by ACP agents and operators to interact with Dorothy Core.
 package cli
 
@@ -101,23 +101,23 @@ func isRestrictedEnv() bool {
 }
 
 // DiscoverIPCClient resolves the Core IPC endpoint and Bearer token.
-// When running in restricted mode (DORO_RESTRICTED=1 or --restricted), fallback
-// to <data-dir>/ipc.json or DORO_OWNER_TOKEN is strictly forbidden (D134, V2-70).
+// When running in restricted mode (DOROTHY_RESTRICTED=1 or --restricted), fallback
+// to <data-dir>/ipc.json or DOROTHY_OWNER_TOKEN is strictly forbidden (D134, V2-70).
 func DiscoverIPCClient(cfg ClientConfig) (*IPCClient, error) {
 	restricted := cfg.Restricted || isRestrictedEnv()
 	addr := strings.TrimSpace(cfg.Addr)
 	token := strings.TrimSpace(cfg.Token)
 
 	if addr == "" {
-		addr = strings.TrimSpace(os.Getenv("DORO_ADDR"))
+		addr = strings.TrimSpace(os.Getenv("DOROTHY_ADDR"))
 	}
 	if token == "" {
-		token = strings.TrimSpace(os.Getenv("DORO_TOKEN"))
+		token = strings.TrimSpace(os.Getenv("DOROTHY_TOKEN"))
 	}
 
 	if restricted {
 		if addr == "" || token == "" {
-			return nil, errors.New("restricted caller requires explicit DORO_ADDR and DORO_TOKEN; fallback to ipc.json is forbidden")
+			return nil, errors.New("restricted caller requires explicit DOROTHY_ADDR and DOROTHY_TOKEN; fallback to ipc.json is forbidden")
 		}
 		client := NewIPCClient(addr, token, nil)
 		attachCallerHeaders(client, cfg)
@@ -129,7 +129,7 @@ func DiscoverIPCClient(cfg ClientConfig) (*IPCClient, error) {
 		return nil, errors.New("explicit IPC override requires both address and bearer token; partial fallback to ipc.json is forbidden")
 	}
 
-	// Owner terminals running against doro serve carry DORO_OWNER_TOKEN=<port>.<token>.
+	// Owner terminals running against dorothy serve carry DOROTHY_OWNER_TOKEN=<port>.<token>.
 	if addr == "" && token == "" && strings.TrimSpace(os.Getenv(model.LocalOwnerTokenEnv)) != "" {
 		dataDir := resolveDataDir(cfg.DataDir)
 		ownerClient, err := discoverLocalOwner(dataDir)
@@ -146,7 +146,7 @@ func DiscoverIPCClient(cfg ClientConfig) (*IPCClient, error) {
 		info, err := readIPCInfo(ipcPath)
 		if err != nil {
 			if errors.Is(err, os.ErrNotExist) {
-				return nil, fmt.Errorf("cannot locate Dorothy Core IPC: %s not found (set --addr/--token, DORO_ADDR/DORO_TOKEN, or --data-dir/DORO_HOME)", ipcPath)
+				return nil, fmt.Errorf("cannot locate Dorothy Core IPC: %s not found (set --addr/--token, DOROTHY_ADDR/DOROTHY_TOKEN, or --data-dir/DOROTHY_HOME)", ipcPath)
 			}
 			return nil, fmt.Errorf("read IPC discovery file %s: %w", ipcPath, err)
 		}
@@ -171,18 +171,17 @@ func DiscoverIPCClient(cfg ClientConfig) (*IPCClient, error) {
 }
 
 func attachCallerHeaders(client *IPCClient, cfg ClientConfig) {
-	client.SetHeader("X-Doro-Caller", cfg.AsCaller)
-	client.SetHeader("X-Doro-Segment", cfg.AsSegment)
-	client.SetHeader("X-Doro-Workspace", cfg.Workspace)
-	client.SetHeader("X-Doro-Client-ID", cfg.ClientID)
-	client.SetHeader("X-Doro-Request-ID", cfg.RequestID)
-	client.SetHeader("X-Doro-Expected-Version", cfg.ExpectedVersion)
+	client.SetHeader("X-Dorothy-Caller", cfg.AsCaller)
+	client.SetHeader("X-Dorothy-Segment", cfg.AsSegment)
+	client.SetHeader("X-Dorothy-Workspace", cfg.Workspace)
+	client.SetHeader("X-Dorothy-Client-ID", cfg.ClientID)
+	client.SetHeader("X-Dorothy-Request-ID", cfg.RequestID)
+	client.SetHeader("X-Dorothy-Expected-Version", cfg.ExpectedVersion)
 }
 
 func resolveDataDir(explicit string) string {
 	for _, candidate := range []string{
 		explicit,
-		os.Getenv("DORO_HOME"),
 		os.Getenv("DOROTHY_HOME"),
 	} {
 		trimmed := strings.TrimSpace(candidate)

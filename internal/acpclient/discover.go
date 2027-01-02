@@ -635,7 +635,7 @@ func isEssentialHostEnvKey(key string) bool {
 
 // SanitizeChildEnv constructs a clean child process environment:
 //  1. Drops unrelated host API keys and agent-host prefixes from baseEnv.
-//  2. Merges explicit overrides (ExtraEnv, workspace/profile env, DORO_*).
+//  2. Merges explicit overrides (ExtraEnv, workspace/profile env, DOROTHY_*).
 //  3. Scrubs ANTHROPIC_API_KEY whenever ANTHROPIC_AUTH_TOKEN is non-empty.
 //  4. Prepends prependPath to PATH and appends extraSearchDirs so scripts find interpreters.
 //  5. Ensures NO_PROXY (and no_proxy on POSIX) excludes 127.0.0.1,localhost,::1,[::1].
@@ -661,7 +661,7 @@ func SanitizeChildEnv(
 // SanitizeChildEnvWithPassthrough applies SanitizeChildEnv while optionally
 // restricting inherited host environment variables to essential OS runtime vars
 // plus the explicit envPassthrough allowlist. Default host credential stripping
-// (droppedHostEnvExact, droppedHostEnvPrefixes, and reserved DORO_* keys) ALWAYS
+// (droppedHostEnvExact, droppedHostEnvPrefixes, and reserved DOROTHY_* keys) ALWAYS
 // takes precedence and can NEVER be bypassed via envPassthrough.
 func SanitizeChildEnvWithPassthrough(
 	baseEnv []string,

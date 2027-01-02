@@ -14,7 +14,7 @@ import (
 )
 
 func handleSettingsCmd(ctx context.Context, args []string, global ClientConfig, stdin io.Reader, stdout, stderr io.Writer) int {
-	// Preserve bare `doro settings` (with or without global flags) for standalone / check-headless.py.
+	// Preserve bare `dorothy settings` (with or without global flags) for standalone / check-headless.py.
 	if len(args) == 0 || strings.HasPrefix(args[0], "-") {
 		return handleLocalCore(ctx, "settings", args, global, stdin, stdout, stderr)
 	}

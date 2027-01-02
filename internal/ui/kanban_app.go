@@ -278,14 +278,14 @@ func (g *RemoteKanbanGateway) invokeWithToken(ctx context.Context, tokenOverride
 		req.RequestID = fmt.Sprintf("%s-kanban-%d", req.ClientID, seq)
 	}
 	headers := map[string]string{
-		"X-Doro-Client-ID":  req.ClientID,
-		"X-Doro-Request-ID": req.RequestID,
+		"X-Dorothy-Client-ID":  req.ClientID,
+		"X-Dorothy-Request-ID": req.RequestID,
 	}
 	if req.Workspace != "" {
-		headers["X-Doro-Workspace"] = req.Workspace
+		headers["X-Dorothy-Workspace"] = req.Workspace
 	}
 	if req.ExpectedVersion != nil {
-		headers["X-Doro-Expected-Version"] = strconv.FormatInt(*req.ExpectedVersion, 10)
+		headers["X-Dorothy-Expected-Version"] = strconv.FormatInt(*req.ExpectedVersion, 10)
 	}
 	var (
 		raw []byte

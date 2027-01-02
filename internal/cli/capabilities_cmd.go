@@ -17,20 +17,20 @@ import (
 	"dorothy/internal/model"
 )
 
-const appHelpText = `doro app - Explicitly managed external CLI & standard MCP capabilities
+const appHelpText = `dorothy app - Explicitly managed external CLI & standard MCP capabilities
 
 Usage:
-  doro app list [--all]
-  doro app register (--json-stdin | --file <path>)
-  doro app import-plugin <local-dir> [--dry-run] [--yes] [--json] [--overwrite] [--rename <server>=<alias>[,...]]
-  doro app remove <connection>
-  doro app probe <connection>
-  doro app revoke <connection> <operation> [--reason <r>]
-  doro app refresh <connection> <operation> [--object <ref>] [--revision <rev>] [--view <id>] [--timeout <ms>] [-- <args...>]
-  doro app watch add (--json-stdin | --file <path>)
-  doro app watch list [--connection <name>]
-  doro app event (--json-stdin | --file <path>)
-  doro app <connection> <operation> [--object <ref>] [--revision <rev>] [--timeout <ms>] [--stdin | --json-stdin | --file <path>] [-- <args...>]
+  dorothy app list [--all]
+  dorothy app register (--json-stdin | --file <path>)
+  dorothy app import-plugin <local-dir> [--dry-run] [--yes] [--json] [--overwrite] [--rename <server>=<alias>[,...]]
+  dorothy app remove <connection>
+  dorothy app probe <connection>
+  dorothy app revoke <connection> <operation> [--reason <r>]
+  dorothy app refresh <connection> <operation> [--object <ref>] [--revision <rev>] [--view <id>] [--timeout <ms>] [-- <args...>]
+  dorothy app watch add (--json-stdin | --file <path>)
+  dorothy app watch list [--connection <name>]
+  dorothy app event (--json-stdin | --file <path>)
+  dorothy app <connection> <operation> [--object <ref>] [--revision <rev>] [--timeout <ms>] [--stdin | --json-stdin | --file <path>] [-- <args...>]
 
 Reserved shell/observation verbs (cannot be shadowed by external connections):
   list, open, close, focus, snapshot, screenshot
@@ -38,7 +38,7 @@ Reserved shell/observation verbs (cannot be shadowed by external connections):
 
 func handleApp(ctx context.Context, args []string, global ClientConfig, stdin io.Reader, stdout, stderr io.Writer) int {
 	if len(args) == 0 {
-		return usageErr(stderr, errors.New("app requires a subcommand or `<connection> <operation>` (run `doro app --help`)"))
+		return usageErr(stderr, errors.New("app requires a subcommand or `<connection> <operation>` (run `dorothy app --help`)"))
 	}
 
 	sub := strings.ToLower(strings.TrimSpace(args[0]))
@@ -134,12 +134,12 @@ func handleApp(ctx context.Context, args []string, global ClientConfig, stdin io
 
 	case "open", "close", "focus", "snapshot", "screenshot":
 		// Reserved desktop WebView shell/observation verbs (operations.md §2, V2-02, V2-04).
-		_, _ = fmt.Fprintf(stderr, "doro: webview_unavailable: `doro app %s` is a reserved desktop WebView shell command and requires an active desktop WebView host\n", sub)
+		_, _ = fmt.Fprintf(stderr, "dorothy: webview_unavailable: `dorothy app %s` is a reserved desktop WebView shell command and requires an active desktop WebView host\n", sub)
 		return 1
 
 	default:
 		if len(rest) == 0 {
-			return usageErr(stderr, fmt.Errorf("app %q requires an operation name (usage: doro app <connection> <operation>)", args[0]))
+			return usageErr(stderr, fmt.Errorf("app %q requires an operation name (usage: dorothy app <connection> <operation>)", args[0]))
 		}
 		return handleAppInvokeOrRefresh(ctx, args[0], rest[0], rest[1:], false, global, stdin, stdout, stderr)
 	}
@@ -217,7 +217,7 @@ func handleAppInvokeOrRefresh(
 	stdin io.Reader,
 	stdout, stderr io.Writer,
 ) int {
-	// Parse doro flags before `--`; everything after `--` is passed verbatim to the target tool
+	// Parse dorothy flags before `--`; everything after `--` is passed verbatim to the target tool
 	// without splitting spaces or quotes (V2-04).
 	pf, help, err := parseFlags(
 		rest,
