@@ -21,7 +21,7 @@ func TestLifeLoopRoutesBoundBranchWithoutBlockingMain(t *testing.T) {
 	started := spec.setAction("PRIVATE_PROJECT", p303PromptAction{blockCh: release, replyText: "branch reply"})
 	spec.setAction("MAIN_REQUEST", p303PromptAction{replyText: "main reply"})
 	e := startP303Engine(t, filepath.Join(dir, "data"), filepath.Join(dir, "main"), spec, clock, DefaultConcurrencyConfig())
-	defer e.Close()
+	defer func() { _ = e.Close() }()
 	task := delegateP303Task(t, e, filepath.Join(dir, "task"), "life-a", "isolated")
 	events, unsub := e.Subscribe()
 	defer unsub()
@@ -140,7 +140,7 @@ func TestLifeLoopChildCompletionWakesOnlyItsParent(t *testing.T) {
 	clock := newP303Clock(time.Now())
 	spec := newP303DriverSpec(true, true)
 	e := startP303Engine(t, filepath.Join(dir, "data"), filepath.Join(dir, "main"), spec, clock, DefaultConcurrencyConfig())
-	defer e.Close()
+	defer func() { _ = e.Close() }()
 	owner := delegateP303Task(t, e, filepath.Join(dir, "parent"), "life-parent", "waiter")
 	e.SetWaitTicketAutoResume(false)
 	req := model.WaitTicketRegisterRequest{TaskID: owner.Task.ID, SegmentID: owner.Segment.SegmentID, TargetKind: model.WaitTargetChildTask, TargetRef: "life-child",
@@ -180,7 +180,7 @@ func TestLifeLoopChildCompletionWakesOnlyItsParent(t *testing.T) {
 func TestLifeLoopSubscriptionAndSourceBoundary(t *testing.T) {
 	clock := newFakeClock(time.Now())
 	e := newP212Engine(t, t.TempDir(), clock, nil, true)
-	defer e.Close()
+	defer func() { _ = e.Close() }()
 	owner := p212OwnerCaller()
 	grant, err := e.CreateReflexGrant(owner, model.ReflexGrantCreateRequest{Basis: "inbox notification", Workspace: "proj-alpha", AllowedActions: []model.ActionName{model.ActionTaskList}, AllowNotify: true})
 	if err != nil {
@@ -247,7 +247,7 @@ func TestLifeLoopCancelAndWithdrawBoundTurn(t *testing.T) {
 			run := spec.setAction("SLOW_TURN", p303PromptAction{blockCh: make(chan struct{})})
 			spec.setAction("AFTER_CANCEL", p303PromptAction{replyText: "next reply"})
 			e := startP303Engine(t, filepath.Join(dir, "data"), filepath.Join(dir, "main"), spec, clock, DefaultConcurrencyConfig())
-			defer e.Close()
+			defer func() { _ = e.Close() }()
 			task := delegateP303Task(t, e, filepath.Join(dir, "task"), "cancel-me", "interrupt")
 			events, unsub := e.Subscribe()
 			defer unsub()
@@ -283,7 +283,7 @@ func TestLifeLoopSteerIsBoundAndDeduplicated(t *testing.T) {
 	clock := newP303Clock(time.Now())
 	spec := newP303DriverSpec(true, true)
 	e := startP303Engine(t, filepath.Join(dir, "data"), filepath.Join(dir, "main"), spec, clock, DefaultConcurrencyConfig())
-	defer e.Close()
+	defer func() { _ = e.Close() }()
 	task := delegateP303Task(t, e, filepath.Join(dir, "task"), "life-steer", "guide")
 	cmd := model.Command{Kind: model.CmdSteerSegment, TargetID: task.Segment.SegmentID, TaskID: task.Task.ID, BranchRef: task.Segment.Ref, Text: "OWNER\nreference", OwnerSpan: &model.OwnerSpan{End: 5}, RequestID: "steer-1"}
 	for range 2 {
@@ -327,7 +327,7 @@ func TestLifeLoopCancelledACPDoesNotCommitPartialReply(t *testing.T) {
 	if err = e.Start(t.Context()); err != nil {
 		t.Fatal(err)
 	}
-	defer e.Close()
+	defer func() { _ = e.Close() }()
 	if err = e.deliverTurn(t.Context(), "master", "", "test", "", 0, 1); !errors.Is(err, context.Canceled) {
 		t.Fatalf("unexpected result: %v", err)
 	}
@@ -386,7 +386,7 @@ func TestLifeLoopStartCancellationAndRecovery(t *testing.T) {
 			if err = e.Start(t.Context()); err != nil {
 				t.Fatal(err)
 			}
-			defer e.Close()
+			defer func() { _ = e.Close() }()
 			task := e.RegisterTask(model.ManagedTask{ID: "delivery", Title: "test", BranchRef: "task/delivery"})
 			fork, _, failure := e.ForkSegmentWithGrant(t.Context(), p303OwnerCaller(), model.SegmentForkRequest{
 				ParentSegmentID: "main", Role: model.SegmentRoleTask, TaskID: task.ID, BranchRef: task.BranchRef,
@@ -456,7 +456,7 @@ func TestLifeLoopChildCompletionThroughActions(t *testing.T) {
 		t.Run(string(action), func(t *testing.T) {
 			dir := t.TempDir()
 			e := startP303Engine(t, filepath.Join(dir, "data"), filepath.Join(dir, "main"), newP303DriverSpec(true, true), newP303Clock(time.Now()), DefaultConcurrencyConfig())
-			defer e.Close()
+			defer func() { _ = e.Close() }()
 			parent := delegateP303Task(t, e, filepath.Join(dir, "parent"), "parent", "waiter")
 			e.SetWaitTicketAutoResume(false)
 			owner := p303OwnerCaller()

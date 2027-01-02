@@ -34,7 +34,7 @@ func TestRemoteBridgeAttachStreamDetachAndDraftIsolation(t *testing.T) {
 	if err != nil {
 		t.Fatalf("StartLocal: %v", err)
 	}
-	defer eng.Close()
+	defer func() { _ = eng.Close() }()
 
 	rbA, err := ui.NewRemoteBridge(t.Context(), ui.RemoteBridgeOptions{
 		DataDir:  dir,
@@ -46,7 +46,7 @@ func TestRemoteBridgeAttachStreamDetachAndDraftIsolation(t *testing.T) {
 	if err != nil {
 		t.Fatalf("NewRemoteBridge A: %v", err)
 	}
-	defer rbA.Close()
+	defer func() { _ = rbA.Close() }()
 
 	rbB, err := ui.NewRemoteBridge(t.Context(), ui.RemoteBridgeOptions{
 		DataDir:  dir,
@@ -58,7 +58,7 @@ func TestRemoteBridgeAttachStreamDetachAndDraftIsolation(t *testing.T) {
 	if err != nil {
 		t.Fatalf("NewRemoteBridge B: %v", err)
 	}
-	defer rbB.Close()
+	defer func() { _ = rbB.Close() }()
 
 	stA := ui.NewState(rbA)
 	stB := ui.NewState(rbB)
@@ -216,7 +216,7 @@ func TestRemoteBridgeCoreStopOfflineAndRestartReconnect(t *testing.T) {
 		_ = eng1.Close()
 		t.Fatalf("NewRemoteBridge: %v", err)
 	}
-	defer rb.Close()
+	defer func() { _ = rb.Close() }()
 
 	st := ui.NewState(rb)
 	st.SetChatDraft("preserve me across core restart")
@@ -253,7 +253,7 @@ func TestRemoteBridgeCoreStopOfflineAndRestartReconnect(t *testing.T) {
 	if err != nil {
 		t.Fatalf("StartLocal 2: %v", err)
 	}
-	defer eng2.Close()
+	defer func() { _ = eng2.Close() }()
 
 	waitCond(t, 4*time.Second, "bridge reconnects to restarted Core", func() bool {
 		return rb.Connected() && rb.InstanceID() == eng2.InstanceID() && rb.InstanceID() != firstInstance

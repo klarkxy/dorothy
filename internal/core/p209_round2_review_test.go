@@ -50,7 +50,7 @@ func TestP209_Round2_ExplicitHarnessModelWithoutMasterGrantBlocked(t *testing.T)
 	if err := eng.Start(context.Background()); err != nil {
 		t.Fatal(err)
 	}
-	defer eng.Close()
+	defer func() { _ = eng.Close() }()
 
 	owner := model.CallerIdentity{Kind: model.CallerOwnerClient, ID: "owner"}
 	if _, pErr := eng.UpdateModelPolicy(owner, "claude", "model-manual-only", model.ModelPolicySetRequest{
@@ -140,7 +140,7 @@ func TestP209_Round2_MidTurnSealRejectsNonForcedAndTransitionsConstructingWorktr
 	if err := eng.Start(context.Background()); err != nil {
 		t.Fatal(err)
 	}
-	defer eng.Close()
+	defer func() { _ = eng.Close() }()
 
 	owner := model.CallerIdentity{Kind: model.CallerOwnerClient, ID: "owner"}
 	ws, _, err := eng.store.ResolveOrCreateWorkspace(model.WorkspaceResolveRequest{
@@ -174,8 +174,8 @@ func TestP209_Round2_MidTurnSealRejectsNonForcedAndTransitionsConstructingWorktr
 	segID := forkRes.Fork.Segment.SegmentID
 
 	if _, err := eng.store.AcquireWorktreeLease(ws.ID, model.WorktreeLeaseAcquireRequest{
-		TaskID:       task.ID,
-		SegmentID:    segID,
+		TaskID:    task.ID,
+		SegmentID: segID,
 	}); err != nil {
 		t.Fatalf("AcquireWorktreeLease: %v", err)
 	}
@@ -199,7 +199,9 @@ func TestP209_Round2_MidTurnSealRejectsNonForcedAndTransitionsConstructingWorktr
 	}, "", "")
 	if sealErr == nil || sealErr.Code != "turn_in_flight" {
 		close(releaseTurn)
-		<-turnDone
+		if err := <-turnDone; err != nil {
+			t.Logf("in-flight turn ended: %v", err)
+		}
 		t.Fatalf("expected 409 turn_in_flight from ActionSegmentSeal(Force=false), got %+v", sealErr)
 	}
 
@@ -213,7 +215,9 @@ func TestP209_Round2_MidTurnSealRejectsNonForcedAndTransitionsConstructingWorktr
 		Action: model.ActionSegmentSeal,
 		Params: forcedParams,
 	}, "", "")
-	<-turnDone
+	if err := <-turnDone; err != nil {
+		t.Logf("in-flight turn ended: %v", err)
+	}
 	if forceErr != nil {
 		t.Fatalf("expected forced ActionSegmentSeal to succeed, got %+v", forceErr)
 	}
@@ -279,7 +283,7 @@ func TestP209_Round2_RollbackFailedForkRestoresExistingBranchHeadAndTask(t *test
 	if err := eng.Start(context.Background()); err != nil {
 		t.Fatal(err)
 	}
-	defer eng.Close()
+	defer func() { _ = eng.Close() }()
 
 	owner := model.CallerIdentity{Kind: model.CallerOwnerClient, ID: "owner"}
 	task, err := eng.store.CreateTask(model.ManagedTask{
@@ -388,7 +392,7 @@ func TestP209_Round2_RestoreFallbackBackgroundHeadGrantRebindAndCleanup(t *testi
 	if err := eng.Start(context.Background()); err != nil {
 		t.Fatal(err)
 	}
-	defer eng.Close()
+	defer func() { _ = eng.Close() }()
 
 	owner := model.CallerIdentity{Kind: model.CallerOwnerClient, ID: "owner"}
 	ws, _, _ := eng.store.ResolveOrCreateWorkspace(model.WorkspaceResolveRequest{
@@ -419,8 +423,8 @@ func TestP209_Round2_RestoreFallbackBackgroundHeadGrantRebindAndCleanup(t *testi
 		t.Fatalf("ExecuteSegmentTurn S1: %v", err)
 	}
 	if _, err := eng.store.AcquireWorktreeLease(ws.ID, model.WorktreeLeaseAcquireRequest{
-		TaskID:       bgTask.ID,
-		SegmentID:    s1ID,
+		TaskID:    bgTask.ID,
+		SegmentID: s1ID,
 	}); err != nil {
 		t.Fatalf("AcquireWorktreeLease S1: %v", err)
 	}

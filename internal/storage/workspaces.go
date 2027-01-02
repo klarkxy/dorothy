@@ -1,12 +1,12 @@
 package storage
 
 import (
+	"cmp"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"path/filepath"
 	"slices"
-	"sort"
 	"strings"
 	"time"
 
@@ -223,8 +223,8 @@ func (s *Store) ListWorkspaces() ([]model.Workspace, error) {
 			return nil
 		})
 	})
-	sort.Slice(out, func(i, j int) bool {
-		return comparePrefixedID(out[i].ID, out[j].ID, "ws-") < 0
+	slices.SortFunc(out, func(a, b model.Workspace) int {
+		return comparePrefixedID(a.ID, b.ID, "ws-")
 	})
 	return out, err
 }
@@ -615,14 +615,14 @@ func (s *Store) ListBranches() ([]model.BranchRefState, error) {
 			return nil
 		})
 	})
-	sort.Slice(out, func(i, j int) bool {
-		if out[i].Ref == "main" {
-			return true
+	slices.SortFunc(out, func(a, b model.BranchRefState) int {
+		if (a.Ref == "main") != (b.Ref == "main") {
+			if a.Ref == "main" {
+				return -1
+			}
+			return 1
 		}
-		if out[j].Ref == "main" {
-			return false
-		}
-		return out[i].Ref < out[j].Ref
+		return cmp.Compare(a.Ref, b.Ref)
 	})
 	return out, err
 }
@@ -821,8 +821,8 @@ func (s *Store) ListTasks(workspaceID string) ([]model.ManagedTask, error) {
 			return nil
 		})
 	})
-	sort.Slice(out, func(i, j int) bool {
-		return comparePrefixedID(out[i].ID, out[j].ID, "task-") < 0
+	slices.SortFunc(out, func(a, b model.ManagedTask) int {
+		return comparePrefixedID(a.ID, b.ID, "task-")
 	})
 	return out, err
 }
@@ -990,8 +990,8 @@ func (s *Store) ListPendingNotifications(pendingOnly bool) ([]model.PendingNotif
 			return nil
 		})
 	})
-	sort.Slice(out, func(i, j int) bool {
-		return comparePrefixedID(out[i].ID, out[j].ID, "notif-") < 0
+	slices.SortFunc(out, func(a, b model.PendingNotification) int {
+		return comparePrefixedID(a.ID, b.ID, "notif-")
 	})
 	return out, err
 }

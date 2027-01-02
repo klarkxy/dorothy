@@ -7,7 +7,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
-	"sort"
+	"slices"
 	"strings"
 
 	"dorothy/internal/model"
@@ -440,7 +440,7 @@ func ComputeLoginEnvFingerprint(binaryOrCmd string, env map[string]string) strin
 	}
 
 	keys := append([]string(nil), loginProfileEnvKeys...)
-	sort.Strings(keys)
+	slices.Sort(keys)
 
 	h := sha256.New()
 	_, _ = h.Write([]byte("bin=" + normBin + "\n"))

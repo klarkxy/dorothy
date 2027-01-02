@@ -87,7 +87,7 @@ func TestGV07_GeminiRegression_RestartPreservesUnfilteredAndEmptySnapshotsWithou
 		t.Fatalf("Close: %v", err)
 	}
 	eng2 := newP212Engine(t, dataDir, clk, &p212CountingACPFactory{}, true)
-	defer eng2.Close()
+	defer func() { _ = eng2.Close() }()
 
 	extractFetchStatus := func(plan model.TemporaryReflexRequest) string {
 		for _, st := range plan.Steps {
@@ -160,7 +160,7 @@ func TestGV07_GeminiRegression_ExistingGrantStrictLeastPrivilege(t *testing.T) {
 	startTime := time.Date(2026, 12, 18, 9, 0, 0, 0, time.UTC)
 	clk := newFakeClock(startTime)
 	eng := newP212Engine(t, dataDir, clk, &p212CountingACPFactory{}, true)
-	defer eng.Close()
+	defer func() { _ = eng.Close() }()
 	owner := p212OwnerCaller()
 	mainSeg := eng.Snapshot().Segment.SegmentID
 
@@ -257,7 +257,7 @@ func TestGV07_GeminiRegression_DiscoverDoesNotFallbackLatestConfirmedRunToBlocke
 	startTime := time.Date(2026, 12, 18, 9, 0, 0, 0, time.UTC)
 	clk := newFakeClock(startTime)
 	eng := newP212Engine(t, dataDir, clk, &p212CountingACPFactory{}, true)
-	defer eng.Close()
+	defer func() { _ = eng.Close() }()
 	owner := p212OwnerCaller()
 	mainSeg := eng.Snapshot().Segment.SegmentID
 

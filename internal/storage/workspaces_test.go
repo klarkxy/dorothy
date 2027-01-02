@@ -15,7 +15,7 @@ func TestWorkspaceStableIDAndSameNameIsolation(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Open: %v", err)
 	}
-	defer st.Close()
+	defer func() { _ = st.Close() }()
 
 	base := t.TempDir()
 	dirA := filepath.Join(base, "org-a", "dorothy")
@@ -60,7 +60,7 @@ func TestWorktreeWriteLeaseD164AndV249Verification(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Open: %v", err)
 	}
-	defer st.Close()
+	defer func() { _ = st.Close() }()
 
 	wsDir := filepath.Join(t.TempDir(), "repo")
 	if err := os.MkdirAll(wsDir, 0o755); err != nil {
@@ -150,7 +150,7 @@ func TestTaskOptimisticVersionAndRequestLedgerAndPendingNotifications(t *testing
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer st.Close()
+	defer func() { _ = st.Close() }()
 
 	task, err := st.SaveTask(model.ManagedTask{ID: "task-v1", Workspace: "ws-001", Title: "Initial"})
 	if err != nil {

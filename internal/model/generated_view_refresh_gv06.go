@@ -4,7 +4,6 @@ import (
 	"errors"
 	"fmt"
 	"slices"
-	"sort"
 	"strings"
 	"time"
 )
@@ -480,9 +479,9 @@ func ComputeSnapshotDiff(prev, next *GeneratedViewResultSnapshot) *SnapshotDiffS
 			diff.RemovedIDs = append(diff.RemovedIDs, id)
 		}
 	}
-	sort.Strings(diff.AddedIDs)
-	sort.Strings(diff.RemovedIDs)
-	sort.Strings(diff.ChangedIDs)
+	slices.Sort(diff.AddedIDs)
+	slices.Sort(diff.RemovedIDs)
+	slices.Sort(diff.ChangedIDs)
 	return diff
 }
 

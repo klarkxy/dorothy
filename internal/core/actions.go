@@ -120,7 +120,7 @@ func (e *Engine) ExecuteAction(ctx context.Context, caller model.CallerIdentity,
 		return model.ActionInvokeResponse{}, &ActionExecError{
 			Status:  http.StatusBadRequest,
 			Code:    "unknown_action",
-			Message: fmt.Sprintf("unknown doro action %q", req.Action),
+			Message: fmt.Sprintf("unknown dorothy action %q", req.Action),
 		}
 	}
 

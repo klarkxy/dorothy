@@ -38,10 +38,10 @@ func TestCoreCapabilityHelperProcess(t *testing.T) {
 			"reviewDecision": "APPROVED",
 			"checks_passed":  true,
 			"args":           args[1:],
-			"doro_token":     os.Getenv("DORO_TOKEN"),
-			"doro_owner":     os.Getenv("DORO_OWNER_TOKEN"),
-			"doro_home":      os.Getenv("DORO_HOME"),
-			"doro_restr":     os.Getenv("DORO_RESTRICTED"),
+			"dorothy_token":  os.Getenv("DOROTHY_TOKEN"),
+			"dorothy_owner":  os.Getenv("DOROTHY_OWNER_TOKEN"),
+			"dorothy_home":   os.Getenv("DOROTHY_HOME"),
+			"dorothy_restr":  os.Getenv("DOROTHY_RESTRICTED"),
 		}
 		_ = json.NewEncoder(os.Stdout).Encode(out)
 		os.Exit(0)
@@ -91,7 +91,7 @@ func TestP213_V202_CoreWorksWithoutOptionalCapabilitiesAndHintsMissing(t *testin
 	if err := eng.Start(context.Background()); err != nil {
 		t.Fatalf("Start: %v", err)
 	}
-	defer eng.Close()
+	defer func() { _ = eng.Close() }()
 
 	info := eng.IPCInfo()
 
@@ -354,7 +354,7 @@ func TestP213_CoreIPCZeroInferenceAndRestartDurability(t *testing.T) {
 	if err := eng2.Start(context.Background()); err != nil {
 		t.Fatalf("Start 2: %v", err)
 	}
-	defer eng2.Close()
+	defer func() { _ = eng2.Close() }()
 	attachPRTransport(eng2)
 
 	info2 := eng2.IPCInfo()
@@ -382,7 +382,7 @@ func TestP213_CoreIPCZeroInferenceAndRestartDurability(t *testing.T) {
 }
 
 // TestP213_V271_RevokeActionLeavesHarnessUntouchedAndBlocksExternalImpersonation verifies V2-71:
-// revoking a `doro app` action closes only that Dorothy entrypoint without modifying ACP harness
+// revoking a `dorothy app` action closes only that Dorothy entrypoint without modifying ACP harness
 // config, allows harness native tools/subagents to keep running, strips Dorothy credentials from
 // external tool processes, and rejects unauthorized / spoofed callers.
 func TestP213_V271_RevokeActionLeavesHarnessUntouchedAndBlocksExternalImpersonation(t *testing.T) {
@@ -414,7 +414,7 @@ func TestP213_V271_RevokeActionLeavesHarnessUntouchedAndBlocksExternalImpersonat
 	if err := eng.Start(context.Background()); err != nil {
 		t.Fatalf("Start: %v", err)
 	}
-	defer eng.Close()
+	defer func() { _ = eng.Close() }()
 
 	info := eng.IPCInfo()
 	harnessBefore := eng.getConfig().Harness
@@ -438,9 +438,9 @@ func TestP213_V271_RevokeActionLeavesHarnessUntouchedAndBlocksExternalImpersonat
 		t.Fatalf("register gh-local: status=%d body=%s", resp.StatusCode, string(body))
 	}
 
-	// 2. Invoke `gh-local/pr-view` and verify external process received zero Dorothy tokens & DORO_RESTRICTED=1.
-	t.Setenv("DORO_TOKEN", info.Token)
-	t.Setenv("DORO_HOME", dir)
+	// 2. Invoke `gh-local/pr-view` and verify external process received zero Dorothy tokens & DOROTHY_RESTRICTED=1.
+	t.Setenv("DOROTHY_TOKEN", info.Token)
+	t.Setenv("DOROTHY_HOME", dir)
 	resp, body = ipcDoWithToken(t, info.Addr, info.Token, http.MethodPost, "/v1/apps/gh-local/ops/pr-view/invoke", model.CapabilityInvokeRequest{
 		Args: []string{"--pr", "15"},
 	}, nil)
@@ -449,11 +449,11 @@ func TestP213_V271_RevokeActionLeavesHarnessUntouchedAndBlocksExternalImpersonat
 	}
 	var invRes model.CapabilityInvokeResult
 	_ = json.Unmarshal(body, &invRes)
-	if invRes.Structured["doro_token"] != "" || invRes.Structured["doro_owner"] != "" || invRes.Structured["doro_home"] != "" {
+	if invRes.Structured["dorothy_token"] != "" || invRes.Structured["dorothy_owner"] != "" || invRes.Structured["dorothy_home"] != "" {
 		t.Fatalf("external CLI must not inherit Dorothy auth/home env: %#v", invRes.Structured)
 	}
-	if invRes.Structured["doro_restr"] != "1" {
-		t.Fatalf("external CLI must run with DORO_RESTRICTED=1: %#v", invRes.Structured)
+	if invRes.Structured["dorothy_restr"] != "1" {
+		t.Fatalf("external CLI must run with DOROTHY_RESTRICTED=1: %#v", invRes.Structured)
 	}
 
 	// 3. Scoped AppView authorization check: view granted ONLY `gh-local/pr-view` cannot invoke `gh-local/pr-list`
@@ -486,7 +486,7 @@ func TestP213_V271_RevokeActionLeavesHarnessUntouchedAndBlocksExternalImpersonat
 	}
 	resp, _ = ipcDoWithToken(t, info.Addr, taskGrant.Token, http.MethodPost, "/v1/apps/gh-local/ops/pr-view/invoke", map[string]any{}, nil)
 	if resp.StatusCode != http.StatusForbidden {
-		t.Fatalf("task segment should not invoke ungranted doro app op, got %d", resp.StatusCode)
+		t.Fatalf("task segment should not invoke ungranted dorothy app op, got %d", resp.StatusCode)
 	}
 
 	// 4. Revoke ONLY `gh-local/pr-view`.
@@ -529,15 +529,15 @@ func TestP213_V271_RevokeActionLeavesHarnessUntouchedAndBlocksExternalImpersonat
 
 	// 7. Unmanaged external process / native subagent has no implicit Dorothy authorization and cannot spoof a Dorothy segment!
 	resp, _ = ipcDoWithToken(t, info.Addr, "", http.MethodGet, "/v1/apps", nil, map[string]string{
-		"X-Doro-Caller":  "owner_cli",
-		"X-Doro-Segment": "seg-main",
+		"X-Dorothy-Caller":  "owner_cli",
+		"X-Dorothy-Segment": "seg-main",
 	})
 	if resp.StatusCode != http.StatusUnauthorized {
 		t.Fatalf("unauthenticated external process must be rejected with 401, got %d", resp.StatusCode)
 	}
 	resp, body = ipcDoWithToken(t, info.Addr, taskGrant.Token, http.MethodGet, "/v1/apps", nil, map[string]string{
-		"X-Doro-Caller":  "owner_cli",
-		"X-Doro-Segment": "seg-main",
+		"X-Dorothy-Caller":  "owner_cli",
+		"X-Dorothy-Segment": "seg-main",
 	})
 	if resp.StatusCode != http.StatusForbidden || !strings.Contains(string(body), "identity_spoof_rejected") {
 		t.Fatalf("spoofed segment/caller headers must be rejected with 403 identity_spoof_rejected: status=%d body=%s", resp.StatusCode, string(body))
@@ -545,7 +545,7 @@ func TestP213_V271_RevokeActionLeavesHarnessUntouchedAndBlocksExternalImpersonat
 }
 
 // TestP213_StandaloneOwnerAuthForCapabilityMutations verifies that in standalone headless mode
-// (no desktop App, no model), registering/revoking/removing capabilities requires DORO_OWNER_TOKEN
+// (no desktop App, no model), registering/revoking/removing capabilities requires DOROTHY_OWNER_TOKEN
 // while local CLI can list and invoke already-exposed read-only queries (V2-03, V2-70, V2-71).
 func TestP213_StandaloneOwnerAuthForCapabilityMutations(t *testing.T) {
 	dir := t.TempDir()
@@ -558,7 +558,7 @@ func TestP213_StandaloneOwnerAuthForCapabilityMutations(t *testing.T) {
 	if err != nil {
 		t.Fatalf("StartLocal: %v", err)
 	}
-	defer eng.Close()
+	defer func() { _ = eng.Close() }()
 
 	info := eng.IPCInfo()
 	exe := coreHelperBin(t)
@@ -630,7 +630,7 @@ func TestP213_VerifierRegressions_FilePathAndWatchWorkspaceScope(t *testing.T) {
 	if err := eng.Start(context.Background()); err != nil {
 		t.Fatalf("Start: %v", err)
 	}
-	defer eng.Close()
+	defer func() { _ = eng.Close() }()
 
 	info := eng.IPCInfo()
 	exe := coreHelperBin(t)
@@ -750,7 +750,7 @@ func TestP213_GeminiReviewRegressions_AuthScopeAndSchedulerPoll(t *testing.T) {
 	if err := eng.Start(context.Background()); err != nil {
 		t.Fatalf("Start: %v", err)
 	}
-	defer eng.Close()
+	defer func() { _ = eng.Close() }()
 
 	info := eng.IPCInfo()
 	exe := coreHelperBin(t)

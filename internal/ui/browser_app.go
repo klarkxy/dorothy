@@ -471,7 +471,7 @@ func (c *BrowserAppCoordinator) HandleOriginChanged(newURL string) BrowserAppSta
 // HandleSensitiveRegion trips the sensitive capture circuit-breaker when password inputs,
 // token fields, restricted cross-origin subframes, or unmaskable regions are encountered (Issue #35 step 3, V2-31).
 func (c *BrowserAppCoordinator) HandleSensitiveRegion(kind ControlKind, maskable bool) BrowserAppState {
-	reason := CaptureStopUnmaskableRegion
+	var reason CaptureStopReason
 	switch kind {
 	case ControlPassword:
 		reason = CaptureStopPasswordField

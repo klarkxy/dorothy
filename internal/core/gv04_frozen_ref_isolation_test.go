@@ -615,7 +615,7 @@ func TestGV04_1_PresentationRevisionDiffRebindGuardConcurrentCASAndRollback(t *t
 	// 3. Diff preview detects column reordering + lost user inputs (removed control & out-of-range slider).
 	userLocalVals := map[string]model.ProjectedValue{
 		"reason_filter": model.ProjectedString("test_failure"),
-		"max_rows":      model.ProjectedNumber(30, "30"), // will exceed new max=10!
+		"max_rows":      model.ProjectedNumber(30, "30"),           // will exceed new max=10!
 		"reviewer_note": model.ProjectedString("check flaky test"), // control removed!
 	}
 	propClient1, err := eng.ProposePresentationRevision(owner, ProposePresentationRevisionRequest{
@@ -1323,7 +1323,7 @@ func TestGV04_2_CrossWorkspaceIsolationSanitizedHandoffReplayDreamAndRestartDura
 		Speaker:   model.SpeakerMaster,
 	})
 	layoutSecret := buildGV04TaskTableLayout("WS-A Card", []string{"id", "failure_reason"}, 10, true)
-	layoutSecret.RedactedSummary = "Summary with Bearer secret_bearer_token_12345 and DORO_OWNER_TOKEN=owner_secret_xyz and sk-secretkey123456789"
+	layoutSecret.RedactedSummary = "Summary with Bearer secret_bearer_token_12345 and DOROTHY_OWNER_TOKEN=owner_secret_xyz and sk-secretkey123456789"
 	srcA := model.GeneratedViewSourceKey{WorkspaceID: wsA.ID, SegmentID: s1.SegmentID, MessageID: msgA.Message.ID, BlockID: "dv-a"}
 	viewA, err := eng1.CreateGeneratedViewForSegment(owner, storage.CreateGeneratedViewRequest{
 		SourceKey: srcA,

@@ -10,7 +10,6 @@ import (
 	"path/filepath"
 	"regexp"
 	"slices"
-	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -238,8 +237,8 @@ func (s *Store) ListSegmentNodes() ([]model.SegmentNode, error) {
 	if err != nil {
 		return nil, err
 	}
-	sort.Slice(out, func(i, j int) bool {
-		return comparePrefixedID(out[i].SegmentID, out[j].SegmentID, "seg-") < 0
+	slices.SortFunc(out, func(a, b model.SegmentNode) int {
+		return comparePrefixedID(a.SegmentID, b.SegmentID, "seg-")
 	})
 	return out, nil
 }
@@ -1639,8 +1638,8 @@ func (s *Store) MainReachableSealedSegments() ([]model.SegmentNode, error) {
 	if err != nil {
 		return nil, err
 	}
-	sort.Slice(out, func(i, j int) bool {
-		return comparePrefixedID(out[i].SegmentID, out[j].SegmentID, "seg-") < 0
+	slices.SortFunc(out, func(a, b model.SegmentNode) int {
+		return comparePrefixedID(a.SegmentID, b.SegmentID, "seg-")
 	})
 	return out, nil
 }
@@ -1719,8 +1718,8 @@ func (s *Store) RebuildSegmentIndexFromDocs(docs *SegmentDocStore) (int, error) 
 			} else if ok {
 				continue
 			}
-			sort.Slice(nodes, func(i, j int) bool {
-				return comparePrefixedID(nodes[i].SegmentID, nodes[j].SegmentID, "seg-") < 0
+			slices.SortFunc(nodes, func(a, b model.SegmentNode) int {
+				return comparePrefixedID(a.SegmentID, b.SegmentID, "seg-")
 			})
 			head := nodes[len(nodes)-1]
 			var bg []string
@@ -1975,21 +1974,21 @@ func (d *SegmentDocStore) AppendSegmentMessage(node model.SegmentNode, msg model
 	cleanSum := sanitizeCommentValue(msg.ResultSummary)
 
 	var b strings.Builder
-	b.WriteString(fmt.Sprintf("## [msg:%s] %s %s\n", msgID, now.Format(time.RFC3339), msg.Speaker))
+	_, _ = fmt.Fprintf(&b, "## [msg:%s] %s %s\n", msgID, now.Format(time.RFC3339), msg.Speaker)
 	if msg.OwnerSpan != nil {
-		b.WriteString(fmt.Sprintf("<!-- owner_span:%d:%d -->\n", msg.OwnerSpan.Start, msg.OwnerSpan.End))
+		_, _ = fmt.Fprintf(&b, "<!-- owner_span:%d:%d -->\n", msg.OwnerSpan.Start, msg.OwnerSpan.End)
 	}
 	if cleanAnchor != "" {
-		b.WriteString(fmt.Sprintf("<!-- anchor_master_msg:%s -->\n", cleanAnchor))
+		_, _ = fmt.Fprintf(&b, "<!-- anchor_master_msg:%s -->\n", cleanAnchor)
 	}
 	if cleanSourceSeg != "" {
-		b.WriteString(fmt.Sprintf("<!-- source_segment:%s -->\n", cleanSourceSeg))
+		_, _ = fmt.Fprintf(&b, "<!-- source_segment:%s -->\n", cleanSourceSeg)
 	}
 	if cleanMergeFrom != "" {
-		b.WriteString(fmt.Sprintf("<!-- merge_from:%s -->\n", cleanMergeFrom))
+		_, _ = fmt.Fprintf(&b, "<!-- merge_from:%s -->\n", cleanMergeFrom)
 	}
 	if cleanSum != "" {
-		b.WriteString(fmt.Sprintf("<!-- summary:%s -->\n", cleanSum))
+		_, _ = fmt.Fprintf(&b, "<!-- summary:%s -->\n", cleanSum)
 	}
 	b.WriteString(escapedBody)
 	b.WriteString("\n\n")
@@ -2077,7 +2076,7 @@ func (d *SegmentDocStore) WriteSegmentHandoffAndSeal(node model.SegmentNode, han
 		out.WriteString(strings.TrimRight(existingBody, "\n"))
 		out.WriteString("\n\n")
 	}
-	out.WriteString(fmt.Sprintf("## [handoff:%s] %s %s\n", segID, handoff.CreatedAt.UTC().Format(time.RFC3339), sanitizeCommentValue(handoff.Source)))
+	_, _ = fmt.Fprintf(&out, "## [handoff:%s] %s %s\n", segID, handoff.CreatedAt.UTC().Format(time.RFC3339), sanitizeCommentValue(handoff.Source))
 	out.WriteString(escapeSegmentBodyHeaders(normalizeNewlines(strings.TrimSpace(handoff.Summary))))
 	if len(handoff.Artifacts) > 0 {
 		cleanArts := make([]string, 0, len(handoff.Artifacts))
@@ -2254,7 +2253,7 @@ func formatSegmentFrontmatter(node model.SegmentNode) string {
 	if node.Controller != "" {
 		b.WriteString("controller: " + sanitizeCommentValue(node.Controller) + "\n")
 	}
-	b.WriteString(fmt.Sprintf("control_version: %d\n", node.EffectiveControlVersion()))
+	_, _ = fmt.Fprintf(&b, "control_version: %d\n", node.EffectiveControlVersion())
 	if !node.CreatedAt.IsZero() {
 		b.WriteString("created_at: " + node.CreatedAt.UTC().Format(time.RFC3339) + "\n")
 	}

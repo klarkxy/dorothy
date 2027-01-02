@@ -1,8 +1,9 @@
 package deepui
 
 import (
+	"cmp"
 	"fmt"
-	"sort"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -240,44 +241,39 @@ func ApplyLocalTableFilterAndSort(table *model.ProjectedNode, filterCol, filterV
 
 	sIdx := colIndex(strings.TrimSpace(sortCol))
 	if sIdx >= 0 {
-		sort.SliceStable(filtered, func(i, j int) bool {
+		slices.SortStableFunc(filtered, func(a, b model.ProjectedTableRow) int {
 			var ci, cj model.ProjectedTableCell
-			if sIdx < len(filtered[i].Cells) {
-				ci = filtered[i].Cells[sIdx]
+			if sIdx < len(a.Cells) {
+				ci = a.Cells[sIdx]
 			} else {
 				ci.Unknown = true
 			}
-			if sIdx < len(filtered[j].Cells) {
-				cj = filtered[j].Cells[sIdx]
+			if sIdx < len(b.Cells) {
+				cj = b.Cells[sIdx]
 			} else {
 				cj.Unknown = true
 			}
 			// Unknown values never impersonate zero; always sort after known values.
 			if ci.Unknown != cj.Unknown {
-				return !ci.Unknown
+				if !ci.Unknown {
+					return -1
+				}
+				return 1
 			}
 			if ci.Unknown && cj.Unknown {
-				return false
+				return 0
 			}
+			var order int
 			if ci.Value.Kind == model.ProjectedValNumber && cj.Value.Kind == model.ProjectedValNumber &&
 				ci.Value.Num != nil && cj.Value.Num != nil {
-				if *ci.Value.Num == *cj.Value.Num {
-					return false
-				}
-				if sortAsc {
-					return *ci.Value.Num < *cj.Value.Num
-				}
-				return *ci.Value.Num > *cj.Value.Num
-			}
-			di := ci.Value.Display
-			dj := cj.Value.Display
-			if di == dj {
-				return false
+				order = cmp.Compare(*ci.Value.Num, *cj.Value.Num)
+			} else {
+				order = cmp.Compare(ci.Value.Display, cj.Value.Display)
 			}
 			if sortAsc {
-				return di < dj
+				return order
 			}
-			return di > dj
+			return -order
 		})
 	}
 	return filtered

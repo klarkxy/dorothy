@@ -325,7 +325,7 @@ func TestBuildChildEnvPathPrepend(t *testing.T) {
 		baseWin,
 		map[string]string{
 			"ANTHROPIC_API_KEY": "",
-			"DORO_ADDR":         "http://127.0.0.1:9999",
+			"DOROTHY_ADDR":      "http://127.0.0.1:9999",
 		},
 		`H:\Code\dorothy\bin`,
 		";",
@@ -343,7 +343,7 @@ func TestBuildChildEnvPathPrepend(t *testing.T) {
 		if strings.EqualFold(k, "ANTHROPIC_API_KEY") {
 			gotAPIKey = v
 		}
-		if k == "DORO_ADDR" {
+		if k == "DOROTHY_ADDR" {
 			gotAddr = v
 		}
 	}
@@ -358,7 +358,7 @@ func TestBuildChildEnvPathPrepend(t *testing.T) {
 		t.Fatalf("ANTHROPIC_API_KEY = %q, want empty", gotAPIKey)
 	}
 	if gotAddr != "http://127.0.0.1:9999" {
-		t.Fatalf("DORO_ADDR = %q", gotAddr)
+		t.Fatalf("DOROTHY_ADDR = %q", gotAddr)
 	}
 
 	// Idempotency: prepending an already-leading dir does not duplicate it.
@@ -371,8 +371,8 @@ func TestBuildChildEnvPathPrepend(t *testing.T) {
 	}
 
 	// Unix case-sensitive PATH handling.
-	outUnix := buildChildEnv([]string{"PATH=/usr/bin:/bin"}, nil, "/opt/doro/bin", ":", false)
-	if len(outUnix) != 1 || outUnix[0] != "PATH=/opt/doro/bin:/usr/bin:/bin" {
+	outUnix := buildChildEnv([]string{"PATH=/usr/bin:/bin"}, nil, "/opt/dorothy/bin", ":", false)
+	if len(outUnix) != 1 || outUnix[0] != "PATH=/opt/dorothy/bin:/usr/bin:/bin" {
 		t.Fatalf("Unix PATH = %v", outUnix)
 	}
 }
@@ -456,9 +456,9 @@ type mockAgentAudit struct {
 	ClientFsRead   bool              `json:"client_fs_read"`
 	ClientFsWrite  bool              `json:"client_fs_write"`
 	ClientTerminal bool              `json:"client_terminal"`
-	DoroAddr       string            `json:"doro_addr"`
-	DoroToken      string            `json:"doro_token"`
-	DoroHome       string            `json:"doro_home"`
+	DorothyAddr    string            `json:"dorothy_addr"`
+	DorothyToken   string            `json:"dorothy_token"`
+	DorothyHome    string            `json:"dorothy_home"`
 	PathHead       string            `json:"path_head"`
 	ModesSet       []string          `json:"modes_set"`
 	ConfigsSet     map[string]string `json:"configs_set"`
@@ -480,10 +480,10 @@ func TestHelperMockACPAgent(t *testing.T) {
 		canLoad:   os.Getenv(mockACPEnvCanLoad) == "1",
 		auditFile: os.Getenv(mockACPEnvAuditFile),
 		audit: mockAgentAudit{
-			DoroAddr:   os.Getenv("DORO_ADDR"),
-			DoroToken:  os.Getenv("DORO_TOKEN"),
-			DoroHome:   os.Getenv("DORO_HOME"),
-			ConfigsSet: make(map[string]string),
+			DorothyAddr:  os.Getenv("DOROTHY_ADDR"),
+			DorothyToken: os.Getenv("DOROTHY_TOKEN"),
+			DorothyHome:  os.Getenv("DOROTHY_HOME"),
+			ConfigsSet:   make(map[string]string),
 		},
 	}
 
@@ -732,10 +732,10 @@ func startMockClient(t *testing.T, kind model.HarnessKind, canResume, canLoad bo
 			Kind:    kind,
 			Command: []string{os.Args[0], "-test.run=^TestHelperMockACPAgent$"},
 		},
-		DoroAddr:   "http://127.0.0.1:43210",
-		DoroToken:  "test-doro-token",
-		DoroHome:   cwd,
-		DoroBinDir: binDir,
+		DorothyAddr:   "http://127.0.0.1:43210",
+		DorothyToken:  "test-doro-token",
+		DorothyHome:   cwd,
+		DorothyBinDir: binDir,
 		ExtraEnv: map[string]string{
 			mockACPEnvFlag:      "1",
 			mockACPEnvCanResume: boolStr(canResume),
@@ -765,7 +765,7 @@ func readAudit(t *testing.T, path string) mockAgentAudit {
 func TestClientMockACPSubprocess(t *testing.T) {
 	t.Run("ResumePreferredAndPromptStreaming", func(t *testing.T) {
 		client, auditFile, binDir := startMockClient(t, model.HarnessClaude, true, true)
-		defer client.Close()
+		defer func() { _ = client.Close() }()
 
 		if !client.Alive() {
 			t.Fatalf("expected client.Alive() == true after Start")
@@ -871,8 +871,8 @@ func TestClientMockACPSubprocess(t *testing.T) {
 		if audit.ClientFsRead || audit.ClientFsWrite || audit.ClientTerminal {
 			t.Fatalf("client must advertise minimal capabilities (Fs=false, Terminal=false), got %+v", audit)
 		}
-		if audit.DoroAddr != "http://127.0.0.1:43210" || audit.DoroToken != "test-doro-token" {
-			t.Fatalf("DORO_* env not injected properly: %+v", audit)
+		if audit.DorothyAddr != "http://127.0.0.1:43210" || audit.DorothyToken != "test-doro-token" {
+			t.Fatalf("DOROTHY_* env not injected properly: %+v", audit)
 		}
 		if !strings.EqualFold(filepath.Clean(audit.PathHead), filepath.Clean(binDir)) {
 			t.Fatalf("PATH head = %q, want %q", audit.PathHead, binDir)
@@ -896,7 +896,7 @@ func TestClientMockACPSubprocess(t *testing.T) {
 
 	t.Run("LoadFallbackWithSuppressReplay", func(t *testing.T) {
 		client, auditFile, _ := startMockClient(t, model.HarnessCustom, false, true)
-		defer client.Close()
+		defer func() { _ = client.Close() }()
 
 		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		defer cancel()
@@ -942,7 +942,7 @@ func TestClientMockACPSubprocess(t *testing.T) {
 
 	t.Run("RestoreUnsupported", func(t *testing.T) {
 		client, _, _ := startMockClient(t, model.HarnessCustom, false, false)
-		defer client.Close()
+		defer func() { _ = client.Close() }()
 
 		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		defer cancel()
@@ -971,7 +971,7 @@ func TestSessionUpdateToolPayloadAndPlanEvents(t *testing.T) {
 			"title": "edit file",
 			"kind": "edit",
 			"status": "in_progress",
-			"rawInput": {"command": "doro status", "extra": %q},
+			"rawInput": {"command": "dorothy status", "extra": %q},
 			"content": [
 				{"type": "content", "content": {"type": "text", "text": "applied patch"}},
 				{"type": "diff", "path": "/workspace/notes.md", "newText": "hello"}
@@ -993,7 +993,7 @@ func TestSessionUpdateToolPayloadAndPlanEvents(t *testing.T) {
 			"sessionUpdate": "tool_call_update",
 			"toolCallId": "tc-1",
 			"status": "completed",
-			"rawInput": {"command": "doro status --verbose"},
+			"rawInput": {"command": "dorothy status --verbose"},
 			"rawOutput": {"exitCode": 0},
 			"content": [
 				{"type": "content", "content": {"type": "text", "text": "all checks green"}}
@@ -1046,7 +1046,7 @@ func TestSessionUpdateToolPayloadAndPlanEvents(t *testing.T) {
 	if evUpd.Type != model.TurnEventToolUpdate || evUpd.ToolStatus != "completed" {
 		t.Fatalf("unexpected ToolUpdate event: %+v", evUpd)
 	}
-	if !strings.Contains(evUpd.ToolInput, "doro status --verbose") {
+	if !strings.Contains(evUpd.ToolInput, "dorothy status --verbose") {
 		t.Fatalf("expected updated ToolInput, got %q", evUpd.ToolInput)
 	}
 	if !strings.Contains(evUpd.ToolOutput, "all checks green") || !strings.Contains(evUpd.ToolOutput, `"exitCode":0`) {

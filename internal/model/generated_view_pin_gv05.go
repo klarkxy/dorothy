@@ -143,7 +143,7 @@ func (p PinnedViewPreferences) Clone() PinnedViewPreferences {
 
 var (
 	pinForbiddenSecretBearerRe = regexp.MustCompile(`(?i)\bBearer\s+[A-Za-z0-9._~+/=-]{8,}`)
-	pinForbiddenSecretEnvRe    = regexp.MustCompile(`(?i)\b(DORO_OWNER_TOKEN|API_KEY|SECRET_KEY|ACCESS_TOKEN)\s*=\s*\S+`)
+	pinForbiddenSecretEnvRe    = regexp.MustCompile(`(?i)\b(DOROTHY_OWNER_TOKEN|DORO_OWNER_TOKEN|API_KEY|SECRET_KEY|ACCESS_TOKEN)\s*=\s*\S+`)
 	pinForbiddenSecretAssignRe = regexp.MustCompile(`(?i)\b(api[_-]?key|access[_-]?token|secret|password|passwd|channel_token|grant_token|private_key)\s*[:=]\s*["']?[^\s"',;]{4,}["']?`)
 	pinForbiddenTokenPrefixRe  = regexp.MustCompile(`\b(sk-[A-Za-z0-9_-]{12,}|ghp_[A-Za-z0-9]{16,}|github_pat_[A-Za-z0-9_]{16,}|seg_[0-9a-f]{16,}|view_[0-9a-f]{16,}|reflex_[0-9a-f]{16,})`)
 	pinForbiddenHTMLTagRe      = regexp.MustCompile(`(?i)<\s*(script|iframe|object|embed|html|body|style|form|img|svg)\b`)

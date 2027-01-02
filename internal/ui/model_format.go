@@ -38,23 +38,39 @@ func formatModelOption(m model.ModelOption, agentName string) modelDisplayInfo {
 	decodedID := unescapeModelSlug(id)
 	provider, slugModel, variant := parseStructuredModelID(decodedID)
 
-	title := name
-	if title == "" || strings.EqualFold(title, id) || strings.EqualFold(title, decodedID) || strings.HasPrefix(title, "m:") {
-		if slugModel != "" {
-			title = slugModel
-		} else {
-			title = lastSlashSegment(decodedID)
-		}
-	}
-
-	// Detect thinking / reasoning variant either from structured ID or from
-	// "Name · thinking" / "Name (thinking)" naming conventions, and promote it
-	// to a clean badge so the title stays short and clear.
 	hasThinking := false
 	lowerVariant := strings.ToLower(variant)
 	if lowerVariant == "thinking" || lowerVariant == "reasoning" || lowerVariant == "think" {
 		hasThinking = true
 	}
+
+	title := name
+	if title == "" || strings.EqualFold(title, id) || strings.EqualFold(title, decodedID) || strings.HasPrefix(title, "m:") {
+		if slugModel != "" {
+			title = slugModel
+		} else {
+			base := decodedID
+			if cleaned, found := stripThinkingSuffix(base); found {
+				base = cleaned
+				hasThinking = true
+			}
+			title = lastModelSegment(base)
+		}
+	} else {
+		// Strip thinking suffixes (including "/thinking") BEFORE extracting the
+		// trailing routing segment so names like "M4/thinking" or
+		// "provider/M4/thinking" preserve "M4" + the thinking badge.
+		if cleaned, found := stripThinkingSuffix(title); found {
+			title = cleaned
+			hasThinking = true
+		}
+		if !strings.ContainsAny(title, " \t") && strings.ContainsAny(title, "~/") {
+			title = lastModelSegment(title)
+		}
+	}
+
+	// Detect thinking / reasoning variant on the resolved title as well (e.g.
+	// "Name · thinking" / "Name (thinking)" after routing-prefix stripping).
 	if cleaned, found := stripThinkingSuffix(title); found {
 		title = cleaned
 		hasThinking = true
@@ -139,7 +155,7 @@ func unescapeModelSlug(raw string) string {
 // parseStructuredModelID parses common ACP model ID encodings:
 //   - "m:<provider>:<model>:v:<variant>"
 //   - "m:custom_provider:<channel>:<model>:v:<variant>"
-//   - "provider/group/model" or "provider/model"
+//   - "provider/group/model", "provider~group~model", or "provider/model"
 func parseStructuredModelID(decoded string) (provider, modelName, variant string) {
 	if strings.HasPrefix(decoded, "m:") {
 		rest := decoded[2:]
@@ -150,35 +166,64 @@ func parseStructuredModelID(decoded string) (provider, modelName, variant string
 		// Split remaining into provider + model.
 		if strings.HasPrefix(rest, "custom_provider:") {
 			afterCustom := rest[len("custom_provider:"):]
+			var rawModel string
 			if idx := strings.LastIndex(afterCustom, ":"); idx >= 0 {
 				provider = "custom_provider:" + strings.TrimSpace(afterCustom[:idx])
-				modelName = strings.TrimSpace(afterCustom[idx+1:])
+				rawModel = strings.TrimSpace(afterCustom[idx+1:])
 			} else {
 				provider = "custom_provider"
-				modelName = strings.TrimSpace(afterCustom)
+				rawModel = strings.TrimSpace(afterCustom)
 			}
+			if cleaned, found := stripThinkingSuffix(rawModel); found {
+				rawModel = cleaned
+				if variant == "" {
+					variant = "thinking"
+				}
+			}
+			modelName = lastModelSegment(rawModel)
 			return provider, modelName, variant
 		}
 		if idx := strings.Index(rest, ":"); idx >= 0 {
 			provider = strings.TrimSpace(rest[:idx])
-			modelName = strings.TrimSpace(rest[idx+1:])
+			rawModel := strings.TrimSpace(rest[idx+1:])
+			if cleaned, found := stripThinkingSuffix(rawModel); found {
+				rawModel = cleaned
+				if variant == "" {
+					variant = "thinking"
+				}
+			}
+			modelName = lastModelSegment(rawModel)
 			return provider, modelName, variant
+		}
+		if cleaned, found := stripThinkingSuffix(rest); found {
+			rest = cleaned
+			if variant == "" {
+				variant = "thinking"
+			}
+		}
+		if idx := strings.LastIndexAny(rest, "~/"); idx >= 0 && idx+1 < len(rest) {
+			return strings.TrimSpace(rest[:idx]), strings.TrimSpace(rest[idx+1:]), variant
 		}
 		return "", strings.TrimSpace(rest), variant
 	}
 
-	if idx := strings.LastIndex(decoded, "/"); idx >= 0 && idx+1 < len(decoded) {
-		provider = strings.TrimSpace(decoded[:idx])
-		modelName = strings.TrimSpace(decoded[idx+1:])
-		return provider, modelName, ""
+	base := decoded
+	if cleaned, found := stripThinkingSuffix(base); found {
+		base = cleaned
+		variant = "thinking"
 	}
-	return "", strings.TrimSpace(decoded), ""
+	if idx := strings.LastIndexAny(base, "~/"); idx >= 0 && idx+1 < len(base) {
+		provider = strings.TrimSpace(base[:idx])
+		modelName = strings.TrimSpace(base[idx+1:])
+		return provider, modelName, variant
+	}
+	return "", strings.TrimSpace(base), variant
 }
 
 func stripThinkingSuffix(name string) (string, bool) {
 	trimmed := strings.TrimSpace(name)
 	lower := strings.ToLower(trimmed)
-	for _, sep := range []string{" · thinking", " - thinking", " (thinking)", "·thinking", "/thinking"} {
+	for _, sep := range []string{" · thinking", " - thinking", " (thinking)", "·thinking", "/thinking", " · 思考", "·思考"} {
 		if strings.HasSuffix(lower, sep) {
 			return strings.TrimSpace(trimmed[:len(trimmed)-len(sep)]), true
 		}
@@ -201,8 +246,9 @@ func humanizeProviderLabel(raw string) string {
 	if strings.EqualFold(p, "custom_provider") {
 		return "自定义渠道"
 	}
-	// Collapse "remote-magpie/group" -> "remote-magpie" when the trailing segment is generic.
-	if parts := strings.Split(p, "/"); len(parts) > 1 {
+	// Collapse "remote-magpie/group" or "remote-magpie~group" -> "remote-magpie"
+	// when the trailing routing segment is generic.
+	if parts := strings.FieldsFunc(p, func(r rune) bool { return r == '/' || r == '~' }); len(parts) > 1 {
 		last := strings.ToLower(strings.TrimSpace(parts[len(parts)-1]))
 		if last == "group" || last == "models" || last == "default" {
 			p = strings.Join(parts[:len(parts)-1], "/")
@@ -228,9 +274,10 @@ func humanizeProviderLabel(raw string) string {
 	}
 }
 
-func lastSlashSegment(s string) string {
-	if idx := strings.LastIndex(s, "/"); idx >= 0 && idx+1 < len(s) {
-		return s[idx+1:]
+func lastModelSegment(s string) string {
+	trimmed := strings.TrimRight(strings.TrimSpace(s), "~/")
+	if idx := strings.LastIndexAny(trimmed, "~/"); idx >= 0 && idx+1 < len(trimmed) {
+		return strings.TrimSpace(trimmed[idx+1:])
 	}
-	return s
+	return trimmed
 }

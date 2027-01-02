@@ -394,13 +394,10 @@ func (s *State) renderOfflineResilienceBanner(c *ui.Context, colors palette, sb 
 						controls := s.windowControls
 						sidebar := s.sidebar
 						deferAction(func() {
-							if controls != nil && controls.Size != nil && controls.Resize != nil {
-								curW, curH := controls.Size()
-								if newW, newH, ok := sidebar.PlanWindowExpand(curW, curH); ok {
-									controls.Resize(newW, newH)
-								}
-							}
-							_, _ = s.OpenSystemApp(SystemAppSettingsID)
+							_ = expandAndOpenPanel(sidebar, controls, func() error {
+								_, err := s.OpenSystemApp(SystemAppSettingsID)
+								return err
+							})
 						})
 					} else {
 						s.activeOverlay = OverlaySettings
@@ -469,14 +466,10 @@ func (s *State) renderBackgroundForkStrip(c *ui.Context, colors palette, sb Side
 						controls := s.windowControls
 						sidebar := s.sidebar
 						deferAction(func() {
-							if controls != nil && controls.Size != nil && controls.Resize != nil {
-								curW, curH := controls.Size()
-								if newW, newH, ok := sidebar.PlanWindowExpand(curW, curH); ok {
-									controls.Resize(newW, newH)
-								}
-							}
-							_, _ = s.OpenSystemApp(SystemAppBoardID)
-							if taskID != "" {
+							if err := expandAndOpenPanel(sidebar, controls, func() error {
+								_, openErr := s.OpenSystemApp(SystemAppBoardID)
+								return openErr
+							}); err == nil && taskID != "" {
 								_ = sidebar.SetPanelObject(SystemAppBoardID, taskID)
 							}
 						})
@@ -604,18 +597,14 @@ func (s *State) renderStreamSummaryCards(c *ui.Context, colors palette, sb Sideb
 				objID := target.ObjectID
 				controls := s.windowControls
 				deferAction(func() {
-					if controls != nil && controls.Size != nil && controls.Resize != nil {
-						curW, curH := controls.Size()
-						if newW, newH, ok := s.sidebar.PlanWindowExpand(curW, curH); ok {
-							controls.Resize(newW, newH)
+					if err := expandAndOpenPanel(s.sidebar, controls, func() error {
+						if _, isSys := LookupSystemAppSpec(appID); isSys {
+							_, openErr := s.OpenSystemApp(appID)
+							return openErr
 						}
-					}
-					if _, isSys := LookupSystemAppSpec(appID); isSys {
-						_, _ = s.OpenSystemApp(appID)
-					} else {
-						_, _ = s.OpenSideApp(appID)
-					}
-					if objID != "" {
+						_, openErr := s.OpenSideApp(appID)
+						return openErr
+					}); err == nil && objID != "" {
 						_ = s.sidebar.SetPanelObject(appID, objID)
 					}
 				})

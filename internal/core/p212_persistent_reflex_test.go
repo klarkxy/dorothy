@@ -71,9 +71,11 @@ func (r *p212CountingACPRunner) Prompt(context.Context, string, string, func(mod
 	return "", fmt.Errorf("acp disabled")
 }
 func (r *p212CountingACPRunner) Cancel(context.Context, string) error { return nil }
-func (r *p212CountingACPRunner) Capabilities() acpclient.Capabilities { return acpclient.Capabilities{} }
-func (r *p212CountingACPRunner) Alive() bool                          { return false }
-func (r *p212CountingACPRunner) Close() error                         { return nil }
+func (r *p212CountingACPRunner) Capabilities() acpclient.Capabilities {
+	return acpclient.Capabilities{}
+}
+func (r *p212CountingACPRunner) Alive() bool  { return false }
+func (r *p212CountingACPRunner) Close() error { return nil }
 
 func newP212Engine(t *testing.T, dataDir string, clk *p212Clock, acpFactory *p212CountingACPFactory, standalone bool) *Engine {
 	t.Helper()
@@ -199,7 +201,7 @@ func TestP212_V2_76_TemporarySummaryVsOneShotReminderPersistence(t *testing.T) {
 		t.Fatalf("Close 1: %v", err)
 	}
 	eng2 := newP212Engine(t, dataDir, clk, acp, true)
-	defer eng2.Close()
+	defer func() { _ = eng2.Close() }()
 
 	reconnected, rcErr := eng2.GetOrVerifyTemporaryReflexRun(context.Background(), owner, "v2-76-summary-req")
 	if rcErr != nil {
@@ -226,7 +228,7 @@ func TestP212_V2_76_TemporarySummaryVsOneShotReminderPersistence(t *testing.T) {
 		t.Fatalf("Close 2: %v", err)
 	}
 	eng3 := newP212Engine(t, dataDir, clk, acp, true)
-	defer eng3.Close()
+	defer func() { _ = eng3.Close() }()
 	eng3.runSchedulerTick(context.Background())
 	triggersAfter, _ := eng3.store.ListReminderTriggers(rem.ID, false)
 	if len(triggersAfter) != 1 {
@@ -440,7 +442,7 @@ func TestP212_V2_77_SummaryDryRunToDailyScheduleToFailureEventZeroInference(t *t
 	}
 
 	eng2 := newP212Engine(t, dataDir, clk, acp, true)
-	defer eng2.Close()
+	defer func() { _ = eng2.Close() }()
 
 	// Replay same ev1 after restart -> still deduplicated!
 	evDupPostRestart := ev1
@@ -475,7 +477,7 @@ func TestP212_V2_11_V2_38_PRStructuredWaitStaleApprovalMissingChecksAndNotifyNoM
 	clk := newFakeClock(time.Date(2026, 12, 18, 12, 0, 0, 0, time.UTC))
 	acp := &p212CountingACPFactory{}
 	eng := newP212Engine(t, dataDir, clk, acp, true)
-	defer eng.Close()
+	defer func() { _ = eng.Close() }()
 	owner := p212OwnerCaller()
 
 	// Notify-only grant (AllowNotify=true, AllowWrite=false, no merge/write actions!).
@@ -627,7 +629,7 @@ func TestP212_V2_39_CandidateIsolationProvenanceTrialRunWithCounterExamples(t *t
 	clk := newFakeClock(time.Date(2026, 12, 18, 14, 0, 0, 0, time.UTC))
 	acp := &p212CountingACPFactory{}
 	eng := newP212Engine(t, dataDir, clk, acp, true)
-	defer eng.Close()
+	defer func() { _ = eng.Close() }()
 	owner := p212OwnerCaller()
 
 	dreamSeg, err := eng.auth.IssueSegmentAttempt("seg-dream-39", "att-1", model.DefaultSegmentScope(model.SegmentRoleDream, "", ""))
@@ -738,7 +740,7 @@ func TestP212_V2_40_LifecycleEnableUpdatePauseRollbackRevokeAndPermissionRevocat
 	clk := newFakeClock(time.Date(2026, 12, 18, 9, 0, 0, 0, time.UTC))
 	acp := &p212CountingACPFactory{}
 	eng := newP212Engine(t, dataDir, clk, acp, true)
-	defer eng.Close()
+	defer func() { _ = eng.Close() }()
 	owner := p212OwnerCaller()
 
 	grant, gErr := eng.CreateReflexGrant(owner, model.ReflexGrantCreateRequest{
@@ -855,7 +857,7 @@ func TestP212_V2_41_ConflictingWritesLoopBreakerAmbiguousCommentRemoteDisconnect
 	clk := newFakeClock(startTime)
 	acp := &p212CountingACPFactory{}
 	eng := newP212Engine(t, dataDir, clk, acp, true)
-	defer eng.Close()
+	defer func() { _ = eng.Close() }()
 	owner := p212OwnerCaller()
 
 	eng.RegisterTask(model.ManagedTask{ID: "task-shared", Workspace: "proj-alpha", Title: "shared", Status: "in_progress"})
@@ -1068,7 +1070,7 @@ func TestP212_V2_78_RejectTempRefsRawScriptsDreamDirectCreateAndRevokeSurvivesRe
 		t.Fatalf("expected raw_script rejected, got %v", err)
 	}
 	if _, err := eng.CreateReflexCandidate(taskCaller, model.ReflexCandidateCreateRequest{
-		Title: "script in params",
+		Title:           "script in params",
 		ProposedTrigger: model.ReflexTriggerSpec{Kind: model.ReflexTriggerEvent, EventType: "task.failed"},
 		Plan: model.TemporaryReflexRequest{
 			Steps: []model.ReflexStep{{ID: "s1", Op: model.ActionTaskList, Params: json.RawMessage(`{"script":"alert(1)"}`)}},
@@ -1120,7 +1122,7 @@ func TestP212_V2_78_RejectTempRefsRawScriptsDreamDirectCreateAndRevokeSurvivesRe
 		t.Fatalf("Close: %v", err)
 	}
 	eng2 := newP212Engine(t, dataDir, clk, acp, true)
-	defer eng2.Close()
+	defer func() { _ = eng2.Close() }()
 
 	resPostRestart, _ := eng2.DispatchReflexEvent(context.Background(), owner, model.ReflexEvent{
 		EventID: "ev-rev-2", Kind: "task.failed", Workspace: "proj-alpha", Data: map[string]any{"task_id": "t-rev-2"},
@@ -1146,7 +1148,7 @@ func TestP212_StandaloneOwnerTokenGuardAndCrashRestartIdempotency(t *testing.T) 
 	eng := newP212Engine(t, dataDir, clk, acp, true)
 	ipc := eng.IPCInfo()
 
-	// Helper to call HTTP IPC with either plain ipc.json token or DORO_OWNER_TOKEN.
+	// Helper to call HTTP IPC with either plain ipc.json token or DOROTHY_OWNER_TOKEN.
 	httpClient := &http.Client{Transport: &http.Transport{DisableKeepAlives: true}}
 	doPost := func(path, token string, body any) int {
 		raw, _ := json.Marshal(body)
@@ -1157,7 +1159,7 @@ func TestP212_StandaloneOwnerTokenGuardAndCrashRestartIdempotency(t *testing.T) 
 		if err != nil {
 			t.Fatalf("HTTP POST %s: %v", path, err)
 		}
-		defer resp.Body.Close()
+		defer func() { _ = resp.Body.Close() }()
 		return resp.StatusCode
 	}
 
@@ -1216,7 +1218,7 @@ func TestP212_StandaloneOwnerTokenGuardAndCrashRestartIdempotency(t *testing.T) 
 
 	// Second restart: ZERO duplicate runs or history messages.
 	eng3 := newP212Engine(t, dataDir, clk, acp, true)
-	defer eng3.Close()
+	defer func() { _ = eng3.Close() }()
 	eng3.runSchedulerTick(context.Background())
 	runsSecondRestart, _ := eng3.ListReflexRuleRuns(owner, rule.ID)
 	msgsSecondRestart, _ := eng3.history.Recent(20)
@@ -1231,7 +1233,7 @@ func TestP212_ConcurrentEventAndPauseRaceSafety(t *testing.T) {
 	clk := newFakeClock(time.Date(2026, 12, 18, 20, 0, 0, 0, time.UTC))
 	acp := &p212CountingACPFactory{}
 	eng := newP212Engine(t, dataDir, clk, acp, true)
-	defer eng.Close()
+	defer func() { _ = eng.Close() }()
 	owner := p212OwnerCaller()
 
 	grant, _ := eng.CreateReflexGrant(owner, model.ReflexGrantCreateRequest{
@@ -1302,7 +1304,7 @@ func TestP212_VerifierRegressions(t *testing.T) {
 	clk := newFakeClock(startTime)
 	acp := &p212CountingACPFactory{}
 	eng := newP212Engine(t, dataDir, clk, acp, true)
-	defer eng.Close()
+	defer func() { _ = eng.Close() }()
 	owner := p212OwnerCaller()
 	ipc := eng.IPCInfo()
 
@@ -1341,7 +1343,7 @@ func TestP212_VerifierRegressions(t *testing.T) {
 		Notification:    &model.ReflexNotificationSpec{Recipient: "master", Title: "beta"},
 	})
 
-	// --- Finding #1: Auth, action-scope, workspace isolation & X-Doro-Caller/Segment spoof checks ---
+	// --- Finding #1: Auth, action-scope, workspace isolation & X-Dorothy-Caller/Segment spoof checks ---
 	taskSeg, _ := eng.auth.IssueSegmentAttempt("seg-task-reg", "att-1", model.DefaultSegmentScope(model.SegmentRoleTask, "proj-alpha", "task-1"))
 	taskCaller := model.CallerIdentity{
 		Kind: model.CallerSegmentAttempt, ID: "seg-task-reg/att-1",
@@ -1389,18 +1391,18 @@ func TestP212_VerifierRegressions(t *testing.T) {
 		t.Fatalf("expected workspace_out_of_scope for proj-alpha view dry-running proj-beta rule, got %v", err)
 	}
 
-	// Spoofed X-Doro-Caller / X-Doro-Segment headers on /v1/reflex/* HTTP routes MUST return 403!
+	// Spoofed X-Dorothy-Caller / X-Dorothy-Segment headers on /v1/reflex/* HTTP routes MUST return 403!
 	httpClient := &http.Client{Transport: &http.Transport{DisableKeepAlives: true}}
 	spoofReq, _ := http.NewRequest(http.MethodGet, ipc.Addr+"/v1/reflex/rules", nil)
 	spoofReq.Header.Set("Authorization", "Bearer "+viewGrant.Token)
-	spoofReq.Header.Set("X-Doro-Caller", "owner_cli")
+	spoofReq.Header.Set("X-Dorothy-Caller", "owner_cli")
 	spoofResp, err := httpClient.Do(spoofReq)
 	if err != nil {
 		t.Fatalf("spoof GET /v1/reflex/rules: %v", err)
 	}
-	spoofResp.Body.Close()
+	_ = spoofResp.Body.Close()
 	if spoofResp.StatusCode != http.StatusForbidden {
-		t.Fatalf("expected 403 for spoofed X-Doro-Caller header, got %d", spoofResp.StatusCode)
+		t.Fatalf("expected 403 for spoofed X-Dorothy-Caller header, got %d", spoofResp.StatusCode)
 	}
 
 	// --- Finding #2: NarrowReflexGrant empty slices MUST NOT widen restricted grant ---

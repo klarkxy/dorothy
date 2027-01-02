@@ -6,6 +6,7 @@ import (
 )
 
 func TestP214_Round2ReviewRegressions(t *testing.T) {
+	t.Setenv("DOROTHY_ENABLE_SAMPLE_APPS", "1")
 	proj := ViewSnapshotProjection{
 		Tasks: []ViewTaskProjection{
 			{ID: "task:1", Title: "修登录", Status: "active"},
@@ -139,6 +140,7 @@ func TestP214_Round2ReviewRegressions(t *testing.T) {
 }
 
 func TestP214_Round3ReviewRegressions(t *testing.T) {
+	t.Setenv("DOROTHY_ENABLE_SAMPLE_APPS", "1")
 	proj := ViewSnapshotProjection{
 		Tasks: []ViewTaskProjection{
 			{ID: "task:1", Title: "修登录", Status: "active"},

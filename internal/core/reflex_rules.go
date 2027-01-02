@@ -34,7 +34,7 @@ func (e *Engine) requireReflexOwner(caller model.CallerIdentity, actionName stri
 			return &ActionExecError{
 				Status:  http.StatusForbidden,
 				Code:    "owner_capability_required",
-				Message: fmt.Sprintf("%s in standalone mode requires DORO_OWNER_TOKEN", actionName),
+				Message: fmt.Sprintf("%s in standalone mode requires DOROTHY_OWNER_TOKEN", actionName),
 			}
 		}
 		return nil
@@ -3024,7 +3024,7 @@ func (e *Engine) filterReflexJudgmentsByWorkspace(caller model.CallerIdentity, i
 
 func (e *Engine) withReflexCallerAuth(next authedIPCHandler) http.HandlerFunc {
 	return e.withCallerAuth(func(w http.ResponseWriter, r *http.Request, caller model.CallerIdentity) {
-		if spoofErr := e.auth.VerifyIdentityClaims(caller, r.Header.Get("X-Doro-Caller"), r.Header.Get("X-Doro-Segment")); spoofErr != nil {
+		if spoofErr := e.auth.VerifyIdentityClaims(caller, r.Header.Get("X-Dorothy-Caller"), r.Header.Get("X-Dorothy-Segment")); spoofErr != nil {
 			writeIPCError(w, spoofErr.Status, spoofErr.Code, spoofErr.Message)
 			return
 		}

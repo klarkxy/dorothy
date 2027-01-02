@@ -17,7 +17,7 @@ import (
 )
 
 // TestP209_Regression_NativeForkCredentialIsolationAndSharedTeardown verifies Finding 1:
-//   - Native session/fork runs the child in an isolated subprocess with the child's narrowed DORO_TOKEN,
+//   - Native session/fork runs the child in an isolated subprocess with the child's narrowed DOROTHY_TOKEN,
 //     never inheriting the parent subprocess's token.
 //   - Sealing the child immediately revokes its token while the parent's token remains valid.
 //   - closeSegmentSlot never closes a runner still referenced by another active slot.
@@ -64,7 +64,7 @@ func TestP209_Regression_NativeForkCredentialIsolationAndSharedTeardown(t *testi
 	if err := eng.Start(context.Background()); err != nil {
 		t.Fatal(err)
 	}
-	defer eng.Close()
+	defer func() { _ = eng.Close() }()
 
 	owner := model.CallerIdentity{Kind: model.CallerOwnerClient, ID: "owner"}
 	mainBr, _, _ := eng.store.GetBranch("main")
@@ -101,7 +101,7 @@ func TestP209_Regression_NativeForkCredentialIsolationAndSharedTeardown(t *testi
 	childClient := childSlot.acpClient
 	childSlot.stateMu.RUnlock()
 	if childClient == parentClient {
-		t.Fatal("native_fork must NOT share parentClient subprocess (would leak parent DORO_TOKEN)")
+		t.Fatal("native_fork must NOT share parentClient subprocess (would leak parent DOROTHY_TOKEN)")
 	}
 
 	startMu.Lock()
@@ -109,11 +109,11 @@ func TestP209_Regression_NativeForkCredentialIsolationAndSharedTeardown(t *testi
 		startMu.Unlock()
 		t.Fatalf("expected >=2 started subprocesses, got %d", len(startedOpts))
 	}
-	childStartToken := startedOpts[len(startedOpts)-1].DoroToken
+	childStartToken := startedOpts[len(startedOpts)-1].DorothyToken
 	startMu.Unlock()
 
 	if childStartToken == "" || childStartToken == parentToken || childStartToken != res.Grant.Token {
-		t.Fatalf("child subprocess started with wrong DORO_TOKEN: got=%q childGrant=%q parent=%q", childStartToken, res.Grant.Token, parentToken)
+		t.Fatalf("child subprocess started with wrong DOROTHY_TOKEN: got=%q childGrant=%q parent=%q", childStartToken, res.Grant.Token, parentToken)
 	}
 
 	// Sealing child revokes child's token while parent's token stays valid.
@@ -202,7 +202,7 @@ func TestP209_Regression_RestoreFallbackTokenIsolationDreamPolicyAndMainSync(t *
 	if err := eng.Start(context.Background()); err != nil {
 		t.Fatal(err)
 	}
-	defer eng.Close()
+	defer func() { _ = eng.Close() }()
 
 	mainBr, _, _ := eng.store.GetBranch("main")
 	origSegID := mainBr.HeadSegmentID
@@ -224,7 +224,7 @@ func TestP209_Regression_RestoreFallbackTokenIsolationDreamPolicyAndMainSync(t *
 		t.Fatalf("expected 2 distinct subprocesses (old closed + new fresh), got runners=%d opts=%d", len(runners), len(startedOpts))
 	}
 	oldRunner, newRunnerInst := runners[0], runners[1]
-	oldTok, newTok := startedOpts[0].DoroToken, startedOpts[1].DoroToken
+	oldTok, newTok := startedOpts[0].DorothyToken, startedOpts[1].DorothyToken
 	startMu.Unlock()
 
 	if oldRunner.Alive() {
@@ -250,7 +250,7 @@ func TestP209_Regression_RestoreFallbackTokenIsolationDreamPolicyAndMainSync(t *
 			curSegState.SegmentID, curSegState.ACPSessionID, out.NewSegmentID, out.NewACPSessionID)
 	}
 
-	// Verify dream-role IPC isolation (zero DoroAddr/DoroToken/DoroBinDir).
+	// Verify dream-role IPC isolation (zero DorothyAddr/DorothyToken/DorothyBinDir).
 	dreamNode, _, err := eng.store.CreateForkSegment(model.SegmentNode{
 		Ref:         "dream",
 		Role:        model.SegmentRoleDream,
@@ -274,7 +274,7 @@ func TestP209_Regression_RestoreFallbackTokenIsolationDreamPolicyAndMainSync(t *
 	dreamOpts := startedOpts[beforeDream:]
 	startMu.Unlock()
 	for i, opt := range dreamOpts {
-		if opt.DoroAddr != "" || opt.DoroToken != "" || opt.DoroBinDir != "" {
+		if opt.DorothyAddr != "" || opt.DorothyToken != "" || opt.DorothyBinDir != "" {
 			t.Fatalf("dream subprocess #%d leaked IPC credentials: %+v", i, opt)
 		}
 	}
@@ -346,7 +346,7 @@ func TestP209_Regression_ForkLosslessRollbackAndPolicyMapping(t *testing.T) {
 	if err := eng.Start(context.Background()); err != nil {
 		t.Fatal(err)
 	}
-	defer eng.Close()
+	defer func() { _ = eng.Close() }()
 
 	owner := model.CallerIdentity{Kind: model.CallerOwnerClient, ID: "owner"}
 	mainBr, _, _ := eng.store.GetBranch("main")
@@ -480,7 +480,7 @@ func TestP209_Regression_SealWithHandoffPreconditionsAndInFlightGuard(t *testing
 	if err := eng.Start(context.Background()); err != nil {
 		t.Fatal(err)
 	}
-	defer eng.Close()
+	defer func() { _ = eng.Close() }()
 
 	owner := model.CallerIdentity{Kind: model.CallerOwnerClient, ID: "owner"}
 	forkRes, _, execErr := eng.ForkSegmentWithGrant(context.Background(), owner, model.SegmentForkRequest{
@@ -539,12 +539,16 @@ func TestP209_Regression_SealWithHandoffPreconditionsAndInFlightGuard(t *testing
 		Force:     false,
 	}, "non_forced_inflight", false); nonForcedErr == nil || nonForcedErr.Code != "turn_in_flight" {
 		close(releaseInFlight)
-		<-turnDone
+		if err := <-turnDone; err != nil {
+			t.Logf("in-flight turn ended: %v", err)
+		}
 		t.Fatalf("expected 409 turn_in_flight on non-forced mid-turn seal, got %+v", nonForcedErr)
 	}
 	if handoffPrompts.Load() != 0 {
 		close(releaseInFlight)
-		<-turnDone
+		if err := <-turnDone; err != nil {
+			t.Logf("in-flight turn ended: %v", err)
+		}
 		t.Fatalf("expected 0 handoff prompts on rejected mid-turn seal, got %d", handoffPrompts.Load())
 	}
 
@@ -553,7 +557,9 @@ func TestP209_Regression_SealWithHandoffPreconditionsAndInFlightGuard(t *testing
 		Force:     true,
 	}, "force_seal_during_inflight", false)
 	close(releaseInFlight)
-	<-turnDone
+	if err := <-turnDone; err != nil {
+		t.Logf("in-flight turn ended: %v", err)
+	}
 
 	if sErr != nil {
 		t.Fatalf("forced SealSegmentWithHandoffRequest during in-flight turn: %+v", sErr)
@@ -723,7 +729,7 @@ func TestP209_Regression_RotateMergeIntentConflictsMainEpochAndCrashRepair(t *te
 	if err := eng2.Start(context.Background()); err != nil {
 		t.Fatal(err)
 	}
-	defer eng2.Close()
+	defer func() { _ = eng2.Close() }()
 
 	recAfter, found, err := eng2.store.GetWriteIntent(crashIntent.Key)
 	if err != nil || !found || recAfter.Status != model.WorkIntentConfirmed {
@@ -798,7 +804,7 @@ func TestP209_Regression_ProductionWiringActionForkSealAndColdRestoreWakeup(t *t
 	if err := eng.Start(context.Background()); err != nil {
 		t.Fatal(err)
 	}
-	defer eng.Close()
+	defer func() { _ = eng.Close() }()
 
 	owner := model.CallerIdentity{Kind: model.CallerOwnerClient, ID: "owner"}
 	mainBr, _, _ := eng.store.GetBranch("main")
@@ -893,7 +899,7 @@ func TestP209_Regression_MainTurnAfterRotateMergeDoesNotDoubleRotate(t *testing.
 	if err := eng.Start(context.Background()); err != nil {
 		t.Fatal(err)
 	}
-	defer eng.Close()
+	defer func() { _ = eng.Close() }()
 
 	owner := model.CallerIdentity{Kind: model.CallerOwnerClient, ID: "owner"}
 	mainBr, _, _ := eng.store.GetBranch("main")

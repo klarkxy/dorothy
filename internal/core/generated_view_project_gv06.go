@@ -1,11 +1,11 @@
 package core
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"net/http"
 	"slices"
-	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -271,8 +271,8 @@ func projectTaskItemsWithRecipe(
 		matched = append(matched, item)
 	}
 
-	sort.SliceStable(matched, func(i, j int) bool {
-		return scalarToString(matched[i]["id"]) < scalarToString(matched[j]["id"])
+	slices.SortStableFunc(matched, func(a, b map[string]any) int {
+		return cmp.Compare(scalarToString(a["id"]), scalarToString(b["id"]))
 	})
 
 	rows := make([]map[string]model.ProjectedValue, 0, len(matched))
@@ -544,7 +544,7 @@ func collectAvailableTaskFields(items []map[string]any, explicitSelect []string)
 		for k := range seen {
 			out = append(out, k)
 		}
-		sort.Strings(out)
+		slices.Sort(out)
 		return out
 	}
 	if len(items) == 0 {
@@ -565,7 +565,7 @@ func collectAvailableTaskFields(items []map[string]any, explicitSelect []string)
 	for k := range seen {
 		out = append(out, k)
 	}
-	sort.Strings(out)
+	slices.Sort(out)
 	return out
 }
 

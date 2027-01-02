@@ -1,6 +1,7 @@
 package ui
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -8,7 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
-	"sort"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -95,9 +96,7 @@ type State struct {
 	// Client-local navigation, selection, and conflict state (never synced across clients, V2-47, V2-48)
 	activeBranchRef     string
 	selectedWorkspaceID string
-	selectedTaskID      string
 	localSelection      string
-	conflictBanner      string
 	coreOffline         bool
 
 	// Live streaming turn buffer
@@ -1574,13 +1573,15 @@ func (s *State) applyEventLocked(ev model.Event, syncHost **MCPAppHost, syncApp 
 		}
 
 	case model.EventMemoryChanged:
-		if ev.Snapshot != nil {
-			s.agreements = append([]model.Agreement(nil), ev.Snapshot.Agreements...)
-			s.cognitions = cloneCognitions(ev.Snapshot.Cognitions)
-			s.dream = ev.Snapshot.Dream
-			if ev.Snapshot.Segment.SegmentID != "" {
-				s.segment = ev.Snapshot.Segment
-			}
+		if ev.Memory != nil {
+			s.applyMemorySnapshotLocked(*ev.Memory)
+		} else if ev.Snapshot != nil {
+			s.applyMemorySnapshotLocked(model.MemorySnapshot{
+				Agreements: ev.Snapshot.Agreements,
+				Cognitions: ev.Snapshot.Cognitions,
+				Dream:      ev.Snapshot.Dream,
+				Segment:    ev.Snapshot.Segment,
+			})
 		} else {
 			return true, s.systemApps
 		}
@@ -1589,19 +1590,24 @@ func (s *State) applyEventLocked(ev model.Event, syncHost **MCPAppHost, syncApp 
 		if ev.Snapshot != nil {
 			s.reminders = append([]model.Reminder(nil), ev.Snapshot.Reminders...)
 		} else if ev.Reminder != nil {
-			s.upsertReminderLocked(*ev.Reminder)
+			if stale := s.upsertReminderLocked(*ev.Reminder); stale {
+				return true, s.systemApps
+			}
 		} else {
 			return true, s.systemApps
 		}
 
 	case model.EventReminderNotification:
 		if ev.Reminder != nil {
-			s.upsertReminderLocked(*ev.Reminder)
+			stale := s.upsertReminderLocked(*ev.Reminder)
 			s.reminderBanner = ev.Reminder.Text
 			if !ev.Timestamp.IsZero() {
 				s.reminderBannerAt = ev.Timestamp
 			} else {
 				s.reminderBannerAt = s.now()
+			}
+			if stale {
+				return true, s.systemApps
 			}
 		}
 
@@ -1775,16 +1781,66 @@ func (s *State) upsertMessageLocked(msg model.HistoryMessage) {
 	s.messages = append(s.messages, msg)
 }
 
-func (s *State) upsertReminderLocked(rem model.Reminder) {
+func (s *State) applyMemorySnapshotLocked(mem model.MemorySnapshot) {
+	s.agreements = append([]model.Agreement(nil), mem.Agreements...)
+	s.cognitions = cloneCognitions(mem.Cognitions)
+	s.dream = mem.Dream
+	if mem.Segment.SegmentID != "" {
+		s.segment = mem.Segment
+	}
+}
+
+// upsertReminderLocked inserts or updates a reminder in creation-ID order.
+// It returns true if an existing reminder has a newer UpdatedAt timestamp
+// than rem, in which case the stale update is ignored so the caller can
+// trigger a full snapshot reconciliation.
+func (s *State) upsertReminderLocked(rem model.Reminder) bool {
 	if rem.ID != "" {
 		for i := range s.reminders {
 			if s.reminders[i].ID == rem.ID {
+				cur := s.reminders[i]
+				if !cur.UpdatedAt.IsZero() && !rem.UpdatedAt.IsZero() && rem.UpdatedAt.Before(cur.UpdatedAt) {
+					return true
+				}
 				s.reminders[i] = rem
-				return
+				return false
 			}
 		}
 	}
 	s.reminders = append(s.reminders, rem)
+	slices.SortFunc(s.reminders, func(a, b model.Reminder) int {
+		return compareReminderID(a.ID, b.ID)
+	})
+	return false
+}
+
+func compareReminderID(a, b string) int {
+	na, okA := parseReminderSeq(a)
+	nb, okB := parseReminderSeq(b)
+	if okA != okB {
+		if okA {
+			return -1
+		}
+		return 1
+	}
+	if okA && okB {
+		if na < nb {
+			return -1
+		}
+		if na > nb {
+			return 1
+		}
+		return strings.Compare(a, b)
+	}
+	return strings.Compare(a, b)
+}
+
+func parseReminderSeq(id string) (uint64, bool) {
+	if !strings.HasPrefix(id, "r") {
+		return 0, false
+	}
+	n, err := strconv.ParseUint(strings.TrimPrefix(id, "r"), 10, 64)
+	return n, err == nil
 }
 
 // --- Client-local draft, selection, branch, and cursor accessors (V2-47, V2-48) ---
@@ -2521,16 +2577,19 @@ func canonicalEfforts(in []string) []string {
 		seen[key] = true
 		out = append(out, v)
 	}
-	sort.SliceStable(out, func(i, j int) bool {
-		ri, okI := effortOrderIndex[strings.ToLower(out[i])]
-		rj, okJ := effortOrderIndex[strings.ToLower(out[j])]
+	slices.SortStableFunc(out, func(a, b string) int {
+		ri, okI := effortOrderIndex[strings.ToLower(a)]
+		rj, okJ := effortOrderIndex[strings.ToLower(b)]
 		if okI && okJ {
-			return ri < rj
+			return cmp.Compare(ri, rj)
 		}
 		if okI != okJ {
-			return okI
+			if okI {
+				return -1
+			}
+			return 1
 		}
-		return false
+		return 0
 	})
 	return out
 }
@@ -2735,7 +2794,7 @@ func parseReminderSchedule(raw string, now time.Time) (*time.Time, string, error
 	if strings.HasPrefix(strings.ToLower(text), "cron:") {
 		expr := strings.TrimSpace(text[5:])
 		if len(strings.Fields(expr)) != 5 {
-			return nil, "", fmt.Errorf("Cron 表达式需要 5 段（例如 0 9 * * *）")
+			return nil, "", fmt.Errorf("cron 表达式需要 5 段（例如 0 9 * * *）")
 		}
 		return nil, expr, nil
 	}
@@ -2824,13 +2883,6 @@ func parseReminderSchedule(raw string, now time.Time) (*time.Time, string, error
 	}
 
 	return nil, "", fmt.Errorf("无法识别时间 %q（支持 +30m、明天 09:00 或 5 段 Cron）", text)
-}
-
-func formatLocalTime(t time.Time) string {
-	if t.IsZero() {
-		return "—"
-	}
-	return t.Local().Format("01-02 15:04")
 }
 
 func formatMonthDayTime(t time.Time) string {

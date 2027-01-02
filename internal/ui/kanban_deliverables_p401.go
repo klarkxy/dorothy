@@ -1,6 +1,7 @@
 package ui
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -8,7 +9,6 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
-	"sort"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -423,11 +423,11 @@ func (d *KanbanDeliverablesController) loadDeliverableSnapshotFromProvider(
 	}
 
 	// Sort bundles ascending by ArtifactVersion so available versions are deterministic.
-	sort.SliceStable(bundles, func(i, j int) bool {
-		if bundles[i].ArtifactVersion != bundles[j].ArtifactVersion {
-			return bundles[i].ArtifactVersion < bundles[j].ArtifactVersion
+	slices.SortStableFunc(bundles, func(a, b model.WorkCopyArtifactBundle) int {
+		if c := cmp.Compare(a.ArtifactVersion, b.ArtifactVersion); c != 0 {
+			return c
 		}
-		return bundles[i].CreatedAt.Before(bundles[j].CreatedAt)
+		return a.CreatedAt.Compare(b.CreatedAt)
 	})
 
 	for _, b := range bundles {
