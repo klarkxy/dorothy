@@ -602,6 +602,8 @@ type ReflexEventDispatchResult struct {
 var forbiddenEphemeralTokens = []string{
 	"dorothy_owner_token",
 	"dorothy_token",
+	"doro_owner_token",
+	"doro_token",
 	"bearer ",
 	"session_token",
 	"attempt_token",

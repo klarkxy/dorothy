@@ -89,11 +89,17 @@ func TestFlagValidationErrors(t *testing.T) {
 	if code != 2 {
 		t.Fatalf("expected exit 2 for invalid --harness, got %d (stderr=%q)", code, errBuf.String())
 	}
+	if !strings.HasPrefix(errBuf.String(), "dorothy-desktop: ") {
+		t.Fatalf("expected dorothy-desktop stderr prefix, got %q", errBuf.String())
+	}
 
 	errBuf.Reset()
 	code = run([]string{"--headless", "--render-tabs", t.TempDir()}, strings.NewReader(""), io.Discard, &errBuf)
 	if code != 2 {
 		t.Fatalf("expected exit 2 for conflicting modes, got %d (stderr=%q)", code, errBuf.String())
+	}
+	if !strings.HasPrefix(errBuf.String(), "dorothy-desktop: ") {
+		t.Fatalf("expected dorothy-desktop stderr prefix, got %q", errBuf.String())
 	}
 }
 

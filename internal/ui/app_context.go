@@ -35,7 +35,7 @@ const (
 
 var (
 	secretBearerRe    = regexp.MustCompile(`(?i)\bBearer\s+[A-Za-z0-9._~+/=-]{8,}`)
-	secretOwnerEnvRe  = regexp.MustCompile(`(?i)\bDOROTHY_OWNER_TOKEN\s*=\s*[^\s"']+`)
+	secretOwnerEnvRe  = regexp.MustCompile(`(?i)\b(?:DOROTHY|DORO)_OWNER_TOKEN\s*=\s*[^\s"']+`)
 	secretKeyAssignRe = regexp.MustCompile(`(?i)\b(api[_-]?key|access[_-]?token|secret|password)\s*[:=]\s*["']?[^\s"',;]{6,}["']?`)
 	secretPrefixRe    = regexp.MustCompile(`\b(sk-[A-Za-z0-9_-]{12,}|ghp_[A-Za-z0-9]{16,}|github_pat_[A-Za-z0-9_]{16,})`)
 )

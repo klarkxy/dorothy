@@ -33,7 +33,7 @@ var (
 
 var (
 	gvSecretBearerRe    = regexp.MustCompile(`(?i)\bBearer\s+[A-Za-z0-9._~+/=-]{8,}`)
-	gvSecretOwnerEnvRe  = regexp.MustCompile(`(?i)\bDOROTHY_OWNER_TOKEN\s*=\s*[^\s"']+`)
+	gvSecretOwnerEnvRe  = regexp.MustCompile(`(?i)\b(?:DOROTHY|DORO)_OWNER_TOKEN\s*=\s*[^\s"']+`)
 	gvSecretKeyAssignRe = regexp.MustCompile(`(?i)\b(api[_-]?key|access[_-]?token|secret|password|token)\s*[:=]\s*["']?[^\s"',;]{6,}["']?`)
 	gvSecretPrefixRe    = regexp.MustCompile(`\b(sk-[A-Za-z0-9_-]{12,}|ghp_[A-Za-z0-9]{16,}|github_pat_[A-Za-z0-9_]{16,}|seg_[0-9a-f]{16,}|view_[0-9a-f]{16,}|reflex_[0-9a-f]{16,})`)
 )

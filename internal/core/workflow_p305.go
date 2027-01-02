@@ -247,6 +247,24 @@ type StepReviewRecord struct {
 	CompletedAt           time.Time          `json:"completed_at,omitempty"`
 }
 
+// UnmarshalJSON preserves legacy visible_doro_actions records persisted before
+// the CLI rename to dorothy.
+func (r *StepReviewRecord) UnmarshalJSON(data []byte) error {
+	type stepReviewRecordAlias StepReviewRecord
+	var aux struct {
+		stepReviewRecordAlias
+		LegacyVisibleDoroActions []model.ActionName `json:"visible_doro_actions,omitempty"`
+	}
+	if err := json.Unmarshal(data, &aux); err != nil {
+		return err
+	}
+	*r = StepReviewRecord(aux.stepReviewRecordAlias)
+	if len(r.VisibleDorothyActions) == 0 && len(aux.LegacyVisibleDoroActions) > 0 {
+		r.VisibleDorothyActions = aux.LegacyVisibleDoroActions
+	}
+	return nil
+}
+
 // MasterStepTakeoverEvent records a mid-task master takeover, prompt injection, or
 // handback on a workflow step's fork segment.
 type MasterStepTakeoverEvent struct {
